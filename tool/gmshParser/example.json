@@ -1,0 +1,125 @@
+{
+    "configuration": {
+        "name": "P52",
+        "method": "FEM",
+        "unknown": ["Displace", "Pore"],
+        "displace_pattern": ["Standard", "Signed", "Branch"],
+        "equation": "Static",
+        "solver": "Implicit",
+        "load": "Incremental",
+        "plane_stress": "false"
+    },
+    "io": {
+        "log": { "log_level": "info", "detail_file_name": "" },
+        "breakpoint": "",
+        "output": { "path": "" }
+    },
+    "calculation": {
+        "paralleled": "true",
+        "time_step": { "theta": 0.8, "large_defomation": "false" },
+        "iteration": {
+            "max_time": 100,
+            "nonlinear_scheme": "initial_stress",
+            "tolerance": { "relative": 0.01, "absolute": 0 }
+        },
+        "xfem": {
+            "active": "true",
+            "branch_enrich_radius": 0,
+            "crack_segment": { "default_delta_length": 0.03, "gauss_num": 4 },
+            "sif_integral": {
+                "domain": { "shape": "circle", "radius": 9 },
+                "qfunction": { "exponent": 1 }
+            }
+        },
+        "gravity_scheme": "k0",
+        "water_density": { "value": 10, "unit": "kN/m^3" },
+        "atm": { "value": 100, "unit": "kPa" }
+    },
+    "topology": {
+        "shape_function_degree": 1,
+        "elem_nodes_order": "clockwise",
+        "elem_gauss_num": [
+            { "name": "Segment", "value": 3 },
+            { "name": "Triangle", "value": 3 },
+            { "name": "Quadrangle", "value": 4 },
+            { "name": "Tetrahedral", "value": 4 },
+            { "name": "Tri_prism", "value": 6 },
+            { "name": "Octahedral", "value": 8 }
+        ],
+        "cracks": [],
+        "nodes": [
+            { "id": 11, "coord": [0, 0, 0] },
+            { "id": 6, "coord": [0, -2, 0] },
+            { "id": 7, "coord": [2, 0, 0] },
+            { "id": 8, "coord": [0, 2, 0] },
+            { "id": 9, "coord": [-2, 0, 0] },
+            { "id": 0, "coord": [-2, -2, 0] },
+            { "id": 1, "coord": [2, -2, 0] },
+            { "id": 2, "coord": [2, 2, 0] },
+            { "id": 3, "coord": [-2, 2, 0] },
+            { "id": 10, "coord": [0, 4, 0] },
+            { "id": 4, "coord": [-2, 4, 0] },
+            { "id": 5, "coord": [2, 4, 0] }
+        ],
+        "elements": [
+            { "id": 0, "type": "quadrangle", "mat": 1, "nodes": [0, 6, 11, 9] },
+            { "id": 1, "type": "quadrangle", "mat": 1, "nodes": [9, 11, 8, 3] },
+            { "id": 2, "type": "quadrangle", "mat": 1, "nodes": [6, 1, 7, 11] },
+            { "id": 3, "type": "quadrangle", "mat": 1, "nodes": [11, 7, 2, 8] },
+            { "id": 4, "type": "quadrangle", "mat": 2, "nodes": [2, 5, 10, 8] },
+            { "id": 5, "type": "quadrangle", "mat": 2, "nodes": [8, 10, 4, 3] }
+        ]
+    },
+    "materials": [
+        {
+            "id": 1,
+            "type": "DuncanChang",
+            "volume_weight": 19,
+            "friction_angle": 30,
+            "dilation_angle": 30,
+            "cohesion": 10,
+            "permeability": [1e-5, 1e-5, 1e-5],
+            "zeta": 0.1,
+            "K_IC": 2.9,
+            "elastic_modulus": 1000000.0,
+            "elastic_poisson": 0.3,
+            "Rf": 201,
+            "K": 202,
+            "n": 203,
+            "G": 204,
+            "F": 205,
+            "D": 206
+        },
+        {
+            "id": 2,
+            "type": "elastic",
+            "volume_weight": 19,
+            "friction_angle": 30,
+            "dilation_angle": 30,
+            "cohesion": 10,
+            "permeability": [1e-5, 1e-5, 1e-5],
+            "zeta": 0.1,
+            "K_IC": 2.9,
+            "elastic_modulus": 1000000.0,
+            "elastic_poisson": 0.3
+        }
+    ],
+    "init_condition": { "init_displacement": [], "init_pore": [] },
+    "phases": [
+        {
+            "id": 1,
+            "start_time": 0,
+            "end_time": 10,
+            "delta_time": 10,
+            "element_num": 9,
+            "boundary_condition": {
+                "dirichlet": [
+                    { "node": 6, "dof": "x0", "type": "Linear", "start": 0.0, "end": 1.0 },
+                    { "node": 0, "dof": "x0", "type": "Linear", "start": 0.0, "end": 1.0 },
+                    { "node": 1, "dof": "x0", "type": "Linear", "start": 0.0, "end": 1.0 }
+                ],
+                "neumann": []
+            }
+        }
+    ]
+}

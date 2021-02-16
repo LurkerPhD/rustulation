@@ -1,0 +1,20 @@
+[package]
+name = "rustulation"
+version = "0.1.0"
+authors = ["Lurker <wangzhecheng@yeah.net>"]
+edition = "2018"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+nalgebra = { version = "0.22.0", features = ["serde-serialize"] }
+approx = "0.3"
+log = "0.4"
+pretty_env_logger = "0.4"
+gnuplot = "0.0.37"
+xml-rs = "0.8"
+weak-table = "0.3.0"
+paste = "1.0.2"
+lazy_static = "1.4.0"
