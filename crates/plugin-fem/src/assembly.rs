@@ -1,6 +1,7 @@
-//! SoA-bucketed `Quad4` / `Tet4` / `Hex8` global assembly (`Builder -> Frozen CscMatrix`),
+//! SoA-bucketed global FEM assembly (`Builder -> Frozen CscMatrix`) for all v0.1 solid elements
+//! (`Tri3`, `Quad4`, `Quad8`, `Tet4`, `Tet10`, `Hex8`, `Hex20`), optional selective `B-bar`,
 //! consistent Neumann traction/pressure/body-force assembly, constraint matrix assembly,
-//! and physical-space internal force / Gauss-point recovery.
+//! and linear + nonlinear incremental tangent & internal-force recovery.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -18,28 +19,60 @@ use kits::continuum::{
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM};
 use kits::variational::{
     compute_support_reactions, AnalysisSequence, CaseIR, CellType, ConstraintSet, DofKind,
-    DofLayout, DofLayoutBuilder, ElemId, LoadSet, MaterialId, MeshIR, NodeId, PhysicalSystem,
-    PropertyId, SectionSpec,
+    DofLayout, DofLayoutBuilder, ElemId, ElementBlock, LoadSet, MaterialId, MeshIR, NodeId,
+    PhysicalSystem, PropertyId, SectionSpec,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::constraints::assemble_constraint_matrices;
+use crate::hex20::{
+    hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
+    hex20_gauss_points, hex20_strain_at, quad8_face_3d_pressure, quad8_face_3d_traction_uniform,
+    Hex20GeometryAtPoint,
+};
 use crate::hex8::{
-    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
-    hex8_gauss_points, hex8_strain_at, quad4_face_3d_pressure, quad4_face_3d_traction_uniform,
-    Hex8GeometryAtPoint,
+    hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
+    hex8_element_stiffness, hex8_gauss_points, hex8_strain_at, quad4_face_3d_pressure,
+    quad4_face_3d_traction_uniform, Hex8GeometryAtPoint,
 };
 use crate::quad4::{
-    extract_in_plane_tangent_3x3, quad4_edge_traction_linear, quad4_edge_traction_uniform,
-    quad4_element_body_forces, quad4_element_internal_forces, quad4_element_stiffness,
-    quad4_gauss_points, quad4_strain_at, Quad4GeometryAtPoint,
+    extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
+    quad4_edge_traction_uniform, quad4_element_body_forces, quad4_element_internal_forces,
+    quad4_element_stiffness, quad4_gauss_points, quad4_strain_at, Quad4GeometryAtPoint,
+};
+use crate::quad8::{
+    quad8_edge_pressure, quad8_edge_traction_uniform, quad8_element_body_forces,
+    quad8_element_internal_forces, quad8_element_stiffness, quad8_gauss_points, quad8_strain_at,
+    Quad8GeometryAtPoint,
+};
+use crate::tet10::{
+    tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
+    tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_uniform,
+    Tet10GeometryAtPoint,
 };
 use crate::tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
     tet4_gauss_point, tet4_strain_at, tri3_face_pressure, tri3_face_traction_uniform,
     Tet4GeometryAtPoint,
 };
+use crate::tri3::{
+    tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
+    tri3_gauss_point, tri3_strain_at, Tri3GeometryAtPoint,
+};
+
+/// Returns the canonical number of Gauss integration points per element for `cell_type`.
+pub fn gauss_points_per_cell(cell_type: CellType) -> usize {
+    match cell_type {
+        CellType::Tri3 => 1,
+        CellType::Quad4 => 4,
+        CellType::Quad8 => 9,
+        CellType::Tet4 => 1,
+        CellType::Tet10 => 4,
+        CellType::Hex8 => 8,
+        CellType::Hex20 => 27,
+    }
+}
 
 /// Mutable triplet-based builder that freezes into a validated immutable `CscMatrix`.
 #[derive(Debug, Clone)]
@@ -87,9 +120,6 @@ impl SparseMatrixBuilder {
     }
 
     /// Pushes a single `(row, col, value)` entry respecting `self.storage`.
-    ///
-    /// For `SymmetricLower` only entries with `row >= col` are kept; for `SymmetricUpper`
-    /// only entries with `row <= col` are kept; for `General` all entries are kept.
     #[inline]
     pub fn add_entry(&mut self, row: usize, col: usize, value: f64) {
         let keep = match self.storage {
@@ -152,9 +182,7 @@ impl Default for FemAssemblyConfig {
     }
 }
 
-/// Optional linearly varying Neumann traction along a canonical 2D element edge.
-///
-/// `traction_n0` applies at the first local node of `face_idx`, and `traction_n1` at the second.
+/// Optional linearly varying Neumann traction along a canonical 2D linear element edge.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LinearEdgeTraction {
     pub elem: ElemId,
@@ -178,6 +206,60 @@ pub struct SurfacePressure {
 pub struct ExtraNeumannLoads {
     pub linear_edge_tractions: Vec<LinearEdgeTraction>,
     pub surface_pressures: Vec<SurfacePressure>,
+}
+
+/// Per-block SoA history state buffer matching `ConstitutiveModel::state_layout`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockMaterialState {
+    pub block_index: usize,
+    pub num_gp: usize,
+    pub num_vars: usize,
+    /// Flat SoA layout `[var0_gp0..var0_gpN, var1_gp0..var1_gpN, ...]` of length `num_vars * num_gp`.
+    pub data: Vec<f64>,
+}
+
+/// Immutable/snapshotable material point history state across all mesh element blocks (§4.1 M5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FemMaterialState {
+    pub blocks: Vec<BlockMaterialState>,
+}
+
+/// Result of one nonlinear incremental assembly call (`assemble_tangent_and_internal_forces`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NonlinearAssemblyResult {
+    /// Assembled consistent tangent stiffness matrix `K_t(u_trial)` in configured `MatrixStorage`.
+    pub tangent: CscMatrix,
+    /// Physical-space internal force vector `f_int(u_trial)` matching `PhysicalSystem.dof_layout`.
+    pub f_int: Vec<f64>,
+    /// Fresh trial material state computed from `committed_state` (caller commits only on convergence).
+    pub trial_state: FemMaterialState,
+    /// Per-block recovered Gauss-point strains and stresses at `u_trial`.
+    pub blocks: Vec<BlockGaussRecovery>,
+    /// Observed algorithmic tangent symmetry (`Symmetry::Symmetric` vs `Symmetry::Unsymmetric`).
+    pub symmetry: Symmetry,
+}
+
+impl NonlinearAssemblyResult {
+    /// Computes the residual `r = f_int(u_trial) - f_ext` (§4.3).
+    pub fn residual(&self, physical: &PhysicalSystem) -> KernelResult<Vec<f64>> {
+        if self.f_int.len() != physical.f_ext.len() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "f_int length {} != PhysicalSystem.f_ext length {}",
+                    self.f_int.len(),
+                    physical.f_ext.len()
+                ),
+            ));
+        }
+        Ok(self
+            .f_int
+            .iter()
+            .zip(physical.f_ext.iter())
+            .map(|(fi, fe)| fi - fe)
+            .collect())
+    }
 }
 
 /// Recovered Gauss-point strains, stresses, and physical coordinates for one `(CellType, PropertyId)` block.
@@ -291,10 +373,12 @@ impl InternalForceRecovery {
     }
 }
 
-/// Linear & internal-force FEM assembler operating on SoA `(CellType, PropertyId)` element blocks
-/// supporting `Quad4`, `Tet4`, and `Hex8` (including mixed 3D `Tet4 + Hex8` meshes).
+/// Linear & nonlinear FEM assembler operating on SoA `(CellType, PropertyId)` element blocks
+/// supporting all v0.1 solid elements (`Tri3`, `Quad4`, `Quad8`, `Tet4`, `Tet10`, `Hex8`, `Hex20`),
+/// optional Hughes `B-bar` on `Quad4` (PlaneStrain) & `Hex8`, and `RBE2`/`MPC` constraints.
 pub struct FemAssembler {
     config: FemAssemblyConfig,
+    use_bbar: bool,
     materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
 }
 
@@ -302,8 +386,24 @@ impl FemAssembler {
     pub fn new(config: FemAssemblyConfig) -> Self {
         Self {
             config,
+            use_bbar: false,
             materials: BTreeMap::new(),
         }
+    }
+
+    /// Enables or disables Hughes selective B-bar volumetric projection for `Quad4` (PlaneStrain)
+    /// and `Hex8` elements to eliminate volumetric locking near `ν -> 0.5` or under isochoric plasticity.
+    pub fn with_bbar(mut self, enabled: bool) -> Self {
+        self.use_bbar = enabled;
+        self
+    }
+
+    pub fn set_bbar(&mut self, enabled: bool) {
+        self.use_bbar = enabled;
+    }
+
+    pub fn uses_bbar(&self) -> bool {
+        self.use_bbar
     }
 
     pub fn with_material(mut self, id: MaterialId, model: Arc<dyn ConstitutiveModel>) -> Self {
@@ -319,8 +419,7 @@ impl FemAssembler {
         &self.config
     }
 
-    /// Builds a deterministic serial `DofLayout` from element blocks (`Quad4`: `Tx/Ty`,
-    /// `Tet4`/`Hex8`: `Tx/Ty/Tz`).
+    /// Builds a deterministic serial `DofLayout` from element blocks (`2D`: `Tx/Ty`, `3D`: `Tx/Ty/Tz`).
     pub fn build_dof_layout(mesh: &MeshIR) -> KernelResult<DofLayout> {
         Self::build_dof_layout_with_constraints(mesh, None)
     }
@@ -335,31 +434,19 @@ impl FemAssembler {
         let mut builder = DofLayoutBuilder::new();
         for block in &mesh.blocks {
             match block.cell_type {
-                CellType::Quad4 => {
+                CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
                     }
                 }
-                CellType::Tet4 | CellType::Hex8 => {
+                CellType::Tet4 | CellType::Tet10 | CellType::Hex8 | CellType::Hex20 => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
                     }
                 }
-                other => {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::UnsupportedElement,
-                        format!(
-                            "FemAssembler supports Quad4, Tet4, and Hex8 only, got {:?}",
-                            other
-                        ),
-                    ));
-                }
             }
         }
 
-        // Activate on-demand DOFs referenced by internal MPC / RBE2 coupling equations
-        // (e.g., master reference node translations and rotations Rx/Ry/Rz per §4.2).
         if let Some(cset) = constraint_set {
             for row in cset.mpc_rows() {
                 for term in &row.terms {
@@ -381,6 +468,31 @@ impl FemAssembler {
         }
 
         Ok(builder.build_serial())
+    }
+
+    /// Allocates a zero-initialized SoA `FemMaterialState` matching every block's registered model.
+    pub fn initial_material_state(&self, case: &CaseIR) -> KernelResult<FemMaterialState> {
+        case.validate()?;
+        let mut blocks = Vec::with_capacity(case.mesh.blocks.len());
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing PropertySpec for {:?}", block.property_id),
+                )
+            })?;
+            let model = self.resolve_material(prop.material_id)?;
+            let num_gp = block.num_elems() * gauss_points_per_cell(block.cell_type);
+            let num_vars = model.state_layout().num_vars();
+            blocks.push(BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars,
+                data: vec![0.0; num_vars * num_gp],
+            });
+        }
+        Ok(FemMaterialState { blocks })
     }
 
     /// Assembles a `PhysicalSystem` for the specified `IndependentLoadCase` ID in `case.analysis`.
@@ -413,6 +525,7 @@ impl FemAssembler {
         cfg.subcase_id = subcase_id;
         let sub_assembler = FemAssembler {
             config: cfg,
+            use_bbar: self.use_bbar,
             materials: self.materials.clone(),
         };
         sub_assembler.assemble_physical_system(case, lc.load_set_id, lc.constraint_set_id, versions)
@@ -480,34 +593,14 @@ impl FemAssembler {
 
         let dof_layout = Self::build_dof_layout_with_constraints(&case.mesh, constraint_set)?;
         let n_dofs = dof_layout.num_dofs();
-
-        let approx_triplets: usize = case
-            .mesh
-            .blocks
-            .iter()
-            .map(|b| {
-                let edofs = match b.cell_type {
-                    CellType::Quad4 => 8,
-                    CellType::Tet4 => 12,
-                    CellType::Hex8 => 24,
-                    _ => 0,
-                };
-                let per_elem = match self.config.storage {
-                    MatrixStorage::General => edofs * edofs,
-                    MatrixStorage::SymmetricLower | MatrixStorage::SymmetricUpper => {
-                        edofs * (edofs + 1) / 2
-                    }
-                };
-                b.num_elems() * per_elem
-            })
-            .sum();
+        let approx_triplets = estimate_triplet_capacity(&case.mesh, self.config.storage);
 
         let mut builder =
             SparseMatrixBuilder::with_capacity(n_dofs, n_dofs, self.config.storage, approx_triplets);
         let require_sym = self.config.storage != MatrixStorage::General;
         let mut all_symmetric = true;
-
         let mut f_ext = vec![0.0; n_dofs];
+
         let load_set = match load_set_id {
             Some(lid) => Some(case.load_sets.get(&lid).ok_or_else(|| {
                 domain_error(
@@ -519,7 +612,6 @@ impl FemAssembler {
             None => None,
         };
 
-        // Pre-index element locations for O(1) traction/pressure lookup.
         let mut elem_lookup: HashMap<ElemId, (usize, usize)> =
             HashMap::with_capacity(case.mesh.num_elements());
         for (b_idx, block) in case.mesh.blocks.iter().enumerate() {
@@ -528,82 +620,38 @@ impl FemAssembler {
             }
         }
 
-        // Assemble each (CellType, PropertyId) SoA block.
+        let zero_u = vec![0.0; n_dofs];
         for (block_index, block) in case.mesh.blocks.iter().enumerate() {
-            let num_elems = block.num_elems();
-            if num_elems == 0 {
+            if block.num_elems() == 0 {
                 continue;
             }
-
-            match block.cell_type {
-                CellType::Quad4 => {
-                    let sym = self.assemble_quad4_block(
-                        case,
-                        block_index,
-                        block,
-                        &dof_layout,
-                        require_sym,
-                        load_set,
-                        &mut builder,
-                        &mut f_ext,
-                    )?;
-                    all_symmetric &= sym;
-                }
-                CellType::Tet4 => {
-                    let sym = self.assemble_tet4_block(
-                        case,
-                        block_index,
-                        block,
-                        &dof_layout,
-                        require_sym,
-                        load_set,
-                        &mut builder,
-                        &mut f_ext,
-                    )?;
-                    all_symmetric &= sym;
-                }
-                CellType::Hex8 => {
-                    let sym = self.assemble_hex8_block(
-                        case,
-                        block_index,
-                        block,
-                        &dof_layout,
-                        require_sym,
-                        load_set,
-                        &mut builder,
-                        &mut f_ext,
-                    )?;
-                    all_symmetric &= sym;
-                }
-                other => {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::UnsupportedElement,
-                        format!(
-                            "FemAssembler supports Quad4, Tet4, and Hex8 only, got {:?}",
-                            other
-                        ),
-                    ));
-                }
-            }
+            let sym = self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                &dof_layout,
+                &zero_u,
+                None,
+                require_sym,
+                Some(&mut builder),
+                None,
+                load_set,
+                Some(&mut f_ext),
+                false,
+            )?;
+            all_symmetric &= sym.is_symmetric;
         }
 
-        // Assemble nodal loads and uniform surface tractions from LoadSet.
         if let Some(ls) = load_set {
             assemble_nodal_and_surface_loads(case, &dof_layout, &elem_lookup, ls, &mut f_ext)?;
         }
-
-        // Assemble extra linearly varying 2D edge tractions.
         for lt in &extra_loads.linear_edge_tractions {
             assemble_linear_edge_traction(case, &dof_layout, &elem_lookup, lt, &mut f_ext)?;
         }
-
-        // Assemble extra uniform surface pressures (Quad4/Tet4/Hex8).
         for sp in &extra_loads.surface_pressures {
             assemble_surface_pressure(case, &dof_layout, &elem_lookup, sp, &mut f_ext)?;
         }
 
-        // Assemble support (C_s) and internal MPC (C_m) constraint matrices if present.
         let (constraints_support, constraints_mpc) = match constraint_set {
             Some(cset) => assemble_constraint_matrices(cset, &dof_layout)?,
             None => (None, None),
@@ -649,306 +697,116 @@ impl FemAssembler {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_quad4_block(
+    /// Computes physical-space internal nodal forces `f_int(u)` and Gauss-point strains/stresses
+    /// using the registered `ConstitutiveModel`s (stateless / virgin committed state).
+    pub fn compute_internal_forces(
         &self,
         case: &CaseIR,
-        block_index: usize,
-        block: &kits::variational::ElementBlock,
-        dof_layout: &DofLayout,
-        require_sym: bool,
-        load_set: Option<&LoadSet>,
-        builder: &mut SparseMatrixBuilder,
-        f_ext: &mut [f64],
-    ) -> KernelResult<bool> {
-        let num_elems = block.num_elems();
-        let (mode, thickness, mat_id) = resolve_quad4_section(case, block.property_id)?;
-        let model = self.resolve_material(mat_id)?;
+        physical: &PhysicalSystem,
+        u: &[f64],
+    ) -> KernelResult<InternalForceRecovery> {
+        case.validate()?;
+        let n_dofs = physical.dof_layout.num_dofs();
+        validate_displacement_vec(u, n_dofs)?;
 
-        let block_gauss: Vec<[Quad4GeometryAtPoint; 4]> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = quad4_node_coords_2d(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    quad4_gauss_points(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = quad4_node_coords_2d(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    quad4_gauss_points(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        };
+        let mut f_int = vec![0.0; n_dofs];
+        let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
 
-        let num_gp = num_elems * 4;
-        let tangents = eval_block_tangents(model, mode, num_gp, block_index)?;
-        let block_is_sym = tangents.iter().all(|d6| {
-            let d = extract_in_plane_tangent_3x3(d6);
-            let s = d.iter().flatten().map(|v| v.abs()).fold(1.0_f64, f64::max);
-            (d[0][1] - d[1][0]).abs() <= 1e-13 * s
-                && (d[0][2] - d[2][0]).abs() <= 1e-13 * s
-                && (d[1][2] - d[2][1]).abs() <= 1e-13 * s
-        });
-
-        let elem_contributions: Vec<([usize; 8], [[f64; 8]; 8])> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let dofs = quad4_elem_dofs(dof_layout, block.nodes_of(e))?;
-                    let gp_t = [
-                        tangents[4 * e],
-                        tangents[4 * e + 1],
-                        tangents[4 * e + 2],
-                        tangents[4 * e + 3],
-                    ];
-                    let ke =
-                        quad4_element_stiffness(&block_gauss[e], &gp_t, thickness, require_sym)?;
-                    Ok((dofs, ke))
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let dofs = quad4_elem_dofs(dof_layout, block.nodes_of(e))?;
-                    let gp_t = [
-                        tangents[4 * e],
-                        tangents[4 * e + 1],
-                        tangents[4 * e + 2],
-                        tangents[4 * e + 3],
-                    ];
-                    let ke =
-                        quad4_element_stiffness(&block_gauss[e], &gp_t, thickness, require_sym)?;
-                    Ok((dofs, ke))
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        };
-
-        for (dofs, ke) in &elem_contributions {
-            builder.add_element_matrix(dofs, ke);
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            let res = self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                &physical.dof_layout,
+                u,
+                None,
+                false,
+                None,
+                Some(&mut f_int),
+                None,
+                None,
+                true,
+            )?;
+            recovered_blocks.push(res.recovery.expect("recovery requested"));
         }
 
-        if let Some(ls) = load_set {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
-                }
-                if bf.force_per_vol.iter().any(|v| !v.is_finite()) {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::NonFiniteValue,
-                        "Non-finite body force entry in LoadSet",
-                    ));
-                }
-                let b2 = [bf.force_per_vol[0], bf.force_per_vol[1]];
-                for (e, (dofs, _)) in elem_contributions.iter().enumerate() {
-                    let fe = quad4_element_body_forces(&block_gauss[e], b2, thickness);
-                    for a in 0..8 {
-                        f_ext[dofs[a]] += fe[a];
-                    }
-                }
-            }
-        }
-
-        Ok(block_is_sym)
+        Ok(InternalForceRecovery {
+            f_int,
+            blocks: recovered_blocks,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_tet4_block(
+    /// Nonlinear incremental assembly (§4.1 M5): evaluates consistent tangent `K_t(u_trial)`,
+    /// internal forces `f_int(u_trial)`, Gauss-point stresses/strains, and fresh `trial_state`
+    /// starting strictly from read-only `committed_state` without mutating it.
+    pub fn assemble_tangent_and_internal_forces(
         &self,
         case: &CaseIR,
-        block_index: usize,
-        block: &kits::variational::ElementBlock,
-        dof_layout: &DofLayout,
-        require_sym: bool,
-        load_set: Option<&LoadSet>,
-        builder: &mut SparseMatrixBuilder,
-        f_ext: &mut [f64],
-    ) -> KernelResult<bool> {
-        let num_elems = block.num_elems();
-        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Tet4)?;
-        let model = self.resolve_material(mat_id)?;
+        physical: &PhysicalSystem,
+        u_trial: &[f64],
+        committed_state: &FemMaterialState,
+    ) -> KernelResult<NonlinearAssemblyResult> {
+        case.validate()?;
+        let n_dofs = physical.dof_layout.num_dofs();
+        validate_displacement_vec(u_trial, n_dofs)?;
+        if committed_state.blocks.len() != case.mesh.blocks.len() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "committed_state block count {} != MeshIR block count {}",
+                    committed_state.blocks.len(),
+                    case.mesh.blocks.len()
+                ),
+            ));
+        }
 
-        let block_gauss: Vec<Tet4GeometryAtPoint> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = node_coords_3d::<4>(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    tet4_gauss_point(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
+        let approx_triplets = estimate_triplet_capacity(&case.mesh, self.config.storage);
+        let mut builder =
+            SparseMatrixBuilder::with_capacity(n_dofs, n_dofs, self.config.storage, approx_triplets);
+        let require_sym = self.config.storage != MatrixStorage::General;
+        let mut f_int = vec![0.0; n_dofs];
+        let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
+        let mut trial_blocks = Vec::with_capacity(case.mesh.blocks.len());
+        let mut all_symmetric = true;
+
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            let committed_block = &committed_state.blocks[block_index];
+            let res = self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                &physical.dof_layout,
+                u_trial,
+                Some(committed_block),
+                require_sym,
+                Some(&mut builder),
+                Some(&mut f_int),
+                None,
+                None,
+                true,
+            )?;
+            all_symmetric &= res.is_symmetric;
+            recovered_blocks.push(res.recovery.expect("recovery requested"));
+            trial_blocks.push(res.trial_state.expect("trial state produced"));
+        }
+
+        let tangent = builder.freeze()?;
+        let symmetry = if all_symmetric {
+            Symmetry::Symmetric
         } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = node_coords_3d::<4>(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    tet4_gauss_point(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
+            Symmetry::Unsymmetric
         };
 
-        let tangents = eval_block_tangents(model, AnalysisMode::Solid3D, num_elems, block_index)?;
-
-        let elem_contributions: Vec<([usize; 12], [[f64; 12]; 12], bool)> =
-            if self.config.deterministic {
-                (0..num_elems)
-                    .map(|e| {
-                        let dofs = solid3d_elem_dofs::<4, 12>(dof_layout, block.nodes_of(e))?;
-                        let (ke, sym) =
-                            tet4_element_stiffness(&block_gauss[e], &tangents[e], require_sym)?;
-                        Ok((dofs, ke, sym))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            } else {
-                (0..num_elems)
-                    .into_par_iter()
-                    .map(|e| {
-                        let dofs = solid3d_elem_dofs::<4, 12>(dof_layout, block.nodes_of(e))?;
-                        let (ke, sym) =
-                            tet4_element_stiffness(&block_gauss[e], &tangents[e], require_sym)?;
-                        Ok((dofs, ke, sym))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            };
-
-        let mut block_is_sym = true;
-        for (dofs, ke, sym) in &elem_contributions {
-            block_is_sym &= *sym;
-            builder.add_element_matrix(dofs, ke);
-        }
-
-        if let Some(ls) = load_set {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
-                }
-                if bf.force_per_vol.iter().any(|v| !v.is_finite()) {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::NonFiniteValue,
-                        "Non-finite body force entry in LoadSet",
-                    ));
-                }
-                for (e, (dofs, _, _)) in elem_contributions.iter().enumerate() {
-                    let fe = tet4_element_body_forces(&block_gauss[e], bf.force_per_vol);
-                    for a in 0..12 {
-                        f_ext[dofs[a]] += fe[a];
-                    }
-                }
-            }
-        }
-
-        Ok(block_is_sym)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_hex8_block(
-        &self,
-        case: &CaseIR,
-        block_index: usize,
-        block: &kits::variational::ElementBlock,
-        dof_layout: &DofLayout,
-        require_sym: bool,
-        load_set: Option<&LoadSet>,
-        builder: &mut SparseMatrixBuilder,
-        f_ext: &mut [f64],
-    ) -> KernelResult<bool> {
-        let num_elems = block.num_elems();
-        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Hex8)?;
-        let model = self.resolve_material(mat_id)?;
-
-        let block_gauss: Vec<[Hex8GeometryAtPoint; 8]> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = node_coords_3d::<8>(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    hex8_gauss_points(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let nodes = block.nodes_of(e);
-                    let coords = node_coords_3d::<8>(&case.mesh, nodes);
-                    let eid = block.elem_ids[e];
-                    let ext_id = case.mesh.external_ids.external_elem_id(eid);
-                    hex8_gauss_points(&coords, Some(eid), ext_id)
-                })
-                .collect::<KernelResult<Vec<_>>>()?
-        };
-
-        let num_gp = num_elems * 8;
-        let tangents = eval_block_tangents(model, AnalysisMode::Solid3D, num_gp, block_index)?;
-
-        let elem_contributions: Vec<([usize; 24], [[f64; 24]; 24], bool)> =
-            if self.config.deterministic {
-                (0..num_elems)
-                    .map(|e| {
-                        let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, block.nodes_of(e))?;
-                        let gp_t: [[f64; 36]; 8] =
-                            tangents[8 * e..8 * e + 8].try_into().expect("8 tangents");
-                        let (ke, sym) =
-                            hex8_element_stiffness(&block_gauss[e], &gp_t, require_sym)?;
-                        Ok((dofs, ke, sym))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            } else {
-                (0..num_elems)
-                    .into_par_iter()
-                    .map(|e| {
-                        let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, block.nodes_of(e))?;
-                        let gp_t: [[f64; 36]; 8] =
-                            tangents[8 * e..8 * e + 8].try_into().expect("8 tangents");
-                        let (ke, sym) =
-                            hex8_element_stiffness(&block_gauss[e], &gp_t, require_sym)?;
-                        Ok((dofs, ke, sym))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            };
-
-        let mut block_is_sym = true;
-        for (dofs, ke, sym) in &elem_contributions {
-            block_is_sym &= *sym;
-            builder.add_element_matrix(dofs, ke);
-        }
-
-        if let Some(ls) = load_set {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
-                }
-                if bf.force_per_vol.iter().any(|v| !v.is_finite()) {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::NonFiniteValue,
-                        "Non-finite body force entry in LoadSet",
-                    ));
-                }
-                for (e, (dofs, _, _)) in elem_contributions.iter().enumerate() {
-                    let fe = hex8_element_body_forces(&block_gauss[e], bf.force_per_vol);
-                    for a in 0..24 {
-                        f_ext[dofs[a]] += fe[a];
-                    }
-                }
-            }
-        }
-
-        Ok(block_is_sym)
+        Ok(NonlinearAssemblyResult {
+            tangent,
+            f_int,
+            trial_state: FemMaterialState {
+                blocks: trial_blocks,
+            },
+            blocks: recovered_blocks,
+            symmetry,
+        })
     }
 
     fn resolve_material(&self, mat_id: MaterialId) -> KernelResult<&dyn ConstitutiveModel> {
@@ -964,487 +822,1270 @@ impl FemAssembler {
             })
     }
 
-    /// Computes physical-space internal nodal forces `f_int(u)` and Gauss-point strains/stresses
-    /// using the registered `ConstitutiveModel`s (matching `r = f_int(u) - f_ext`).
-    pub fn compute_internal_forces(
-        &self,
-        case: &CaseIR,
-        physical: &PhysicalSystem,
-        u: &[f64],
-    ) -> KernelResult<InternalForceRecovery> {
-        case.validate()?;
-        let n_dofs = physical.dof_layout.num_dofs();
-        if u.len() != n_dofs {
-            return Err(domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!(
-                    "Displacement vector length {} != PhysicalSystem DOF count {}",
-                    u.len(),
-                    n_dofs
-                ),
-            ));
-        }
-        if u.iter().any(|v| !v.is_finite()) {
-            return Err(domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::NonFiniteValue,
-                "Non-finite displacement entry passed to compute_internal_forces",
-            ));
-        }
-
-        let mut f_int = vec![0.0; n_dofs];
-        let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
-
-        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
-            let block_rec = match block.cell_type {
-                CellType::Quad4 => {
-                    self.recover_quad4_block(case, block_index, block, physical, u, &mut f_int)?
-                }
-                CellType::Tet4 => {
-                    self.recover_tet4_block(case, block_index, block, physical, u, &mut f_int)?
-                }
-                CellType::Hex8 => {
-                    self.recover_hex8_block(case, block_index, block, physical, u, &mut f_int)?
-                }
-                other => {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::UnsupportedElement,
-                        format!(
-                            "compute_internal_forces supports Quad4, Tet4, and Hex8 only, got {:?}",
-                            other
-                        ),
-                    ));
-                }
-            };
-            recovered_blocks.push(block_rec);
-        }
-
-        Ok(InternalForceRecovery {
-            f_int,
-            blocks: recovered_blocks,
-        })
-    }
-
-    fn recover_quad4_block(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_block_dispatch(
         &self,
         case: &CaseIR,
         block_index: usize,
-        block: &kits::variational::ElementBlock,
-        physical: &PhysicalSystem,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
         u: &[f64],
-        f_int: &mut [f64],
-    ) -> KernelResult<BlockGaussRecovery> {
-        let (mode, thickness, mat_id) = resolve_quad4_section(case, block.property_id)?;
-        let model = self.resolve_material(mat_id)?;
-        let num_elems = block.num_elems();
-        let external_elem_ids: Vec<Option<i64>> = block
-            .elem_ids
-            .iter()
-            .map(|&eid| case.mesh.external_ids.external_elem_id(eid))
-            .collect();
-
-        if num_elems == 0 {
-            return Ok(empty_block_recovery(
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        builder: Option<&mut SparseMatrixBuilder>,
+        f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        match block.cell_type {
+            CellType::Tri3 => self.eval_tri3_block(
+                case,
                 block_index,
                 block,
-                mat_id,
-                4,
-                external_elem_ids,
-            ));
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Quad4 => self.eval_quad4_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Quad8 => self.eval_quad8_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Tet4 => self.eval_tet4_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Tet10 => self.eval_tet10_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Hex8 => self.eval_hex8_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Hex20 => self.eval_hex20_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tri3_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mode, thickness, mat_id) = resolve_2d_section(case, block.property_id, CellType::Tri3)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 1, external_elem_ids, model));
         }
 
-        let per_elem: Vec<([usize; 8], [Quad4GeometryAtPoint; 4], [EngineeringStrain; 4])> =
-            if self.config.deterministic {
-                (0..num_elems)
-                    .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = quad4_elem_dofs(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<8>(u, &dofs);
-                        let coords = quad4_node_coords_2d(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = quad4_gauss_points(&coords, Some(eid), external_elem_ids[e])?;
-                        let strains = [
-                            quad4_strain_at(&gauss[0].b, &u_e),
-                            quad4_strain_at(&gauss[1].b, &u_e),
-                            quad4_strain_at(&gauss[2].b, &u_e),
-                            quad4_strain_at(&gauss[3].b, &u_e),
-                        ];
-                        Ok((dofs, gauss, strains))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            } else {
-                (0..num_elems)
-                    .into_par_iter()
-                    .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = quad4_elem_dofs(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<8>(u, &dofs);
-                        let coords = quad4_node_coords_2d(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = quad4_gauss_points(&coords, Some(eid), external_elem_ids[e])?;
-                        let strains = [
-                            quad4_strain_at(&gauss[0].b, &u_e),
-                            quad4_strain_at(&gauss[1].b, &u_e),
-                            quad4_strain_at(&gauss[2].b, &u_e),
-                            quad4_strain_at(&gauss[3].b, &u_e),
-                        ];
-                        Ok((dofs, gauss, strains))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            };
-
-        let num_gp = num_elems * 4;
-        let mut gauss_coords = Vec::with_capacity(num_gp);
-        let mut strains = Vec::with_capacity(num_gp);
-        for (_, gauss, elem_strains) in &per_elem {
-            for gp in 0..4 {
-                gauss_coords.push([gauss[gp].coords[0], gauss[gp].coords[1], 0.0]);
-                strains.push(elem_strains[gp]);
-            }
-        }
-
-        let stresses = eval_block_stresses(model, mode, &strains, block_index)?;
-
-        let elem_fint: Vec<[f64; 8]> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let s4 = [
-                        stresses[4 * e],
-                        stresses[4 * e + 1],
-                        stresses[4 * e + 2],
-                        stresses[4 * e + 3],
-                    ];
-                    quad4_element_internal_forces(&per_elem[e].1, &s4, thickness)
-                })
-                .collect()
-        } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let s4 = [
-                        stresses[4 * e],
-                        stresses[4 * e + 1],
-                        stresses[4 * e + 2],
-                        stresses[4 * e + 3],
-                    ];
-                    quad4_element_internal_forces(&per_elem[e].1, &s4, thickness)
-                })
-                .collect()
+        let map_elem = |e: usize| -> KernelResult<([usize; 6], Tri3GeometryAtPoint, EngineeringStrain)> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid2d_elem_dofs::<3, 6>(dof_layout, nodes)?;
+            let coords = node_coords_2d::<3>(&case.mesh, nodes);
+            let gauss = tri3_gauss_point(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<6>(u, &dofs);
+            let strain = tri3_strain_at(&gauss.b, &u_e);
+            Ok((dofs, gauss, strain))
         };
-
-        for (e, fe) in elem_fint.iter().enumerate() {
-            let dofs = &per_elem[e].0;
-            for a in 0..8 {
-                f_int[dofs[a]] += fe[a];
-            }
-        }
-
-        Ok(BlockGaussRecovery {
-            block_index,
-            cell_type: block.cell_type,
-            property_id: block.property_id,
-            material_id: mat_id,
-            gauss_points_per_elem: 4,
-            elem_ids: block.elem_ids.clone(),
-            external_elem_ids,
-            gauss_coords,
-            strains,
-            stresses,
-        })
-    }
-
-    fn recover_tet4_block(
-        &self,
-        case: &CaseIR,
-        block_index: usize,
-        block: &kits::variational::ElementBlock,
-        physical: &PhysicalSystem,
-        u: &[f64],
-        f_int: &mut [f64],
-    ) -> KernelResult<BlockGaussRecovery> {
-        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Tet4)?;
-        let model = self.resolve_material(mat_id)?;
-        let num_elems = block.num_elems();
-        let external_elem_ids: Vec<Option<i64>> = block
-            .elem_ids
-            .iter()
-            .map(|&eid| case.mesh.external_ids.external_elem_id(eid))
-            .collect();
-
-        if num_elems == 0 {
-            return Ok(empty_block_recovery(
-                block_index,
-                block,
-                mat_id,
-                1,
-                external_elem_ids,
-            ));
-        }
-
-        let per_elem: Vec<([usize; 12], Tet4GeometryAtPoint, EngineeringStrain)> =
-            if self.config.deterministic {
-                (0..num_elems)
-                    .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = solid3d_elem_dofs::<4, 12>(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<12>(u, &dofs);
-                        let coords = node_coords_3d::<4>(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = tet4_gauss_point(&coords, Some(eid), external_elem_ids[e])?;
-                        let strain = tet4_strain_at(&gauss.b, &u_e);
-                        Ok((dofs, gauss, strain))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            } else {
-                (0..num_elems)
-                    .into_par_iter()
-                    .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = solid3d_elem_dofs::<4, 12>(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<12>(u, &dofs);
-                        let coords = node_coords_3d::<4>(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = tet4_gauss_point(&coords, Some(eid), external_elem_ids[e])?;
-                        let strain = tet4_strain_at(&gauss.b, &u_e);
-                        Ok((dofs, gauss, strain))
-                    })
-                    .collect::<KernelResult<Vec<_>>>()?
-            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
 
         let mut gauss_coords = Vec::with_capacity(num_elems);
         let mut strains = Vec::with_capacity(num_elems);
-        for (_, gauss, strain) in &per_elem {
-            gauss_coords.push(gauss.coords);
-            strains.push(*strain);
+        for (_, g, eps) in &per_elem {
+            gauss_coords.push([g.coords[0], g.coords[1], 0.0]);
+            strains.push(*eps);
         }
 
-        let stresses = eval_block_stresses(model, AnalysisMode::Solid3D, &strains, block_index)?;
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            mode,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
 
-        let elem_fint: Vec<[f64; 12]> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| tet4_element_internal_forces(&per_elem[e].1, &stresses[e]))
-                .collect()
-        } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| tet4_element_internal_forces(&per_elem[e].1, &stresses[e]))
-                .collect()
-        };
-
-        for (e, fe) in elem_fint.iter().enumerate() {
-            let dofs = &per_elem[e].0;
-            for a in 0..12 {
-                f_int[dofs[a]] += fe[a];
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 6]; 6], bool)> {
+                tri3_element_stiffness(&per_elem[e].1, &tangents_ref[e], thickness, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
             }
         }
 
-        Ok(BlockGaussRecovery {
-            block_index,
-            cell_type: block.cell_type,
-            property_id: block.property_id,
-            material_id: mat_id,
-            gauss_points_per_elem: 1,
-            elem_ids: block.elem_ids.clone(),
-            external_elem_ids,
-            gauss_coords,
-            strains,
-            stresses,
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 6]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| tri3_element_internal_forces(&per_elem[e].1, &stresses[e], thickness))
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| tri3_element_internal_forces(&per_elem[e].1, &stresses[e], thickness))
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..6 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                let b2 = [bf.force_per_vol[0], bf.force_per_vol[1]];
+                for (e, (dofs, g, _)) in per_elem.iter().enumerate() {
+                    let _ = e;
+                    let fe = tri3_element_body_forces(g, b2, thickness);
+                    for a in 0..6 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
         })
     }
 
-    fn recover_hex8_block(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quad4_block(
         &self,
         case: &CaseIR,
         block_index: usize,
-        block: &kits::variational::ElementBlock,
-        physical: &PhysicalSystem,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
         u: &[f64],
-        f_int: &mut [f64],
-    ) -> KernelResult<BlockGaussRecovery> {
-        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Hex8)?;
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mode, thickness, mat_id) = resolve_2d_section(case, block.property_id, CellType::Quad4)?;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
-        let external_elem_ids: Vec<Option<i64>> = block
-            .elem_ids
-            .iter()
-            .map(|&eid| case.mesh.external_ids.external_elem_id(eid))
-            .collect();
-
+        let external_elem_ids = collect_external_ids(case, block);
         if num_elems == 0 {
-            return Ok(empty_block_recovery(
-                block_index,
-                block,
-                mat_id,
-                8,
-                external_elem_ids,
-            ));
+            return Ok(empty_block_output(block_index, block, mat_id, 4, external_elem_ids, model));
         }
 
-        let per_elem: Vec<([usize; 24], [Hex8GeometryAtPoint; 8], [EngineeringStrain; 8])> =
-            if self.config.deterministic {
+        let apply_bbar = self.use_bbar && matches!(mode, AnalysisMode::PlaneStrain);
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 8], [Quad4GeometryAtPoint; 4], [EngineeringStrain; 4])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid2d_elem_dofs::<4, 8>(dof_layout, nodes)?;
+                let coords = node_coords_2d::<4>(&case.mesh, nodes);
+                let mut gauss =
+                    quad4_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                if apply_bbar {
+                    quad4_apply_bbar(&mut gauss);
+                }
+                let u_e = gather_dofs::<8>(u, &dofs);
+                let strains = [
+                    quad4_strain_at(&gauss[0].b, &u_e),
+                    quad4_strain_at(&gauss[1].b, &u_e),
+                    quad4_strain_at(&gauss[2].b, &u_e),
+                    quad4_strain_at(&gauss[3].b, &u_e),
+                ];
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 4);
+        let mut strains = Vec::with_capacity(num_elems * 4);
+        for (_, g4, e4) in &per_elem {
+            for gp in 0..4 {
+                gauss_coords.push([g4[gp].coords[0], g4[gp].coords[1], 0.0]);
+                strains.push(e4[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            mode,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            block_is_sym = tangents_ref.iter().all(|d6| {
+                let d = extract_in_plane_tangent_3x3(d6);
+                let s = d.iter().flatten().map(|v| v.abs()).fold(1.0_f64, f64::max);
+                (d[0][1] - d[1][0]).abs() <= 1e-13 * s
+                    && (d[0][2] - d[2][0]).abs() <= 1e-13 * s
+                    && (d[1][2] - d[2][1]).abs() <= 1e-13 * s
+            });
+            let build_ke = |e: usize| -> KernelResult<[[f64; 8]; 8]> {
+                let gp_t = [
+                    tangents_ref[4 * e],
+                    tangents_ref[4 * e + 1],
+                    tangents_ref[4 * e + 2],
+                    tangents_ref[4 * e + 3],
+                ];
+                quad4_element_stiffness(&per_elem[e].1, &gp_t, thickness, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 8]> = if self.config.deterministic {
                 (0..num_elems)
                     .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = solid3d_elem_dofs::<8, 24>(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<24>(u, &dofs);
-                        let coords = node_coords_3d::<8>(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = hex8_gauss_points(&coords, Some(eid), external_elem_ids[e])?;
-                        let mut strains = [EngineeringStrain::ZERO; 8];
-                        for gp in 0..8 {
-                            strains[gp] = hex8_strain_at(&gauss[gp].b, &u_e);
-                        }
-                        Ok((dofs, gauss, strains))
+                        let s4 = [
+                            stresses[4 * e],
+                            stresses[4 * e + 1],
+                            stresses[4 * e + 2],
+                            stresses[4 * e + 3],
+                        ];
+                        quad4_element_internal_forces(&per_elem[e].1, &s4, thickness)
                     })
-                    .collect::<KernelResult<Vec<_>>>()?
+                    .collect()
             } else {
                 (0..num_elems)
                     .into_par_iter()
                     .map(|e| {
-                        let nodes = block.nodes_of(e);
-                        let dofs = solid3d_elem_dofs::<8, 24>(&physical.dof_layout, nodes)?;
-                        let u_e = gather_dofs::<24>(u, &dofs);
-                        let coords = node_coords_3d::<8>(&case.mesh, nodes);
-                        let eid = block.elem_ids[e];
-                        let gauss = hex8_gauss_points(&coords, Some(eid), external_elem_ids[e])?;
-                        let mut strains = [EngineeringStrain::ZERO; 8];
-                        for gp in 0..8 {
-                            strains[gp] = hex8_strain_at(&gauss[gp].b, &u_e);
-                        }
-                        Ok((dofs, gauss, strains))
+                        let s4 = [
+                            stresses[4 * e],
+                            stresses[4 * e + 1],
+                            stresses[4 * e + 2],
+                            stresses[4 * e + 3],
+                        ];
+                        quad4_element_internal_forces(&per_elem[e].1, &s4, thickness)
                     })
-                    .collect::<KernelResult<Vec<_>>>()?
+                    .collect()
             };
-
-        let num_gp = num_elems * 8;
-        let mut gauss_coords = Vec::with_capacity(num_gp);
-        let mut strains = Vec::with_capacity(num_gp);
-        for (_, gauss, elem_strains) in &per_elem {
-            for gp in 0..8 {
-                gauss_coords.push(gauss[gp].coords);
-                strains.push(elem_strains[gp]);
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..8 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
             }
         }
 
-        let stresses = eval_block_stresses(model, AnalysisMode::Solid3D, &strains, block_index)?;
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                let b2 = [bf.force_per_vol[0], bf.force_per_vol[1]];
+                for (dofs, g4, _) in &per_elem {
+                    let fe = quad4_element_body_forces(g4, b2, thickness);
+                    for a in 0..8 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
 
-        let elem_fint: Vec<[f64; 24]> = if self.config.deterministic {
-            (0..num_elems)
-                .map(|e| {
-                    let s8: [Stress; 8] = stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
-                    hex8_element_internal_forces(&per_elem[e].1, &s8)
-                })
-                .collect()
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 4,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quad8_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mode, thickness, mat_id) = resolve_2d_section(case, block.property_id, CellType::Quad8)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 9, external_elem_ids, model));
+        }
+
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 16], [Quad8GeometryAtPoint; 9], [EngineeringStrain; 9])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid2d_elem_dofs::<8, 16>(dof_layout, nodes)?;
+                let coords = node_coords_2d::<8>(&case.mesh, nodes);
+                let gauss =
+                    quad8_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let u_e = gather_dofs::<16>(u, &dofs);
+                let mut strains = [EngineeringStrain::ZERO; 9];
+                for gp in 0..9 {
+                    strains[gp] = quad8_strain_at(&gauss[gp].b, &u_e);
+                }
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
         } else {
-            (0..num_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let s8: [Stress; 8] = stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
-                    hex8_element_internal_forces(&per_elem[e].1, &s8)
-                })
-                .collect()
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
         };
 
-        for (e, fe) in elem_fint.iter().enumerate() {
-            let dofs = &per_elem[e].0;
-            for a in 0..24 {
-                f_int[dofs[a]] += fe[a];
+        let mut gauss_coords = Vec::with_capacity(num_elems * 9);
+        let mut strains = Vec::with_capacity(num_elems * 9);
+        for (_, g9, e9) in &per_elem {
+            for gp in 0..9 {
+                gauss_coords.push([g9[gp].coords[0], g9[gp].coords[1], 0.0]);
+                strains.push(e9[gp]);
             }
         }
 
-        Ok(BlockGaussRecovery {
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            mode,
+            &strains,
+            committed_block,
             block_index,
-            cell_type: block.cell_type,
-            property_id: block.property_id,
-            material_id: mat_id,
-            gauss_points_per_elem: 8,
-            elem_ids: block.elem_ids.clone(),
-            external_elem_ids,
-            gauss_coords,
-            strains,
-            stresses,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 16]; 16], bool)> {
+                let gp_t: [[f64; 36]; 9] = tangents_ref[9 * e..9 * e + 9]
+                    .try_into()
+                    .expect("9 tangents");
+                quad8_element_stiffness(&per_elem[e].1, &gp_t, thickness, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 16]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s9: [Stress; 9] =
+                            stresses[9 * e..9 * e + 9].try_into().expect("9 stresses");
+                        quad8_element_internal_forces(&per_elem[e].1, &s9, thickness)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s9: [Stress; 9] =
+                            stresses[9 * e..9 * e + 9].try_into().expect("9 stresses");
+                        quad8_element_internal_forces(&per_elem[e].1, &s9, thickness)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..16 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                let b2 = [bf.force_per_vol[0], bf.force_per_vol[1]];
+                for (dofs, g9, _) in &per_elem {
+                    let fe = quad8_element_body_forces(g9, b2, thickness);
+                    for a in 0..16 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 9,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tet4_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Tet4)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 1, external_elem_ids, model));
+        }
+
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 12], Tet4GeometryAtPoint, EngineeringStrain)> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<4, 12>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                let gauss =
+                    tet4_gauss_point(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let u_e = gather_dofs::<12>(u, &dofs);
+                let strain = tet4_strain_at(&gauss.b, &u_e);
+                Ok((dofs, gauss, strain))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems);
+        let mut strains = Vec::with_capacity(num_elems);
+        for (_, g, eps) in &per_elem {
+            gauss_coords.push(g.coords);
+            strains.push(*eps);
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 12]; 12], bool)> {
+                tet4_element_stiffness(&per_elem[e].1, &tangents_ref[e], require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 12]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| tet4_element_internal_forces(&per_elem[e].1, &stresses[e]))
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| tet4_element_internal_forces(&per_elem[e].1, &stresses[e]))
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..12 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g, _) in &per_elem {
+                    let fe = tet4_element_body_forces(g, bf.force_per_vol);
+                    for a in 0..12 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tet10_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Tet10)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 4, external_elem_ids, model));
+        }
+
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 30], [Tet10GeometryAtPoint; 4], [EngineeringStrain; 4])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<10, 30>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<10>(&case.mesh, nodes);
+                let gauss =
+                    tet10_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let u_e = gather_dofs::<30>(u, &dofs);
+                let strains = [
+                    tet10_strain_at(&gauss[0].b, &u_e),
+                    tet10_strain_at(&gauss[1].b, &u_e),
+                    tet10_strain_at(&gauss[2].b, &u_e),
+                    tet10_strain_at(&gauss[3].b, &u_e),
+                ];
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 4);
+        let mut strains = Vec::with_capacity(num_elems * 4);
+        for (_, g4, e4) in &per_elem {
+            for gp in 0..4 {
+                gauss_coords.push(g4[gp].coords);
+                strains.push(e4[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 30]; 30], bool)> {
+                let gp_t = [
+                    tangents_ref[4 * e],
+                    tangents_ref[4 * e + 1],
+                    tangents_ref[4 * e + 2],
+                    tangents_ref[4 * e + 3],
+                ];
+                tet10_element_stiffness(&per_elem[e].1, &gp_t, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 30]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s4 = [
+                            stresses[4 * e],
+                            stresses[4 * e + 1],
+                            stresses[4 * e + 2],
+                            stresses[4 * e + 3],
+                        ];
+                        tet10_element_internal_forces(&per_elem[e].1, &s4)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s4 = [
+                            stresses[4 * e],
+                            stresses[4 * e + 1],
+                            stresses[4 * e + 2],
+                            stresses[4 * e + 3],
+                        ];
+                        tet10_element_internal_forces(&per_elem[e].1, &s4)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..30 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g4, _) in &per_elem {
+                    let fe = tet10_element_body_forces(g4, bf.force_per_vol);
+                    for a in 0..30 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 4,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hex8_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Hex8)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 8, external_elem_ids, model));
+        }
+
+        let apply_bbar = self.use_bbar;
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 24], [Hex8GeometryAtPoint; 8], [EngineeringStrain; 8])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                let mut gauss =
+                    hex8_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                if apply_bbar {
+                    hex8_apply_bbar(&mut gauss);
+                }
+                let u_e = gather_dofs::<24>(u, &dofs);
+                let mut strains = [EngineeringStrain::ZERO; 8];
+                for gp in 0..8 {
+                    strains[gp] = hex8_strain_at(&gauss[gp].b, &u_e);
+                }
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 8);
+        let mut strains = Vec::with_capacity(num_elems * 8);
+        for (_, g8, e8) in &per_elem {
+            for gp in 0..8 {
+                gauss_coords.push(g8[gp].coords);
+                strains.push(e8[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 24]; 24], bool)> {
+                let gp_t: [[f64; 36]; 8] = tangents_ref[8 * e..8 * e + 8]
+                    .try_into()
+                    .expect("8 tangents");
+                hex8_element_stiffness(&per_elem[e].1, &gp_t, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 24]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s8: [Stress; 8] =
+                            stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                        hex8_element_internal_forces(&per_elem[e].1, &s8)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s8: [Stress; 8] =
+                            stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                        hex8_element_internal_forces(&per_elem[e].1, &s8)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..24 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g8, _) in &per_elem {
+                    let fe = hex8_element_body_forces(g8, bf.force_per_vol);
+                    for a in 0..24 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 8,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hex20_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Hex20)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 27, external_elem_ids, model));
+        }
+
+        let map_elem = |e: usize| -> KernelResult<(
+            [usize; 60],
+            Vec<Hex20GeometryAtPoint>,
+            Vec<EngineeringStrain>,
+        )> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid3d_elem_dofs::<20, 60>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<20>(&case.mesh, nodes);
+            let gauss =
+                hex20_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<60>(u, &dofs);
+            let strains: Vec<EngineeringStrain> = gauss
+                .iter()
+                .map(|g| hex20_strain_at(&g.b, &u_e))
+                .collect();
+            Ok((dofs, gauss, strains))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 27);
+        let mut strains = Vec::with_capacity(num_elems * 27);
+        for (_, g27, e27) in &per_elem {
+            for gp in 0..27 {
+                gauss_coords.push(g27[gp].coords);
+                strains.push(e27[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 60]; 60], bool)> {
+                hex20_element_stiffness(
+                    &per_elem[e].1,
+                    &tangents_ref[27 * e..27 * e + 27],
+                    require_sym,
+                )
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 60]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        hex20_element_internal_forces(
+                            &per_elem[e].1,
+                            &stresses[27 * e..27 * e + 27],
+                        )
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        hex20_element_internal_forces(
+                            &per_elem[e].1,
+                            &stresses[27 * e..27 * e + 27],
+                        )
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..60 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g27, _) in &per_elem {
+                    let fe = hex20_element_body_forces(g27, bf.force_per_vol);
+                    for a in 0..60 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 27,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
         })
     }
 }
 
-fn empty_block_recovery(
+struct BlockEvalOutput {
+    is_symmetric: bool,
+    recovery: Option<BlockGaussRecovery>,
+    trial_state: Option<BlockMaterialState>,
+}
+
+fn empty_block_output(
     block_index: usize,
-    block: &kits::variational::ElementBlock,
+    block: &ElementBlock,
     mat_id: MaterialId,
     gauss_points_per_elem: usize,
     external_elem_ids: Vec<Option<i64>>,
-) -> BlockGaussRecovery {
-    BlockGaussRecovery {
-        block_index,
-        cell_type: block.cell_type,
-        property_id: block.property_id,
-        material_id: mat_id,
-        gauss_points_per_elem,
-        elem_ids: Vec::new(),
-        external_elem_ids,
-        gauss_coords: Vec::new(),
-        strains: Vec::new(),
-        stresses: Vec::new(),
-    }
-}
-
-fn eval_block_tangents(
     model: &dyn ConstitutiveModel,
-    mode: AnalysisMode,
-    num_gp: usize,
-    block_index: usize,
-) -> KernelResult<Vec<[f64; 36]>> {
-    let zero_strains = vec![EngineeringStrain::ZERO; num_gp];
-    let mut stresses = vec![Stress::ZERO; num_gp];
-    let mut tangents = vec![[0.0; 36]; num_gp];
-    let input = ConstitutiveBatchInput {
-        mode,
-        strains: &zero_strains,
-        committed_state: None,
-    };
-    let mut output = ConstitutiveBatchOutput {
-        stresses: &mut stresses,
-        tangents: Some(&mut tangents),
-        trial_state: None,
-    };
-    model.evaluate_batch(&input, &mut output)?;
-    if let Some((gp_idx, _)) = stresses
-        .iter()
-        .enumerate()
-        .find(|(_, s)| s.0.iter().any(|v| !v.is_finite()))
-    {
-        return Err(domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::NonFiniteValue,
-            format!(
-                "Constitutive model '{}' returned non-finite stress at block {block_index} Gauss point {gp_idx}",
-                model.id()
-            ),
-        ));
+) -> BlockEvalOutput {
+    let num_vars = model.state_layout().num_vars();
+    BlockEvalOutput {
+        is_symmetric: true,
+        recovery: Some(BlockGaussRecovery {
+            block_index,
+            cell_type: block.cell_type,
+            property_id: block.property_id,
+            material_id: mat_id,
+            gauss_points_per_elem,
+            elem_ids: Vec::new(),
+            external_elem_ids,
+            gauss_coords: Vec::new(),
+            strains: Vec::new(),
+            stresses: Vec::new(),
+        }),
+        trial_state: Some(BlockMaterialState {
+            block_index,
+            num_gp: 0,
+            num_vars,
+            data: Vec::new(),
+        }),
     }
-    Ok(tangents)
 }
 
-fn eval_block_stresses(
+fn collect_external_ids(case: &CaseIR, block: &ElementBlock) -> Vec<Option<i64>> {
+    block
+        .elem_ids
+        .iter()
+        .map(|&eid| case.mesh.external_ids.external_elem_id(eid))
+        .collect()
+}
+
+fn eval_constitutive_block(
     model: &dyn ConstitutiveModel,
     mode: AnalysisMode,
     strains: &[EngineeringStrain],
+    committed_block: Option<&BlockMaterialState>,
     block_index: usize,
-) -> KernelResult<Vec<Stress>> {
-    let mut stresses = vec![Stress::ZERO; strains.len()];
+    block: &ElementBlock,
+    external_elem_ids: &[Option<i64>],
+    need_tangent: bool,
+) -> KernelResult<(Vec<Stress>, Option<Vec<[f64; 36]>>, Option<BlockMaterialState>)> {
+    let gp_per_elem = gauss_points_per_cell(block.cell_type);
+    let num_gp = strains.len();
+    let num_vars = model.state_layout().num_vars();
+
+    let committed_slice = match committed_block {
+        Some(cb) => {
+            if cb.num_gp != num_gp || cb.num_vars != num_vars || cb.data.len() != num_vars * num_gp {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Block {block_index} committed_state mismatch: got ({} gp, {} vars, len {}), expected ({} gp, {} vars, len {})",
+                        cb.num_gp,
+                        cb.num_vars,
+                        cb.data.len(),
+                        num_gp,
+                        num_vars,
+                        num_vars * num_gp
+                    ),
+                ));
+            }
+            if num_vars == 0 {
+                None
+            } else {
+                Some(cb.data.as_slice())
+            }
+        }
+        None => None,
+    };
+
+    let mut stresses = vec![Stress::ZERO; num_gp];
+    let mut tangents = need_tangent.then(|| vec![[0.0; 36]; num_gp]);
+    let mut trial_buf = committed_block.map(|_| vec![0.0; num_vars * num_gp]);
+
     let input = ConstitutiveBatchInput {
         mode,
         strains,
-        committed_state: None,
+        committed_state: committed_slice,
     };
     let mut output = ConstitutiveBatchOutput {
         stresses: &mut stresses,
-        tangents: None,
-        trial_state: None,
+        tangents: tangents.as_deref_mut(),
+        trial_state: if num_vars == 0 {
+            None
+        } else {
+            trial_buf.as_deref_mut()
+        },
     };
-    model.evaluate_batch(&input, &mut output)?;
+    model.evaluate_batch(&input, &mut output).map_err(|mut err| {
+        if let Some(pt_idx) = err.context.get("point_index").and_then(|v| v.as_u64()) {
+            let pt = pt_idx as usize;
+            let local_e = pt / gp_per_elem;
+            let local_gp = pt % gp_per_elem;
+            if let Some(&eid) = block.elem_ids.get(local_e) {
+                err = err
+                    .with_context_usize("elem_id", eid.0)
+                    .with_context_usize("gp_id", local_gp);
+                if let Some(Some(ext_id)) = external_elem_ids.get(local_e) {
+                    err = err.with_context_i64("external_elem_id", *ext_id);
+                }
+            }
+        }
+        err
+    })?;
+
     if let Some((gp_idx, _)) = stresses
         .iter()
         .enumerate()
@@ -1459,7 +2100,63 @@ fn eval_block_stresses(
             ),
         ));
     }
-    Ok(stresses)
+
+    let trial_state = trial_buf.map(|data| BlockMaterialState {
+        block_index,
+        num_gp,
+        num_vars,
+        data,
+    });
+    Ok((stresses, tangents, trial_state))
+}
+
+fn validate_displacement_vec(u: &[f64], n_dofs: usize) -> KernelResult<()> {
+    if u.len() != n_dofs {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!(
+                "Displacement vector length {} != PhysicalSystem DOF count {}",
+                u.len(),
+                n_dofs
+            ),
+        ));
+    }
+    if u.iter().any(|v| !v.is_finite()) {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite displacement entry passed to FEM evaluator",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_body_force(bf: [f64; 3]) -> KernelResult<()> {
+    if bf.iter().any(|v| !v.is_finite()) {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite body force entry in LoadSet",
+        ));
+    }
+    Ok(())
+}
+
+fn estimate_triplet_capacity(mesh: &MeshIR, storage: MatrixStorage) -> usize {
+    mesh.blocks
+        .iter()
+        .map(|b| {
+            let edofs = b.cell_type.num_nodes() * b.cell_type.dimension();
+            let per_elem = match storage {
+                MatrixStorage::General => edofs * edofs,
+                MatrixStorage::SymmetricLower | MatrixStorage::SymmetricUpper => {
+                    edofs * (edofs + 1) / 2
+                }
+            };
+            b.num_elems() * per_elem
+        })
+        .sum()
 }
 
 #[inline]
@@ -1471,9 +2168,10 @@ fn gather_dofs<const N: usize>(u: &[f64], dofs: &[usize; N]) -> [f64; N] {
     out
 }
 
-fn resolve_quad4_section(
+fn resolve_2d_section(
     case: &CaseIR,
     property_id: PropertyId,
+    cell_type: CellType,
 ) -> KernelResult<(AnalysisMode, f64, MaterialId)> {
     let prop = case.properties.get(&property_id).ok_or_else(|| {
         domain_error(
@@ -1506,8 +2204,8 @@ fn resolve_quad4_section(
             DOMAIN_FEM,
             DomainErrorCode::UnsupportedElement,
             format!(
-                "Quad4 requires Solid2DPlaneStress or Solid2DPlaneStrain section, got {:?}",
-                other
+                "{:?} requires Solid2DPlaneStress or Solid2DPlaneStrain section, got {:?}",
+                cell_type, other
             ),
         )),
     }
@@ -1535,13 +2233,12 @@ fn resolve_solid3d_section(
     }
 }
 
-fn quad4_node_coords_2d(mesh: &MeshIR, nodes: &[NodeId]) -> [[f64; 2]; 4] {
-    [
-        [mesh.coords[nodes[0].0][0], mesh.coords[nodes[0].0][1]],
-        [mesh.coords[nodes[1].0][0], mesh.coords[nodes[1].0][1]],
-        [mesh.coords[nodes[2].0][0], mesh.coords[nodes[2].0][1]],
-        [mesh.coords[nodes[3].0][0], mesh.coords[nodes[3].0][1]],
-    ]
+fn node_coords_2d<const N: usize>(mesh: &MeshIR, nodes: &[NodeId]) -> [[f64; 2]; N] {
+    let mut out = [[0.0; 2]; N];
+    for a in 0..N {
+        out[a] = [mesh.coords[nodes[a].0][0], mesh.coords[nodes[a].0][1]];
+    }
+    out
 }
 
 fn node_coords_3d<const N: usize>(mesh: &MeshIR, nodes: &[NodeId]) -> [[f64; 3]; N] {
@@ -1552,9 +2249,13 @@ fn node_coords_3d<const N: usize>(mesh: &MeshIR, nodes: &[NodeId]) -> [[f64; 3];
     out
 }
 
-fn quad4_elem_dofs(layout: &DofLayout, nodes: &[NodeId]) -> KernelResult<[usize; 8]> {
-    let mut dofs = [0usize; 8];
-    for a in 0..4 {
+fn solid2d_elem_dofs<const NODES: usize, const DOFS: usize>(
+    layout: &DofLayout,
+    nodes: &[NodeId],
+) -> KernelResult<[usize; DOFS]> {
+    debug_assert_eq!(NODES * 2, DOFS);
+    let mut dofs = [0usize; DOFS];
+    for a in 0..NODES {
         dofs[2 * a] = layout.node_dof(nodes[a], DofKind::Tx).ok_or_else(|| {
             domain_error(
                 DOMAIN_FEM,
@@ -1660,15 +2361,31 @@ fn assemble_nodal_and_surface_loads(
         let nodes = block.nodes_of(local_idx);
 
         match block.cell_type {
-            CellType::Quad4 => {
-                let (_, thickness, _) = resolve_quad4_section(case, block.property_id)?;
-                let n0 = nodes[face[0]];
-                let n1 = nodes[face[1]];
-                let p0 = [case.mesh.coords[n0.0][0], case.mesh.coords[n0.0][1]];
-                let p1 = [case.mesh.coords[n1.0][0], case.mesh.coords[n1.0][1]];
+            CellType::Tri3 | CellType::Quad4 => {
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]]];
+                let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+                let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
                 let fe =
                     quad4_edge_traction_uniform(p0, p1, [tr.traction[0], tr.traction[1]], thickness)?;
-                scatter_edge_forces_2d(layout, n0, n1, &fe, f_ext)?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Quad8 => {
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                let coords = [
+                    [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                    [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                    [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                ];
+                let fe = quad8_edge_traction_uniform(
+                    &coords,
+                    [tr.traction[0], tr.traction[1]],
+                    thickness,
+                )?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
             }
             CellType::Tet4 => {
                 let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
@@ -1680,6 +2397,19 @@ fn assemble_nodal_and_surface_loads(
                 )?;
                 scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
             }
+            CellType::Tet10 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                    nodes[face[4]],
+                    nodes[face[5]],
+                ];
+                let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                let fe = tri6_face_traction_uniform(&coords, tr.traction)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+            }
             CellType::Hex8 => {
                 let f_nodes = [
                     nodes[face[0]],
@@ -1687,21 +2417,24 @@ fn assemble_nodal_and_surface_loads(
                     nodes[face[2]],
                     nodes[face[3]],
                 ];
-                let coords = [
-                    case.mesh.coords[f_nodes[0].0],
-                    case.mesh.coords[f_nodes[1].0],
-                    case.mesh.coords[f_nodes[2].0],
-                    case.mesh.coords[f_nodes[3].0],
-                ];
+                let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
                 let fe = quad4_face_3d_traction_uniform(&coords, tr.traction)?;
                 scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
             }
-            other => {
-                return Err(domain_error(
-                    DOMAIN_FEM,
-                    DomainErrorCode::UnsupportedElement,
-                    format!("SurfaceTraction unsupported for {:?}", other),
-                ));
+            CellType::Hex20 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                    nodes[face[4]],
+                    nodes[face[5]],
+                    nodes[face[6]],
+                    nodes[face[7]],
+                ];
+                let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
             }
         }
     }
@@ -1724,17 +2457,17 @@ fn assemble_linear_edge_traction(
         )
     })?;
     let block = &case.mesh.blocks[b_idx];
-    if block.cell_type != CellType::Quad4 {
+    if !matches!(block.cell_type, CellType::Quad4 | CellType::Tri3) {
         return Err(domain_error(
             DOMAIN_FEM,
             DomainErrorCode::UnsupportedElement,
             format!(
-                "LinearEdgeTraction requires 2D Quad4 element, got {:?}",
+                "LinearEdgeTraction requires 2D Quad4 or Tri3 element, got {:?}",
                 block.cell_type
             ),
         ));
     }
-    let (_, thickness, _) = resolve_quad4_section(case, block.property_id)?;
+    let (_, thickness, _) = resolve_2d_section(case, block.property_id, block.cell_type)?;
     let faces = block.cell_type.canonical_faces();
     let face = faces.get(tr.face_idx).ok_or_else(|| {
         domain_error(
@@ -1747,12 +2480,11 @@ fn assemble_linear_edge_traction(
         )
     })?;
     let nodes = block.nodes_of(local_idx);
-    let n0 = nodes[face[0]];
-    let n1 = nodes[face[1]];
-    let p0 = [case.mesh.coords[n0.0][0], case.mesh.coords[n0.0][1]];
-    let p1 = [case.mesh.coords[n1.0][0], case.mesh.coords[n1.0][1]];
+    let f_nodes = [nodes[face[0]], nodes[face[1]]];
+    let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+    let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
     let fe = quad4_edge_traction_linear(p0, p1, tr.traction_n0, tr.traction_n1, thickness)?;
-    scatter_edge_forces_2d(layout, n0, n1, &fe, f_ext)
+    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
 }
 
 fn assemble_surface_pressure(
@@ -1791,12 +2523,11 @@ fn assemble_surface_pressure(
     let nodes = block.nodes_of(local_idx);
 
     match block.cell_type {
-        CellType::Quad4 => {
-            let (_, thickness, _) = resolve_quad4_section(case, block.property_id)?;
-            let n0 = nodes[face[0]];
-            let n1 = nodes[face[1]];
-            let p0 = [case.mesh.coords[n0.0][0], case.mesh.coords[n0.0][1]];
-            let p1 = [case.mesh.coords[n1.0][0], case.mesh.coords[n1.0][1]];
+        CellType::Tri3 | CellType::Quad4 => {
+            let (_, thickness, _) = resolve_2d_section(case, block.property_id, block.cell_type)?;
+            let f_nodes = [nodes[face[0]], nodes[face[1]]];
+            let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+            let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
             let len = (dx * dx + dy * dy).sqrt();
@@ -1804,13 +2535,23 @@ fn assemble_surface_pressure(
                 return Err(domain_error(
                     DOMAIN_FEM,
                     DomainErrorCode::InvalidTopology,
-                    "Degenerate zero-length Quad4 edge in SurfacePressure",
+                    "Degenerate zero-length 2D edge in SurfacePressure",
                 ));
             }
-            // Counter-clockwise edge outward normal = (dy/L, -dx/L); inward pressure traction = -p * n.
             let traction = [-sp.pressure * dy / len, sp.pressure * dx / len];
             let fe = quad4_edge_traction_uniform(p0, p1, traction, thickness)?;
-            scatter_edge_forces_2d(layout, n0, n1, &fe, f_ext)
+            scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
+        }
+        CellType::Quad8 => {
+            let (_, thickness, _) = resolve_2d_section(case, block.property_id, block.cell_type)?;
+            let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+            let coords = [
+                [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+            ];
+            let fe = quad8_edge_pressure(&coords, sp.pressure, thickness)?;
+            scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
         }
         CellType::Tet4 => {
             let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
@@ -1822,6 +2563,19 @@ fn assemble_surface_pressure(
             )?;
             scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
         }
+        CellType::Tet10 => {
+            let f_nodes = [
+                nodes[face[0]],
+                nodes[face[1]],
+                nodes[face[2]],
+                nodes[face[3]],
+                nodes[face[4]],
+                nodes[face[5]],
+            ];
+            let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+            let fe = tri6_face_pressure(&coords, sp.pressure)?;
+            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+        }
         CellType::Hex8 => {
             let f_nodes = [
                 nodes[face[0]],
@@ -1829,62 +2583,52 @@ fn assemble_surface_pressure(
                 nodes[face[2]],
                 nodes[face[3]],
             ];
-            let coords = [
-                case.mesh.coords[f_nodes[0].0],
-                case.mesh.coords[f_nodes[1].0],
-                case.mesh.coords[f_nodes[2].0],
-                case.mesh.coords[f_nodes[3].0],
-            ];
+            let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
             let fe = quad4_face_3d_pressure(&coords, sp.pressure)?;
             scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
         }
-        other => Err(domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::UnsupportedElement,
-            format!("SurfacePressure unsupported for {:?}", other),
-        )),
+        CellType::Hex20 => {
+            let f_nodes = [
+                nodes[face[0]],
+                nodes[face[1]],
+                nodes[face[2]],
+                nodes[face[3]],
+                nodes[face[4]],
+                nodes[face[5]],
+                nodes[face[6]],
+                nodes[face[7]],
+            ];
+            let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+            let fe = quad8_face_3d_pressure(&coords, sp.pressure)?;
+            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+        }
     }
 }
 
-fn scatter_edge_forces_2d(
+fn scatter_face_forces_2d(
     layout: &DofLayout,
-    n0: NodeId,
-    n1: NodeId,
-    fe: &[f64; 4],
+    face_nodes: &[NodeId],
+    fe: &[f64],
     f_ext: &mut [f64],
 ) -> KernelResult<()> {
-    let d0x = layout.node_dof(n0, DofKind::Tx).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!("Missing Tx DOF for {:?}", n0),
-        )
-    })?;
-    let d0y = layout.node_dof(n0, DofKind::Ty).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!("Missing Ty DOF for {:?}", n0),
-        )
-    })?;
-    let d1x = layout.node_dof(n1, DofKind::Tx).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!("Missing Tx DOF for {:?}", n1),
-        )
-    })?;
-    let d1y = layout.node_dof(n1, DofKind::Ty).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!("Missing Ty DOF for {:?}", n1),
-        )
-    })?;
-    f_ext[d0x] += fe[0];
-    f_ext[d0y] += fe[1];
-    f_ext[d1x] += fe[2];
-    f_ext[d1y] += fe[3];
+    for (a, &nid) in face_nodes.iter().enumerate() {
+        let dx = layout.node_dof(nid, DofKind::Tx).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing Tx DOF for {:?}", nid),
+            )
+        })?;
+        let dy = layout.node_dof(nid, DofKind::Ty).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing Ty DOF for {:?}", nid),
+            )
+        })?;
+        f_ext[dx] += fe[2 * a];
+        f_ext[dy] += fe[2 * a + 1];
+    }
     Ok(())
 }
 

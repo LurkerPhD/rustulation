@@ -245,6 +245,49 @@ pub fn hex8_gauss_points(
     Ok(out.try_into().expect("exactly 8 Gauss points"))
 }
 
+/// Applies Hughes (1980) selective B-bar volumetric projection in-place on `Hex8` Gauss points,
+/// replacing the 3D dilatational strain operator with its element volume average to prevent
+/// volumetric locking as `ν -> 0.5` or under isochoric plastic flow.
+pub fn hex8_apply_bbar(gauss: &mut [Hex8GeometryAtPoint; 8]) {
+    let mut vol = 0.0;
+    let mut avg_dx = [0.0; 8];
+    let mut avg_dy = [0.0; 8];
+    let mut avg_dz = [0.0; 8];
+    for gp in 0..8 {
+        let w = HEX8_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        vol += w;
+        for a in 0..8 {
+            avg_dx[a] += w * gauss[gp].dn_dx[a];
+            avg_dy[a] += w * gauss[gp].dn_dy[a];
+            avg_dz[a] += w * gauss[gp].dn_dz[a];
+        }
+    }
+    let inv_vol = 1.0 / vol;
+    for a in 0..8 {
+        avg_dx[a] *= inv_vol;
+        avg_dy[a] *= inv_vol;
+        avg_dz[a] *= inv_vol;
+    }
+
+    let third = 1.0 / 3.0;
+    for g in gauss.iter_mut() {
+        for a in 0..8 {
+            let ddx = third * (avg_dx[a] - g.dn_dx[a]);
+            let ddy = third * (avg_dy[a] - g.dn_dy[a]);
+            let ddz = third * (avg_dz[a] - g.dn_dz[a]);
+            let cx = 3 * a;
+            let cy = 3 * a + 1;
+            let cz = 3 * a + 2;
+            // Replace 3D dilatational part in normal rows 0, 1, 2; leave shear rows 3, 4, 5 intact.
+            for r in 0..3 {
+                g.b[r][cx] += ddx;
+                g.b[r][cy] += ddy;
+                g.b[r][cz] += ddz;
+            }
+        }
+    }
+}
+
 /// Computes the 6-component 3D `EngineeringStrain` from `B * u_e`.
 pub fn hex8_strain_at(b: &[[f64; 24]; 6], u_e: &[f64; 24]) -> EngineeringStrain {
     let mut eps = [0.0; 6];

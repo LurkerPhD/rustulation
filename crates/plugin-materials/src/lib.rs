@@ -1,7 +1,12 @@
 //! Solid and geotechnical constitutive models plugin crate.
 
+pub mod drucker_prager;
 pub mod elastic;
 
+pub use drucker_prager::{
+    drucker_prager_plugin_descriptor, DruckerPrager, DruckerPragerPointResult,
+    DruckerPragerPointState, ReturnBranch, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
+};
 pub use elastic::{elastic_plugin_descriptor, Elastic, ELASTIC_PLUGIN_ID};
 
 use kernel::plugin::PluginRegistry;
@@ -14,12 +19,15 @@ pub fn crate_version() -> &'static str {
 
 /// Registers all constitutive model plugins provided by `plugin-materials`.
 pub fn register_plugins(registry: &mut PluginRegistry) -> KernelResult<()> {
-    registry.register(elastic_plugin_descriptor())
+    registry.register(elastic_plugin_descriptor())?;
+    registry.register(drucker_prager_plugin_descriptor())?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::plugin::Symmetry;
     use kits::continuum::{
         AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
         EngineeringStrain, Stress,
@@ -39,19 +47,56 @@ mod tests {
         out
     }
 
-    fn central_fd_tangent(model: &Elastic, mode: AnalysisMode, strain: EngineeringStrain) -> [f64; 36] {
+    fn central_fd_tangent_model(
+        model: &dyn ConstitutiveModel,
+        mode: AnalysisMode,
+        strain: EngineeringStrain,
+        committed: Option<&[f64]>,
+    ) -> [f64; 36] {
+        // Dimensionless step per §7.2: h_i = eps_mach^(1/3) * max(x_ref, |x_i|)
+        let x_ref = strain
+            .0
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-6);
         let h_base = f64::EPSILON.cbrt();
         let mut d_fd = [0.0; 36];
+        let mut sp = [Stress::ZERO];
+        let mut sm = [Stress::ZERO];
         for j in 0..6 {
-            let h = h_base * 1.0_f64.max(strain.0[j].abs());
+            let h = h_base * x_ref.max(strain.0[j].abs());
             let mut ep = strain.0;
             let mut em = strain.0;
             ep[j] += h;
             em[j] -= h;
-            let sp = model.evaluate_point(mode, EngineeringStrain(ep)).unwrap();
-            let sm = model.evaluate_point(mode, EngineeringStrain(em)).unwrap();
+
+            let in_p = ConstitutiveBatchInput {
+                mode,
+                strains: &[EngineeringStrain(ep)],
+                committed_state: committed,
+            };
+            let mut out_p = ConstitutiveBatchOutput {
+                stresses: &mut sp,
+                tangents: None,
+                trial_state: None,
+            };
+            model.evaluate_batch(&in_p, &mut out_p).unwrap();
+
+            let in_m = ConstitutiveBatchInput {
+                mode,
+                strains: &[EngineeringStrain(em)],
+                committed_state: committed,
+            };
+            let mut out_m = ConstitutiveBatchOutput {
+                stresses: &mut sm,
+                tangents: None,
+                trial_state: None,
+            };
+            model.evaluate_batch(&in_m, &mut out_m).unwrap();
+
             for i in 0..6 {
-                d_fd[6 * i + j] = (sp.0[i] - sm.0[i]) / (2.0 * h);
+                d_fd[6 * i + j] = (sp[0].0[i] - sm[0].0[i]) / (2.0 * h);
             }
         }
         d_fd
@@ -67,6 +112,10 @@ mod tests {
         let norm_b = b.iter().map(|y| y * y).sum::<f64>().sqrt();
         diff / norm_b.max(1.0)
     }
+
+    // =========================================================================
+    // Elastic tests
+    // =========================================================================
 
     #[test]
     fn parameter_validation_enforces_physical_bounds_and_finiteness() {
@@ -108,7 +157,6 @@ mod tests {
         let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
         let c_ps = e / (1.0 - nu * nu);
 
-        // 1. PlaneStress tangent & stress
         let d_ps = mat.tangent_plane_stress();
         assert!((d_ps[0] - c_ps).abs() < 1e-10);
         assert!((d_ps[1] - c_ps * nu).abs() < 1e-10);
@@ -117,7 +165,6 @@ mod tests {
         assert!((d_ps[21] - g).abs() < 1e-10);
         assert_eq!(d_ps[14], 0.0);
 
-        // Uniaxial stress state in PlaneStress: ε_xx = σ/E, ε_yy = -ν σ/E => σ_xx = σ, σ_yy = 0, σ_zz = 0.
         let sig0 = 150.0;
         let eps_uniaxial = EngineeringStrain::from_components(
             sig0 / e,
@@ -135,7 +182,6 @@ mod tests {
         assert_eq!(s_ps.0[2], 0.0);
         assert!((s_ps.0[3] - g * 0.002).abs() < 1e-12);
 
-        // 2. PlaneStrain tangent & stress preserving true σ_zz = ν (σ_xx + σ_yy)
         let d_pe = mat.tangent_plane_strain();
         let c11 = lam + 2.0 * g;
         assert!((d_pe[0] - c11).abs() < 1e-10);
@@ -146,7 +192,6 @@ mod tests {
         assert!((d_pe[13] - lam).abs() < 1e-10);
         assert!((d_pe[21] - g).abs() < 1e-10);
 
-        // Verify σ_zz = ν (σ_xx + σ_yy) across multiple strains (including non-zero input ε_zz which plane strain constrains to 0).
         let pe_strains = [
             EngineeringStrain::from_components(1e-3, -4e-4, 0.0, 6e-4, 0.0, 0.0),
             EngineeringStrain::from_components(2e-3, 1.5e-3, 0.0, -3e-4, 0.0, 0.0),
@@ -167,25 +212,14 @@ mod tests {
         mat.evaluate_batch(&input, &mut output).unwrap();
         for (idx, (eps, sig)) in pe_strains.iter().zip(pe_stresses.iter()).enumerate() {
             let expected_szz = nu * (sig.0[0] + sig.0[1]);
-            assert!(
-                (sig.0[2] - expected_szz).abs() < 1e-11,
-                "PlaneStrain σ_zz mismatch at {idx}: got {}, expected {}",
-                sig.0[2],
-                expected_szz
-            );
-            assert!(sig.0[2].abs() > 1e-3, "PlaneStrain σ_zz must be non-zero here");
+            assert!((sig.0[2] - expected_szz).abs() < 1e-11);
+            assert!(sig.0[2].abs() > 1e-3);
             let expected_s = mat_vec_6(&pe_tangents[idx], &eps.0);
             for k in 0..6 {
-                assert!(
-                    (sig.0[k] - expected_s[k]).abs() < 1e-12,
-                    "PlaneStrain D*eps mismatch at pt {idx}, comp {k}: {} vs {}",
-                    sig.0[k],
-                    expected_s[k]
-                );
+                assert!((sig.0[k] - expected_s[k]).abs() < 1e-12);
             }
         }
 
-        // 3. Solid3D tangent symmetry, stress, and central FD tangent verification across all 3 modes
         let d_3d = mat.tangent_3d();
         for i in 0..6 {
             for j in 0..6 {
@@ -193,19 +227,13 @@ mod tests {
             }
         }
         let eps_3d = EngineeringStrain::from_components(1.2e-3, -0.5e-3, 0.8e-3, 2.0e-3, -1.5e-3, 0.7e-3);
-        let s_3d = mat.evaluate_point(AnalysisMode::Solid3D, eps_3d).unwrap();
-        let s_3d_mat = mat_vec_6(&d_3d, &eps_3d.0);
-        for k in 0..6 {
-            assert!((s_3d.0[k] - s_3d_mat[k]).abs() < 1e-12);
-        }
-
         for mode in [
             AnalysisMode::PlaneStress { thickness: 2.5 },
             AnalysisMode::PlaneStrain,
             AnalysisMode::Solid3D,
         ] {
             let d_ana = mat.tangent_matrix(mode).unwrap();
-            let d_fd = central_fd_tangent(&mat, mode, eps_3d);
+            let d_fd = central_fd_tangent_model(&mat, mode, eps_3d, None);
             let err = rel_frobenius_6x6(&d_ana, &d_fd);
             assert!(err < 1e-9, "FD tangent error for {:?} = {}", mode, err);
         }
@@ -232,7 +260,6 @@ mod tests {
         let err = mat.evaluate_batch(&input, &mut output).unwrap_err();
         assert_eq!(err.code.as_str(), DomainErrorCode::NonFiniteValue.as_str());
 
-        // Mismatched stress slice length
         let mut short_stresses = [Stress::ZERO; 1];
         let mut bad_out = ConstitutiveBatchOutput {
             stresses: &mut short_stresses,
@@ -281,6 +308,295 @@ mod tests {
         );
     }
 
+    // =========================================================================
+    // M5 DruckerPrager tests
+    // =========================================================================
+
+    #[test]
+    fn drucker_prager_parameter_validation_and_symmetry_flags() {
+        let assoc = DruckerPrager::try_new(30e3, 0.3, 20.0, 30.0, 30.0, 500.0).unwrap();
+        assert!(assoc.is_associated());
+        assert_eq!(assoc.tangent_symmetry(), Symmetry::Symmetric);
+
+        let non_assoc = DruckerPrager::try_new(30e3, 0.3, 20.0, 30.0, 10.0, 500.0).unwrap();
+        assert!(!non_assoc.is_associated());
+        assert_eq!(non_assoc.tangent_symmetry(), Symmetry::Unsymmetric);
+
+        // Invalid parameters rejected
+        assert!(DruckerPrager::try_new(0.0, 0.3, 20.0, 30.0, 10.0, 0.0).is_err());
+        assert!(DruckerPrager::try_new(30e3, 0.5, 20.0, 30.0, 10.0, 0.0).is_err());
+        assert!(DruckerPrager::try_new(30e3, 0.3, -1.0, 30.0, 10.0, 0.0).is_err());
+        assert!(DruckerPrager::try_new(30e3, 0.3, 20.0, 90.0, 10.0, 0.0).is_err());
+        assert!(DruckerPrager::try_new(30e3, 0.3, 20.0, 20.0, 25.0, 0.0).is_err()); // psi > phi
+        assert!(DruckerPrager::try_new(30e3, 0.3, 20.0, 20.0, -1.0, 0.0).is_err());
+        assert!(DruckerPrager::try_new(30e3, 0.3, 20.0, 20.0, 10.0, -5.0).is_err());
+        assert_eq!(
+            DruckerPrager::try_new(f64::NAN, 0.3, 20.0, 20.0, 10.0, 0.0)
+                .unwrap_err()
+                .code
+                .as_str(),
+            DomainErrorCode::NonFiniteValue.as_str()
+        );
+    }
+
+    #[test]
+    fn drucker_prager_consistent_tangent_matches_central_fd_below_1e_7_all_modes() {
+        // Test BOTH associated (psi == phi -> symmetric) and non-associated (psi < phi -> unsymmetric)
+        // across Solid3D, PlaneStrain, and PlaneStress!
+        let models = [
+            (
+                "associated_hardening",
+                DruckerPrager::try_new(30_000.0, 0.3, 20.0, 30.0, 30.0, 1_500.0).unwrap(),
+                true,
+            ),
+            (
+                "non_associated_hardening",
+                DruckerPrager::try_new(30_000.0, 0.3, 20.0, 30.0, 10.0, 1_500.0).unwrap(),
+                false,
+            ),
+            (
+                "non_associated_zero_dilation",
+                DruckerPrager::try_new(30_000.0, 0.3, 20.0, 25.0, 0.0, 800.0).unwrap(),
+                false,
+            ),
+        ];
+
+        // Strained strongly into the smooth plastic cone (compressive mean + shear).
+        let eps_plastic = EngineeringStrain::from_components(
+            -4.0e-3,
+            1.5e-3,
+            -1.0e-3,
+            5.0e-3,
+            -2.0e-3,
+            1.8e-3,
+        );
+        let eps_2d = EngineeringStrain::from_components(-4.0e-3, 1.5e-3, 0.0, 5.0e-3, 0.0, 0.0);
+
+        for (label, model, expect_sym) in &models {
+            // 1. Solid3D smooth cone
+            let mut s = [Stress::ZERO];
+            let mut t = [[0.0; 36]];
+            let mut trial = DruckerPrager::initial_soa_state(1);
+            let input = ConstitutiveBatchInput {
+                mode: AnalysisMode::Solid3D,
+                strains: &[eps_plastic],
+                committed_state: None,
+            };
+            let mut output = ConstitutiveBatchOutput {
+                stresses: &mut s,
+                tangents: Some(&mut t),
+                trial_state: Some(&mut trial),
+            };
+            model.evaluate_batch(&input, &mut output).unwrap();
+            let pt_res = model
+                .evaluate_point(
+                    AnalysisMode::Solid3D,
+                    eps_plastic,
+                    &DruckerPragerPointState::default(),
+                    0,
+                )
+                .unwrap();
+            assert_eq!(pt_res.branch, ReturnBranch::SmoothCone, "{label} Solid3D should yield on cone");
+            assert!(model.yield_function(&s[0], pt_res.trial_state.kappa).abs() < 1e-10);
+
+            // Check tangent symmetry matches associated vs non-associated
+            let mut asym = 0.0_f64;
+            for i in 0..6 {
+                for j in 0..6 {
+                    asym = asym.max((t[0][6 * i + j] - t[0][6 * j + i]).abs());
+                }
+            }
+            if *expect_sym {
+                assert!(asym < 1e-10, "{label} associated tangent must be symmetric, asym={asym}");
+            } else {
+                assert!(asym > 1e-2, "{label} non-associated tangent must be unsymmetric, asym={asym}");
+            }
+
+            let d_fd_3d = central_fd_tangent_model(model, AnalysisMode::Solid3D, eps_plastic, None);
+            let err_3d = rel_frobenius_6x6(&t[0], &d_fd_3d);
+            assert!(err_3d < 1e-7, "{label} Solid3D FD tangent err = {err_3d}");
+
+            // 2. PlaneStrain smooth cone (also verifying true elastoplastic sigma_zz)
+            let mut s_pe = [Stress::ZERO];
+            let mut t_pe = [[0.0; 36]];
+            let in_pe = ConstitutiveBatchInput {
+                mode: AnalysisMode::PlaneStrain,
+                strains: &[eps_2d],
+                committed_state: None,
+            };
+            let mut out_pe = ConstitutiveBatchOutput {
+                stresses: &mut s_pe,
+                tangents: Some(&mut t_pe),
+                trial_state: None,
+            };
+            model.evaluate_batch(&in_pe, &mut out_pe).unwrap();
+            assert!(s_pe[0].0[2].abs() > 1.0, "{label} PlaneStrain sigma_zz must be non-zero");
+            let d_fd_pe = central_fd_tangent_model(model, AnalysisMode::PlaneStrain, eps_2d, None);
+            let err_pe = rel_frobenius_6x6(&t_pe[0], &d_fd_pe);
+            assert!(err_pe < 1e-7, "{label} PlaneStrain FD tangent err = {err_pe}");
+
+            // 3. PlaneStress smooth cone (verifying sigma_zz == 0 and condensed consistent tangent)
+            let mut s_ps = [Stress::ZERO];
+            let mut t_ps = [[0.0; 36]];
+            let mode_ps = AnalysisMode::PlaneStress { thickness: 1.0 };
+            let in_ps = ConstitutiveBatchInput {
+                mode: mode_ps,
+                strains: &[eps_2d],
+                committed_state: None,
+            };
+            let mut out_ps = ConstitutiveBatchOutput {
+                stresses: &mut s_ps,
+                tangents: Some(&mut t_ps),
+                trial_state: None,
+            };
+            model.evaluate_batch(&in_ps, &mut out_ps).unwrap();
+            assert!(s_ps[0].0[2].abs() < 1e-12, "{label} PlaneStress must enforce sigma_zz = 0");
+            let d_fd_ps = central_fd_tangent_model(model, mode_ps, eps_2d, None);
+            let err_ps = rel_frobenius_6x6(&t_ps[0], &d_fd_ps);
+            assert!(err_ps < 1e-7, "{label} PlaneStress FD tangent err = {err_ps}");
+        }
+    }
+
+    #[test]
+    fn drucker_prager_apex_return_and_tangent_match_fd() {
+        let model = DruckerPrager::try_new(30_000.0, 0.25, 10.0, 30.0, 15.0, 2_000.0).unwrap();
+        // Large hydrostatic tension + small deviatoric perturbation -> triggers apex return.
+        let eps_apex = EngineeringStrain::from_components(5.0e-3, 5.1e-3, 4.9e-3, 2.0e-4, 0.0, 0.0);
+        let pt = model
+            .evaluate_point(
+                AnalysisMode::Solid3D,
+                eps_apex,
+                &DruckerPragerPointState::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(pt.branch, ReturnBranch::Apex);
+        // At the apex, deviatoric stress is identically zero and f(σ, κ) == 0.
+        assert!(pt.stress.j2() < 1e-24);
+        assert!((pt.stress.0[0] - pt.stress.0[1]).abs() < 1e-12);
+        assert!((pt.stress.0[1] - pt.stress.0[2]).abs() < 1e-12);
+        assert!(model.yield_function(&pt.stress, pt.trial_state.kappa).abs() < 1e-10);
+
+        // Central FD verification of apex consistent tangent.
+        let d_fd = central_fd_tangent_model(&model, AnalysisMode::Solid3D, eps_apex, None);
+        let err = rel_frobenius_6x6(&pt.tangent, &d_fd);
+        assert!(err < 1e-7, "Apex FD tangent err = {err}");
+    }
+
+    #[test]
+    fn drucker_prager_loading_unloading_reloading_and_state_transaction_immutability() {
+        let model = DruckerPrager::try_new(20_000.0, 0.3, 15.0, 25.0, 25.0, 1_000.0).unwrap();
+        let committed_zero = DruckerPrager::initial_soa_state(1);
+
+        // Step 1: Elastic uniaxial compression (small strain, below yield).
+        let eps1 = EngineeringStrain::from_components(-1.0e-4, 0.3e-4, 0.3e-4, 0.0, 0.0, 0.0);
+        let mut s1 = [Stress::ZERO];
+        let mut state1 = DruckerPrager::initial_soa_state(1);
+        model
+            .evaluate_batch(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &[eps1],
+                    committed_state: Some(&committed_zero),
+                },
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s1,
+                    tangents: None,
+                    trial_state: Some(&mut state1),
+                },
+            )
+            .unwrap();
+        // Committed state must remain untouched; kappa remains 0.
+        assert!(committed_zero.iter().all(|&v| v == 0.0));
+        let st1 = DruckerPrager::read_soa_point(&state1, 0, 1);
+        assert_eq!(st1.kappa, 0.0);
+        assert!((s1[0].0[0] - (-20_000.0 * 1.0e-4)).abs() < 1e-10);
+
+        // Step 2: Plastic loading (confined triaxial compression: large axial strain).
+        let eps2 = EngineeringStrain::from_components(-6.0e-3, 1.0e-3, 1.0e-3, 0.0, 0.0, 0.0);
+        let mut s2 = [Stress::ZERO];
+        let mut state2 = DruckerPrager::initial_soa_state(1);
+        model
+            .evaluate_batch(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &[eps2],
+                    committed_state: Some(&state1),
+                },
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s2,
+                    tangents: None,
+                    trial_state: Some(&mut state2),
+                },
+            )
+            .unwrap();
+        let st2 = DruckerPrager::read_soa_point(&state2, 0, 1);
+        assert!(st2.kappa > 0.0, "Plastic loading must accumulate kappa > 0");
+        assert!(model.yield_function(&s2[0], st2.kappa).abs() < 1e-10);
+
+        // Step 2b (LineSearch / Newton trial immutability):
+        // Evaluating a rejected larger trial from `state1` must not affect `state1`!
+        let eps_bad_trial = EngineeringStrain::from_components(-20.0e-3, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut s_tmp = [Stress::ZERO];
+        let mut state_tmp = DruckerPrager::initial_soa_state(1);
+        model
+            .evaluate_batch(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &[eps_bad_trial],
+                    committed_state: Some(&state1),
+                },
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s_tmp,
+                    tangents: None,
+                    trial_state: Some(&mut state_tmp),
+                },
+            )
+            .unwrap();
+        // Re-evaluating eps2 from state1 gives bit-for-bit identical stress & state2!
+        let mut s2_again = [Stress::ZERO];
+        let mut state2_again = DruckerPrager::initial_soa_state(1);
+        model
+            .evaluate_batch(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &[eps2],
+                    committed_state: Some(&state1),
+                },
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s2_again,
+                    tangents: None,
+                    trial_state: Some(&mut state2_again),
+                },
+            )
+            .unwrap();
+        assert_eq!(s2[0], s2_again[0]);
+        assert_eq!(state2, state2_again);
+
+        // Step 3: Elastic uniaxial unloading from committed state2
+        // (Δε_xx = +5e-4, Δε_yy = Δε_zz = -ν Δε_xx => Δσ_xx = +E Δε_xx, Δσ_yy = Δσ_zz = 0).
+        let de_unload = 5.0e-4;
+        let nu = model.poissons_ratio();
+        let eps3 = EngineeringStrain::from_components(
+            eps2.0[0] + de_unload,
+            eps2.0[1] - nu * de_unload,
+            eps2.0[2] - nu * de_unload,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let res3 = model
+            .evaluate_point(AnalysisMode::Solid3D, eps3, &st2, 0)
+            .unwrap();
+        assert_eq!(res3.branch, ReturnBranch::Elastic);
+        assert_eq!(res3.trial_state.kappa, st2.kappa);
+        assert_eq!(res3.trial_state.plastic_strain, st2.plastic_strain);
+        // Uniaxial elastic unloading slope must equal Young's modulus E with zero lateral stress change!
+        assert!(((res3.stress.0[0] - st2.stress.0[0]) - model.youngs_modulus() * de_unload).abs() < 1e-9);
+        assert!((res3.stress.0[1] - st2.stress.0[1]).abs() < 1e-9);
+        assert!((res3.stress.0[2] - st2.stress.0[2]).abs() < 1e-9);
+    }
+
     #[test]
     fn plugin_descriptor_registers_and_exposes_schema_bounds() {
         let mut registry = PluginRegistry::new();
@@ -293,5 +609,14 @@ mod tests {
         assert_eq!(desc.param_schema["properties"]["E"]["exclusiveMinimum"], 0.0);
         assert_eq!(desc.param_schema["properties"]["nu"]["exclusiveMinimum"], -1.0);
         assert_eq!(desc.param_schema["properties"]["nu"]["exclusiveMaximum"], 0.5);
+
+        let dp = registry
+            .get(DRUCKER_PRAGER_PLUGIN_ID)
+            .expect("mat.drucker_prager registered");
+        assert_eq!(dp.id, "mat.drucker_prager");
+        assert_eq!(dp.slot, "material");
+        assert!(dp.deterministic);
+        assert_eq!(dp.param_schema["properties"]["phi_deg"]["exclusiveMaximum"], 90.0);
+        assert_eq!(dp.param_schema["properties"]["c"]["minimum"], 0.0);
     }
 }

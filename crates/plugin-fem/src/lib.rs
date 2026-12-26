@@ -2,32 +2,66 @@
 
 pub mod assembly;
 pub mod constraints;
+pub mod hex20;
 pub mod hex8;
 pub mod quad4;
+pub mod quad8;
+pub mod smoothing;
+pub mod tet10;
 pub mod tet4;
+pub mod tri3;
 
 pub use assembly::{
-    BlockGaussRecovery, ExtraNeumannLoads, FemAssembler, FemAssemblyConfig, InternalForceRecovery,
-    LinearEdgeTraction, SparseMatrixBuilder, SurfacePressure,
+    gauss_points_per_cell, BlockGaussRecovery, BlockMaterialState, ExtraNeumannLoads,
+    FemAssembler, FemAssemblyConfig, FemMaterialState, InternalForceRecovery, LinearEdgeTraction,
+    NonlinearAssemblyResult, SparseMatrixBuilder, SurfacePressure,
 };
 pub use constraints::{assemble_constraint_matrices, AssembledConstraints, MpcBuilder, Rbe2Spec};
+pub use hex20::{
+    hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
+    hex20_gauss_points, hex20_gauss_rule, hex20_geometry_at, hex20_shape, hex20_strain_at,
+    quad8_face_3d_pressure, quad8_face_3d_traction_uniform, Hex20GeometryAtPoint, Hex20Shape,
+};
 pub use hex8::{
-    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
-    hex8_gauss_points, hex8_geometry_at, hex8_shape, hex8_strain_at, quad4_face_3d_pressure,
-    quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform, Hex8GeometryAtPoint,
-    Hex8Shape, HEX8_GAUSS_POINTS, HEX8_GAUSS_WEIGHTS,
+    hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
+    hex8_element_stiffness, hex8_gauss_points, hex8_geometry_at, hex8_shape, hex8_strain_at,
+    quad4_face_3d_pressure, quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform,
+    Hex8GeometryAtPoint, Hex8Shape, HEX8_GAUSS_POINTS, HEX8_GAUSS_WEIGHTS,
 };
 pub use quad4::{
-    extract_in_plane_tangent_3x3, quad4_edge_traction_linear, quad4_edge_traction_uniform,
-    quad4_element_body_forces, quad4_element_internal_forces, quad4_element_stiffness,
-    quad4_gauss_points, quad4_geometry_at, quad4_shape, quad4_strain_at, Quad4GeometryAtPoint,
-    Quad4Shape, GAUSS_1D_2PT, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS,
+    extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
+    quad4_edge_traction_uniform, quad4_element_body_forces, quad4_element_internal_forces,
+    quad4_element_stiffness, quad4_gauss_points, quad4_geometry_at, quad4_shape, quad4_strain_at,
+    Quad4GeometryAtPoint, Quad4Shape, GAUSS_1D_2PT, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS,
+};
+pub use quad8::{
+    quad8_edge_pressure, quad8_edge_traction_quadratic, quad8_edge_traction_uniform,
+    quad8_element_body_forces, quad8_element_internal_forces, quad8_element_stiffness,
+    quad8_gauss_points, quad8_geometry_at, quad8_shape, quad8_strain_at, Quad8GeometryAtPoint,
+    Quad8Shape, GAUSS_1D_3PT_NODES, GAUSS_1D_3PT_POS, GAUSS_1D_3PT_WEIGHTS, QUAD8_GAUSS_POINTS,
+    QUAD8_GAUSS_WEIGHTS,
+};
+pub use smoothing::{
+    fem_smooth_average_descriptor, fem_smooth_spr_descriptor, smooth_nodal_stresses,
+    SmoothedNodalStressGroup, SmoothedStressResult, SmoothingConfig, SmoothingMethod,
+    FEM_SMOOTH_AVERAGE_PLUGIN_ID, FEM_SMOOTH_SPR_PLUGIN_ID,
+};
+pub use tet10::{
+    tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
+    tet10_gauss_points, tet10_geometry_at, tet10_shape, tet10_strain_at, tri6_face_pressure,
+    tri6_face_traction_uniform, Tet10GeometryAtPoint, Tet10Shape, TET10_GAUSS_POINTS,
+    TET10_GAUSS_WEIGHTS,
 };
 pub use tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
     tet4_gauss_point, tet4_geometry_at, tet4_shape, tet4_strain_at, tri3_face_pressure,
     tri3_face_traction_linear, tri3_face_traction_uniform, Tet4GeometryAtPoint, Tet4Shape,
     TET4_GAUSS_POINT, TET4_GAUSS_WEIGHT,
+};
+pub use tri3::{
+    tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
+    tri3_gauss_point, tri3_geometry_at, tri3_shape, tri3_strain_at, Tri3GeometryAtPoint, Tri3Shape,
+    TRI3_GAUSS_POINT, TRI3_GAUSS_WEIGHT,
 };
 
 use std::collections::BTreeSet;
@@ -55,13 +89,18 @@ pub fn fem_method_descriptor() -> PluginDescriptor {
         FEM_METHOD_PLUGIN_ID,
         "numerical_method",
         crate_version(),
-        "Isoparametric Finite Element Method (Quad4 2D, Tet4/Hex8 3D, RBE2/MPC constraints)",
+        "Isoparametric Finite Element Method (Tri3/Quad4/Quad8/Tet4/Tet10/Hex8/Hex20, B-bar, RBE2/MPC)",
     );
     desc.provides = vec![
         "numerical_method".to_string(),
+        "fem.tri3".to_string(),
         "fem.quad4".to_string(),
+        "fem.quad8".to_string(),
         "fem.tet4".to_string(),
+        "fem.tet10".to_string(),
         "fem.hex8".to_string(),
+        "fem.hex20".to_string(),
+        "fem.bbar".to_string(),
         "fem.rbe2".to_string(),
         "fem.mpc".to_string(),
     ];
@@ -78,6 +117,10 @@ pub fn fem_method_descriptor() -> PluginDescriptor {
                 "default": "symmetric_lower"
             },
             "deterministic": {
+                "type": "boolean",
+                "default": false
+            },
+            "use_bbar": {
                 "type": "boolean",
                 "default": false
             }
@@ -135,10 +178,12 @@ pub fn fem_assemble_linear_descriptor() -> PluginDescriptor {
     desc
 }
 
-/// Registers all FEM descriptors (`method.fem`, `fem.assemble_linear`) into `PluginRegistry`.
+/// Registers all FEM descriptors (`method.fem`, `fem.assemble_linear`, `fem.smooth_nodal_average`, `fem.smooth_nodal_spr`).
 pub fn register_plugins(registry: &mut PluginRegistry) -> KernelResult<()> {
     registry.register(fem_method_descriptor())?;
     registry.register(fem_assemble_linear_descriptor())?;
+    registry.register(fem_smooth_average_descriptor())?;
+    registry.register(fem_smooth_spr_descriptor())?;
     Ok(())
 }
 
@@ -1485,6 +1530,643 @@ mod tests {
         assert!((cmu[0] - 1e-3).abs() < 1e-14);
     }
 
+    // =========================================================================
+    // M5/M6 Tri3, Quad8, Tet10, Hex20, B-bar, Per-Property Smoothing & Nonlinear Assembly tests
+    // =========================================================================
+
+    #[test]
+    fn tri3_partition_of_unity_jacobian_and_three_rigid_body_zero_modes() {
+        let ref_nodes = CellType::Tri3.reference_node_coords();
+        for (a, c) in ref_nodes.iter().enumerate() {
+            let s = tri3_shape(c[0], c[1]);
+            for b in 0..3 {
+                assert!((s.n[b] - if a == b { 1.0 } else { 0.0 }).abs() < 1e-15);
+            }
+        }
+
+        let tri = [[0.2, 0.1], [2.4, 0.5], [0.7, 1.9]];
+        let gp = tri3_gauss_point(&tri, Some(ElemId(0)), Some(301)).unwrap();
+        let exact_area = 0.5
+            * ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+                - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1]));
+        assert!((gp.area - exact_area).abs() < 1e-14);
+
+        let mat = TestElastic { e: 210e3, nu: 0.3 };
+        let d = mat.tangent(AnalysisMode::PlaneStress { thickness: 1.0 });
+        let (ke, sym) = tri3_element_stiffness(&gp, &d, 1.0, true).unwrap();
+        assert!(sym);
+
+        let eigs = symmetric_eigenvalues(ke);
+        let lmax = eigs[5];
+        for k in 0..3 {
+            assert!(eigs[k].abs() < 1e-12 * lmax);
+        }
+        for k in 3..6 {
+            assert!(eigs[k] > 1e-6 * lmax);
+        }
+
+        // Inverted Tri3 rejected with external_elem_id
+        let bad = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]];
+        let err = tri3_gauss_point(&bad, Some(ElemId(1)), Some(302)).unwrap_err();
+        assert_eq!(err.code.as_str(), DomainErrorCode::NegativeJacobian.as_str());
+        assert_eq!(err.context.get("external_elem_id"), Some(&serde_json::json!(302)));
+    }
+
+    #[test]
+    fn quad8_curved_quarter_annulus_jacobian_pressure_and_rigid_body_modes() {
+        // Kronecker delta & partition of unity at VTK canonical nodes.
+        let ref_nodes = CellType::Quad8.reference_node_coords();
+        for (a, c) in ref_nodes.iter().enumerate() {
+            let s = quad8_shape(c[0], c[1]);
+            for b in 0..8 {
+                assert!((s.n[b] - if a == b { 1.0 } else { 0.0 }).abs() < 1e-15);
+            }
+        }
+        let s_int = quad8_shape(0.35, -0.42);
+        assert!((s_int.n.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!(s_int.dn_dxi.iter().sum::<f64>().abs() < 1e-15);
+        assert!(s_int.dn_deta.iter().sum::<f64>().abs() < 1e-15);
+
+        // Curved isoparametric quarter-annulus: inner radius r1 = 1, outer radius r2 = 2, θ ∈ [0, π/2].
+        let r1 = 1.0_f64;
+        let r2 = 2.0_f64;
+        let rm = 0.5 * (r1 + r2);
+        let c45 = std::f64::consts::FRAC_1_SQRT_2;
+        let curved_q8: [[f64; 2]; 8] = [
+            [r1, 0.0],          // 0: (r1, 0)
+            [r2, 0.0],          // 1: (r2, 0)
+            [0.0, r2],          // 2: (r2, π/2)
+            [0.0, r1],          // 3: (r1, π/2)
+            [rm, 0.0],          // 4: mid 0-1
+            [r2 * c45, r2 * c45], // 5: mid 1-2 (outer arc)
+            [0.0, rm],          // 6: mid 2-3
+            [r1 * c45, r1 * c45], // 7: mid 3-0 (inner arc)
+        ];
+
+        let gps = quad8_gauss_points(&curved_q8, Some(ElemId(0)), Some(801)).unwrap();
+        let area: f64 = gps
+            .iter()
+            .zip(QUAD8_GAUSS_WEIGHTS.iter())
+            .map(|(g, w)| g.det_j * w)
+            .sum();
+        let exact_annulus_area = 0.25 * std::f64::consts::PI * (r2 * r2 - r1 * r1);
+        // Exact area enclosed by the quadratic isoparametric 3-node parabolic arc on 90° sector:
+        // A_parabola(R) = R^2 * (1/2 + 2/3 * (sqrt(2) - 1)).
+        let exact_quad8_area =
+            (r2 * r2 - r1 * r1) * (0.5 + (2.0 / 3.0) * (2.0_f64.sqrt() - 1.0));
+        assert!((area - exact_quad8_area).abs() < 1e-13);
+        assert!((area - exact_annulus_area).abs() / exact_annulus_area < 0.015);
+
+        // Curved outer-arc pressure (face 1: [1, 2, 5]):
+        // Exact resultant force of uniform inward pressure p on ANY curve from (r2, 0) to (0, r2)
+        // is ALWAYS F = (-p * (y1 - y0), p * (x1 - x0)) = (-p * r2, -p * r2) by path independence!
+        let p = 10.0;
+        let outer_edge = [curved_q8[1], curved_q8[2], curved_q8[5]];
+        let f_edge = quad8_edge_pressure(&outer_edge, p, 1.0).unwrap();
+        let sum_fx = f_edge[0] + f_edge[2] + f_edge[4];
+        let sum_fy = f_edge[1] + f_edge[3] + f_edge[5];
+        assert!((sum_fx - (-p * r2)).abs() < 1e-12);
+        assert!((sum_fy - (-p * r2)).abs() < 1e-12);
+
+        // Stiffness symmetry & 3 rigid-body zero modes + 13 positive eigenvalues.
+        let mat = TestElastic { e: 210e3, nu: 0.3 };
+        let d = mat.tangent(AnalysisMode::PlaneStress { thickness: 1.0 });
+        let (ke, sym) = quad8_element_stiffness(&gps, &[d; 9], 1.0, true).unwrap();
+        assert!(sym);
+        let eigs = symmetric_eigenvalues(ke);
+        let lmax = eigs[15];
+        for k in 0..3 {
+            assert!(eigs[k].abs() < 1e-12 * lmax, "Quad8 zero mode {k} = {}", eigs[k]);
+        }
+        for k in 3..16 {
+            assert!(eigs[k] > 1e-6 * lmax, "Quad8 positive mode {k} = {}", eigs[k]);
+        }
+    }
+
+    #[test]
+    fn tet10_and_hex20_partition_of_unity_rigid_body_modes_and_face_loads() {
+        // 1. Tet10 canonical nodes, volume, 6 zero RBMs, and Tri6 face pressure.
+        let t_ref = CellType::Tet10.reference_node_coords();
+        for (a, c) in t_ref.iter().enumerate() {
+            let s = tet10_shape(c[0], c[1], c[2]);
+            for b in 0..10 {
+                assert!((s.n[b] - if a == b { 1.0 } else { 0.0 }).abs() < 1e-15);
+            }
+        }
+        let tet10_coords: [[f64; 3]; 10] = std::array::from_fn(|i| {
+            [t_ref[i][0] * 2.0, t_ref[i][1] * 3.0, t_ref[i][2] * 4.0]
+        });
+        let t_gps = tet10_gauss_points(&tet10_coords, Some(ElemId(0)), Some(1001)).unwrap();
+        let t_vol: f64 = t_gps
+            .iter()
+            .zip(TET10_GAUSS_WEIGHTS.iter())
+            .map(|(g, w)| g.det_j * w)
+            .sum();
+        assert!((t_vol - 4.0).abs() < 1e-13); // (2*3*4)/6 = 4.0
+
+        let mat = TestElastic { e: 210e3, nu: 0.3 };
+        let d3d = mat.tangent(AnalysisMode::Solid3D);
+        let (k_t10, sym_t) = tet10_element_stiffness(&t_gps, &[d3d; 4], true).unwrap();
+        assert!(sym_t);
+        let eigs_t = symmetric_eigenvalues(k_t10);
+        for k in 0..6 {
+            assert!(eigs_t[k].abs() < 1e-12 * eigs_t[29]);
+        }
+        for k in 6..30 {
+            assert!(eigs_t[k] > 1e-6 * eigs_t[29]);
+        }
+
+        // Tri6 face 0 ([0, 2, 1, 6, 5, 4], z=0, outward normal -z, area = 0.5 * 2 * 3 = 3)
+        let f0_idx = CellType::Tet10.canonical_faces()[0];
+        let f0_coords: [[f64; 3]; 6] = std::array::from_fn(|i| tet10_coords[f0_idx[i]]);
+        let f_tri6_p = tri6_face_pressure(&f0_coords, 10.0).unwrap();
+        let tot_fz: f64 = (0..6).map(|a| f_tri6_p[3 * a + 2]).sum();
+        assert!((tot_fz - 30.0).abs() < 1e-12); // inward pressure along +z
+
+        // 2. Hex20 canonical nodes, volume, 6 zero RBMs, and Quad8 3D face pressure.
+        let h_ref = CellType::Hex20.reference_node_coords();
+        for (a, c) in h_ref.iter().enumerate() {
+            let s = hex20_shape(c[0], c[1], c[2]);
+            for b in 0..20 {
+                assert!((s.n[b] - if a == b { 1.0 } else { 0.0 }).abs() < 1e-15);
+            }
+        }
+        let hex20_coords: [[f64; 3]; 20] = std::array::from_fn(|i| {
+            [
+                (h_ref[i][0] + 1.0) * 1.0,
+                (h_ref[i][1] + 1.0) * 1.5,
+                (h_ref[i][2] + 1.0) * 2.0,
+            ]
+        }); // Box [0,2] x [0,3] x [0,4], vol = 24
+        let h_gps = hex20_gauss_points(&hex20_coords, Some(ElemId(1)), Some(2001)).unwrap();
+        let (_, h_wts) = hex20_gauss_rule();
+        let h_vol: f64 = h_gps.iter().zip(h_wts.iter()).map(|(g, w)| g.det_j * w).sum();
+        assert!((h_vol - 24.0).abs() < 1e-12);
+
+        let (k_h20, sym_h) = hex20_element_stiffness(&h_gps, &[d3d; 27], true).unwrap();
+        assert!(sym_h);
+        // Verify all 6 rigid-body modes annihilate K_h20 (||K u|| < 1e-12 ||K||)
+        let mut frob = 0.0;
+        for row in &k_h20 {
+            for &v in row {
+                frob += v * v;
+            }
+        }
+        let k_norm = frob.sqrt();
+        for mode in rigid_body_modes_3d::<20, 60>(&hex20_coords) {
+            let mut ku = [0.0; 60];
+            for i in 0..60 {
+                for j in 0..60 {
+                    ku[i] += k_h20[i][j] * mode[j];
+                }
+            }
+            let res = ku.iter().map(|v| v * v).sum::<f64>().sqrt();
+            assert!(res < 1e-12 * k_norm, "Hex20 RBM residual = {res}");
+        }
+
+        // Top face (face 1, z = 4, area = 6, outward +z): inward pressure p = 5 => total Fz = -30.
+        let hf1 = CellType::Hex20.canonical_faces()[1];
+        let hf1_coords: [[f64; 3]; 8] = std::array::from_fn(|i| hex20_coords[hf1[i]]);
+        let f_q8_p = quad8_face_3d_pressure(&hf1_coords, 5.0).unwrap();
+        let tot_hfz: f64 = (0..8).map(|a| f_q8_p[3 * a + 2]).sum();
+        assert!((tot_hfz + 30.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bbar_eliminates_volumetric_locking_at_nu_0_4999_for_quad4_and_hex8() {
+        // Near-incompressible PlaneStrain material (nu = 0.4999 => K/G ≈ 5000).
+        let e_mod = 1000.0;
+        let nu = 0.4999;
+        let mat = TestElastic { e: e_mod, nu };
+        let d_pe = mat.tangent(AnalysisMode::PlaneStrain);
+
+        // 1. Quad4 pure-bending displacement mode u_x = x*y, u_y = 0 on [-1,1]^2:
+        // True volumetric strain ε_v = ∂u_x/∂x = y has ZERO element average,
+        // so standard Quad4 produces huge parasitic volumetric energy ~ O(K), while B-bar
+        // projects ε_v -> 0 and eliminates locking completely!
+        let sq = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        let u_bend_2d = [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0]; // u_x = x*y at corners
+
+        let gp_std = quad4_gauss_points(&sq, None, None).unwrap();
+        let mut gp_bbar = gp_std;
+        quad4_apply_bbar(&mut gp_bbar);
+
+        let k_std = quad4_element_stiffness(&gp_std, &[d_pe; 4], 1.0, true).unwrap();
+        let k_bbar = quad4_element_stiffness(&gp_bbar, &[d_pe; 4], 1.0, true).unwrap();
+
+        let quad_form_8 = |k: &[[f64; 8]; 8], u: &[f64; 8]| -> f64 {
+            let mut s = 0.0;
+            for i in 0..8 {
+                for j in 0..8 {
+                    s += u[i] * k[i][j] * u[j];
+                }
+            }
+            s
+        };
+        let energy_std = quad_form_8(&k_std, &u_bend_2d);
+        let energy_bbar = quad_form_8(&k_bbar, &u_bend_2d);
+        // Standard Quad4 locks (> 1000x stiffer than B-bar), while B-bar remains O(G)!
+        assert!(
+            energy_std > 500.0 * energy_bbar,
+            "Expected severe locking in std Quad4 vs B-bar: std={energy_std}, bbar={energy_bbar}"
+        );
+        // B-bar must still preserve all 3 rigid-body zero modes!
+        let eigs_2d = symmetric_eigenvalues(k_bbar);
+        for k in 0..3 {
+            assert!(eigs_2d[k].abs() < 1e-11 * eigs_2d[7]);
+        }
+
+        // 2. Hex8 pure-bending mode u_x = x*y, u_y = 0, u_z = 0 on [-1,1]^3 at nu = 0.4999.
+        let d_3d = mat.tangent(AnalysisMode::Solid3D);
+        let cube: [[f64; 3]; 8] = std::array::from_fn(|i| CellType::Hex8.reference_node_coords()[i]);
+        let mut u_bend_3d = [0.0; 24];
+        for a in 0..8 {
+            u_bend_3d[3 * a] = cube[a][0] * cube[a][1];
+        }
+        let h_std = hex8_gauss_points(&cube, None, None).unwrap();
+        let mut h_bbar = h_std;
+        hex8_apply_bbar(&mut h_bbar);
+
+        let (kh_std, _) = hex8_element_stiffness(&h_std, &[d_3d; 8], true).unwrap();
+        let (kh_bbar, _) = hex8_element_stiffness(&h_bbar, &[d_3d; 8], true).unwrap();
+        let quad_form_24 = |k: &[[f64; 24]; 24], u: &[f64; 24]| -> f64 {
+            let mut s = 0.0;
+            for i in 0..24 {
+                for j in 0..24 {
+                    s += u[i] * k[i][j] * u[j];
+                }
+            }
+            s
+        };
+        let he_std = quad_form_24(&kh_std, &u_bend_3d);
+        let he_bbar = quad_form_24(&kh_bbar, &u_bend_3d);
+        assert!(
+            he_std > 500.0 * he_bbar,
+            "Expected severe locking in std Hex8 vs B-bar: std={he_std}, bbar={he_bbar}"
+        );
+        let eigs_3d = symmetric_eigenvalues(kh_bbar);
+        for k in 0..6 {
+            assert!(eigs_3d[k].abs() < 1e-11 * eigs_3d[23]);
+        }
+
+        // 3. Verify FemAssembler with_bbar(true) gives exact f_int(u) == K_bbar * u!
+        let mesh = generate_hex8_grid(1.0, 1.0, 1.0, 1, 1, 1, PropertyId(1)).unwrap();
+        let case = CaseIR {
+            name: "bbar_hex8".to_string(),
+            mesh,
+            materials: BTreeMap::from([(
+                MaterialId(1),
+                MaterialSpec {
+                    id: MaterialId(1),
+                    name: "rubber".to_string(),
+                    model_plugin_id: "mat.elastic".to_string(),
+                    params: BTreeMap::from([("E".to_string(), e_mod), ("nu".to_string(), nu)]),
+                    aliases: vec![],
+                },
+            )]),
+            properties: BTreeMap::from([(
+                PropertyId(1),
+                PropertySpec {
+                    id: PropertyId(1),
+                    name: "solid".to_string(),
+                    material_id: MaterialId(1),
+                    section: SectionSpec::Solid3D,
+                    aliases: vec![],
+                },
+            )]),
+            load_sets: BTreeMap::new(),
+            constraint_sets: BTreeMap::new(),
+            analysis: AnalysisSequence::IndependentCases(vec![]),
+            metadata: BTreeMap::new(),
+        };
+        let asm = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            subcase_id: 1,
+        })
+        .with_bbar(true)
+        .with_material(MaterialId(1), Arc::new(TestElastic { e: e_mod, nu }));
+        let phys = asm
+            .assemble_physical_system(&case, None, None, VersionChain::new())
+            .unwrap();
+        let mut ku = vec![0.0; 24];
+        phys.stiffness.spmv(&u_bend_3d, &mut ku).unwrap();
+        let rec = asm.compute_internal_forces(&case, &phys, &u_bend_3d).unwrap();
+        let ku_inf = ku.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let diff = rec
+            .f_int
+            .iter()
+            .zip(ku.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff < 1e-11 * ku_inf);
+    }
+
+    #[test]
+    fn per_property_smoothing_preserves_material_interface_jump_and_spr_recovers_linear_field() {
+        // Two-material strip on [0, 2] x [0, 1] with two Quad4 elements:
+        // Left element (PropertyId 1, Mat 1: E1=1000, nu=0) and Right element (PropertyId 2, Mat 2: E2=100, nu=0)
+        // sharing interface nodes 1 (1, 0) and 4 (1, 1).
+        let mut mesh = generate_quad4_grid(2.0, 1.0, 2, 1, PropertyId(1)).unwrap();
+        // Split the single block into two blocks with distinct PropertyId(1) and PropertyId(2).
+        let e0_nodes = mesh.blocks[0].nodes_of(0).to_vec();
+        let e1_nodes = mesh.blocks[0].nodes_of(1).to_vec();
+        let mut b1 = ElementBlock::new(CellType::Quad4, PropertyId(1));
+        b1.push_element(ElemId(0), &e0_nodes).unwrap();
+        let mut b2 = ElementBlock::new(CellType::Quad4, PropertyId(2));
+        b2.push_element(ElemId(1), &e1_nodes).unwrap();
+        mesh.blocks = vec![b1, b2];
+
+        let case = CaseIR {
+            name: "bimaterial_strip".to_string(),
+            mesh,
+            materials: BTreeMap::from([
+                (
+                    MaterialId(1),
+                    MaterialSpec {
+                        id: MaterialId(1),
+                        name: "stiff".to_string(),
+                        model_plugin_id: "mat.elastic".to_string(),
+                        params: BTreeMap::from([("E".to_string(), 1000.0), ("nu".to_string(), 0.0)]),
+                        aliases: vec![],
+                    },
+                ),
+                (
+                    MaterialId(2),
+                    MaterialSpec {
+                        id: MaterialId(2),
+                        name: "soft".to_string(),
+                        model_plugin_id: "mat.elastic".to_string(),
+                        params: BTreeMap::from([("E".to_string(), 100.0), ("nu".to_string(), 0.0)]),
+                        aliases: vec![],
+                    },
+                ),
+            ]),
+            properties: BTreeMap::from([
+                (
+                    PropertyId(1),
+                    PropertySpec {
+                        id: PropertyId(1),
+                        name: "left_mat".to_string(),
+                        material_id: MaterialId(1),
+                        section: SectionSpec::Solid2DPlaneStress { thickness: 1.0 },
+                        aliases: vec![],
+                    },
+                ),
+                (
+                    PropertyId(2),
+                    PropertySpec {
+                        id: PropertyId(2),
+                        name: "right_mat".to_string(),
+                        material_id: MaterialId(2),
+                        section: SectionSpec::Solid2DPlaneStress { thickness: 1.0 },
+                        aliases: vec![],
+                    },
+                ),
+            ]),
+            load_sets: BTreeMap::new(),
+            constraint_sets: BTreeMap::new(),
+            analysis: AnalysisSequence::IndependentCases(vec![]),
+            metadata: BTreeMap::new(),
+        };
+
+        let asm = FemAssembler::new(FemAssemblyConfig::default())
+            .with_material(MaterialId(1), Arc::new(TestElastic { e: 1000.0, nu: 0.0 }))
+            .with_material(MaterialId(2), Arc::new(TestElastic { e: 100.0, nu: 0.0 }));
+        let phys = asm
+            .assemble_physical_system(&case, None, None, VersionChain::new())
+            .unwrap();
+
+        // Uniform strain ε_xx = 1e-3 => exact σ_xx = 1.0 in Property 1, σ_xx = 0.1 in Property 2!
+        let mut u = vec![0.0; phys.dof_layout.num_dofs()];
+        for nid in 0..case.mesh.num_nodes() {
+            let x = case.mesh.coords[nid][0];
+            u[phys.dof_layout.node_dof(NodeId(nid), DofKind::Tx).unwrap()] = 1e-3 * x;
+        }
+        let rec = asm.compute_internal_forces(&case, &phys, &u).unwrap();
+
+        // Default per_property_group = true MUST preserve the exact 10x stress jump at shared interface node 1!
+        for method in [
+            SmoothingMethod::NodalAverage,
+            SmoothingMethod::SuperconvergentPatchRecovery,
+        ] {
+            let cfg = SmoothingConfig {
+                method,
+                per_property_group: true,
+            };
+            let smoothed = smooth_nodal_stresses(&case, &rec, &cfg).unwrap();
+            assert_eq!(smoothed.groups.len(), 2);
+            let g1 = smoothed.group_for_property(PropertyId(1)).unwrap();
+            let g2 = smoothed.group_for_property(PropertyId(2)).unwrap();
+            let s1_iface = g1.stress_at(NodeId(1)).unwrap();
+            let s2_iface = g2.stress_at(NodeId(1)).unwrap();
+            assert!((s1_iface.0[0] - 1.0).abs() < 1e-12);
+            assert!((s2_iface.0[0] - 0.1).abs() < 1e-12);
+
+            // Verify exported FieldBuffer is LocationKind::Node (separate from GaussPoint).
+            let buf = g1.to_field_buffer("stress_nodal_p1", None).unwrap();
+            assert_eq!(buf.meta().location.as_str(), "Node");
+        }
+
+        // Explicit opt-out per_property_group = false merges across the interface (average = 0.55).
+        let merged = smooth_nodal_stresses(
+            &case,
+            &rec,
+            &SmoothingConfig {
+                method: SmoothingMethod::NodalAverage,
+                per_property_group: false,
+            },
+        )
+        .unwrap();
+        let s_merged = merged.global_group().unwrap().stress_at(NodeId(1)).unwrap();
+        assert!((s_merged.0[0] - 0.55).abs() < 1e-12);
+
+        // Verify SPR recovers an exact linear stress field on a 2x2 Quad4 mesh to < 1e-11!
+        let mesh2 = generate_quad4_grid(2.0, 2.0, 2, 2, PropertyId(1)).unwrap();
+        let case2 = build_test_case(mesh2, SectionSpec::Solid2DPlaneStress { thickness: 1.0 });
+        let asm2 = FemAssembler::new(FemAssemblyConfig::default())
+            .with_material(MaterialId(1), Arc::new(TestElastic { e: 1000.0, nu: 0.0 }));
+        let phys2 = asm2
+            .assemble_physical_system(&case2, None, None, VersionChain::new())
+            .unwrap();
+        // Bilinear displacement u_x = x * y, u_y = -0.5 * x * y lies exactly in the Quad4 FE space,
+        // giving exact linear strains ε_xx = y, ε_yy = -0.5 * x, γ_xy = x - 0.5 * y
+        // and exact linear stresses σ_xx = 1000 * y, σ_yy = -500 * x, τ_xy = 500 * (x - 0.5 * y).
+        let mut u2 = vec![0.0; phys2.dof_layout.num_dofs()];
+        for nid in 0..case2.mesh.num_nodes() {
+            let [x, y, _] = case2.mesh.coords[nid];
+            u2[phys2.dof_layout.node_dof(NodeId(nid), DofKind::Tx).unwrap()] = x * y;
+            u2[phys2.dof_layout.node_dof(NodeId(nid), DofKind::Ty).unwrap()] = -0.5 * x * y;
+        }
+        let rec2 = asm2.compute_internal_forces(&case2, &phys2, &u2).unwrap();
+        let spr2 = smooth_nodal_stresses(&case2, &rec2, &SmoothingConfig::default()).unwrap();
+        let g = spr2.group_for_property(PropertyId(1)).unwrap();
+        for nid in 0..case2.mesh.num_nodes() {
+            let [x, y, _] = case2.mesh.coords[nid];
+            let s = g.stress_at(NodeId(nid)).unwrap();
+            let exact_sxx = 1000.0 * y;
+            let exact_syy = -500.0 * x;
+            let exact_sxy = 500.0 * (x - 0.5 * y);
+            assert!(
+                (s.0[0] - exact_sxx).abs() < 1e-10,
+                "SPR linear σ_xx mismatch at ({x},{y}): got {}, expected {exact_sxx}",
+                s.0[0]
+            );
+            assert!(
+                (s.0[1] - exact_syy).abs() < 1e-10,
+                "SPR linear σ_yy mismatch at ({x},{y}): got {}, expected {exact_syy}",
+                s.0[1]
+            );
+            assert!(
+                (s.0[3] - exact_sxy).abs() < 1e-10,
+                "SPR linear τ_xy mismatch at ({x},{y}): got {}, expected {exact_sxy}",
+                s.0[3]
+            );
+        }
+    }
+
+    /// Local stateful nonlinear & unsymmetric test model verifying M5 incremental tangent assembly.
+    struct TestNonlinearUnsymModel {
+        e: f64,
+        alpha: f64, // nonlinear cubic stiffness term
+        beta: f64,  // unsymmetric coupling term σ_xx += beta * ε_yy (while σ_yy has no ε_xx)
+    }
+
+    impl ConstitutiveModel for TestNonlinearUnsymModel {
+        fn id(&self) -> &str {
+            "test.nonlinear_unsym"
+        }
+
+        fn state_layout(&self) -> MaterialStateLayout {
+            MaterialStateLayout {
+                var_names: vec!["eq_strain_hist".to_string()],
+            }
+        }
+
+        fn evaluate_batch(
+            &self,
+            input: &ConstitutiveBatchInput<'_>,
+            output: &mut ConstitutiveBatchOutput<'_>,
+        ) -> KernelResult<()> {
+            let n = input.strains.len();
+            for i in 0..n {
+                let hist = input.committed_state.map(|s| s[i]).unwrap_or(0.0);
+                let exx = input.strains[i].0[0];
+                let eyy = input.strains[i].0[1];
+                let gxy = input.strains[i].0[3];
+                let eff_e = self.e * (1.0 + 0.1 * hist);
+
+                let sxx = eff_e * (exx + self.alpha * exx * exx * exx) + self.beta * eyy;
+                let syy = eff_e * (eyy + self.alpha * eyy * eyy * eyy);
+                let sxy = 0.5 * eff_e * gxy;
+                output.stresses[i] = Stress::from_components(sxx, syy, 0.0, sxy, 0.0, 0.0);
+
+                if let Some(t) = output.tangents.as_deref_mut() {
+                    let mut d = [0.0; 36];
+                    d[0] = eff_e * (1.0 + 3.0 * self.alpha * exx * exx);
+                    d[1] = self.beta; // unsymmetric! d[6] == 0.0
+                    d[7] = eff_e * (1.0 + 3.0 * self.alpha * eyy * eyy);
+                    d[21] = 0.5 * eff_e;
+                    t[i] = d;
+                }
+                if let Some(ts) = output.trial_state.as_deref_mut() {
+                    ts[i] = hist + (exx * exx + eyy * eyy + gxy * gxy).sqrt();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nonlinear_tangent_assembly_matches_fd_preserves_committed_state_and_detects_asymmetry() {
+        let mesh = generate_distorted_quad4_patch_2x2(1.0, [0.1, -0.05], PropertyId(1)).unwrap();
+        let case = build_test_case(mesh, SectionSpec::Solid2DPlaneStress { thickness: 1.0 });
+        let model = Arc::new(TestNonlinearUnsymModel {
+            e: 1000.0,
+            alpha: 50.0,
+            beta: 120.0,
+        });
+
+        let asm_gen = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::General,
+            deterministic: true,
+            subcase_id: 1,
+        })
+        .with_material(MaterialId(1), Arc::clone(&model) as Arc<dyn ConstitutiveModel>);
+
+        let phys = asm_gen
+            .assemble_physical_system(&case, None, Some(1), VersionChain::new())
+            .unwrap();
+        let committed = asm_gen.initial_material_state(&case).unwrap();
+        let committed_snapshot = committed.clone();
+
+        let n_dofs = phys.dof_layout.num_dofs();
+        let u_trial: Vec<f64> = (0..n_dofs).map(|i| 0.02 * ((i as f64 + 1.0) * 0.13).sin()).collect();
+
+        let nl = asm_gen
+            .assemble_tangent_and_internal_forces(&case, &phys, &u_trial, &committed)
+            .unwrap();
+
+        // 1. Committed state must NEVER be mutated; trial state must advance.
+        assert_eq!(committed, committed_snapshot);
+        assert!(nl.trial_state.blocks[0].data.iter().all(|&v| v > 0.0));
+        // 2. Unsymmetric tangent must be propagated as Symmetry::Unsymmetric.
+        assert_eq!(nl.symmetry, kernel::plugin::Symmetry::Unsymmetric);
+
+        // 3. Central FD check of global tangent K_t == ∂f_int / ∂u to < 1e-7!
+        let mut kt_dense = vec![vec![0.0; n_dofs]; n_dofs];
+        for col in 0..n_dofs {
+            let mut e_col = vec![0.0; n_dofs];
+            e_col[col] = 1.0;
+            let mut kt_col = vec![0.0; n_dofs];
+            nl.tangent.spmv(&e_col, &mut kt_col).unwrap();
+            for row in 0..n_dofs {
+                kt_dense[row][col] = kt_col[row];
+            }
+        }
+
+        let h = 1e-6;
+        let mut diff_sq = 0.0;
+        let mut fd_sq = 0.0;
+        for col in 0..n_dofs {
+            let mut up = u_trial.clone();
+            let mut um = u_trial.clone();
+            up[col] += h;
+            um[col] -= h;
+            let fp = asm_gen
+                .assemble_tangent_and_internal_forces(&case, &phys, &up, &committed)
+                .unwrap()
+                .f_int;
+            let fm = asm_gen
+                .assemble_tangent_and_internal_forces(&case, &phys, &um, &committed)
+                .unwrap()
+                .f_int;
+            for row in 0..n_dofs {
+                let fd_val = (fp[row] - fm[row]) / (2.0 * h);
+                diff_sq += (kt_dense[row][col] - fd_val).powi(2);
+                fd_sq += fd_val * fd_val;
+            }
+        }
+        let rel_err = diff_sq.sqrt() / fd_sq.sqrt().max(1.0);
+        assert!(rel_err < 1e-7, "Global nonlinear tangent FD error = {rel_err}");
+
+        // 4. Attempting to assemble an unsymmetric tangent into SymmetricLower must fail closed!
+        let asm_sym = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            subcase_id: 1,
+        })
+        .with_material(MaterialId(1), model);
+        assert_eq!(
+            asm_sym
+                .assemble_tangent_and_internal_forces(&case, &phys, &u_trial, &committed)
+                .unwrap_err()
+                .code
+                .as_str(),
+            DomainErrorCode::InvalidMaterialParams.as_str()
+        );
+    }
+
     #[test]
     fn fem_plugin_descriptors_register_cleanly() {
         let mut registry = PluginRegistry::new();
@@ -1493,9 +2175,20 @@ mod tests {
         let method = registry.get(FEM_METHOD_PLUGIN_ID).expect("method.fem registered");
         assert_eq!(method.slot, "numerical_method");
         assert!(method.deterministic);
-        assert!(method.provides.contains(&"fem.tet4".to_string()));
-        assert!(method.provides.contains(&"fem.hex8".to_string()));
-        assert!(method.provides.contains(&"fem.rbe2".to_string()));
+        for cap in [
+            "fem.tri3",
+            "fem.quad4",
+            "fem.quad8",
+            "fem.tet4",
+            "fem.tet10",
+            "fem.hex8",
+            "fem.hex20",
+            "fem.bbar",
+            "fem.rbe2",
+            "fem.mpc",
+        ] {
+            assert!(method.provides.contains(&cap.to_string()), "missing {cap}");
+        }
 
         let asm = registry
             .get(FEM_ASSEMBLE_LINEAR_PLUGIN_ID)
@@ -1503,5 +2196,8 @@ mod tests {
         assert_eq!(asm.slot, "assembler");
         assert!(asm.read_slots.contains("case_ir"));
         assert!(asm.write_slots.contains("physical_system"));
+
+        assert!(registry.get(FEM_SMOOTH_AVERAGE_PLUGIN_ID).is_some());
+        assert!(registry.get(FEM_SMOOTH_SPR_PLUGIN_ID).is_some());
     }
 }

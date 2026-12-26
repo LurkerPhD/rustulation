@@ -257,6 +257,42 @@ pub fn quad4_gauss_points(
     Ok([gp0, gp1, gp2, gp3])
 }
 
+/// Applies Hughes (1980) selective B-bar volumetric projection in-place on `Quad4` Gauss points
+/// for 2D plane strain (`ε_zz = 0`), replacing the in-plane dilatational strain operator with its
+/// element area average to eliminate volumetric locking as `ν -> 0.5` or under isochoric plasticity.
+pub fn quad4_apply_bbar(gauss: &mut [Quad4GeometryAtPoint; 4]) {
+    let mut area = 0.0;
+    let mut avg_dx = [0.0; 4];
+    let mut avg_dy = [0.0; 4];
+    for gp in 0..4 {
+        let w = QUAD4_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        area += w;
+        for a in 0..4 {
+            avg_dx[a] += w * gauss[gp].dn_dx[a];
+            avg_dy[a] += w * gauss[gp].dn_dy[a];
+        }
+    }
+    let inv_area = 1.0 / area;
+    for a in 0..4 {
+        avg_dx[a] *= inv_area;
+        avg_dy[a] *= inv_area;
+    }
+
+    for g in gauss.iter_mut() {
+        for a in 0..4 {
+            let half_ddx = 0.5 * (avg_dx[a] - g.dn_dx[a]);
+            let half_ddy = 0.5 * (avg_dy[a] - g.dn_dy[a]);
+            let cx = 2 * a;
+            let cy = 2 * a + 1;
+            // Replace in-plane dilatational part in rows 0 (ε_xx) and 1 (ε_yy); leave row 2 (γ_xy) intact.
+            g.b[0][cx] += half_ddx;
+            g.b[0][cy] += half_ddy;
+            g.b[1][cx] += half_ddx;
+            g.b[1][cy] += half_ddy;
+        }
+    }
+}
+
 /// Computes the 6-component `EngineeringStrain` (`[ε_xx, ε_yy, 0, γ_xy, 0, 0]`) from `B * u_e`.
 pub fn quad4_strain_at(b: &[[f64; 8]; 3], u_e: &[f64; 8]) -> EngineeringStrain {
     let mut exx = 0.0;
