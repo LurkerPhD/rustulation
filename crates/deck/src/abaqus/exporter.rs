@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use kits::variational::{
     AnalysisSequence, CaseIR, CellType, ConstraintRowKind, DofKind, ElemId, FrameId, FrameKind,
-    MaterialId, NodeId, PropertyId, SectionSpec, StepInheritance,
+    MaterialId, NodeId, PropertyId, SectionSpec, Solid3DFormulation, StepInheritance,
 };
 
 use crate::error::DeckError;
@@ -85,7 +85,8 @@ impl DeckExporter for AbaqusExporter {
             let elset_name = sanitize_abaqus_name(&pspec.name, "ELSET", block.property_id.0);
             prop_elset_name.insert(block.property_id, elset_name.clone());
 
-            let (aba_type, approx_note) = abaqus_elem_type(block.cell_type, pspec.section);
+            let (aba_type, approx_note) =
+                abaqus_elem_type(block.cell_type, pspec.section, block.solid3d_formulation);
             writeln!(out, "*ELEMENT, TYPE={aba_type}, ELSET={elset_name}").unwrap();
             let perm = vtk_to_abaqus_perm(block.cell_type);
 
@@ -594,7 +595,11 @@ fn emit_step_loads<FN: Fn(NodeId) -> i64, FE: Fn(ElemId) -> i64>(
     }
 }
 
-fn abaqus_elem_type(ct: CellType, sec: SectionSpec) -> (&'static str, Option<&'static str>) {
+fn abaqus_elem_type(
+    ct: CellType,
+    sec: SectionSpec,
+    solid3d_formulation: Solid3DFormulation,
+) -> (&'static str, Option<&'static str>) {
     match (ct, sec) {
         (CellType::Tri3, SectionSpec::Solid2DPlaneStrain) => ("CPE3", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS3", None),
@@ -613,7 +618,18 @@ fn abaqus_elem_type(ct: CellType, sec: SectionSpec) -> (&'static str, Option<&'s
         }
         (CellType::Tet4, _) => ("C3D4", None),
         (CellType::Tet10, _) => ("C3D10", None),
-        (CellType::Hex8, _) => ("C3D8", None),
+        (CellType::Hex8, _) => match solid3d_formulation {
+            Solid3DFormulation::Standard => ("C3D8", None),
+            Solid3DFormulation::IncompatibleBubble => ("C3D8I", None),
+            Solid3DFormulation::Eas21 => (
+                "C3D8I",
+                Some("Hex8 EAS-21 (MSC PSOLID default) exported as Abaqus C3D8I (9-mode incompatible bubble)"),
+            ),
+            Solid3DFormulation::SelectiveBBar => (
+                "C3D8",
+                Some("Hex8 SelectiveBBar exported as standard Abaqus C3D8"),
+            ),
+        },
         (CellType::Hex20, _) => ("C3D20", None),
         (CellType::Tri3, _) => ("CPS3", None),
         (CellType::Quad4, _) => ("CPS4", None),

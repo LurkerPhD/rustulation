@@ -193,6 +193,38 @@ impl CellType {
     }
 }
 
+/// Element formulation controlling 3D hexahedral (`Hex8`) strain/integration enhancement.
+///
+/// Carried per `ElementBlock` with `#[serde(default)]` for full backward compatibility
+/// with existing serialized `CaseIR` JSON payloads. Non-`Hex8` element blocks ignore this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Solid3DFormulation {
+    /// Standard full 2x2x2 isoparametric Gauss-Legendre integration
+    /// (NASTRAN `PSOLID` `IN=TWO`/`THREE` + `ISOP=FULL`/`1`, Abaqus `C3D8`).
+    #[default]
+    Standard,
+    /// Hughes (1980) selective B-bar volumetric projection
+    /// (eliminates volumetric locking as `nu -> 0.5` or under isochoric plastic flow).
+    SelectiveBBar,
+    /// Wilson-Taylor / QM6-3D 9-DOF incompatible bubble modes (`M_k(xi_k) = 1 - xi_k^2`)
+    /// with Taylor et al. (1976) `(det(J_0) / det(J)) * J_0^{-T}` patch-test correction
+    /// (NASTRAN `PSOLID` `IN=BUBBLE, ISOP=FULL`, Abaqus `C3D8I`).
+    IncompatibleBubble,
+    /// Andelfinger-Ramm (1993) 21-mode covariant Enhanced Assumed Strain (`EAS-21`:
+    /// 9 normal + 12 shear modes pushed forward via `(det(J_0) / det(J)) * T_0`).
+    /// Algebraically identical to MSC NASTRAN `PSOLID` default (`IN=blank/BUBBLE`,
+    /// `ISOP=blank/REDUCED`) on rectangular bricks, rank-sufficient (zero hourglass modes),
+    /// and exact on the 3D distorted patch test to machine precision.
+    Eas21,
+}
+
+impl Solid3DFormulation {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
 /// Contiguous element block bucketed by `(CellType, PropertyId)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementBlock {
@@ -201,6 +233,9 @@ pub struct ElementBlock {
     pub elem_ids: Vec<ElemId>,
     /// Flat row-major connectivity of length `elem_ids.len() * cell_type.num_nodes()`.
     pub connectivity: Vec<NodeId>,
+    /// 3D solid element formulation (used for `Hex8` blocks; defaults to `Standard`).
+    #[serde(default, skip_serializing_if = "Solid3DFormulation::is_default")]
+    pub solid3d_formulation: Solid3DFormulation,
 }
 
 impl ElementBlock {
@@ -210,7 +245,13 @@ impl ElementBlock {
             property_id,
             elem_ids: Vec::new(),
             connectivity: Vec::new(),
+            solid3d_formulation: Solid3DFormulation::Standard,
         }
+    }
+
+    pub fn with_solid3d_formulation(mut self, formulation: Solid3DFormulation) -> Self {
+        self.solid3d_formulation = formulation;
+        self
     }
 
     pub fn push_element(&mut self, elem_id: ElemId, nodes: &[NodeId]) -> KernelResult<()> {

@@ -1564,7 +1564,8 @@ GRID,107,0,1.0,1.0,1.0
 GRID,108,0,0.0,1.0,1.0
 CHEXA,501,1,101,102,103,104,105,106,+E1
 +E1,107,108
-PSOLID,1,1
+$ Explicit full 2x2x2 integration matches Abaqus C3D8 identically
+PSOLID,1,1,0,2,,FULL
 MAT1,1,2.0+5,,0.3
 SPC1,10,123,101,104,105,108
 $ Collinear internal MPC tying node 103 Ty to node 102 Ty (along y-axis edge)

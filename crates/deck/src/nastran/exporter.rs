@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use kits::variational::{
     AnalysisSequence, CaseIR, CellType, ConstraintRowKind, DofKind, ElemId, FrameId, FrameKind,
-    MaterialId, NodeId, PropertyId, SectionSpec,
+    MaterialId, NodeId, PropertyId, SectionSpec, Solid3DFormulation,
 };
 
 use crate::error::DeckError;
@@ -288,17 +288,89 @@ impl DeckExporter for NastranExporter {
             writeln!(out, "$HMNAME COMP {pid_ext} \"{}\"", pspec.name).unwrap();
             match pspec.section {
                 SectionSpec::Solid3D => {
-                    write_card(
-                        &mut out,
-                        "PSOLID",
-                        &[pid_ext.to_string(), mid_ext.to_string()],
-                        options.nastran_field_format,
-                    );
-                    report.record(ReportItem::exact(
-                        "PSOLID",
-                        Some(format!("Property({pid_ext})")),
-                        "3D solid property",
-                    ));
+                    let hex8_form = case
+                        .mesh
+                        .blocks
+                        .iter()
+                        .find(|b| b.cell_type == CellType::Hex8 && b.property_id == pid)
+                        .map(|b| b.solid3d_formulation);
+                    match hex8_form {
+                        Some(Solid3DFormulation::Standard) => {
+                            write_card(
+                                &mut out,
+                                "PSOLID",
+                                &[
+                                    pid_ext.to_string(),
+                                    mid_ext.to_string(),
+                                    "0".to_string(),
+                                    "TWO".to_string(),
+                                    String::new(),
+                                    "FULL".to_string(),
+                                ],
+                                options.nastran_field_format,
+                            );
+                            report.record(ReportItem::exact(
+                                "PSOLID",
+                                Some(format!("Property({pid_ext})")),
+                                "3D solid property (Hex8 full 2x2x2 integration)",
+                            ));
+                        }
+                        Some(Solid3DFormulation::IncompatibleBubble) => {
+                            write_card(
+                                &mut out,
+                                "PSOLID",
+                                &[
+                                    pid_ext.to_string(),
+                                    mid_ext.to_string(),
+                                    "0".to_string(),
+                                    "BUBBLE".to_string(),
+                                    String::new(),
+                                    "FULL".to_string(),
+                                ],
+                                options.nastran_field_format,
+                            );
+                            report.record(ReportItem::exact(
+                                "PSOLID",
+                                Some(format!("Property({pid_ext})")),
+                                "3D solid property (Hex8 IN=BUBBLE, ISOP=FULL)",
+                            ));
+                        }
+                        Some(Solid3DFormulation::SelectiveBBar) => {
+                            write_card(
+                                &mut out,
+                                "PSOLID",
+                                &[
+                                    pid_ext.to_string(),
+                                    mid_ext.to_string(),
+                                    "0".to_string(),
+                                    "TWO".to_string(),
+                                    String::new(),
+                                    "FULL".to_string(),
+                                ],
+                                options.nastran_field_format,
+                            );
+                            report.record(ReportItem::approximate(
+                                "PSOLID",
+                                Some(format!("Property({pid_ext})")),
+                                "3D solid property (Hex8 SelectiveBBar exported as IN=TWO, ISOP=FULL)",
+                                "NASTRAN PSOLID has no direct B-bar flag",
+                                "Volumetric projection differs for near-incompressible materials",
+                            ));
+                        }
+                        Some(Solid3DFormulation::Eas21) | None => {
+                            write_card(
+                                &mut out,
+                                "PSOLID",
+                                &[pid_ext.to_string(), mid_ext.to_string()],
+                                options.nastran_field_format,
+                            );
+                            report.record(ReportItem::exact(
+                                "PSOLID",
+                                Some(format!("Property({pid_ext})")),
+                                "3D solid property",
+                            ));
+                        }
+                    }
                 }
                 SectionSpec::Solid2DPlaneStress { thickness } => {
                     write_card(

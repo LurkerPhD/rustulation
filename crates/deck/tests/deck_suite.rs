@@ -2122,3 +2122,92 @@ ENDDATA
     );
 }
 
+#[test]
+fn nastran_psolid_formulation_selection_and_abaqus_c3d8i_roundtrip() {
+    use kits::variational::Solid3DFormulation;
+
+    let make_bdf = |psolid_line: &str| {
+        format!(
+            "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+MAT1,1,3.0+7,,0.3
+{psolid_line}
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,2.
+GRID,6,,1.,0.,2.
+GRID,7,,1.,1.,2.
+GRID,8,,0.,1.,2.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+SPC1,1,123,1,2,3,4
+ENDDATA
+"
+        )
+    };
+
+    // 1. Blank IN + blank ISOP (MSC NASTRAN default) -> Eas21, Exact & lossless
+    let (case_def, rep_def) = NastranImporter
+        .import_str(&make_bdf("PSOLID,1,1"), &ImportOptions::default())
+        .unwrap();
+    assert!(rep_def.lossless);
+    assert_eq!(case_def.mesh.blocks[0].solid3d_formulation, Solid3DFormulation::Eas21);
+
+    // 2. IN=BUBBLE, ISOP=FULL -> IncompatibleBubble (Wilson-Taylor QM6-3D), Exact & lossless
+    let (case_bub, rep_bub) = NastranImporter
+        .import_str(&make_bdf("PSOLID,1,1,0,BUBBLE,,FULL"), &ImportOptions::default())
+        .unwrap();
+    assert!(rep_bub.lossless);
+    assert_eq!(
+        case_bub.mesh.blocks[0].solid3d_formulation,
+        Solid3DFormulation::IncompatibleBubble
+    );
+
+    // 3. MYSTRAN IN=2, ISOP=1 (and IN=3, ISOP=FULL) -> Standard, Exact & lossless
+    let (case_m2, rep_m2) = NastranImporter
+        .import_str(
+            &make_bdf("PSOLID         1       1       0       2               1"),
+            &ImportOptions::default(),
+        )
+        .unwrap();
+    assert!(rep_m2.lossless);
+    assert_eq!(case_m2.mesh.blocks[0].solid3d_formulation, Solid3DFormulation::Standard);
+
+    // 4. NASTRAN round-trip preserves all three formulations losslessly!
+    for (src_case, expected_form) in [
+        (&case_def, Solid3DFormulation::Eas21),
+        (&case_bub, Solid3DFormulation::IncompatibleBubble),
+        (&case_m2, Solid3DFormulation::Standard),
+    ] {
+        let (bdf_out, exp_rep) = NastranExporter
+            .export_string(src_case, &ExportOptions::default())
+            .unwrap();
+        assert_eq!(exp_rep.unsupported_physics_count, 0);
+        let (reimp, reimp_rep) = NastranImporter
+            .import_str(&bdf_out, &ImportOptions::default())
+            .unwrap();
+        assert!(reimp_rep.lossless);
+        assert_eq!(reimp.mesh.blocks[0].solid3d_formulation, expected_form);
+    }
+
+    // 5. Abaqus C3D8I imports losslessly as IncompatibleBubble and round-trips as C3D8I!
+    let (inp_bub, exp_inp_rep) = AbaqusExporter
+        .export_string(&case_bub, &ExportOptions::default())
+        .unwrap();
+    assert!(exp_inp_rep.unsupported_physics_count == 0);
+    assert!(inp_bub.contains("*ELEMENT, TYPE=C3D8I"));
+    let (reimp_inp, reimp_inp_rep) = AbaqusImporter
+        .import_str(&inp_bub, &ImportOptions::default())
+        .unwrap();
+    assert!(reimp_inp_rep.lossless);
+    assert_eq!(
+        reimp_inp.mesh.blocks[0].solid3d_formulation,
+        Solid3DFormulation::IncompatibleBubble
+    );
+}
+

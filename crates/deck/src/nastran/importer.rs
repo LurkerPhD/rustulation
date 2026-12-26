@@ -13,7 +13,7 @@ use kits::variational::{
     ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
     IndependentLoadCase, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec,
     MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
-    SurfaceTraction, VaryingSurfaceTraction,
+    Solid3DFormulation, SurfaceTraction, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -295,6 +295,7 @@ fn build_case_ir(
     let mut raw_materials: BTreeMap<i64, MaterialSpec> = BTreeMap::new();
     let mut incomplete_mat1s: BTreeMap<i64, (&'static str, Option<String>, usize)> = BTreeMap::new();
     let mut raw_properties: BTreeMap<i64, (i64, SectionSpec, Option<String>)> = BTreeMap::new();
+    let mut raw_psolid_formulations: BTreeMap<i64, Solid3DFormulation> = BTreeMap::new();
     let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
     let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
     let mut raw_spcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
@@ -368,27 +369,58 @@ fn build_case_ir(
                     .get(5)
                     .map(|s| s.trim().to_ascii_uppercase())
                     .unwrap_or_default();
-                let non_default_in =
-                    !in_opt.is_empty() && !matches!(in_opt.as_str(), "3" | "THREE" | "FULL");
-                let non_default_isop = !isop_opt.is_empty() && isop_opt != "FULL";
-                raw_properties.insert(pid, (mid, SectionSpec::Solid3D, None));
-                let item = if non_default_in || non_default_isop {
-                    ReportItem::approximate(
-                        "PSOLID",
-                        Some(format!("Property({pid})")),
-                        format!(
-                            "3D solid property specifies non-default integration options (IN='{in_opt}', ISOP='{isop_opt}')"
+
+                let in_is_bubble = matches!(in_opt.as_str(), "" | "0" | "BUBBLE");
+                let in_is_full_net = matches!(in_opt.as_str(), "2" | "TWO" | "3" | "THREE");
+                let isop_is_reduced = matches!(isop_opt.as_str(), "" | "0" | "REDUCED");
+                let isop_is_full = matches!(isop_opt.as_str(), "1" | "FULL");
+
+                let (formulation, item) = if in_is_bubble && isop_is_reduced {
+                    (
+                        Solid3DFormulation::Eas21,
+                        ReportItem::exact(
+                            "PSOLID",
+                            Some(format!("Property({pid})")),
+                            "3D solid property (MSC default IN=BUBBLE/ISOP=REDUCED -> Hex8 EAS-21)",
                         ),
-                        "Full isoparametric Gauss quadrature (2x2x2 Hex8, 3x3x3 Hex20, 4-pt Tet10) is used instead of reduced/bubble integration",
-                        "Coarse-mesh bending stiffness may differ from reduced/incompatible-mode NASTRAN formulations",
+                    )
+                } else if in_is_bubble && isop_is_full {
+                    (
+                        Solid3DFormulation::IncompatibleBubble,
+                        ReportItem::exact(
+                            "PSOLID",
+                            Some(format!("Property({pid})")),
+                            "3D solid property (IN=BUBBLE/ISOP=FULL -> Hex8 Wilson-Taylor incompatible bubble)",
+                        ),
+                    )
+                } else if (in_is_full_net && isop_is_full)
+                    || (in_opt == "FULL" && (isop_opt.is_empty() || isop_is_full))
+                {
+                    (
+                        Solid3DFormulation::Standard,
+                        ReportItem::exact(
+                            "PSOLID",
+                            Some(format!("Property({pid})")),
+                            "3D solid property (full isoparametric Gauss integration)",
+                        ),
                     )
                 } else {
-                    ReportItem::exact(
-                        "PSOLID",
-                        Some(format!("Property({pid})")),
-                        "3D solid property",
+                    (
+                        Solid3DFormulation::Standard,
+                        ReportItem::approximate(
+                            "PSOLID",
+                            Some(format!("Property({pid})")),
+                            format!(
+                                "3D solid property specifies non-standard integration combination (IN='{in_opt}', ISOP='{isop_opt}')"
+                            ),
+                            "Standard full isoparametric Gauss quadrature (2x2x2 Hex8, 3x3x3 Hex20, 4-pt Tet10) is used",
+                            "Coarse-mesh bending stiffness may differ from reduced-without-bubble NASTRAN formulations",
+                        ),
                     )
                 };
+
+                raw_properties.insert(pid, (mid, SectionSpec::Solid3D, None));
+                raw_psolid_formulations.insert(pid, formulation);
                 report.record(item.with_source(card.file.clone(), Some(card.line)));
             }
             "PSHELL" => {
@@ -844,9 +876,15 @@ fn build_case_ir(
         external_ids.elem_int_to_ext.push(el.eid);
         external_ids.elem_ext_to_int.insert(el.eid, elem_id);
 
-        let block = blocks_map
-            .entry((el.cell_type, pid))
-            .or_insert_with(|| ElementBlock::new(el.cell_type, pid));
+        let block = blocks_map.entry((el.cell_type, pid)).or_insert_with(|| {
+            let mut blk = ElementBlock::new(el.cell_type, pid);
+            if el.cell_type == CellType::Hex8 {
+                if let Some(&formulation) = raw_psolid_formulations.get(&el.pid) {
+                    blk.solid3d_formulation = formulation;
+                }
+            }
+            blk
+        });
         block.push_element(elem_id, &vtk_nodes)?;
 
         prop_elems.entry(pid).or_default().push(elem_id);

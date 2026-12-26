@@ -7,8 +7,8 @@ use kits::variational::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
     ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
     LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
-    PhysicalGroup, PropertyId, PropertySpec, SectionSpec, SequentialStep, StepInheritance,
-    SurfaceTraction,
+    PhysicalGroup, PropertyId, PropertySpec, SectionSpec, SequentialStep, Solid3DFormulation,
+    StepInheritance, SurfaceTraction,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
@@ -66,6 +66,7 @@ struct RawAbaqusElement {
     eid: i64,
     cell_type: CellType,
     mode: Abaqus2DMode,
+    solid3d_formulation: Solid3DFormulation,
     nodes_ext: Vec<i64>,
     elset: Option<String>,
     file: Option<String>,
@@ -247,19 +248,22 @@ fn build_abaqus_case_ir(
                         )
                     })?
                     .to_ascii_uppercase();
-                let (cell_type, mode, is_exact) = match map_abaqus_element_type(&type_str) {
-                    Some(v) => v,
-                    None => {
-                        report.record(
-                            ReportItem::unsupported_physics(
-                                format!("*ELEMENT,TYPE={type_str}"),
-                                format!("Unsupported Abaqus element type `{type_str}` (Fail-Closed)"),
-                            )
-                            .with_source(block.file.clone(), Some(block.line)),
-                        );
-                        continue;
-                    }
-                };
+                let (cell_type, mode, solid3d_formulation, is_exact) =
+                    match map_abaqus_element_type(&type_str) {
+                        Some(v) => v,
+                        None => {
+                            report.record(
+                                ReportItem::unsupported_physics(
+                                    format!("*ELEMENT,TYPE={type_str}"),
+                                    format!(
+                                        "Unsupported Abaqus element type `{type_str}` (Fail-Closed)"
+                                    ),
+                                )
+                                .with_source(block.file.clone(), Some(block.line)),
+                            );
+                            continue;
+                        }
+                    };
                 let elset_opt = block.param("ELSET").map(str::to_string);
                 let n_expected = 1 + cell_type.num_nodes();
 
@@ -301,6 +305,7 @@ fn build_abaqus_case_ir(
                             eid,
                             cell_type,
                             mode,
+                            solid3d_formulation,
                             nodes_ext,
                             elset: elset_opt.clone(),
                             file: dl.file.clone(),
@@ -968,7 +973,10 @@ fn build_abaqus_case_ir(
 
         let block = blocks_map
             .entry((el.cell_type, pid))
-            .or_insert_with(|| ElementBlock::new(el.cell_type, pid));
+            .or_insert_with(|| {
+                ElementBlock::new(el.cell_type, pid)
+                    .with_solid3d_formulation(el.solid3d_formulation)
+            });
         block.push_element(elem_id, &vtk_nodes)?;
         elem_lookup.insert(el.eid, (elem_id, el.cell_type, vtk_nodes, pid));
     }
@@ -1445,25 +1453,26 @@ fn build_abaqus_case_ir(
     Ok((case, report))
 }
 
-fn map_abaqus_element_type(ty: &str) -> Option<(CellType, Abaqus2DMode, bool)> {
+fn map_abaqus_element_type(ty: &str) -> Option<(CellType, Abaqus2DMode, Solid3DFormulation, bool)> {
     match ty {
-        "CPS3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStress, true)),
-        "CPE3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStrain, true)),
-        "CPS4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, true)),
-        "CPE4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStrain, true)),
-        "CPS4R" | "CPS4I" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, false)),
-        "CPE4R" | "CPE4I" => Some((CellType::Quad4, Abaqus2DMode::PlaneStrain, false)),
-        "CPS8" => Some((CellType::Quad8, Abaqus2DMode::PlaneStress, true)),
-        "CPE8" => Some((CellType::Quad8, Abaqus2DMode::PlaneStrain, true)),
-        "CPS8R" => Some((CellType::Quad8, Abaqus2DMode::PlaneStress, false)),
-        "CPE8R" => Some((CellType::Quad8, Abaqus2DMode::PlaneStrain, false)),
-        "C3D4" => Some((CellType::Tet4, Abaqus2DMode::Solid3D, true)),
-        "C3D10" => Some((CellType::Tet10, Abaqus2DMode::Solid3D, true)),
-        "C3D10M" => Some((CellType::Tet10, Abaqus2DMode::Solid3D, false)),
-        "C3D8" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, true)),
-        "C3D8R" | "C3D8I" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, false)),
-        "C3D20" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, true)),
-        "C3D20R" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, false)),
+        "CPS3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
+        "CPE3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
+        "CPS4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
+        "CPE4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
+        "CPS4R" | "CPS4I" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, false)),
+        "CPE4R" | "CPE4I" => Some((CellType::Quad4, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, false)),
+        "CPS8" => Some((CellType::Quad8, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
+        "CPE8" => Some((CellType::Quad8, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
+        "CPS8R" => Some((CellType::Quad8, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, false)),
+        "CPE8R" => Some((CellType::Quad8, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, false)),
+        "C3D4" => Some((CellType::Tet4, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D10" => Some((CellType::Tet10, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D10M" => Some((CellType::Tet10, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, false)),
+        "C3D8" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D8I" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, Solid3DFormulation::IncompatibleBubble, true)),
+        "C3D8R" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, false)),
+        "C3D20" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D20R" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, false)),
         _ => None,
     }
 }

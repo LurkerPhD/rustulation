@@ -288,6 +288,496 @@ pub fn hex8_apply_bbar(gauss: &mut [Hex8GeometryAtPoint; 8]) {
     }
 }
 
+/// Number of internal DOFs for Wilson-Taylor / QM6-3D incompatible bubble modes.
+pub const HEX8_BUBBLE_MODES: usize = 9;
+
+/// Number of internal modes for Andelfinger-Ramm (1993) 21-mode Enhanced Assumed Strain (`EAS-21`).
+pub const HEX8_EAS21_MODES: usize = 21;
+
+/// Evaluates Wilson-Taylor / QM6-3D incompatible bubble strain-displacement matrices `B_a` (`6 x 9`)
+/// at all 8 canonical 2x2x2 Gauss points using the Taylor et al. (1976) patch-test correction:
+///
+/// `∇_x M_k(xi) = (det(J_0) / det(J(xi))) * J_0^{-T} ∇_xi M_k(xi)`
+///
+/// for `M_1(xi) = 1 - xi^2`, `M_2(eta) = 1 - eta^2`, `M_3(zeta) = 1 - zeta^2`, where `J_0 = J(0, 0, 0)`.
+/// This guarantees `∫_Ω B_a^T D ε_const dΩ = 0` identically on arbitrarily distorted hexahedra.
+pub fn hex8_bubble_ba(
+    node_coords: &[[f64; 3]; 8],
+    gauss: &[Hex8GeometryAtPoint; 8],
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> KernelResult<[[[f64; HEX8_BUBBLE_MODES]; 6]; 8]> {
+    let center = hex8_geometry_at(node_coords, 0.0, 0.0, 0.0, elem_id, external_elem_id, None)?;
+    let (det_j0, inv_j0) = invert_3x3_jacobian(&center.jacobian);
+    if !det_j0.is_finite() || det_j0 <= 0.0 {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NegativeJacobian,
+            format!("Non-positive center Jacobian determinant ({det_j0}) in Hex8 bubble evaluation"),
+        ));
+    }
+
+    let mut out = [[[0.0; HEX8_BUBBLE_MODES]; 6]; 8];
+    for gp in 0..8 {
+        let [xi, eta, zeta] = HEX8_GAUSS_POINTS[gp];
+        let scale = det_j0 / gauss[gp].det_j;
+        let d_nat = [-2.0 * xi, -2.0 * eta, -2.0 * zeta];
+        let ba = &mut out[gp];
+        for k in 0..3 {
+            let f = scale * d_nat[k];
+            let dx = f * inv_j0[0][k];
+            let dy = f * inv_j0[1][k];
+            let dz = f * inv_j0[2][k];
+
+            let cx = 3 * k;
+            let cy = 3 * k + 1;
+            let cz = 3 * k + 2;
+            ba[0][cx] = dx;
+            ba[1][cy] = dy;
+            ba[2][cz] = dz;
+            ba[3][cx] = dy;
+            ba[3][cy] = dx;
+            ba[4][cy] = dz;
+            ba[4][cz] = dy;
+            ba[5][cx] = dz;
+            ba[5][cz] = dx;
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates Andelfinger-Ramm (1993) 21-mode covariant Enhanced Assumed Strain matrices `B_a` (`6 x 21`)
+/// at all 8 canonical 2x2x2 Gauss points:
+///
+/// `B_a(xi) = (det(J_0) / det(J(xi))) * T_0 * M(xi)`
+///
+/// where `T_0` is the 6x6 Voigt covariant strain push-forward from `J_0^{-1}` and `M(xi)` spans
+/// 9 enhanced normal modes (`xi, xi*eta, xi*zeta` etc.) and 12 enhanced shear modes
+/// (`xi, eta, xi*zeta, eta*zeta` etc.). Because every entry of `M(xi)` integrates to zero over
+/// `[-1, 1]^3`, `∫_Ω B_a^T σ_const dΩ = 0` identically on arbitrarily distorted hexahedra.
+pub fn hex8_eas21_ba(
+    node_coords: &[[f64; 3]; 8],
+    gauss: &[Hex8GeometryAtPoint; 8],
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> KernelResult<[[[f64; HEX8_EAS21_MODES]; 6]; 8]> {
+    let center = hex8_geometry_at(node_coords, 0.0, 0.0, 0.0, elem_id, external_elem_id, None)?;
+    let (det_j0, inv_j0) = invert_3x3_jacobian(&center.jacobian);
+    if !det_j0.is_finite() || det_j0 <= 0.0 {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NegativeJacobian,
+            format!("Non-positive center Jacobian determinant ({det_j0}) in Hex8 EAS-21 evaluation"),
+        ));
+    }
+
+    // Build 6x6 Voigt push-forward T_0 from natural covariant engineering strain to physical engineering strain.
+    // inv_j0[i][a] = ∂ξ_a / ∂x_i.
+    const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
+    let mut t0 = [[0.0; 6]; 6];
+    for (r, &(i, j)) in PAIRS.iter().enumerate() {
+        let scale_r = if r < 3 { 1.0 } else { 2.0 };
+        for (c, &(a, b)) in PAIRS.iter().enumerate() {
+            t0[r][c] = if c < 3 {
+                scale_r * inv_j0[i][a] * inv_j0[j][a]
+            } else {
+                scale_r * 0.5 * (inv_j0[i][a] * inv_j0[j][b] + inv_j0[i][b] * inv_j0[j][a])
+            };
+        }
+    }
+
+    let mut out = [[[0.0; HEX8_EAS21_MODES]; 6]; 8];
+    for gp in 0..8 {
+        let [xi, eta, zeta] = HEX8_GAUSS_POINTS[gp];
+        let scale = det_j0 / gauss[gp].det_j;
+        // Each column m of M(xi) has exactly one nonzero (natural_row, polynomial_value).
+        let modes: [(usize, f64); HEX8_EAS21_MODES] = [
+            // 9 normal modes
+            (0, xi),
+            (0, xi * eta),
+            (0, xi * zeta),
+            (1, eta),
+            (1, eta * xi),
+            (1, eta * zeta),
+            (2, zeta),
+            (2, zeta * xi),
+            (2, zeta * eta),
+            // 12 shear modes
+            (3, xi),
+            (3, eta),
+            (3, xi * zeta),
+            (3, eta * zeta),
+            (4, eta),
+            (4, zeta),
+            (4, eta * xi),
+            (4, zeta * xi),
+            (5, zeta),
+            (5, xi),
+            (5, zeta * eta),
+            (5, xi * eta),
+        ];
+
+        let ba = &mut out[gp];
+        for (m, &(nat_row, val)) in modes.iter().enumerate() {
+            let factor = scale * val;
+            for r in 0..6 {
+                ba[r][m] = factor * t0[r][nat_row];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Computes enhanced 3D engineering strain `ε = B_u u_e + B_a α` at a Gauss point.
+pub fn hex8_enhanced_strain_at<const M: usize>(
+    b_u: &[[f64; 24]; 6],
+    b_a: &[[f64; M]; 6],
+    u_e: &[f64; 24],
+    alpha: &[f64; M],
+) -> EngineeringStrain {
+    let mut eps = [0.0; 6];
+    for r in 0..6 {
+        let mut sum = 0.0;
+        for c in 0..24 {
+            sum += b_u[r][c] * u_e[c];
+        }
+        for m in 0..M {
+            sum += b_a[r][m] * alpha[m];
+        }
+        eps[r] = sum;
+    }
+    EngineeringStrain(eps)
+}
+
+/// Solves a small dense `M x M` linear system `A * X = B` with `NRHS` right-hand-side columns
+/// via Gaussian elimination with partial pivoting.
+fn solve_dense_multi<const M: usize, const NRHS: usize>(
+    a_in: &[[f64; M]; M],
+    b_in: &[[f64; NRHS]; M],
+) -> KernelResult<[[f64; NRHS]; M]> {
+    let mut a = *a_in;
+    let mut b = *b_in;
+
+    let mut max_entry = 0.0_f64;
+    for row in &a {
+        for &v in row {
+            if !v.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite entry in Hex8 internal-mode condensation matrix K_aa",
+                ));
+            }
+            max_entry = max_entry.max(v.abs());
+        }
+    }
+    let pivot_tol = 1e-14 * max_entry.max(1.0);
+
+    for k in 0..M {
+        let mut piv_row = k;
+        let mut piv_abs = a[k][k].abs();
+        for i in (k + 1)..M {
+            let v = a[i][k].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_row = i;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs <= pivot_tol {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidMaterialParams,
+                format!(
+                    "Singular or ill-conditioned Hex8 internal-mode matrix K_aa at pivot {k} (|pivot|={piv_abs:.3e})"
+                ),
+            ));
+        }
+        if piv_row != k {
+            a.swap(k, piv_row);
+            b.swap(k, piv_row);
+        }
+        let inv_piv = 1.0 / a[k][k];
+        for i in (k + 1)..M {
+            let factor = a[i][k] * inv_piv;
+            if factor == 0.0 {
+                continue;
+            }
+            a[i][k] = 0.0;
+            for j in (k + 1)..M {
+                a[i][j] -= factor * a[k][j];
+            }
+            for c in 0..NRHS {
+                b[i][c] -= factor * b[k][c];
+            }
+        }
+    }
+
+    let mut x = [[0.0; NRHS]; M];
+    for i in (0..M).rev() {
+        let inv_diag = 1.0 / a[i][i];
+        for c in 0..NRHS {
+            let mut sum = b[i][c];
+            for j in (i + 1)..M {
+                sum -= a[i][j] * x[j][c];
+            }
+            let val = sum * inv_diag;
+            if !val.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite result in Hex8 internal-mode static condensation solve",
+                ));
+            }
+            x[i][c] = val;
+        }
+    }
+    Ok(x)
+}
+
+/// Solves a small dense `M x M` linear system `A * x = rhs` via Gaussian elimination with partial pivoting.
+pub fn solve_dense_linear_system<const M: usize>(
+    a: &[[f64; M]; M],
+    rhs: &[f64; M],
+) -> KernelResult<[f64; M]> {
+    let mut rhs_col = [[0.0; 1]; M];
+    for i in 0..M {
+        rhs_col[i][0] = rhs[i];
+    }
+    let sol = solve_dense_multi::<M, 1>(a, &rhs_col)?;
+    let mut out = [0.0; M];
+    for i in 0..M {
+        out[i] = sol[i][0];
+    }
+    Ok(out)
+}
+
+/// Computes the internal-mode equilibrium residual `g = Σ_gp B_a^T σ dV` and the internal
+/// tangent block `K_aa = Σ_gp B_a^T D B_a dV` for `M` enhanced/bubble modes.
+pub fn hex8_enhanced_residual_and_kaa<const M: usize>(
+    gauss: &[Hex8GeometryAtPoint; 8],
+    ba: &[[[f64; M]; 6]; 8],
+    stresses: &[Stress; 8],
+    tangents_6x6: &[[f64; 36]; 8],
+) -> ([f64; M], [[f64; M]; M]) {
+    let mut g = [0.0; M];
+    let mut kaa = [[0.0; M]; M];
+    for gp in 0..8 {
+        let dv = HEX8_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        let b = &ba[gp];
+        let s = &stresses[gp].0;
+        let d = &tangents_6x6[gp];
+
+        for m in 0..M {
+            let mut sum = 0.0;
+            for r in 0..6 {
+                sum += b[r][m] * s[r];
+            }
+            g[m] += sum * dv;
+        }
+
+        let mut db = [[0.0; M]; 6];
+        for r in 0..6 {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for k in 0..6 {
+                    sum += d[6 * r + k] * b[k][j];
+                }
+                db[r][j] = sum;
+            }
+        }
+        for i in 0..M {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for r in 0..6 {
+                    sum += b[r][i] * db[r][j];
+                }
+                kaa[i][j] += sum * dv;
+            }
+        }
+    }
+    (g, kaa)
+}
+
+/// Integrates and statically condenses the `24 x 24` enhanced `Hex8` stiffness matrix:
+///
+/// `K_eff = K_uu - K_ua * K_aa^{-1} * K_au`
+///
+/// Works for both symmetric and unsymmetric 6x6 constitutive tangents (`M = 9` for
+/// Wilson-Taylor `IncompatibleBubble`, `M = 21` for Andelfinger-Ramm `Eas21`).
+pub fn hex8_condensed_stiffness<const M: usize>(
+    gauss: &[Hex8GeometryAtPoint; 8],
+    ba: &[[[f64; M]; 6]; 8],
+    tangents_6x6: &[[f64; 36]; 8],
+    require_symmetric: bool,
+) -> KernelResult<([[f64; 24]; 24], bool)> {
+    let (mut kuu, all_sym) = hex8_element_stiffness(gauss, tangents_6x6, require_symmetric)?;
+
+    let mut kua = [[0.0; M]; 24];
+    let mut kau = [[0.0; 24]; M];
+    let mut kaa = [[0.0; M]; M];
+
+    for gp in 0..8 {
+        let dv = HEX8_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        let bu = &gauss[gp].b;
+        let b = &ba[gp];
+        let d = &tangents_6x6[gp];
+
+        let mut d_ba = [[0.0; M]; 6];
+        for r in 0..6 {
+            for m in 0..M {
+                let mut sum = 0.0;
+                for k in 0..6 {
+                    sum += d[6 * r + k] * b[k][m];
+                }
+                d_ba[r][m] = sum;
+            }
+        }
+
+        for i in 0..24 {
+            for m in 0..M {
+                let mut sum = 0.0;
+                for r in 0..6 {
+                    sum += bu[r][i] * d_ba[r][m];
+                }
+                kua[i][m] += sum * dv;
+            }
+        }
+
+        if all_sym {
+            for i in 0..M {
+                for j in 0..=i {
+                    let mut sum = 0.0;
+                    for r in 0..6 {
+                        sum += b[r][i] * d_ba[r][j];
+                    }
+                    kaa[i][j] += sum * dv;
+                }
+            }
+        } else {
+            let mut d_bu = [[0.0; 24]; 6];
+            for r in 0..6 {
+                for j in 0..24 {
+                    let mut sum = 0.0;
+                    for k in 0..6 {
+                        sum += d[6 * r + k] * bu[k][j];
+                    }
+                    d_bu[r][j] = sum;
+                }
+            }
+            for m in 0..M {
+                for j in 0..24 {
+                    let mut sum = 0.0;
+                    for r in 0..6 {
+                        sum += b[r][m] * d_bu[r][j];
+                    }
+                    kau[m][j] += sum * dv;
+                }
+            }
+            for i in 0..M {
+                for j in 0..M {
+                    let mut sum = 0.0;
+                    for r in 0..6 {
+                        sum += b[r][i] * d_ba[r][j];
+                    }
+                    kaa[i][j] += sum * dv;
+                }
+            }
+        }
+    }
+
+    if all_sym {
+        for i in 0..M {
+            for j in 0..i {
+                kaa[j][i] = kaa[i][j];
+            }
+            for u_idx in 0..24 {
+                kau[i][u_idx] = kua[u_idx][i];
+            }
+        }
+    }
+
+    // Solve K_aa * X = K_au -> K_eff = K_uu - K_ua * X
+    let x = solve_dense_multi::<M, 24>(&kaa, &kau)?;
+    for i in 0..24 {
+        for j in 0..24 {
+            let mut sum = 0.0;
+            for m in 0..M {
+                sum += kua[i][m] * x[m][j];
+            }
+            kuu[i][j] -= sum;
+        }
+    }
+
+    if all_sym {
+        for i in 0..24 {
+            for j in 0..i {
+                let avg = 0.5 * (kuu[i][j] + kuu[j][i]);
+                kuu[i][j] = avg;
+                kuu[j][i] = avg;
+            }
+        }
+    }
+
+    Ok((kuu, all_sym))
+}
+
+/// Recovers linear-elastic internal bubble/EAS amplitudes `α = -K_aa^{-1} K_au u_e`
+/// so that `ε = B_u u_e + B_a α` is 100% variationally consistent with `K_eff`.
+pub fn hex8_recover_linear_internal_modes<const M: usize>(
+    gauss: &[Hex8GeometryAtPoint; 8],
+    ba: &[[[f64; M]; 6]; 8],
+    tangents_6x6: &[[f64; 36]; 8],
+    u_e: &[f64; 24],
+) -> KernelResult<[f64; M]> {
+    let mut rhs = [0.0; M];
+    let mut kaa = [[0.0; M]; M];
+
+    for gp in 0..8 {
+        let dv = HEX8_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        let eps_u = hex8_strain_at(&gauss[gp].b, u_e).0;
+        let d = &tangents_6x6[gp];
+        let b = &ba[gp];
+
+        let mut sig_u = [0.0; 6];
+        for r in 0..6 {
+            let mut sum = 0.0;
+            for k in 0..6 {
+                sum += d[6 * r + k] * eps_u[k];
+            }
+            sig_u[r] = sum;
+        }
+        for m in 0..M {
+            let mut sum = 0.0;
+            for r in 0..6 {
+                sum += b[r][m] * sig_u[r];
+            }
+            rhs[m] -= sum * dv;
+        }
+
+        let mut d_ba = [[0.0; M]; 6];
+        for r in 0..6 {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for k in 0..6 {
+                    sum += d[6 * r + k] * b[k][j];
+                }
+                d_ba[r][j] = sum;
+            }
+        }
+        for i in 0..M {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for r in 0..6 {
+                    sum += b[r][i] * d_ba[r][j];
+                }
+                kaa[i][j] += sum * dv;
+            }
+        }
+    }
+
+    solve_dense_linear_system(&kaa, &rhs)
+}
+
 /// Computes the 6-component 3D `EngineeringStrain` from `B * u_e`.
 pub fn hex8_strain_at(b: &[[f64; 24]; 6], u_e: &[f64; 24]) -> EngineeringStrain {
     let mut eps = [0.0; 6];

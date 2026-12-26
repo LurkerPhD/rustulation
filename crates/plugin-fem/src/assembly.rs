@@ -20,7 +20,7 @@ use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM}
 use kits::variational::{
     compute_support_reactions, AnalysisSequence, CaseIR, CellType, ConstraintSet, DofKind,
     DofLayout, DofLayoutBuilder, ElemId, ElementBlock, LoadSet, MaterialId, MeshIR, NodeId,
-    PhysicalSystem, PropertyId, SectionSpec,
+    PhysicalSystem, PropertyId, SectionSpec, Solid3DFormulation,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,11 @@ use crate::hex20::{
     quad8_face_3d_traction_quadratic, quad8_face_3d_traction_uniform, Hex20GeometryAtPoint,
 };
 use crate::hex8::{
-    hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
-    hex8_element_stiffness, hex8_gauss_points, hex8_strain_at, quad4_face_3d_pressure,
-    quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform, Hex8GeometryAtPoint,
+    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_eas21_ba,
+    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
+    hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_strain_at,
+    quad4_face_3d_pressure, quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform,
+    solve_dense_linear_system, Hex8GeometryAtPoint, HEX8_BUBBLE_MODES, HEX8_EAS21_MODES,
 };
 use crate::quad4::{
     extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
@@ -379,6 +381,7 @@ impl InternalForceRecovery {
 pub struct FemAssembler {
     config: FemAssemblyConfig,
     use_bbar: bool,
+    hex8_formulation_override: Option<Solid3DFormulation>,
     materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
 }
 
@@ -387,6 +390,7 @@ impl FemAssembler {
         Self {
             config,
             use_bbar: false,
+            hex8_formulation_override: None,
             materials: BTreeMap::new(),
         }
     }
@@ -404,6 +408,30 @@ impl FemAssembler {
 
     pub fn uses_bbar(&self) -> bool {
         self.use_bbar
+    }
+
+    /// Overrides the `Solid3DFormulation` used for all `Hex8` element blocks during assembly and recovery.
+    pub fn with_hex8_formulation(mut self, formulation: Solid3DFormulation) -> Self {
+        self.hex8_formulation_override = Some(formulation);
+        self
+    }
+
+    pub fn set_hex8_formulation(&mut self, formulation: Option<Solid3DFormulation>) {
+        self.hex8_formulation_override = formulation;
+    }
+
+    pub fn hex8_formulation_override(&self) -> Option<Solid3DFormulation> {
+        self.hex8_formulation_override
+    }
+
+    fn effective_hex8_formulation(&self, block: &ElementBlock) -> Solid3DFormulation {
+        if let Some(override_f) = self.hex8_formulation_override {
+            return override_f;
+        }
+        if self.use_bbar && block.solid3d_formulation == Solid3DFormulation::Standard {
+            return Solid3DFormulation::SelectiveBBar;
+        }
+        block.solid3d_formulation
     }
 
     pub fn with_material(mut self, id: MaterialId, model: Arc<dyn ConstitutiveModel>) -> Self {
@@ -526,6 +554,7 @@ impl FemAssembler {
         let sub_assembler = FemAssembler {
             config: cfg,
             use_bbar: self.use_bbar,
+            hex8_formulation_override: self.hex8_formulation_override,
             materials: self.materials.clone(),
         };
         sub_assembler.assemble_physical_system(case, lc.load_set_id, lc.constraint_set_id, versions)
@@ -1690,7 +1719,52 @@ impl FemAssembler {
             return Ok(empty_block_output(block_index, block, mat_id, 8, external_elem_ids, model));
         }
 
-        let apply_bbar = self.use_bbar;
+        let formulation = self.effective_hex8_formulation(block);
+        match formulation {
+            Solid3DFormulation::IncompatibleBubble => {
+                return self.eval_hex8_enhanced_block::<HEX8_BUBBLE_MODES>(
+                    case,
+                    block_index,
+                    block,
+                    mat_id,
+                    model,
+                    &external_elem_ids,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    require_sym,
+                    builder,
+                    f_int,
+                    load_set,
+                    f_ext,
+                    want_recovery,
+                    hex8_bubble_ba,
+                );
+            }
+            Solid3DFormulation::Eas21 => {
+                return self.eval_hex8_enhanced_block::<HEX8_EAS21_MODES>(
+                    case,
+                    block_index,
+                    block,
+                    mat_id,
+                    model,
+                    &external_elem_ids,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    require_sym,
+                    builder,
+                    f_int,
+                    load_set,
+                    f_ext,
+                    want_recovery,
+                    hex8_eas21_ba,
+                );
+            }
+            Solid3DFormulation::Standard | Solid3DFormulation::SelectiveBBar => {}
+        }
+
+        let apply_bbar = formulation == Solid3DFormulation::SelectiveBBar;
         let map_elem =
             |e: usize| -> KernelResult<([usize; 24], [Hex8GeometryAtPoint; 8], [EngineeringStrain; 8])> {
                 let nodes = block.nodes_of(e);
@@ -1810,6 +1884,400 @@ impl FemAssembler {
                 strains,
                 stresses,
             }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hex8_enhanced_block<const M: usize>(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        mat_id: MaterialId,
+        model: &dyn ConstitutiveModel,
+        external_elem_ids: &[Option<i64>],
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+        build_ba: fn(
+            &[[f64; 3]; 8],
+            &[Hex8GeometryAtPoint; 8],
+            Option<ElemId>,
+            Option<i64>,
+        ) -> KernelResult<[[[f64; M]; 6]; 8]>,
+    ) -> KernelResult<BlockEvalOutput> {
+        let num_elems = block.num_elems();
+        let num_gp = num_elems * 8;
+        let num_vars = model.state_layout().num_vars();
+
+        // Validate committed_block shape up front if provided.
+        if let Some(cb) = committed_block {
+            if cb.num_gp != num_gp || cb.num_vars != num_vars || cb.data.len() != num_vars * num_gp {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Block {block_index} committed_state mismatch: got ({} gp, {} vars, len {}), expected ({} gp, {} vars, len {})",
+                        cb.num_gp,
+                        cb.num_vars,
+                        cb.data.len(),
+                        num_gp,
+                        num_vars,
+                        num_vars * num_gp
+                    ),
+                ));
+            }
+        }
+
+        // Fast linear-assembly path when u is identically zero, no recovery/f_int is requested,
+        // and no nonlinear history state is active (e.g. SOL 101 K assembly).
+        let is_zero_u = f_int.is_none()
+            && !want_recovery
+            && committed_block.is_none()
+            && u.iter().all(|&v| v == 0.0);
+
+        if is_zero_u {
+            let map_geom = |e: usize| -> KernelResult<(
+                [usize; 24],
+                [Hex8GeometryAtPoint; 8],
+                [[[f64; M]; 6]; 8],
+            )> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                let gauss =
+                    hex8_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let ba = build_ba(&coords, &gauss, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                Ok((dofs, gauss, ba))
+            };
+            let per_elem = if self.config.deterministic {
+                (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(map_geom)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+
+            let zero_strains = vec![EngineeringStrain::ZERO; num_gp];
+            let (_, tangents, _) = eval_constitutive_block(
+                model,
+                AnalysisMode::Solid3D,
+                &zero_strains,
+                None,
+                block_index,
+                block,
+                external_elem_ids,
+                true,
+            )?;
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+
+            let mut block_is_sym = true;
+            if let Some(b) = builder.as_deref_mut() {
+                let build_ke = |e: usize| -> KernelResult<([[f64; 24]; 24], bool)> {
+                    let gp_t: [[f64; 36]; 8] = tangents_ref[8 * e..8 * e + 8]
+                        .try_into()
+                        .expect("8 tangents");
+                    hex8_condensed_stiffness::<M>(&per_elem[e].1, &per_elem[e].2, &gp_t, require_sym)
+                };
+                let kes = if self.config.deterministic {
+                    (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+                } else {
+                    (0..num_elems)
+                        .into_par_iter()
+                        .map(build_ke)
+                        .collect::<KernelResult<Vec<_>>>()?
+                };
+                for (e, (ke, sym)) in kes.iter().enumerate() {
+                    block_is_sym &= *sym;
+                    b.add_element_matrix(&per_elem[e].0, ke);
+                }
+            }
+
+            if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, g8, _) in &per_elem {
+                        let fe = hex8_element_body_forces(g8, bf.force_per_vol);
+                        for a in 0..24 {
+                            fext[dofs[a]] += fe[a];
+                        }
+                    }
+                }
+            }
+
+            return Ok(BlockEvalOutput {
+                is_symmetric: block_is_sym,
+                recovery: None,
+                trial_state: None,
+            });
+        }
+
+        // General variationally consistent element condensation path (handles both linear
+        // elastic recovery in 1 solve and nonlinear SOL 106 elastoplasticity via local Newton).
+        struct ElemEnhancedOut {
+            dofs: [usize; 24],
+            gauss: [Hex8GeometryAtPoint; 8],
+            strains: [EngineeringStrain; 8],
+            stresses: [Stress; 8],
+            f_int_e: [f64; 24],
+            ke: Option<([[f64; 24]; 24], bool)>,
+            trial_elem_state: Option<Vec<f64>>,
+        }
+
+        let need_ke = builder.is_some();
+        let eval_elem = |e: usize| -> KernelResult<ElemEnhancedOut> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<8>(&case.mesh, nodes);
+            let gauss = hex8_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let ba = build_ba(&coords, &gauss, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<24>(u, &dofs);
+
+            // Slice element's committed state (SoA layout: [var0_gp0..7, var1_gp0..7, ...]).
+            let committed_elem: Option<Vec<f64>> = committed_block.and_then(|cb| {
+                if num_vars == 0 {
+                    None
+                } else {
+                    let mut buf = vec![0.0; num_vars * 8];
+                    for v in 0..num_vars {
+                        let src_off = v * num_gp + 8 * e;
+                        buf[v * 8..v * 8 + 8].copy_from_slice(&cb.data[src_off..src_off + 8]);
+                    }
+                    Some(buf)
+                }
+            });
+
+            let mut alpha = [0.0; M];
+            let mut strains_8 = [EngineeringStrain::ZERO; 8];
+            let mut stresses_8 = [Stress::ZERO; 8];
+            let mut tangents_8 = [[0.0; 36]; 8];
+            let mut trial_elem_buf = committed_block.map(|_| vec![0.0; num_vars * 8]);
+
+            let mut g0_inf = 0.0_f64;
+            let mut converged = false;
+            const MAX_LOCAL_ITERS: usize = 20;
+
+            for iter in 0..MAX_LOCAL_ITERS {
+                for gp in 0..8 {
+                    strains_8[gp] = hex8_enhanced_strain_at(&gauss[gp].b, &ba[gp], &u_e, &alpha);
+                }
+
+                if let Some(ref mut tb) = trial_elem_buf {
+                    tb.fill(0.0);
+                }
+                let input = ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &strains_8,
+                    committed_state: committed_elem.as_deref(),
+                };
+                let mut output = ConstitutiveBatchOutput {
+                    stresses: &mut stresses_8,
+                    tangents: Some(&mut tangents_8),
+                    trial_state: if num_vars == 0 {
+                        None
+                    } else {
+                        trial_elem_buf.as_deref_mut()
+                    },
+                };
+                model.evaluate_batch(&input, &mut output).map_err(|mut err| {
+                    err = err.with_context_usize("elem_id", block.elem_ids[e].0);
+                    if let Some(ext_id) = external_elem_ids[e] {
+                        err = err.with_context_i64("external_elem_id", ext_id);
+                    }
+                    err
+                })?;
+
+                if stresses_8
+                    .iter()
+                    .any(|s| s.0.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::NonFiniteValue,
+                        format!(
+                            "Constitutive model '{}' returned non-finite stress in enhanced Hex8 elem {:?}",
+                            model.id(),
+                            block.elem_ids[e]
+                        ),
+                    ));
+                }
+
+                let (g, kaa) = hex8_enhanced_residual_and_kaa(&gauss, &ba, &stresses_8, &tangents_8);
+                let g_inf = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                let f_u_tmp = hex8_element_internal_forces(&gauss, &stresses_8);
+                let f_u_inf = f_u_tmp.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+
+                if iter == 0 {
+                    g0_inf = g_inf;
+                    if g_inf == 0.0 || (f_u_inf > 0.0 && g_inf <= 1e-14 * f_u_inf) {
+                        converged = true;
+                        break;
+                    }
+                } else {
+                    let scale = g0_inf.max(f_u_inf).max(1e-30);
+                    if g_inf <= 1e-12 * scale {
+                        converged = true;
+                        break;
+                    }
+                }
+
+                let mut neg_g = [0.0; M];
+                for m in 0..M {
+                    neg_g[m] = -g[m];
+                }
+                let da = solve_dense_linear_system(&kaa, &neg_g)?;
+                let mut da_inf = 0.0_f64;
+                let mut alpha_inf = 0.0_f64;
+                for m in 0..M {
+                    alpha[m] += da[m];
+                    da_inf = da_inf.max(da[m].abs());
+                    alpha_inf = alpha_inf.max(alpha[m].abs());
+                }
+                if iter > 0
+                    && da_inf <= 1e-13 * alpha_inf.max(1.0)
+                    && g_inf <= 1e-10 * g0_inf.max(f_u_inf).max(1e-30)
+                {
+                    converged = true;
+                    break;
+                }
+            }
+
+            if !converged {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "Enhanced Hex8 internal-mode condensation failed to converge in {MAX_LOCAL_ITERS} iterations for elem {:?}",
+                        block.elem_ids[e]
+                    ),
+                ));
+            }
+
+            let f_int_e = hex8_element_internal_forces(&gauss, &stresses_8);
+            let ke = if need_ke {
+                Some(hex8_condensed_stiffness::<M>(
+                    &gauss,
+                    &ba,
+                    &tangents_8,
+                    require_sym,
+                )?)
+            } else {
+                None
+            };
+
+            Ok(ElemEnhancedOut {
+                dofs,
+                gauss,
+                strains: strains_8,
+                stresses: stresses_8,
+                f_int_e,
+                ke,
+                trial_elem_state: trial_elem_buf,
+            })
+        };
+
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(eval_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems)
+                .into_par_iter()
+                .map(eval_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            for elem_out in &per_elem {
+                let (ke, sym) = elem_out.ke.as_ref().expect("condensed stiffness built");
+                block_is_sym &= *sym;
+                b.add_element_matrix(&elem_out.dofs, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            for elem_out in &per_elem {
+                for a in 0..24 {
+                    fi[elem_out.dofs[a]] += elem_out.f_int_e[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for elem_out in &per_elem {
+                    let fe = hex8_element_body_forces(&elem_out.gauss, bf.force_per_vol);
+                    for a in 0..24 {
+                        fext[elem_out.dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|_| {
+            let mut data = vec![0.0; num_vars * num_gp];
+            if num_vars > 0 {
+                for (e, elem_out) in per_elem.iter().enumerate() {
+                    let eb = elem_out
+                        .trial_elem_state
+                        .as_ref()
+                        .expect("element trial state");
+                    for v in 0..num_vars {
+                        let dst_off = v * num_gp + 8 * e;
+                        data[dst_off..dst_off + 8].copy_from_slice(&eb[v * 8..v * 8 + 8]);
+                    }
+                }
+            }
+            BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars,
+                data,
+            }
+        });
+
+        let recovery = want_recovery.then(|| {
+            let mut gauss_coords = Vec::with_capacity(num_gp);
+            let mut strains = Vec::with_capacity(num_gp);
+            let mut stresses = Vec::with_capacity(num_gp);
+            for elem_out in &per_elem {
+                for gp in 0..8 {
+                    gauss_coords.push(elem_out.gauss[gp].coords);
+                    strains.push(elem_out.strains[gp]);
+                    stresses.push(elem_out.stresses[gp]);
+                }
+            }
+            BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 8,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids: external_elem_ids.to_vec(),
+                gauss_coords,
+                strains,
+                stresses,
+            }
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery,
             trial_state,
         })
     }

@@ -2056,3 +2056,406 @@ fn m2_gate4_capability_negotiation_and_numerical_diagnostics() {
     assert_eq!(sol_auto.u[2], 0.0);
     assert!((sol_auto.u[3] - 2.0).abs() < 1e-14);
 }
+
+// ============================================================================
+// Hex8 Incompatible Bubble (QM6-3D) & EAS-21 (MSC PSOLID Default) Verification
+// ============================================================================
+
+#[test]
+fn m2_gate_hex8_incompatible_bubble_and_eas21_patch_bending_and_consistency() {
+    use kits::variational::Solid3DFormulation;
+    use plugin_fem::{ExtraNeumannLoads, SurfacePressure};
+
+    // ------------------------------------------------------------------------
+    // 1. 3D Distorted Hex8 Patch Test (2x2x2 cube with shifted center node)
+    //    for BOTH IncompatibleBubble (Wilson-Taylor QM6-3D) and Eas21!
+    // ------------------------------------------------------------------------
+    let e_mod = 210_000.0;
+    let nu = 0.3;
+    let a_lin = [
+        [1.2e-3, -0.7e-3, 0.5e-3],
+        [0.4e-3, -1.5e-3, 0.9e-3],
+        [-0.6e-3, 0.8e-3, 1.7e-3],
+    ];
+    let exact_u = |p: [f64; 3]| -> [f64; 3] {
+        [
+            a_lin[0][0] * p[0] + a_lin[0][1] * p[1] + a_lin[0][2] * p[2] + 1.0e-4,
+            a_lin[1][0] * p[0] + a_lin[1][1] * p[1] + a_lin[1][2] * p[2] - 2.0e-4,
+            a_lin[2][0] * p[0] + a_lin[2][1] * p[1] + a_lin[2][2] * p[2] + 1.5e-4,
+        ]
+    };
+
+    for formulation in [
+        Solid3DFormulation::IncompatibleBubble,
+        Solid3DFormulation::Eas21,
+    ] {
+        let mut mesh = build_distorted_hex8_patch_2x2x2(2.0, [0.18, -0.14, 0.16]);
+        mesh.blocks[0].solid3d_formulation = formulation;
+        let boundary = mesh
+            .groups
+            .iter()
+            .find(|g| g.name == "boundary")
+            .unwrap()
+            .nodes
+            .clone();
+        let mut cset = ConstraintSet::new(1, "patch_bc");
+        let mut next_cid = 1u32;
+        for &nid in &boundary {
+            let ue = exact_u(mesh.coords[nid.0]);
+            for (k, kind) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                cset.add_spc(ConstraintId(next_cid), nid, *kind, ue[k]);
+                next_cid += 1;
+            }
+        }
+        let case = make_solid3d_case(
+            &format!("hex8_patch_{formulation:?}"),
+            mesh.clone(),
+            e_mod,
+            nu,
+            None,
+            cset,
+        );
+        let asm = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            subcase_id: 1,
+        })
+        .with_material(
+            MaterialId(1),
+            Arc::new(Elastic::try_new(e_mod, nu).unwrap()) as Arc<dyn ConstitutiveModel>,
+        );
+        let phys = asm
+            .assemble_linear_subcase(&case, 1, VersionChain::new())
+            .unwrap();
+        let spc = Arc::new(
+            SpcEliminationPass::from_constraint_set(&case.constraint_sets[&1], &phys.dof_layout)
+                .unwrap(),
+        );
+        let (red, tok) = spc.forward(phys.into_initial_reduced()).unwrap();
+        let llt = FaerLltSolver::default();
+        let sym = llt
+            .analyze_typed(&red.matrix.pattern(), red.versions.pattern)
+            .unwrap();
+        let fac = llt
+            .factorize_typed(&sym, &red.matrix, red.versions.numeric)
+            .unwrap();
+        let mut u_red = vec![0.0; red.active_dof_count];
+        let st = fac.solve_with_stats(&red.rhs, &mut u_red).unwrap();
+        assert!(st.backward_error < 1e-13);
+
+        let mut stack = RecoveryStack::new();
+        stack.push(spc, tok);
+        let sol = stack
+            .recover(SystemSolution {
+                versions: red.versions,
+                subcase_id: 1,
+                u: u_red,
+                lambda_support: None,
+                lambda_mpc: None,
+            })
+            .unwrap();
+
+        // Check interior center node (13) exact linear displacement recovery (< 1e-12)!
+        let u_exact_center = exact_u(mesh.coords[13]);
+        let u_scale = u_exact_center
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-6);
+        for (k, kind) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+            let dof = phys.dof_layout.node_dof(NodeId(13), *kind).unwrap();
+            let rel_err = (sol.u[dof] - u_exact_center[k]).abs() / u_scale;
+            assert!(
+                rel_err < 1e-12,
+                "{formulation:?} distorted 3D patch test failed on {kind:?}: rel_err={rel_err:.3e}"
+            );
+        }
+
+        // Check internal force consistency and global static equilibrium (< 1e-12)!
+        let rec = asm.compute_internal_forces(&case, &phys, &sol.u).unwrap();
+        let r_s = rec.support_reactions(&phys, None).unwrap();
+        let mut mask = vec![false; phys.dof_layout.num_dofs()];
+        for &nid in &boundary {
+            for kind in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+                mask[phys.dof_layout.node_dof(nid, kind).unwrap()] = true;
+            }
+        }
+        let actions = build_3d_equilibrium_actions(&mesh, &phys.dof_layout, &phys.f_ext, &r_s, &mask);
+        let eq = compute_equilibrium_metrics([0.0; 3], &actions, 1.0, 2.0).unwrap();
+        assert!(
+            eq.force_error < 1e-12 && eq.moment_error < 1e-12,
+            "{formulation:?} distorted patch equilibrium failed: eq_F={:.3e}, eq_M={:.3e}",
+            eq.force_error,
+            eq.moment_error
+        );
+
+        // Variational consistency check on distorted multi-element mesh: ||f_int(u) - K_eff u||_inf < 1e-12!
+        let mut ku = vec![0.0; sol.u.len()];
+        phys.stiffness.spmv(&sol.u, &mut ku).unwrap();
+        let ku_inf = ku.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let diff_inf = rec
+            .f_int
+            .iter()
+            .zip(ku.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            diff_inf / ku_inf < 1e-12,
+            "{formulation:?} variational consistency failed: ||f_int - K*u||/||K*u|| = {:.3e}",
+            diff_inf / ku_inf
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. 1-Element Hex8 Pure Bending Cantilever (nu=0 exact Euler-Bernoulli)
+    //    + Exact chexa.bdf MSC OP2 Verification (E=3e7, nu=0.3)
+    // ------------------------------------------------------------------------
+    let solve_single_hex_cantilever = |e_val: f64,
+                                       nu_val: f64,
+                                       formulation: Solid3DFormulation,
+                                       load_set: LoadSet,
+                                       extra: &ExtraNeumannLoads|
+     -> (Vec<f64>, DofLayout, f64, f64) {
+        let mut mesh = generate_hex8_grid(1.0, 1.0, 2.0, 1, 1, 1, PropertyId(1)).unwrap();
+        mesh.blocks[0].solid3d_formulation = formulation;
+        let mut cset = ConstraintSet::new(1, "clamp_z0");
+        let mut cid = 1u32;
+        for nid in 0..4usize {
+            for kind in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+                cset.add_spc(ConstraintId(cid), NodeId(nid), kind, 0.0);
+                cid += 1;
+            }
+        }
+        let case = make_solid3d_case("hex1_cant", mesh.clone(), e_val, nu_val, Some(load_set), cset);
+        let asm = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            subcase_id: 1,
+        })
+        .with_material(
+            MaterialId(1),
+            Arc::new(Elastic::try_new(e_val, nu_val).unwrap()) as Arc<dyn ConstitutiveModel>,
+        );
+        let phys = asm
+            .assemble_physical_system_with_extra_loads(
+                &case,
+                Some(1),
+                extra,
+                Some(1),
+                VersionChain::new(),
+            )
+            .unwrap();
+        let spc = Arc::new(
+            SpcEliminationPass::from_constraint_set(&case.constraint_sets[&1], &phys.dof_layout)
+                .unwrap(),
+        );
+        let (red, tok) = spc.forward(phys.into_initial_reduced()).unwrap();
+        let llt = FaerLltSolver::default();
+        let sym = llt
+            .analyze_typed(&red.matrix.pattern(), red.versions.pattern)
+            .unwrap();
+        let fac = llt
+            .factorize_typed(&sym, &red.matrix, red.versions.numeric)
+            .unwrap();
+        let mut u_red = vec![0.0; red.active_dof_count];
+        let st = fac.solve_with_stats(&red.rhs, &mut u_red).unwrap();
+        assert!(st.backward_error < 1e-13);
+
+        let mut stack = RecoveryStack::new();
+        stack.push(spc, tok);
+        let sol = stack
+            .recover(SystemSolution {
+                versions: red.versions,
+                subcase_id: 1,
+                u: u_red,
+                lambda_support: None,
+                lambda_mpc: None,
+            })
+            .unwrap();
+
+        // Check variational consistency ||f_int(u) - K_eff u||_inf < 1e-12 on bending displacement!
+        let rec = asm.compute_internal_forces(&case, &phys, &sol.u).unwrap();
+        let mut ku = vec![0.0; sol.u.len()];
+        phys.stiffness.spmv(&sol.u, &mut ku).unwrap();
+        let ku_inf = ku.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let cons_err = rec
+            .f_int
+            .iter()
+            .zip(ku.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max)
+            / ku_inf;
+
+        // Check global equilibrium
+        let r_s = rec.support_reactions(&phys, None).unwrap();
+        let mut mask = vec![false; phys.dof_layout.num_dofs()];
+        for nid in 0..4usize {
+            for kind in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+                mask[phys.dof_layout.node_dof(NodeId(nid), kind).unwrap()] = true;
+            }
+        }
+        let actions = build_3d_equilibrium_actions(&mesh, &phys.dof_layout, &phys.f_ext, &r_s, &mask);
+        let eq = compute_equilibrium_metrics([0.0; 3], &actions, 1.0, 2.0).unwrap();
+        assert!(eq.force_error < 1e-12 && eq.moment_error < 1e-12);
+
+        (sol.u, phys.dof_layout, cons_err, eq.force_error.max(eq.moment_error))
+    };
+
+    // 2a. Pure end bending moment M_y = 1.0 on 1x1x2 beam (nu = 0, E = 1e6):
+    //     I = 1/12, L = 2 => exact Euler-Bernoulli:
+    //       u_x(z=2) = M L^2 / (2 E I) = 24 / E = 2.4e-5
+    //       u_z(x=0, z=2) = +M L (h/2) / (E I) = +12 / E = +1.2e-5
+    //       u_z(x=1, z=2) = -12 / E = -1.2e-5
+    let ref_mesh = generate_hex8_grid(1.0, 1.0, 2.0, 1, 1, 1, PropertyId(1)).unwrap();
+    let mut ls_moment = LoadSet {
+        id: 1,
+        name: "pure_moment".to_string(),
+        ..Default::default()
+    };
+    let mut top_x0_node = NodeId(0);
+    let mut top_x1_node = NodeId(0);
+    // Couple of forces at z=2: x=0 nodes get +0.5 in +z, x=1 nodes get -0.5 in +z -> M_y = 1.0
+    for nid in 0..ref_mesh.num_nodes() {
+        let p = ref_mesh.coords[nid];
+        if (p[2] - 2.0).abs() < 1e-12 {
+            let fz = if p[0] < 0.5 {
+                top_x0_node = NodeId(nid);
+                0.5
+            } else {
+                top_x1_node = NodeId(nid);
+                -0.5
+            };
+            ls_moment.nodal_loads.push(NodalLoad {
+                node: NodeId(nid),
+                dof: DofKind::Tz,
+                value: fz,
+            });
+        }
+    }
+    let (u_std_m, lay_m, _, _) = solve_single_hex_cantilever(
+        1.0e6,
+        0.0,
+        Solid3DFormulation::Standard,
+        ls_moment.clone(),
+        &ExtraNeumannLoads::default(),
+    );
+    let ux_std_m = u_std_m[lay_m.node_dof(top_x0_node, DofKind::Tx).unwrap()];
+    // Standard Hex8 suffers severe shear locking in pure bending on AR=2 brick!
+    assert!(
+        ux_std_m < 1.5e-5,
+        "Expected standard Hex8 pure-bending shear locking, got ux={ux_std_m:.6e}"
+    );
+
+    for formulation in [
+        Solid3DFormulation::IncompatibleBubble,
+        Solid3DFormulation::Eas21,
+    ] {
+        let (u_m, lay, cons_err, _) = solve_single_hex_cantilever(
+            1.0e6,
+            0.0,
+            formulation,
+            ls_moment.clone(),
+            &ExtraNeumannLoads::default(),
+        );
+        assert!(cons_err < 1e-13, "{formulation:?} f_int consistency err = {cons_err:.3e}");
+        let ux_tip = u_m[lay.node_dof(top_x0_node, DofKind::Tx).unwrap()];
+        let uz_x0 = u_m[lay.node_dof(top_x0_node, DofKind::Tz).unwrap()];
+        let uz_x1 = u_m[lay.node_dof(top_x1_node, DofKind::Tz).unwrap()];
+        assert!(
+            ((ux_tip - 2.4e-5) / 2.4e-5).abs() < 1e-12,
+            "{formulation:?} pure bending ux={ux_tip:.12e} != exact 2.4e-5"
+        );
+        assert!(
+            ((uz_x0 - 1.2e-5) / 1.2e-5).abs() < 1e-12,
+            "{formulation:?} pure bending uz_x0={uz_x0:.12e} != exact 1.2e-5"
+        );
+        assert!(
+            ((uz_x1 + 1.2e-5) / 1.2e-5).abs() < 1e-12,
+            "{formulation:?} pure bending uz_x1={uz_x1:.12e} != exact -1.2e-5"
+        );
+    }
+
+    // 2b. Exact chexa.bdf MSC OP2 verification (E = 3.0e7, nu = 0.3):
+    //     Top face pressure p=1.0 (SC 5-8): OP2 G25=(0,0,2) = [-7.5e-9, -7.5e-9, -6.238095238e-8]
+    //     Side x=0 pressure p=1.0 (SC 9-12): OP2 G25=(0,0,2) = [9.678333333e-7, 4.125e-8, 3.985e-7]
+    let g25_node = (0..ref_mesh.num_nodes())
+        .find(|&n| {
+            let p = ref_mesh.coords[n];
+            p[0].abs() < 1e-12 && p[1].abs() < 1e-12 && (p[2] - 2.0).abs() < 1e-12
+        })
+        .map(NodeId)
+        .unwrap();
+    let extra_top = ExtraNeumannLoads {
+        surface_pressures: vec![SurfacePressure {
+            elem: ElemId(0),
+            face_idx: 1, // top z=2 face in VTK Hex8
+            pressure: 1.0,
+        }],
+        ..Default::default()
+    };
+    let extra_lat = ExtraNeumannLoads {
+        surface_pressures: vec![SurfacePressure {
+            elem: ElemId(0),
+            face_idx: 5, // x=0 face (0-4-7-3) in VTK Hex8
+            pressure: 1.0,
+        }],
+        ..Default::default()
+    };
+
+    // Axial SC 5-8: BOTH IncompatibleBubble and Eas21 match MSC OP2 to < 1e-12!
+    for formulation in [
+        Solid3DFormulation::IncompatibleBubble,
+        Solid3DFormulation::Eas21,
+    ] {
+        let (u5, lay5, cons_err, _) = solve_single_hex_cantilever(
+            3.0e7,
+            0.3,
+            formulation,
+            LoadSet {
+                id: 1,
+                ..Default::default()
+            },
+            &extra_top,
+        );
+        assert!(cons_err < 1e-13);
+        let uz4 = u5[lay5.node_dof(g25_node, DofKind::Tz).unwrap()];
+        let ux4 = u5[lay5.node_dof(g25_node, DofKind::Tx).unwrap()];
+        let expected_uz = -6.238_095_238_095_238e-8;
+        assert!(
+            ((uz4 - expected_uz) / expected_uz).abs() < 1e-12,
+            "{formulation:?} chexa SC5 uz={uz4:.12e} vs {expected_uz:.12e}"
+        );
+        assert!(
+            ((ux4 - (-7.5e-9)) / 7.5e-9).abs() < 1e-12,
+            "{formulation:?} chexa SC5 ux={ux4:.12e} vs -7.5e-9"
+        );
+    }
+
+    // Lateral SC 9-12: Eas21 matches MSC OP2 to < 1e-12; IncompatibleBubble is within 1%; Standard locks by 50.7%!
+    let (u9_eas, lay9, cons_err9, _) = solve_single_hex_cantilever(
+        3.0e7,
+        0.3,
+        Solid3DFormulation::Eas21,
+        LoadSet {
+            id: 1,
+            ..Default::default()
+        },
+        &extra_lat,
+    );
+    assert!(cons_err9 < 1e-13);
+    let g25_eas = [
+        u9_eas[lay9.node_dof(g25_node, DofKind::Tx).unwrap()],
+        u9_eas[lay9.node_dof(g25_node, DofKind::Ty).unwrap()],
+        u9_eas[lay9.node_dof(g25_node, DofKind::Tz).unwrap()],
+    ];
+    let g25_op2 = [29.035 / 3.0e7, 1.2375 / 3.0e7, 11.955 / 3.0e7];
+    for c in 0..3 {
+        let rel = (g25_eas[c] - g25_op2[c]).abs() / g25_op2[0];
+        assert!(
+            rel < 1e-12,
+            "Eas21 chexa SC9 comp {c} mismatch: got {:.12e}, expected {:.12e} (rel={rel:.3e})",
+            g25_eas[c],
+            g25_op2[c]
+        );
+    }
+}

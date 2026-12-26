@@ -27,10 +27,13 @@ pub use hex20::{
     quad8_face_3d_traction_uniform, Hex20GeometryAtPoint, Hex20Shape,
 };
 pub use hex8::{
-    hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
-    hex8_element_stiffness, hex8_gauss_points, hex8_geometry_at, hex8_shape, hex8_strain_at,
-    quad4_face_3d_pressure, quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform,
-    Hex8GeometryAtPoint, Hex8Shape, HEX8_GAUSS_POINTS, HEX8_GAUSS_WEIGHTS,
+    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_eas21_ba,
+    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
+    hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_geometry_at,
+    hex8_recover_linear_internal_modes, hex8_shape, hex8_strain_at, quad4_face_3d_pressure,
+    quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform, solve_dense_linear_system,
+    Hex8GeometryAtPoint, Hex8Shape, HEX8_BUBBLE_MODES, HEX8_EAS21_MODES, HEX8_GAUSS_POINTS,
+    HEX8_GAUSS_WEIGHTS,
 };
 pub use quad4::{
     extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
@@ -2231,5 +2234,158 @@ mod tests {
         cset.add_spc(ConstraintId(5), NodeId(0), DofKind::Rx, 1e-3);
         let err = assemble_constraint_matrices_with_pruned_count(&cset, &layout).unwrap_err();
         assert_eq!(err.code.as_str(), DomainErrorCode::InvalidTopology.as_str());
+    }
+
+    #[test]
+    fn hex8_bubble_and_eas21_condensed_stiffness_recovery_and_rbm_nullspace() {
+        use kits::variational::Solid3DFormulation;
+
+        let coords: [[f64; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.08, -0.04],
+            [1.15, 1.05, 0.06],
+            [-0.05, 0.96, 0.03],
+            [0.07, -0.05, 1.9],
+            [1.03, 0.04, 2.08],
+            [1.12, 1.1, 1.97],
+            [-0.08, 1.01, 2.04],
+        ];
+        let mat = TestElastic { e: 3.0e7, nu: 0.3 };
+        let d_3d = mat.tangent(AnalysisMode::Solid3D);
+        let tangents = [d_3d; 8];
+        let gauss = hex8_gauss_points(&coords, Some(ElemId(0)), Some(1)).unwrap();
+
+        // Arbitrary non-linear nodal displacement vector u_e
+        let mut u_e = [0.0; 24];
+        for (i, v) in u_e.iter_mut().enumerate() {
+            *v = 1e-4 * ((i as f64 + 1.0) * 0.73).sin();
+        }
+
+        // Rigid-body translation + infinitesimal rotation vector
+        let mut u_rbm = [0.0; 24];
+        for a in 0..8 {
+            let [x, y, z] = coords[a];
+            u_rbm[3 * a] = 0.01 - 0.02 * y + 0.03 * z;
+            u_rbm[3 * a + 1] = -0.02 + 0.02 * x - 0.015 * z;
+            u_rbm[3 * a + 2] = 0.03 - 0.03 * x + 0.015 * y;
+        }
+
+        // 1. Wilson-Taylor QM6-3D (9 bubble modes)
+        let ba9 = hex8_bubble_ba(&coords, &gauss, Some(ElemId(0)), Some(1)).unwrap();
+        let (k9, sym9) = hex8_condensed_stiffness(&gauss, &ba9, &tangents, true).unwrap();
+        assert!(sym9);
+        let a9 = hex8_recover_linear_internal_modes(&gauss, &ba9, &tangents, &u_e).unwrap();
+        let mut s9 = [Stress::ZERO; 8];
+        for gp in 0..8 {
+            let eps = hex8_enhanced_strain_at(&gauss[gp].b, &ba9[gp], &u_e, &a9);
+            let mut sig = [0.0; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    sig[r] += d_3d[6 * r + c] * eps.0[c];
+                }
+            }
+            s9[gp] = Stress(sig);
+        }
+        let fi9 = hex8_element_internal_forces(&gauss, &s9);
+        let mut ku9 = [0.0; 24];
+        let mut krbm9 = [0.0; 24];
+        for i in 0..24 {
+            for j in 0..24 {
+                ku9[i] += k9[i][j] * u_e[j];
+                krbm9[i] += k9[i][j] * u_rbm[j];
+            }
+        }
+        let scale9 = ku9.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let err9 = fi9
+            .iter()
+            .zip(ku9.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max)
+            / scale9;
+        let rbm_err9 = krbm9.iter().map(|v| v.abs()).fold(0.0_f64, f64::max) / (3.0e7 * 0.03);
+        assert!(err9 < 1e-13, "QM6-3D ||f_int - K_eff u|| / ||K_eff u|| = {err9:.3e}");
+        assert!(rbm_err9 < 1e-12, "QM6-3D RBM residual = {rbm_err9:.3e}");
+
+        // 2. Andelfinger-Ramm EAS-21 (21 covariant modes)
+        let ba21 = hex8_eas21_ba(&coords, &gauss, Some(ElemId(0)), Some(1)).unwrap();
+        let (k21, sym21) = hex8_condensed_stiffness(&gauss, &ba21, &tangents, true).unwrap();
+        assert!(sym21);
+        let a21 = hex8_recover_linear_internal_modes(&gauss, &ba21, &tangents, &u_e).unwrap();
+        let mut s21 = [Stress::ZERO; 8];
+        for gp in 0..8 {
+            let eps = hex8_enhanced_strain_at(&gauss[gp].b, &ba21[gp], &u_e, &a21);
+            let mut sig = [0.0; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    sig[r] += d_3d[6 * r + c] * eps.0[c];
+                }
+            }
+            s21[gp] = Stress(sig);
+        }
+        let fi21 = hex8_element_internal_forces(&gauss, &s21);
+        let mut ku21 = [0.0; 24];
+        let mut krbm21 = [0.0; 24];
+        for i in 0..24 {
+            for j in 0..24 {
+                ku21[i] += k21[i][j] * u_e[j];
+                krbm21[i] += k21[i][j] * u_rbm[j];
+            }
+        }
+        let scale21 = ku21.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let err21 = fi21
+            .iter()
+            .zip(ku21.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max)
+            / scale21;
+        let rbm_err21 = krbm21.iter().map(|v| v.abs()).fold(0.0_f64, f64::max) / (3.0e7 * 0.03);
+        assert!(err21 < 1e-13, "EAS-21 ||f_int - K_eff u|| / ||K_eff u|| = {err21:.3e}");
+        assert!(rbm_err21 < 1e-12, "EAS-21 RBM residual = {rbm_err21:.3e}");
+
+        // 3. Verify FemAssembler with_hex8_formulation + assemble_tangent_and_internal_forces
+        let mesh = generate_hex8_grid(1.0, 1.0, 2.0, 1, 1, 1, PropertyId(1)).unwrap();
+        let case = build_test_case(mesh, SectionSpec::Solid3D);
+        for form in [
+            Solid3DFormulation::IncompatibleBubble,
+            Solid3DFormulation::Eas21,
+        ] {
+            let asm = FemAssembler::new(FemAssemblyConfig {
+                storage: MatrixStorage::SymmetricLower,
+                deterministic: true,
+                subcase_id: 1,
+            })
+            .with_hex8_formulation(form)
+            .with_material(
+                MaterialId(1),
+                Arc::new(TestElastic { e: 3.0e7, nu: 0.3 }) as Arc<dyn ConstitutiveModel>,
+            );
+            let phys = asm
+                .assemble_physical_system(&case, None, None, VersionChain::new())
+                .unwrap();
+            let committed = asm.initial_material_state(&case).unwrap();
+            let nl = asm
+                .assemble_tangent_and_internal_forces(&case, &phys, &u_e, &committed)
+                .unwrap();
+            let mut ku_asm = vec![0.0; 24];
+            phys.stiffness.spmv(&u_e, &mut ku_asm).unwrap();
+            let mut kt_u = vec![0.0; 24];
+            nl.tangent.spmv(&u_e, &mut kt_u).unwrap();
+            let sc = ku_asm.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+            let diff_fi = nl
+                .f_int
+                .iter()
+                .zip(ku_asm.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max)
+                / sc;
+            let diff_kt = kt_u
+                .iter()
+                .zip(ku_asm.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max)
+                / sc;
+            assert!(diff_fi < 1e-13, "{form:?} nonlinear f_int consistency err = {diff_fi:.3e}");
+            assert!(diff_kt < 1e-13, "{form:?} nonlinear K_t consistency err = {diff_kt:.3e}");
+        }
     }
 }
