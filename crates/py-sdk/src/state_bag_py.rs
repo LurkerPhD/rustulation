@@ -7,7 +7,7 @@ use std::sync::Arc;
 use control::{
     AlgebraicSystemArtifact, LinearSolutionArtifact, MatrixArtifact, SmoothedStressArtifact,
     Sol101ResultArtifact, Sol103ResultArtifact, Sol105ResultArtifact, Sol106ResultArtifact,
-    StateBag,
+    Sol108ResultArtifact, Sol111ResultArtifact, StateBag,
 };
 use kernel::data_plane::{FieldBuffer, LocationTag};
 use pyo3::exceptions::PyKeyError;
@@ -16,6 +16,7 @@ use pyo3::prelude::*;
 use crate::eigen_py::{PySol103Result, PySol105Result};
 use crate::errors::diag_to_pyerr;
 use crate::field_buffer::{extract_f64_values_and_shape, PyFieldBuffer};
+use crate::freq_py::{PySol108Result, PySol111Result};
 use crate::session::PySol101Result;
 use crate::sol106::PySol106Result;
 use crate::whitebox::{PyAlgebraicSystem, PyCscMatrix};
@@ -191,6 +192,34 @@ impl PyStateBag {
                 PyKeyError::new_err(format!("No Sol106ResultArtifact in StateBag slot '{slot}'"))
             })?;
         Ok(PySol106Result::from_kernel((*art.0).clone()))
+    }
+
+    /// Extracts committed `Sol108Result` from `slot`.
+    #[pyo3(signature = (slot="sol108.result"))]
+    fn get_sol108_result(&self, slot: &str) -> PyResult<PySol108Result> {
+        let art = self
+            .inner
+            .get::<Sol108ResultArtifact>(slot)
+            .ok_or_else(|| {
+                PyKeyError::new_err(format!("No Sol108ResultArtifact in StateBag slot '{slot}'"))
+            })?;
+        Ok(PySol108Result {
+            inner: Arc::clone(&art.0),
+        })
+    }
+
+    /// Extracts committed `Sol111Result` from `slot`.
+    #[pyo3(signature = (slot="sol111.result"))]
+    fn get_sol111_result(&self, slot: &str) -> PyResult<PySol111Result> {
+        let art = self
+            .inner
+            .get::<Sol111ResultArtifact>(slot)
+            .ok_or_else(|| {
+                PyKeyError::new_err(format!("No Sol111ResultArtifact in StateBag slot '{slot}'"))
+            })?;
+        Ok(PySol111Result {
+            inner: Arc::clone(&art.0),
+        })
     }
 
     /// Extracts smoothed nodal stress `{subcase_id: {property_id: FieldBuffer}}` from `slot`,

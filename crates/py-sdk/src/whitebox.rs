@@ -498,6 +498,10 @@ fn resolve_single_subcase(
                 temp_init_set_id: None,
 method_id: None,
 statsub_id: None,
+                frequency_set_id: None,
+                dload_set_id: None,
+                sdamping_set_id: None,
+                loadset_id: None,
             })
             .collect(),
     };

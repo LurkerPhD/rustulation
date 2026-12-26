@@ -205,6 +205,10 @@ pub fn build_builtin_drucker_prager_case(
             temp_init_set_id: None,
             method_id: None,
             statsub_id: None,
+            frequency_set_id: None,
+            dload_set_id: None,
+            sdamping_set_id: None,
+            loadset_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -218,6 +222,17 @@ pub fn build_builtin_drucker_prager_case(
         sol_type: kits::variational::SolutionType::NonlinearStatic106,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
+        frequency_tables: BTreeMap::new(),
+        table_d1s: BTreeMap::new(),
+        darea_loads: Vec::new(),
+        rload1s: Vec::new(),
+        rload2s: Vec::new(),
+        dload_combos: BTreeMap::new(),
+        lseqs: Vec::new(),
+        tabdmp1s: BTreeMap::new(),
+        param_g: 0.0,
+        param_w3: 0.0,
+        param_w4: 0.0,
     };
     case.validate()?;
     Ok(case)

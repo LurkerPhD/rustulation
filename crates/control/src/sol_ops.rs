@@ -23,23 +23,25 @@ use plugin_fem::{
 };
 use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_solvers::{
-    AutoSpcPass, EigenConfig, EigenNormalization, EigenSolution, EigenWindow,
-    EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
-    LagrangeConstraintPass, LocalFrameRotationPass, PenaltyConstraintPass, ReorderingPass,
-    ShiftInvertLanczosSolver, SpcEliminationPass,
+    AutoSpcPass, ComplexHarmonicSweep, ComplexSolverConfig, EigenConfig, EigenNormalization,
+    EigenSolution, EigenWindow, EliminationConstraintPass, EquilibrationScalingPass,
+    ExpandSymmetryPass, LagrangeConstraintPass, LocalFrameRotationPass, PenaltyConstraintPass,
+    ReorderingPass, ShiftInvertLanczosSolver, SpcEliminationPass,
 };
 
 use crate::error::{control_error, control_error_code};
 use crate::sol106::{run_sol106_incremental, Sol106Config, Sol106RunResult};
 use crate::solver_runner::{
-    build_fem_assembler, build_nodal_vector_field, build_reduced_nodal_blocks,
-    build_stress_and_strain_fields, cached_default_plugin_registry, compute_case_equilibrium,
-    constraint_structure_signature, map_norm_spec, remap_dof_vector, resolve_eigen_method,
-    resolve_subcases_to_run, solve_reduced_system, validate_subcase_solve_config,
-    verify_subcase_physics, CachedFactorization, ConstraintMethod, LinearSolverChoice,
-    NumericCacheKey, PrecondChoice, RecoveredEigenMode, Sol101RunResult, Sol103Config,
-    Sol103RunResult, Sol103SubcaseResult, Sol105Config, Sol105RunResult, Sol105SubcaseResult,
-    SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
+    build_complex_nodal_fields, build_fem_assembler, build_nodal_vector_field,
+    build_reduced_nodal_blocks, build_stress_and_strain_fields, cached_default_plugin_registry,
+    compute_case_equilibrium, constraint_structure_signature, map_norm_spec, remap_dof_vector,
+    resolve_eigen_method, resolve_subcases_to_run, solve_reduced_system,
+    validate_subcase_solve_config, verify_subcase_physics, CachedFactorization, ConstraintMethod,
+    FreqResponsePoint, FreqResponseSubcaseResult, LinearSolverChoice, NumericCacheKey,
+    PrecondChoice, RecoveredEigenMode, Sol101RunResult, Sol103Config, Sol103RunResult,
+    Sol103SubcaseResult, Sol105Config, Sol105RunResult, Sol105SubcaseResult, Sol108Config,
+    Sol108RunResult, Sol111Config, Sol111RunResult, SubcaseResult, SubcaseSolveConfig,
+    SymbolicCacheKey,
 };
 use crate::state_bag::StateArtifact;
 use crate::workflow::{OperatorContext, OperatorRegistry, WorkflowOperator};
@@ -68,6 +70,14 @@ pub const SLOT_SOL105_RESULT: &str = "sol105.result";
 
 pub const SLOT_SOL106_CONFIG_OVERRIDE: &str = "sol106.config_override";
 pub const SLOT_SOL106_RESULT: &str = "sol106.result";
+
+pub const SLOT_SOL108_CONFIG_OVERRIDE: &str = "sol108.config_override";
+pub const SLOT_SOL108_ACCUMULATOR: &str = "sol108.accumulator";
+pub const SLOT_SOL108_RESULT: &str = "sol108.result";
+
+pub const SLOT_SOL111_CONFIG_OVERRIDE: &str = "sol111.config_override";
+pub const SLOT_SOL111_ACCUMULATOR: &str = "sol111.accumulator";
+pub const SLOT_SOL111_RESULT: &str = "sol111.result";
 
 pub const SLOT_EXPORT_VTU_REPORT: &str = "io.export_vtu_report";
 
@@ -199,6 +209,61 @@ impl StateArtifact for Sol106ConfigArtifact {
     }
 }
 
+/// Optional `Sol108Config` override injected by `ControlSession::solve_sol108`.
+#[derive(Debug, Clone)]
+pub struct Sol108ConfigArtifact(pub Sol108Config);
+
+impl StateArtifact for Sol108ConfigArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol108.config_override"
+    }
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Optional `Sol111Config` override injected by `ControlSession::solve_sol111`.
+#[derive(Debug, Clone)]
+pub struct Sol111ConfigArtifact(pub Sol111Config);
+
+impl StateArtifact for Sol111ConfigArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol111.config_override"
+    }
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Frequency-dependent complex dynamic load vectors produced by `fem.assemble_dynamic_load`.
+#[derive(Debug, Clone)]
+pub struct DynamicLoadArtifact {
+    pub subcase_id: u32,
+    pub frequencies_hz: Vec<f64>,
+    pub forces_re_full: Vec<Vec<f64>>,
+    pub forces_im_full: Vec<Vec<f64>>,
+    pub spatial_vectors: BTreeMap<u32, Vec<f64>>,
+}
+
+impl StateArtifact for DynamicLoadArtifact {
+    fn type_tag(&self) -> &'static str {
+        "fem.dynamic_load"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.forces_re_full.iter().map(|v| v.len() * 16).sum::<usize>()
+            + self.spatial_vectors.values().map(|v| v.len() * 8).sum::<usize>()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Physical-space assembled system (`K`, `f_ext`, `C_s`, `C_m`, `dof_layout`, `node_frames`).
 #[derive(Clone)]
 pub struct PhysicalSystemArtifact {
@@ -265,6 +330,7 @@ pub struct AlgebraicSystemArtifact {
     pub rot_pass: Option<Arc<LocalFrameRotationPass>>,
     pub spc_pass_for_cache: Option<(Arc<SpcEliminationPass>, UndoToken)>,
     pub elim_mpc_for_mult: Option<(Arc<EliminationConstraintPass>, UndoToken)>,
+    pub auto_spc_for_vec: Option<(Arc<AutoSpcPass>, UndoToken)>,
     pub support_dof_mask: Vec<bool>,
     pub constraint_method: ConstraintMethod,
     pub enable_local_rotation: bool,
@@ -277,6 +343,27 @@ pub struct AlgebraicSystemArtifact {
     pub custom_pass_modified: bool,
     /// Versions right after the last Rust pass (preserved when Python custom passes modify `reduced`).
     pub pre_custom_versions: Option<VersionChain>,
+}
+
+impl AlgebraicSystemArtifact {
+    /// Projects a full physical-space load vector `f_full` into reduced solve space
+    /// consistently with the homogeneous forward pass chain (`LocalFrameRotation`,
+    /// `SpcElimination` / `EliminationConstraint`, `AutoSpc`).
+    pub fn reduce_vector_homogeneous(&self, f_full: &[f64]) -> KernelResult<Vec<f64>> {
+        let mut v = match &self.rot_pass {
+            Some(rot) => rot.global_to_local(f_full)?,
+            None => f_full.to_vec(),
+        };
+        if let Some((spc, tok)) = &self.spc_pass_for_cache {
+            v = spc.transform_vector(&v, tok)?;
+        } else if let Some((elim, tok)) = &self.elim_mpc_for_mult {
+            v = elim.transform_vector(&v, tok)?;
+        }
+        if let Some((auto_spc, tok)) = &self.auto_spc_for_vec {
+            v = auto_spc.transform_vector(&v, tok)?;
+        }
+        Ok(v)
+    }
 }
 
 impl StateArtifact for AlgebraicSystemArtifact {
@@ -551,6 +638,78 @@ impl StateArtifact for Sol106ResultArtifact {
     }
 }
 
+/// Accumulator holding per-subcase SOL 108 results prior to `control.commit_attempt`.
+#[derive(Clone)]
+pub struct Sol108AccumulatorArtifact {
+    pub versions: VersionChain,
+    pub start_instant: Instant,
+    pub subcases: BTreeMap<u32, FreqResponseSubcaseResult>,
+}
+
+impl StateArtifact for Sol108AccumulatorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol108.accumulator"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.subcases.len() * 1024
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Committed `SOL 108` result stored in `StateBag`.
+#[derive(Clone)]
+pub struct Sol108ResultArtifact(pub Arc<Sol108RunResult>);
+
+impl StateArtifact for Sol108ResultArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol108.result"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.0.subcases.len() * 1024
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Accumulator holding per-subcase SOL 111 results prior to `control.commit_attempt`.
+#[derive(Clone)]
+pub struct Sol111AccumulatorArtifact {
+    pub versions: VersionChain,
+    pub start_instant: Instant,
+    pub subcases: BTreeMap<u32, FreqResponseSubcaseResult>,
+}
+
+impl StateArtifact for Sol111AccumulatorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol111.accumulator"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.subcases.len() * 1024
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Committed `SOL 111` result stored in `StateBag`.
+#[derive(Clone)]
+pub struct Sol111ResultArtifact(pub Arc<Sol111RunResult>);
+
+impl StateArtifact for Sol111ResultArtifact {
+    fn type_tag(&self) -> &'static str {
+        "sol111.result"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.0.subcases.len() * 1024
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 // ============================================================================
 // Registration Helper
 // ============================================================================
@@ -561,9 +720,12 @@ pub fn register_builtin_sol_operators(registry: &mut OperatorRegistry) {
         Arc::new(AssembleLinearOperator),
         Arc::new(AssembleMassOperator),
         Arc::new(AssembleGeometricStiffnessOperator),
+        Arc::new(AssembleDynamicLoadOperator),
         Arc::new(PassApplyOperator),
         Arc::new(SolverLinearOperator),
         Arc::new(SolverEigenOperator),
+        Arc::new(SolverFreqDirectOperator),
+        Arc::new(SolverFreqModalOperator),
         Arc::new(PassRecoverOperator),
         Arc::new(RecoverFieldsOperator),
         Arc::new(CommitAttemptOperator),
@@ -1108,6 +1270,14 @@ impl WorkflowOperator for AssembleLinearOperator {
                     ctx.state_bag.get::<Sol105ConfigArtifact>(SLOT_SOL105_CONFIG_OVERRIDE)
                 {
                     ov.0.deterministic
+                } else if let Some(ov) =
+                    ctx.state_bag.get::<Sol108ConfigArtifact>(SLOT_SOL108_CONFIG_OVERRIDE)
+                {
+                    ov.0.deterministic
+                } else if let Some(ov) =
+                    ctx.state_bag.get::<Sol111ConfigArtifact>(SLOT_SOL111_CONFIG_OVERRIDE)
+                {
+                    ov.0.deterministic
                 } else {
                     param_bool(ctx.params, "deterministic", false)
                 }
@@ -1241,8 +1411,16 @@ impl WorkflowOperator for AssembleMassOperator {
         let sol103_ov = ctx
             .state_bag
             .get::<Sol103ConfigArtifact>(SLOT_SOL103_CONFIG_OVERRIDE);
+        let sol108_ov = ctx
+            .state_bag
+            .get::<Sol108ConfigArtifact>(SLOT_SOL108_CONFIG_OVERRIDE);
+        let sol111_ov = ctx
+            .state_bag
+            .get::<Sol111ConfigArtifact>(SLOT_SOL111_CONFIG_OVERRIDE);
         let coupled_mass = sol103_ov
             .and_then(|c| c.0.coupled_mass)
+            .or_else(|| sol108_ov.and_then(|c| c.0.coupled_mass))
+            .or_else(|| sol111_ov.and_then(|c| c.0.coupled_mass))
             .or_else(|| param_opt_bool(ctx.params, "coupled_mass"))
             .unwrap_or(case.coupled_mass);
         let storage = parse_storage(param_str(ctx.params, "storage", "SymmetricLower"))?;
@@ -1425,6 +1603,7 @@ impl WorkflowOperator for PassApplyOperator {
                 rot_pass: None,
                 spc_pass_for_cache: None,
                 elim_mpc_for_mult: None,
+                auto_spc_for_vec: None,
                 support_dof_mask: Vec::new(),
                 constraint_method: ConstraintMethod::Elimination,
                 enable_local_rotation: false,
@@ -1470,13 +1649,19 @@ impl WorkflowOperator for PassApplyOperator {
         let homogeneous = param_bool(ctx.params, "homogeneous_constraints", false);
 
         // Determine effective pass behavior respecting `phys.effective_config` (SOL 101) or
-        // `Sol103Config`/`Sol105Config` overrides when present.
+        // `Sol103Config`/`Sol105Config`/`Sol108Config`/`Sol111Config` overrides when present.
         let sol103_ov = ctx
             .state_bag
             .get::<Sol103ConfigArtifact>(SLOT_SOL103_CONFIG_OVERRIDE);
         let sol105_ov = ctx
             .state_bag
             .get::<Sol105ConfigArtifact>(SLOT_SOL105_CONFIG_OVERRIDE);
+        let sol108_ov = ctx
+            .state_bag
+            .get::<Sol108ConfigArtifact>(SLOT_SOL108_CONFIG_OVERRIDE);
+        let sol111_ov = ctx
+            .state_bag
+            .get::<Sol111ConfigArtifact>(SLOT_SOL111_CONFIG_OVERRIDE);
 
         let applied = match pass_raw.as_str() {
             "local_rotation" | "local_frame_rotation" => {
@@ -1486,6 +1671,10 @@ impl WorkflowOperator for PassApplyOperator {
                     if let Some(ov) = sol103_ov {
                         ov.0.enable_local_rotation
                     } else if let Some(ov) = sol105_ov {
+                        ov.0.enable_local_rotation
+                    } else if let Some(ov) = sol108_ov {
+                        ov.0.enable_local_rotation
+                    } else if let Some(ov) = sol111_ov {
                         ov.0.enable_local_rotation
                     } else {
                         param_bool(ctx.params, "enabled", true)
@@ -1686,11 +1875,15 @@ impl WorkflowOperator for PassApplyOperator {
                     let en = sol103_ov
                         .and_then(|c| c.0.enable_auto_spc)
                         .or_else(|| sol105_ov.and_then(|c| c.0.enable_auto_spc))
+                        .or_else(|| sol108_ov.and_then(|c| c.0.enable_auto_spc))
+                        .or_else(|| sol111_ov.and_then(|c| c.0.enable_auto_spc))
                         .or_else(|| param_opt_bool(ctx.params, "enabled"))
                         .unwrap_or_else(|| case.auto_spc == Some(true));
                     let t = sol103_ov
                         .map(|c| c.0.auto_spc_tol)
                         .or_else(|| sol105_ov.map(|c| c.0.auto_spc_tol))
+                        .or_else(|| sol108_ov.map(|c| c.0.auto_spc_tol))
+                        .or_else(|| sol111_ov.map(|c| c.0.auto_spc_tol))
                         .unwrap_or_else(|| param_f64(ctx.params, "tol", 1e-15));
                     (en, t)
                 } else {
@@ -1755,6 +1948,7 @@ impl WorkflowOperator for PassApplyOperator {
                         }
                     }
                     alg.reduced = next;
+                    alg.auto_spc_for_vec = Some((Arc::clone(&pass), tok.clone()));
                     alg.frames.push((pass, tok));
                     true
                 } else {
@@ -1862,6 +2056,7 @@ fn init_algebraic_from_physical(
         rot_pass: None,
         spc_pass_for_cache: None,
         elim_mpc_for_mult: None,
+        auto_spc_for_vec: None,
         support_dof_mask: phys.support_dof_mask.clone(),
         constraint_method: phys
             .effective_config
@@ -2171,12 +2366,17 @@ impl WorkflowOperator for SolverEigenOperator {
                 let ov = ctx
                     .state_bag
                     .get::<Sol103ConfigArtifact>(SLOT_SOL103_CONFIG_OVERRIDE);
+                let ov111 = ctx
+                    .state_bag
+                    .get::<Sol111ConfigArtifact>(SLOT_SOL111_CONFIG_OVERRIDE);
                 let v1_raw = ov
                     .and_then(|c| c.0.v1_hz)
+                    .or_else(|| ov111.and_then(|c| c.0.v1_hz))
                     .or_else(|| param_opt_f64(ctx.params, "v1_hz"))
                     .or_else(|| method.and_then(|m| m.v1));
                 let v2_raw = ov
                     .and_then(|c| c.0.v2_hz)
+                    .or_else(|| ov111.and_then(|c| c.0.v2_hz))
                     .or_else(|| param_opt_f64(ctx.params, "v2_hz"))
                     .or_else(|| method.and_then(|m| m.v2));
                 let min_hz = v1_raw.and_then(|v| if v <= 0.0 { None } else { Some(v) });
@@ -2188,6 +2388,7 @@ impl WorkflowOperator for SolverEigenOperator {
                 };
                 let requested_nd = ov
                     .and_then(|c| c.0.num_modes)
+                    .or_else(|| ov111.and_then(|c| c.0.num_modes))
                     .or_else(|| param_opt_usize(ctx.params, "num_modes"))
                     .or_else(|| method.and_then(|m| m.nd))
                     .or_else(|| if max_hz.is_some() { None } else { Some(10) });
@@ -2198,12 +2399,15 @@ impl WorkflowOperator for SolverEigenOperator {
                     .unwrap_or(EigenNormalization::MassNormalized);
                 let tol = ov
                     .map(|c| c.0.tol)
+                    .or_else(|| ov111.map(|c| c.0.eigen_tol))
                     .unwrap_or_else(|| param_f64(ctx.params, "tol", 1e-6));
                 let shift = ov
                     .and_then(|c| c.0.shift)
+                    .or_else(|| ov111.and_then(|c| c.0.shift))
                     .or_else(|| param_opt_f64(ctx.params, "shift"));
                 let det = ov
                     .map(|c| c.0.deterministic)
+                    .or_else(|| ov111.map(|c| c.0.deterministic))
                     .unwrap_or_else(|| param_bool(ctx.params, "deterministic", true))
                     || eff_threads <= 1;
 
@@ -3116,6 +3320,64 @@ impl WorkflowOperator for CommitAttemptOperator {
                     "max_kappa": res_art.0.fields.max_kappa,
                 }))
             }
+            "sol_108" | "108" => {
+                let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL108_ACCUMULATOR);
+                let accum = ctx
+                    .state_bag
+                    .get::<Sol108AccumulatorArtifact>(accum_slot)
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::UNSOLVED_SNAPSHOT,
+                            format!("Operator 'control.commit_attempt' missing SOL 108 accumulator in '{accum_slot}'"),
+                        )
+                    })?
+                    .clone();
+                let res = Arc::new(Sol108RunResult {
+                    versions: accum.versions,
+                    subcases: accum.subcases,
+                    elapsed_ms: accum.start_instant.elapsed().as_secs_f64() * 1000.0,
+                });
+                let out_slot = slot_out(ctx, "result", SLOT_SOL108_RESULT).to_string();
+                ctx.state_bag
+                    .insert(out_slot, Arc::new(Sol108ResultArtifact(Arc::clone(&res))));
+                ctx.state_bag
+                    .insert(SLOT_SOL108_RESULT, Arc::new(Sol108ResultArtifact(Arc::clone(&res))));
+
+                Ok(serde_json::json!({
+                    "sol_type": "sol_108",
+                    "subcase_count": res.subcases.len(),
+                    "elapsed_ms": res.elapsed_ms,
+                }))
+            }
+            "sol_111" | "111" => {
+                let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL111_ACCUMULATOR);
+                let accum = ctx
+                    .state_bag
+                    .get::<Sol111AccumulatorArtifact>(accum_slot)
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::UNSOLVED_SNAPSHOT,
+                            format!("Operator 'control.commit_attempt' missing SOL 111 accumulator in '{accum_slot}'"),
+                        )
+                    })?
+                    .clone();
+                let res = Arc::new(Sol111RunResult {
+                    versions: accum.versions,
+                    subcases: accum.subcases,
+                    elapsed_ms: accum.start_instant.elapsed().as_secs_f64() * 1000.0,
+                });
+                let out_slot = slot_out(ctx, "result", SLOT_SOL111_RESULT).to_string();
+                ctx.state_bag
+                    .insert(out_slot, Arc::new(Sol111ResultArtifact(Arc::clone(&res))));
+                ctx.state_bag
+                    .insert(SLOT_SOL111_RESULT, Arc::new(Sol111ResultArtifact(Arc::clone(&res))));
+
+                Ok(serde_json::json!({
+                    "sol_type": "sol_111",
+                    "subcase_count": res.subcases.len(),
+                    "elapsed_ms": res.elapsed_ms,
+                }))
+            }
             other => Err(control_error(
                 control_error_code::INVALID_WORKFLOW,
                 format!("Unknown sol_type '{other}' in 'control.commit_attempt'"),
@@ -3483,6 +3745,808 @@ impl WorkflowOperator for ExportVtuOperator {
             "vtu_files": vtu_files,
             "entry_count": entries.len(),
             "include_smoothed": include_smoothed,
+        }))
+    }
+}
+
+// ============================================================================
+// 13. `fem.assemble_dynamic_load` (SOL 108 / SOL 111 Complex Harmonic Load)
+// ============================================================================
+
+#[derive(Debug, Default)]
+pub struct AssembleDynamicLoadOperator;
+
+impl WorkflowOperator for AssembleDynamicLoadOperator {
+    fn op_id(&self) -> &str {
+        "fem.assemble_dynamic_load"
+    }
+
+    fn requires_session(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let session = ctx.session.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'fem.assemble_dynamic_load' requires an active ControlSession",
+            )
+        })?;
+        let case = session.current_case()?;
+        let phys_slot = slot_in(ctx, "physical", "sol108.physical");
+        let phys = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Operator 'fem.assemble_dynamic_load' missing physical system in slot '{phys_slot}'"
+                    ),
+                )
+            })?
+            .clone();
+
+        let lc = &phys.load_case;
+        let layout = &phys.physical.dof_layout;
+        let n_dofs = layout.num_dofs();
+
+        // 1. Resolve excitation frequencies (Hz) from FREQUENCY = sid (or first table if bulk-only).
+        let freq_table = lc
+            .frequency_set_id
+            .and_then(|fid| case.frequency_tables.get(&fid))
+            .or_else(|| case.frequency_tables.values().next())
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Frequency response subcase {} has no FREQUENCY table (FREQ/FREQ1/FREQ2)",
+                        lc.id
+                    ),
+                )
+            })?;
+        let frequencies_hz = freq_table.evaluate_frequencies();
+        if frequencies_hz.is_empty() {
+            return Err(control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!(
+                    "FrequencyTable {} for subcase {} evaluates to 0 frequencies",
+                    freq_table.id, lc.id
+                ),
+            ));
+        }
+
+        // 2. Resolve DLOAD / RLOAD1 / RLOAD2 active terms for this subcase.
+        let dload_sid = lc.dload_set_id.or_else(|| {
+            case.dload_combos
+                .keys()
+                .next()
+                .copied()
+                .or_else(|| case.rload1s.first().map(|r| r.sid))
+                .or_else(|| case.rload2s.first().map(|r| r.sid))
+        });
+
+        let mut active_rload1s: Vec<(f64, &kits::variational::Rload1)> = Vec::new();
+        let mut active_rload2s: Vec<(f64, &kits::variational::Rload2)> = Vec::new();
+        if let Some(root_sid) = dload_sid {
+            let mut visited = std::collections::BTreeSet::new();
+            collect_dload_terms(
+                case,
+                root_sid,
+                1.0,
+                &mut visited,
+                &mut active_rload1s,
+                &mut active_rload2s,
+            )?;
+        }
+
+        // 3. Assemble real spatial load vector A for each unique excite_id (DAREA, LSEQ, or LoadSet).
+        let mut unique_excite_ids = std::collections::BTreeSet::new();
+        for (_, r) in &active_rload1s {
+            unique_excite_ids.insert(r.excite_id);
+        }
+        for (_, r) in &active_rload2s {
+            unique_excite_ids.insert(r.excite_id);
+        }
+
+        let assembler = build_fem_assembler(case, phys.storage, phys.deterministic, lc.id)?;
+        let mut spatial_vectors: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+        for excite_id in unique_excite_ids {
+            let mut a_vec = vec![0.0_f64; n_dofs];
+
+            // (a) DAREA spatial point scale factors (defined in each node's local CD frame -> rotate to global).
+            let mut darea_by_node: BTreeMap<kits::variational::NodeId, ([f64; 3], [f64; 3])> =
+                BTreeMap::new();
+            for da in case.darea_loads.iter().filter(|d| d.sid == excite_id) {
+                let entry = darea_by_node
+                    .entry(da.node_id)
+                    .or_insert(([0.0; 3], [0.0; 3]));
+                match da.dof {
+                    DofKind::Tx => entry.0[0] += da.scale,
+                    DofKind::Ty => entry.0[1] += da.scale,
+                    DofKind::Tz => entry.0[2] += da.scale,
+                    DofKind::Rx => entry.1[0] += da.scale,
+                    DofKind::Ry => entry.1[1] += da.scale,
+                    DofKind::Rz => entry.1[2] += da.scale,
+                    other => {
+                        if let Some(idx) = layout.node_dof(da.node_id, other) {
+                            a_vec[idx] += da.scale;
+                        }
+                    }
+                }
+            }
+            for (nid, (f_loc, m_loc)) in darea_by_node {
+                let (f_glob, m_glob) = if let Some(fid) = case.mesh.node_frames.get(&nid) {
+                    let basis = case.mesh.frames[fid].basis_at(case.mesh.coord(nid));
+                    (
+                        [
+                            basis[0][0] * f_loc[0] + basis[1][0] * f_loc[1] + basis[2][0] * f_loc[2],
+                            basis[0][1] * f_loc[0] + basis[1][1] * f_loc[1] + basis[2][1] * f_loc[2],
+                            basis[0][2] * f_loc[0] + basis[1][2] * f_loc[1] + basis[2][2] * f_loc[2],
+                        ],
+                        [
+                            basis[0][0] * m_loc[0] + basis[1][0] * m_loc[1] + basis[2][0] * m_loc[2],
+                            basis[0][1] * m_loc[0] + basis[1][1] * m_loc[1] + basis[2][1] * m_loc[2],
+                            basis[0][2] * m_loc[0] + basis[1][2] * m_loc[1] + basis[2][2] * m_loc[2],
+                        ],
+                    )
+                } else {
+                    (f_loc, m_loc)
+                };
+                for (dk, val) in [
+                    (DofKind::Tx, f_glob[0]),
+                    (DofKind::Ty, f_glob[1]),
+                    (DofKind::Tz, f_glob[2]),
+                    (DofKind::Rx, m_glob[0]),
+                    (DofKind::Ry, m_glob[1]),
+                    (DofKind::Rz, m_glob[2]),
+                ] {
+                    if val != 0.0 {
+                        if let Some(idx) = layout.node_dof(nid, dk) {
+                            a_vec[idx] += val;
+                        }
+                    }
+                }
+            }
+
+            // (b) LSEQ static-to-dynamic mapping (if Case Control LOADSET = sid is active).
+            let mut static_lids: Vec<u32> = Vec::new();
+            if let Some(lsid) = lc.loadset_id {
+                for lseq in case
+                    .lseqs
+                    .iter()
+                    .filter(|l| l.sid == lsid && l.excite_id == excite_id)
+                {
+                    if let Some(lid) = lseq.load_set_id {
+                        if case.load_sets.contains_key(&lid) && !static_lids.contains(&lid) {
+                            static_lids.push(lid);
+                        }
+                    }
+                }
+            }
+            // (c) Direct static LoadSet matching excite_id (FORCE/MOMENT/PLOAD* referenced directly).
+            if case.load_sets.contains_key(&excite_id) && !static_lids.contains(&excite_id) {
+                static_lids.push(excite_id);
+            }
+
+            for lid in static_lids {
+                let ps_load = assembler.assemble_physical_system_with_thermal(
+                    case,
+                    Some(lid),
+                    &ExtraNeumannLoads::default(),
+                    lc.constraint_set_id,
+                    None,
+                    None,
+                    phys.versions,
+                )?;
+                let mapped = remap_dof_vector(&ps_load.f_ext, &ps_load.dof_layout, layout);
+                for (dst, &src) in a_vec.iter_mut().zip(mapped.iter()) {
+                    *dst += src;
+                }
+            }
+
+            spatial_vectors.insert(excite_id, a_vec);
+        }
+
+        // 4. Evaluate complex force vector F(f_k) = F_re(f_k) + i F_im(f_k) at every frequency.
+        let mut forces_re_full = Vec::with_capacity(frequencies_hz.len());
+        let mut forces_im_full = Vec::with_capacity(frequencies_hz.len());
+
+        for &f_hz in &frequencies_hz {
+            let mut f_re = vec![0.0_f64; n_dofs];
+            let mut f_im = vec![0.0_f64; n_dofs];
+
+            for &(scale, r1) in &active_rload1s {
+                let c = r1
+                    .tc_table_id
+                    .and_then(|tid| case.table_d1s.get(&tid))
+                    .map(|t| t.evaluate(f_hz))
+                    .or(r1.tc_const)
+                    .unwrap_or(0.0);
+                let d = r1
+                    .td_table_id
+                    .and_then(|tid| case.table_d1s.get(&tid))
+                    .map(|t| t.evaluate(f_hz))
+                    .or(r1.td_const)
+                    .unwrap_or(0.0);
+                let angle = r1.dphase.to_radians() - 2.0 * std::f64::consts::PI * f_hz * r1.delay;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let h_re = scale * (c * cos_a - d * sin_a);
+                let h_im = scale * (c * sin_a + d * cos_a);
+                if let Some(a_vec) = spatial_vectors.get(&r1.excite_id) {
+                    for i in 0..n_dofs {
+                        let a = a_vec[i];
+                        if a != 0.0 {
+                            f_re[i] += h_re * a;
+                            f_im[i] += h_im * a;
+                        }
+                    }
+                }
+            }
+
+            for &(scale, r2) in &active_rload2s {
+                let b = r2
+                    .tb_table_id
+                    .and_then(|tid| case.table_d1s.get(&tid))
+                    .map(|t| t.evaluate(f_hz))
+                    .or(r2.tb_const)
+                    .unwrap_or(0.0);
+                let phi_deg = r2
+                    .tp_table_id
+                    .and_then(|tid| case.table_d1s.get(&tid))
+                    .map(|t| t.evaluate(f_hz))
+                    .or(r2.tp_const)
+                    .unwrap_or(0.0);
+                let angle = (phi_deg + r2.dphase).to_radians()
+                    - 2.0 * std::f64::consts::PI * f_hz * r2.delay;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let h_re = scale * b * cos_a;
+                let h_im = scale * b * sin_a;
+                if let Some(a_vec) = spatial_vectors.get(&r2.excite_id) {
+                    for i in 0..n_dofs {
+                        let a = a_vec[i];
+                        if a != 0.0 {
+                            f_re[i] += h_re * a;
+                            f_im[i] += h_im * a;
+                        }
+                    }
+                }
+            }
+
+            forces_re_full.push(f_re);
+            forces_im_full.push(f_im);
+        }
+
+        let n_freq = frequencies_hz.len();
+        let n_spatial = spatial_vectors.len();
+        let out_slot = slot_out(ctx, "dynamic_load", "sol108.dynamic_load").to_string();
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(DynamicLoadArtifact {
+                subcase_id: lc.id,
+                frequencies_hz,
+                forces_re_full,
+                forces_im_full,
+                spatial_vectors,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": lc.id,
+            "num_frequencies": n_freq,
+            "num_spatial_excitations": n_spatial,
+        }))
+    }
+}
+
+fn collect_dload_terms<'a>(
+    case: &'a kits::variational::CaseIR,
+    sid: u32,
+    parent_scale: f64,
+    visited: &mut std::collections::BTreeSet<u32>,
+    out_r1: &mut Vec<(f64, &'a kits::variational::Rload1)>,
+    out_r2: &mut Vec<(f64, &'a kits::variational::Rload2)>,
+) -> KernelResult<()> {
+    if !visited.insert(sid) {
+        return Err(control_error(
+            control_error_code::INVALID_WORKFLOW,
+            format!("Cyclic DLOAD combination detected at SID {sid}"),
+        ));
+    }
+    for r1 in case.rload1s.iter().filter(|r| r.sid == sid) {
+        out_r1.push((parent_scale, r1));
+    }
+    for r2 in case.rload2s.iter().filter(|r| r.sid == sid) {
+        out_r2.push((parent_scale, r2));
+    }
+    if let Some(combo) = case.dload_combos.get(&sid) {
+        for &(s_i, l_i) in &combo.terms {
+            collect_dload_terms(
+                case,
+                l_i,
+                parent_scale * combo.scale * s_i,
+                visited,
+                out_r1,
+                out_r2,
+            )?;
+        }
+    }
+    visited.remove(&sid);
+    Ok(())
+}
+
+// ============================================================================
+// 14. `solver.freq_direct` (SOL 108 Direct Frequency Response)
+// ============================================================================
+
+#[derive(Debug, Default)]
+pub struct SolverFreqDirectOperator;
+
+impl WorkflowOperator for SolverFreqDirectOperator {
+    fn op_id(&self) -> &str {
+        "solver.freq_direct"
+    }
+
+    fn requires_session(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let session = ctx.session.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'solver.freq_direct' requires an active ControlSession",
+            )
+        })?;
+        let case = session.current_case()?;
+        let eff_threads = session.budget().max_threads.max(1);
+
+        let phys_slot = slot_in(ctx, "physical", "sol108.physical");
+        let alg_slot = slot_in(ctx, "algebraic", "sol108.algebraic");
+        let dyn_slot = slot_in(ctx, "dynamic_load", "sol108.dynamic_load");
+
+        let phys = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_direct' missing physical system in '{phys_slot}'"),
+                )
+            })?
+            .clone();
+        let alg = ctx
+            .state_bag
+            .get::<AlgebraicSystemArtifact>(alg_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_direct' missing algebraic system in '{alg_slot}'"),
+                )
+            })?
+            .clone();
+        let dyn_load = ctx
+            .state_bag
+            .get::<DynamicLoadArtifact>(dyn_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_direct' missing dynamic load in '{dyn_slot}'"),
+                )
+            })?
+            .clone();
+
+        let reduced_m = alg.companion_matrix.as_ref().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'solver.freq_direct' requires reduced mass matrix in algebraic companion slot",
+            )
+        })?;
+
+        let ov = ctx
+            .state_bag
+            .get::<Sol108ConfigArtifact>(SLOT_SOL108_CONFIG_OVERRIDE);
+        let structural_g = ov
+            .and_then(|c| c.0.structural_damping_g)
+            .or_else(|| param_opt_f64(ctx.params, "structural_damping_g"))
+            .unwrap_or(case.param_g);
+        let rayleigh_alpha = ov
+            .map(|c| c.0.rayleigh_alpha)
+            .unwrap_or_else(|| param_f64(ctx.params, "rayleigh_alpha", 0.0));
+        let rayleigh_beta = ov
+            .map(|c| c.0.rayleigh_beta)
+            .unwrap_or_else(|| param_f64(ctx.params, "rayleigh_beta", 0.0));
+        let det = ov
+            .map(|c| c.0.deterministic)
+            .unwrap_or_else(|| param_bool(ctx.params, "deterministic", true))
+            || eff_threads <= 1;
+
+        let has_damping =
+            structural_g != 0.0 || rayleigh_alpha != 0.0 || rayleigh_beta != 0.0;
+        let solver_cfg = ComplexSolverConfig {
+            deterministic: det,
+            thread_budget: eff_threads,
+            ..ComplexSolverConfig::default()
+        };
+
+        let mut sweep = ComplexHarmonicSweep::new(
+            &alg.reduced.matrix,
+            reduced_m,
+            None,
+            has_damping,
+            solver_cfg,
+        )?;
+
+        let mut stack = RecoveryStack::new();
+        for (p, tok) in &alg.frames {
+            stack.push(Arc::clone(p), tok.clone());
+        }
+
+        let mut responses = Vec::with_capacity(dyn_load.frequencies_hz.len());
+        let mut max_berr = 0.0_f64;
+        let mut peak_mag = 0.0_f64;
+        let mut peak_freq = dyn_load.frequencies_hz.first().copied().unwrap_or(0.0);
+
+        for (k, &f_hz) in dyn_load.frequencies_hz.iter().enumerate() {
+            ctx.cancel.check()?;
+            let omega = 2.0 * std::f64::consts::PI * f_hz;
+            let f_re_red = alg.reduce_vector_homogeneous(&dyn_load.forces_re_full[k])?;
+            let f_im_red = alg.reduce_vector_homogeneous(&dyn_load.forces_im_full[k])?;
+
+            let sol = sweep.solve_at_omega(
+                omega,
+                structural_g,
+                rayleigh_alpha,
+                rayleigh_beta,
+                &f_re_red,
+                &f_im_red,
+            )?;
+
+            let rec_re = stack.recover(SystemSolution {
+                versions: alg.reduced.versions,
+                subcase_id: alg.reduced.subcase_id,
+                u: sol.u_re,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+            let rec_im = stack.recover(SystemSolution {
+                versions: alg.reduced.versions,
+                subcase_id: alg.reduced.subcase_id,
+                u: sol.u_im,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+
+            let (re_field, im_field, mag_field, max_mag, max_node) = build_complex_nodal_fields(
+                case,
+                &phys.physical.dof_layout,
+                &rec_re.u,
+                &rec_im.u,
+            )?;
+
+            max_berr = max_berr.max(sol.backward_error);
+            if max_mag > peak_mag {
+                peak_mag = max_mag;
+                peak_freq = f_hz;
+            }
+
+            responses.push(FreqResponsePoint {
+                frequency_hz: f_hz,
+                omega_rad_s: omega,
+                u_re_full: Arc::from(rec_re.u),
+                u_im_full: Arc::from(rec_im.u),
+                displacement_re_field: re_field,
+                displacement_im_field: im_field,
+                displacement_mag_field: mag_field,
+                max_displacement_mag: max_mag,
+                max_displacement_ext_node: max_node,
+                backward_error: sol.backward_error,
+            });
+        }
+
+        let n_freq = responses.len();
+        let sc_res = FreqResponseSubcaseResult {
+            subcase_id: phys.subcase_id,
+            method: "direct".to_string(),
+            dof_layout: phys.physical.dof_layout.clone(),
+            external_ids: case.mesh.external_ids.clone(),
+            coupled_mass: alg.companion_coupled_mass,
+            num_modes_used: None,
+            modal_frequencies_hz: Vec::new(),
+            responses,
+            max_backward_error: max_berr,
+            peak_displacement_mag: peak_mag,
+            peak_frequency_hz: peak_freq,
+        };
+
+        let mut accum = ctx
+            .state_bag
+            .get::<Sol108AccumulatorArtifact>(SLOT_SOL108_ACCUMULATOR)
+            .cloned()
+            .unwrap_or_else(|| Sol108AccumulatorArtifact {
+                versions: phys.versions,
+                start_instant: phys.start_instant,
+                subcases: BTreeMap::new(),
+            });
+        accum.subcases.insert(phys.subcase_id, sc_res);
+        ctx.state_bag
+            .insert(SLOT_SOL108_ACCUMULATOR, Arc::new(accum));
+
+        Ok(serde_json::json!({
+            "subcase_id": phys.subcase_id,
+            "method": "direct",
+            "num_frequencies": n_freq,
+            "max_backward_error": max_berr,
+            "peak_displacement_mag": peak_mag,
+            "peak_frequency_hz": peak_freq,
+        }))
+    }
+}
+
+// ============================================================================
+// 15. `solver.freq_modal` (SOL 111 Modal Frequency Response)
+// ============================================================================
+
+#[derive(Debug, Default)]
+pub struct SolverFreqModalOperator;
+
+impl WorkflowOperator for SolverFreqModalOperator {
+    fn op_id(&self) -> &str {
+        "solver.freq_modal"
+    }
+
+    fn requires_session(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let session = ctx.session.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'solver.freq_modal' requires an active ControlSession",
+            )
+        })?;
+        let case = session.current_case()?;
+
+        let phys_slot = slot_in(ctx, "physical", "sol111.physical");
+        let alg_slot = slot_in(ctx, "algebraic", "sol111.algebraic");
+        let eig_slot = slot_in(ctx, "eigen_solution", "sol111.eigen_solution");
+        let dyn_slot = slot_in(ctx, "dynamic_load", "sol111.dynamic_load");
+
+        let phys = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_modal' missing physical system in '{phys_slot}'"),
+                )
+            })?
+            .clone();
+        let alg = ctx
+            .state_bag
+            .get::<AlgebraicSystemArtifact>(alg_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_modal' missing algebraic system in '{alg_slot}'"),
+                )
+            })?
+            .clone();
+        let eig = ctx
+            .state_bag
+            .get::<EigenSolutionArtifact>(eig_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_modal' missing eigen solution in '{eig_slot}'"),
+                )
+            })?
+            .clone();
+        let dyn_load = ctx
+            .state_bag
+            .get::<DynamicLoadArtifact>(dyn_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Operator 'solver.freq_modal' missing dynamic load in '{dyn_slot}'"),
+                )
+            })?
+            .clone();
+
+        let ov = ctx
+            .state_bag
+            .get::<Sol111ConfigArtifact>(SLOT_SOL111_CONFIG_OVERRIDE);
+        let g_global = ov
+            .and_then(|c| c.0.structural_damping_g)
+            .or_else(|| param_opt_f64(ctx.params, "structural_damping_g"))
+            .unwrap_or(case.param_g);
+        let rayleigh_alpha = ov
+            .map(|c| c.0.rayleigh_alpha)
+            .unwrap_or_else(|| param_f64(ctx.params, "rayleigh_alpha", 0.0));
+        let rayleigh_beta = ov
+            .map(|c| c.0.rayleigh_beta)
+            .unwrap_or_else(|| param_f64(ctx.params, "rayleigh_beta", 0.0));
+
+        let tabdmp = phys
+            .load_case
+            .sdamping_set_id
+            .and_then(|sid| case.tabdmp1s.get(&sid));
+
+        let n_red = alg.reduced.active_dof_count;
+        let modes = &eig.solution.modes;
+        let modal_frequencies_hz: Vec<f64> = modes.iter().map(|m| m.frequency_hz).collect();
+
+        // Precompute per-mode (omega_j^2, omega_j, m_j, g_j, zeta_j) for exact modal projection.
+        struct ModalTerm<'a> {
+            phi: &'a [f64],
+            omega_j: f64,
+            omega_j2: f64,
+            m_j: f64,
+            g_j: f64,
+            zeta_j: f64,
+        }
+        let mut modal_terms = Vec::with_capacity(modes.len());
+        for m in modes {
+            let omega_j2 = m.eigenvalue.max(0.0);
+            let omega_j = omega_j2.sqrt();
+            let f_j = omega_j / (2.0 * std::f64::consts::PI);
+            let m_j = if m.generalized_norm > 0.0 {
+                m.generalized_norm
+            } else {
+                1.0
+            };
+            let (g_tab, zeta_tab) = tabdmp
+                .map(|t| t.evaluate_g_and_zeta(f_j))
+                .unwrap_or((0.0, 0.0));
+            modal_terms.push(ModalTerm {
+                phi: &m.eigenvector,
+                omega_j,
+                omega_j2,
+                m_j,
+                g_j: g_global + g_tab,
+                zeta_j: zeta_tab,
+            });
+        }
+
+        let mut stack = RecoveryStack::new();
+        for (p, tok) in &alg.frames {
+            stack.push(Arc::clone(p), tok.clone());
+        }
+
+        let mut responses = Vec::with_capacity(dyn_load.frequencies_hz.len());
+        let mut peak_mag = 0.0_f64;
+        let mut peak_freq = dyn_load.frequencies_hz.first().copied().unwrap_or(0.0);
+
+        for (k, &f_hz) in dyn_load.frequencies_hz.iter().enumerate() {
+            ctx.cancel.check()?;
+            let omega = 2.0 * std::f64::consts::PI * f_hz;
+            let omega2 = omega * omega;
+            let f_re_red = alg.reduce_vector_homogeneous(&dyn_load.forces_re_full[k])?;
+            let f_im_red = alg.reduce_vector_homogeneous(&dyn_load.forces_im_full[k])?;
+
+            let mut u_re_red = vec![0.0_f64; n_red];
+            let mut u_im_red = vec![0.0_f64; n_red];
+
+            for mt in &modal_terms {
+                let mut p_re = 0.0_f64;
+                let mut p_im = 0.0_f64;
+                for i in 0..n_red {
+                    let phi_i = mt.phi[i];
+                    p_re += phi_i * f_re_red[i];
+                    p_im += phi_i * f_im_red[i];
+                }
+
+                // Denominator: m_j * [ ω_j^2 (1 + i g_j) - ω^2 + i ω (2 ζ_j ω_j + α + β ω_j^2) ]
+                let d_re = mt.m_j * (mt.omega_j2 - omega2);
+                let d_im = mt.m_j
+                    * (mt.g_j * mt.omega_j2
+                        + omega
+                            * (2.0 * mt.zeta_j * mt.omega_j
+                                + rayleigh_alpha
+                                + rayleigh_beta * mt.omega_j2));
+                let denom_sq = d_re * d_re + d_im * d_im;
+                if denom_sq == 0.0 || !denom_sq.is_finite() {
+                    return Err(DiagnosticError::new(
+                        ErrorDomain::PLUGIN,
+                        ErrorCode::NUMERICAL_FAILURE,
+                        format!(
+                            "SOL 111 undamped resonance singularity at f={f_hz:.6} Hz (mode f_j={:.6} Hz)",
+                            mt.omega_j / (2.0 * std::f64::consts::PI)
+                        ),
+                    ));
+                }
+                let q_re = (p_re * d_re + p_im * d_im) / denom_sq;
+                let q_im = (p_im * d_re - p_re * d_im) / denom_sq;
+
+                for i in 0..n_red {
+                    let phi_i = mt.phi[i];
+                    u_re_red[i] += q_re * phi_i;
+                    u_im_red[i] += q_im * phi_i;
+                }
+            }
+
+            let rec_re = stack.recover(SystemSolution {
+                versions: alg.reduced.versions,
+                subcase_id: alg.reduced.subcase_id,
+                u: u_re_red,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+            let rec_im = stack.recover(SystemSolution {
+                versions: alg.reduced.versions,
+                subcase_id: alg.reduced.subcase_id,
+                u: u_im_red,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+
+            let (re_field, im_field, mag_field, max_mag, max_node) = build_complex_nodal_fields(
+                case,
+                &phys.physical.dof_layout,
+                &rec_re.u,
+                &rec_im.u,
+            )?;
+
+            if max_mag > peak_mag {
+                peak_mag = max_mag;
+                peak_freq = f_hz;
+            }
+
+            responses.push(FreqResponsePoint {
+                frequency_hz: f_hz,
+                omega_rad_s: omega,
+                u_re_full: Arc::from(rec_re.u),
+                u_im_full: Arc::from(rec_im.u),
+                displacement_re_field: re_field,
+                displacement_im_field: im_field,
+                displacement_mag_field: mag_field,
+                max_displacement_mag: max_mag,
+                max_displacement_ext_node: max_node,
+                backward_error: eig.solution.stats.max_residual,
+            });
+        }
+
+        let n_freq = responses.len();
+        let n_modes = modes.len();
+        let sc_res = FreqResponseSubcaseResult {
+            subcase_id: phys.subcase_id,
+            method: "modal".to_string(),
+            dof_layout: phys.physical.dof_layout.clone(),
+            external_ids: case.mesh.external_ids.clone(),
+            coupled_mass: eig.coupled_mass,
+            num_modes_used: Some(n_modes),
+            modal_frequencies_hz,
+            responses,
+            max_backward_error: eig.solution.stats.max_residual,
+            peak_displacement_mag: peak_mag,
+            peak_frequency_hz: peak_freq,
+        };
+
+        let mut accum = ctx
+            .state_bag
+            .get::<Sol111AccumulatorArtifact>(SLOT_SOL111_ACCUMULATOR)
+            .cloned()
+            .unwrap_or_else(|| Sol111AccumulatorArtifact {
+                versions: phys.versions,
+                start_instant: phys.start_instant,
+                subcases: BTreeMap::new(),
+            });
+        accum.subcases.insert(phys.subcase_id, sc_res);
+        ctx.state_bag
+            .insert(SLOT_SOL111_ACCUMULATOR, Arc::new(accum));
+
+        Ok(serde_json::json!({
+            "subcase_id": phys.subcase_id,
+            "method": "modal",
+            "num_modes_used": n_modes,
+            "num_frequencies": n_freq,
+            "max_eigen_residual": eig.solution.stats.max_residual,
+            "peak_displacement_mag": peak_mag,
+            "peak_frequency_hz": peak_freq,
         }))
     }
 }

@@ -10,13 +10,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
     AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, CompositePly, ConstraintId,
-    ConstraintRowKind, ConstraintSet, ConstraintTerm, DofKind, EigenMethodSpec, EigenNormSpec,
-    ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId, IndependentLoadCase,
-    Line2ElementAux, LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow,
-    LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup,
-    PointMassElement, PropertyId, PropertySpec, RotationalBodyForce, ScalarMassElement,
-    ScalarSpringElement, SectionSpec, ShellMaterialOrientation, ShellThermalLoad,
-    Solid3DFormulation, SolutionType, SurfaceTraction, ThermalLoadSet, VaryingSurfaceTraction,
+    ConstraintRowKind, ConstraintSet, ConstraintTerm, DareaLoad, DloadCombo, DofKind,
+    DynamicLoadType, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId,
+    FrameKind, FrequencySpec, FrequencyTable, GroupId, IndependentLoadCase, Line2ElementAux,
+    LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
+    LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NodalLoad, NodeId,
+    PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Rload1, Rload2,
+    RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
+    ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SurfaceTraction,
+    TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -469,6 +471,16 @@ struct RawLoadCombo {
     line: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RawDarea {
+    sid: i64,
+    gid: i64,
+    dofs: Vec<DofKind>,
+    scale: f64,
+    file: Option<String>,
+    line: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ParsedSubcase {
     id: u32,
@@ -480,6 +492,10 @@ struct ParsedSubcase {
     temp_init: Option<i64>,
     method: Option<i64>,
     statsub: Option<i64>,
+    frequency: Option<i64>,
+    dload: Option<i64>,
+    sdamping: Option<i64>,
+    loadset: Option<i64>,
 }
 
 fn build_case_ir(
@@ -531,6 +547,22 @@ fn build_case_ir(
                     "SOL",
                     Some("SOL 106".to_string()),
                     "Nonlinear static analysis (SOL 106)",
+                ));
+            }
+            "108" | "SEDFREQ" | "DFREQ" => {
+                sol_type = SolutionType::DirectFreqResponse108;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 108".to_string()),
+                    format!("Direct frequency response analysis (SOL {sol} -> SOL 108)"),
+                ));
+            }
+            "111" | "SEMFREQ" | "MFREQ" => {
+                sol_type = SolutionType::ModalFreqResponse111;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 111".to_string()),
+                    format!("Modal frequency response analysis (SOL {sol} -> SOL 111)"),
                 ));
             }
             other => {
@@ -629,6 +661,14 @@ fn build_case_ir(
     let mut raw_gravs: Vec<RawGrav> = Vec::new();
     let mut raw_load_combos: Vec<RawLoadCombo> = Vec::new();
     let mut eigen_methods: BTreeMap<u32, EigenMethodSpec> = BTreeMap::new();
+    let mut frequency_tables: BTreeMap<u32, FrequencyTable> = BTreeMap::new();
+    let mut table_d1s: BTreeMap<u32, TableD1> = BTreeMap::new();
+    let mut raw_dareas: Vec<RawDarea> = Vec::new();
+    let mut rload1s: Vec<Rload1> = Vec::new();
+    let mut rload2s: Vec<Rload2> = Vec::new();
+    let mut dload_combos: BTreeMap<u32, DloadCombo> = BTreeMap::new();
+    let mut lseqs: Vec<LseqEntry> = Vec::new();
+    let mut tabdmp1s: BTreeMap<u32, TabDmp1> = BTreeMap::new();
 
     for card in &parsed.bulk_cards {
         match card.name.as_str() {
@@ -1501,6 +1541,146 @@ fn build_case_ir(
                 report.record(
                     ReportItem::exact("LOAD", None, "Linear load combination")
                         .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "FREQ" => {
+                let (sid, spec) = parse_freq(card)?;
+                let entry = frequency_tables
+                    .entry(sid)
+                    .or_insert_with(|| FrequencyTable {
+                        id: sid,
+                        specs: Vec::new(),
+                    });
+                entry.specs.push(spec);
+                report.record(
+                    ReportItem::exact(
+                        "FREQ",
+                        Some(format!("FrequencyTable({sid})")),
+                        "Explicit excitation frequency list",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "FREQ1" => {
+                let (sid, spec) = parse_freq1(card)?;
+                let entry = frequency_tables
+                    .entry(sid)
+                    .or_insert_with(|| FrequencyTable {
+                        id: sid,
+                        specs: Vec::new(),
+                    });
+                entry.specs.push(spec);
+                report.record(
+                    ReportItem::exact(
+                        "FREQ1",
+                        Some(format!("FrequencyTable({sid})")),
+                        "Linear excitation frequency sweep",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "FREQ2" => {
+                let (sid, spec) = parse_freq2(card)?;
+                let entry = frequency_tables
+                    .entry(sid)
+                    .or_insert_with(|| FrequencyTable {
+                        id: sid,
+                        specs: Vec::new(),
+                    });
+                entry.specs.push(spec);
+                report.record(
+                    ReportItem::exact(
+                        "FREQ2",
+                        Some(format!("FrequencyTable({sid})")),
+                        "Logarithmic excitation frequency sweep",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TABLED1" => {
+                let tbl = parse_tabled1(card)?;
+                let tid = tbl.id;
+                table_d1s.insert(tid, tbl);
+                report.record(
+                    ReportItem::exact(
+                        "TABLED1",
+                        Some(format!("TableD1({tid})")),
+                        "Dynamic frequency-response tabular function",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TABDMP1" => {
+                let td = parse_tabdmp1(card)?;
+                let tid = td.id;
+                tabdmp1s.insert(tid, td);
+                report.record(
+                    ReportItem::exact(
+                        "TABDMP1",
+                        Some(format!("TabDmp1({tid})")),
+                        "Modal damping vs frequency table",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "DAREA" => {
+                let entries = parse_darea(card)?;
+                raw_dareas.extend(entries);
+                report.record(
+                    ReportItem::exact("DAREA", None, "Dynamic load spatial scale factor")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "RLOAD1" => {
+                let rl = parse_rload1(card)?;
+                let sid = rl.sid;
+                rload1s.push(rl);
+                report.record(
+                    ReportItem::exact(
+                        "RLOAD1",
+                        Some(format!("Rload1({sid})")),
+                        "Frequency-dependent dynamic load (real/imaginary form)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "RLOAD2" => {
+                let rl = parse_rload2(card)?;
+                let sid = rl.sid;
+                rload2s.push(rl);
+                report.record(
+                    ReportItem::exact(
+                        "RLOAD2",
+                        Some(format!("Rload2({sid})")),
+                        "Frequency-dependent dynamic load (magnitude/phase form)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "DLOAD" => {
+                let dl = parse_dload_combo(card)?;
+                let sid = dl.sid;
+                dload_combos.insert(sid, dl);
+                report.record(
+                    ReportItem::exact(
+                        "DLOAD",
+                        Some(format!("DloadCombo({sid})")),
+                        "Dynamic load linear combination",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "LSEQ" => {
+                let ls = parse_lseq(card)?;
+                let sid = ls.sid;
+                lseqs.push(ls);
+                report.record(
+                    ReportItem::exact(
+                        "LSEQ",
+                        Some(format!("Lseq({sid})")),
+                        "Static-to-dynamic spatial load set mapping",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
                 );
             }
             "PARAM" => {
@@ -3818,6 +3998,39 @@ fn build_case_ir(
         .max(0) as u32
         + 1;
 
+    let mut darea_loads: Vec<DareaLoad> = Vec::with_capacity(raw_dareas.len());
+    for da in &raw_dareas {
+        let sid = u32::try_from(da.sid).map_err(|_| {
+            DeckError::parse_error(
+                da.file.as_deref(),
+                da.line,
+                Some("DAREA"),
+                format!("DAREA SID {} must be a positive integer", da.sid),
+            )
+        })?;
+        let nid = mesh.external_ids.internal_node_id(da.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                da.file.as_deref(),
+                da.line,
+                Some("DAREA"),
+                format!("DAREA {sid} references undefined GRID/SPOINT {}", da.gid),
+            )
+        })?;
+        let dofs: Vec<DofKind> = if da.dofs.is_empty() {
+            vec![DofKind::Tx]
+        } else {
+            da.dofs.clone()
+        };
+        for dof in dofs {
+            darea_loads.push(DareaLoad {
+                sid,
+                node_id: nid,
+                dof,
+                scale: da.scale,
+            });
+        }
+    }
+
     let effective_subcases = if subcases.is_empty() {
         // Synthesize a single default independent load case for bulk-only decks.
         let default_spc = spc_sets.keys().next().copied();
@@ -3825,6 +4038,15 @@ fn build_case_ir(
         let default_load = final_load_sets.keys().next().copied().map(|v| v as i64);
         let default_temp = thermal_load_sets.keys().next().copied().map(|v| v as i64);
         let default_method = eigen_methods.keys().next().copied().map(|v| v as i64);
+        let default_freq = frequency_tables.keys().next().copied().map(|v| v as i64);
+        let default_dload = dload_combos
+            .keys()
+            .next()
+            .copied()
+            .or_else(|| rload1s.first().map(|r| r.sid))
+            .or_else(|| rload2s.first().map(|r| r.sid))
+            .map(|v| v as i64);
+        let default_loadset = lseqs.first().map(|l| l.sid as i64);
         vec![ParsedSubcase {
             id: 1,
             label: Some("DEFAULT".to_string()),
@@ -3835,6 +4057,10 @@ fn build_case_ir(
             temp_init: None,
             method: default_method,
             statsub: None,
+            frequency: default_freq,
+            dload: default_dload,
+            sdamping: None,
+            loadset: default_loadset,
         }]
     } else {
         subcases
@@ -3848,12 +4074,24 @@ fn build_case_ir(
                     DeckError::InvalidModel(format!("SUBCASE {} LOAD={lid} invalid", sc.id))
                 })?;
                 if !final_load_sets.contains_key(&uid) {
-                    return Err(DeckError::InvalidModel(format!(
-                        "SUBCASE {} references undefined LOAD set {lid}",
-                        sc.id
-                    )));
+                    if sol_type == SolutionType::NormalModes103 {
+                        report.record(ReportItem::ignored_non_physical(
+                            "LOAD=",
+                            format!(
+                                "Warning: SUBCASE {} references undefined LOAD set {lid}, unused in SOL 103 normal modes (ignored)",
+                                sc.id
+                            ),
+                        ));
+                        None
+                    } else {
+                        return Err(DeckError::InvalidModel(format!(
+                            "SUBCASE {} references undefined LOAD set {lid}",
+                            sc.id
+                        )));
+                    }
+                } else {
+                    Some(uid)
                 }
-                Some(uid)
             }
             None => None,
         };
@@ -3983,6 +4221,63 @@ fn build_case_ir(
             }
             None => None,
         };
+        let frequency_set_id = match sc.frequency {
+            Some(fid) => {
+                let uid = u32::try_from(fid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} FREQUENCY={fid} invalid", sc.id))
+                })?;
+                if !frequency_tables.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined FREQUENCY set {fid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let dload_set_id = match sc.dload {
+            Some(did) => {
+                let uid = u32::try_from(did).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} DLOAD={did} invalid", sc.id))
+                })?;
+                let exists = dload_combos.contains_key(&uid)
+                    || rload1s.iter().any(|r| r.sid == uid)
+                    || rload2s.iter().any(|r| r.sid == uid);
+                if !exists {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined DLOAD/RLOAD set {did}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let sdamping_set_id = match sc.sdamping {
+            Some(sdid) => {
+                let uid = u32::try_from(sdid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} SDAMPING={sdid} invalid", sc.id))
+                })?;
+                if !tabdmp1s.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined SDAMPING (TABDMP1) set {sdid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let loadset_id = match sc.loadset {
+            Some(lsid) => {
+                let uid = u32::try_from(lsid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} LOADSET={lsid} invalid", sc.id))
+                })?;
+                Some(uid)
+            }
+            None => None,
+        };
 
         let name = sc
             .label
@@ -3996,8 +4291,28 @@ fn build_case_ir(
             temp_init_set_id,
             method_id,
             statsub_id,
+            frequency_set_id,
+            dload_set_id,
+            sdamping_set_id,
+            loadset_id,
         });
     }
+
+    let param_g = metadata
+        .get("nastran.param.G")
+        .and_then(|v| parse_nastran_f64(v).ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let param_w3 = metadata
+        .get("nastran.param.W3")
+        .and_then(|v| parse_nastran_f64(v).ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let param_w4 = metadata
+        .get("nastran.param.W4")
+        .and_then(|v| parse_nastran_f64(v).ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
 
     let has_discrete_or_1d = !springs.is_empty()
         || !bushings.is_empty()
@@ -4048,6 +4363,17 @@ fn build_case_ir(
         sol_type,
         eigen_methods,
         coupled_mass,
+        frequency_tables,
+        table_d1s,
+        darea_loads,
+        rload1s,
+        rload2s,
+        dload_combos,
+        lseqs,
+        tabdmp1s,
+        param_g,
+        param_w3,
+        param_w4,
     };
 
     case.validate()?;
@@ -4092,6 +4418,10 @@ fn parse_case_control(
     let mut global_temp_init: Option<i64> = None;
     let mut global_method: Option<i64> = None;
     let mut global_statsub: Option<i64> = None;
+    let mut global_frequency: Option<i64> = None;
+    let mut global_dload: Option<i64> = None;
+    let mut global_sdamping: Option<i64> = None;
+    let mut global_loadset: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -4118,6 +4448,10 @@ fn parse_case_control(
                 temp_init: global_temp_init,
                 method: global_method,
                 statsub: global_statsub,
+                frequency: global_frequency,
+                dload: global_dload,
+                sdamping: global_sdamping,
+                loadset: global_loadset,
             });
             in_subcase = true;
             report.record(
@@ -4336,6 +4670,91 @@ fn parse_case_control(
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if matches_nastran_abbrev(&key_base, "FREQUENCY", 4) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.frequency = Some(val);
+                    }
+                } else {
+                    global_frequency = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "FREQUENCY=",
+                        Some(format!("FREQUENCY({val})")),
+                        "Case Control excitation frequency table selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if matches_nastran_abbrev(&key_base, "DLOAD", 4) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.dload = Some(val);
+                    }
+                } else {
+                    global_dload = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "DLOAD=",
+                        Some(format!("DLOAD({val})")),
+                        "Case Control dynamic load set selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if matches_nastran_abbrev(&key_base, "SDAMPING", 5) {
+            let modifier = lhs_raw
+                .split_once('(')
+                .and_then(|(_, after)| after.split(')').next())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if !modifier.is_empty() && !matches_nastran_abbrev(&modifier, "STRUCTURE", 4) {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        &key_base,
+                        format!("Unsupported SDAMPING({modifier}) directive `{text}` (Fail-Closed)"),
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            } else if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.sdamping = Some(val);
+                    }
+                } else {
+                    global_sdamping = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "SDAMPING=",
+                        Some(format!("SDAMPING({val})")),
+                        "Case Control modal damping table selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if matches_nastran_abbrev(&key_base, "LOADSET", 5) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.loadset = Some(val);
+                    }
+                } else {
+                    global_loadset = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "LOADSET=",
+                        Some(format!("LOADSET({val})")),
+                        "Case Control static-to-dynamic LSEQ loadset selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
         } else if is_non_physical_case_control_key(&key_base) {
             report.record(
                 ReportItem::ignored_non_physical(
@@ -4362,7 +4781,11 @@ fn parse_case_control(
             || global_temp_load.is_some()
             || global_temp_init.is_some()
             || global_method.is_some()
-            || global_statsub.is_some())
+            || global_statsub.is_some()
+            || global_frequency.is_some()
+            || global_dload.is_some()
+            || global_sdamping.is_some()
+            || global_loadset.is_some())
     {
         subcases.push(ParsedSubcase {
             id: 1,
@@ -4374,6 +4797,10 @@ fn parse_case_control(
             temp_init: global_temp_init,
             method: global_method,
             statsub: global_statsub,
+            frequency: global_frequency,
+            dload: global_dload,
+            sdamping: global_sdamping,
+            loadset: global_loadset,
         });
     }
 
@@ -4633,6 +5060,43 @@ fn classify_param_card(
         return;
     }
 
+    if matches!(param_name.as_str(), "G" | "W3" | "W4") {
+        let parsed_val = if param_val.is_empty() {
+            Ok(0.0)
+        } else {
+            parse_nastran_f64(&param_val)
+        };
+        match parsed_val {
+            Ok(v) if v.is_finite() => {
+                let slot = match param_name.as_str() {
+                    "G" => format!("CaseIR.param_g({v})"),
+                    "W3" => format!("CaseIR.param_w3({v})"),
+                    _ => format!("CaseIR.param_w4({v})"),
+                };
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some(slot),
+                        format!("Structural damping parameter PARAM,{param_name},{v}"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!(
+                            "Invalid PARAM,{param_name},{param_val} (expected finite float, Fail-Closed)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
     let is_non_physical_param = param_name.starts_with("PRT")
         || matches!(
             param_name.as_str(),
@@ -4642,6 +5106,8 @@ fn classify_param_card(
                 | "OGEOM"
                 | "OUGCORD"
                 | "OUTOPT"
+                | "OMID"
+                | "PCOMPRM"
                 | "NOCOMPS"
                 | "GRDPNT"
                 | "NEWSEQ"
@@ -7840,4 +8306,437 @@ fn compute_face_outward_normal(
         let dy = p1[1] - p0[1];
         normalize3([dy, -dx, 0.0]).unwrap_or([0.0, 0.0, 1.0])
     }
+}
+
+fn parse_freq(card: &RawBulkCard) -> Result<(u32, FrequencySpec), DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("FREQ"),
+            format!("FREQ SID {sid_raw} must be positive"),
+        )
+    })?;
+    let mut freqs = Vec::new();
+    for raw in card.fields.iter().skip(1) {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let f = parse_nastran_f64(t).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("FREQ"), e)
+        })?;
+        freqs.push(f);
+    }
+    Ok((sid, FrequencySpec::Explicit(freqs)))
+}
+
+fn parse_freq1(card: &RawBulkCard) -> Result<(u32, FrequencySpec), DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("FREQ1"),
+            format!("FREQ1 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let f1 = opt_f64(card, 1)?.unwrap_or(0.0);
+    let df = opt_f64(card, 2)?.unwrap_or(0.0);
+    let ndf_raw = opt_i64(card, 3)?.unwrap_or(1);
+    let ndf = usize::try_from(ndf_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("FREQ1"),
+            format!("FREQ1 NDF {ndf_raw} must be non-negative"),
+        )
+    })?;
+    Ok((sid, FrequencySpec::Linear { f1, df, ndf }))
+}
+
+fn parse_freq2(card: &RawBulkCard) -> Result<(u32, FrequencySpec), DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("FREQ2"),
+            format!("FREQ2 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let f1 = opt_f64(card, 1)?.ok_or_else(|| {
+        DeckError::parse_error(card.file.as_deref(), card.line, Some("FREQ2"), "missing F1")
+    })?;
+    let f2 = opt_f64(card, 2)?.ok_or_else(|| {
+        DeckError::parse_error(card.file.as_deref(), card.line, Some("FREQ2"), "missing F2")
+    })?;
+    let ndf_raw = opt_i64(card, 3)?.unwrap_or(1);
+    let ndf = usize::try_from(ndf_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("FREQ2"),
+            format!("FREQ2 NDF {ndf_raw} must be non-negative"),
+        )
+    })?;
+    Ok((sid, FrequencySpec::Logarithmic { f1, f2, ndf }))
+}
+
+fn parse_interp_mode(raw: Option<&str>) -> TableInterpMode {
+    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+        Some("LOG") => TableInterpMode::Log,
+        _ => TableInterpMode::Linear,
+    }
+}
+
+fn parse_table_xy_pairs(card: &RawBulkCard, start_idx: usize) -> Result<Vec<(f64, f64)>, DeckError> {
+    let mut tokens: Vec<&str> = Vec::new();
+    for f in card.fields.iter().skip(start_idx) {
+        let t = f.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.eq_ignore_ascii_case("ENDT") {
+            break;
+        }
+        if t.eq_ignore_ascii_case("SKIP") {
+            continue;
+        }
+        tokens.push(t);
+    }
+    if tokens.len() % 2 != 0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!("{} expects (x, y) pairs before ENDT, got {} tokens", card.name, tokens.len()),
+        ));
+    }
+    let mut pts = Vec::with_capacity(tokens.len() / 2);
+    for pair in tokens.chunks_exact(2) {
+        let x = parse_nastran_f64(pair[0]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        let y = parse_nastran_f64(pair[1]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        pts.push((x, y));
+    }
+    Ok(pts)
+}
+
+fn parse_tabled1(card: &RawBulkCard) -> Result<TableD1, DeckError> {
+    let tid_raw = req_i64(card, 0, "TID")?;
+    let id = u32::try_from(tid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TABLED1"),
+            format!("TABLED1 TID {tid_raw} must be positive"),
+        )
+    })?;
+    let x_axis = parse_interp_mode(card.fields.get(1).map(String::as_str));
+    let y_axis = parse_interp_mode(card.fields.get(2).map(String::as_str));
+    let points = parse_table_xy_pairs(card, 8)?;
+    Ok(TableD1 {
+        id,
+        x_axis,
+        y_axis,
+        points,
+    })
+}
+
+fn parse_tabdmp1(card: &RawBulkCard) -> Result<TabDmp1, DeckError> {
+    let tid_raw = req_i64(card, 0, "TID")?;
+    let id = u32::try_from(tid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TABDMP1"),
+            format!("TABDMP1 TID {tid_raw} must be positive"),
+        )
+    })?;
+    let damping_type = match card
+        .fields
+        .get(1)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("CRIT") => ModalDampingType::Crit,
+        Some("Q") => ModalDampingType::Q,
+        Some("G") | Some("") | None => ModalDampingType::G,
+        Some(other) => {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("TABDMP1"),
+                format!("TABDMP1 {id} unsupported TYPE `{other}` (expected G, CRIT, or Q)"),
+            ));
+        }
+    };
+    let points = parse_table_xy_pairs(card, 8)?;
+    Ok(TabDmp1 {
+        id,
+        damping_type,
+        points,
+    })
+}
+
+fn parse_darea(card: &RawBulkCard) -> Result<Vec<RawDarea>, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let mut out = Vec::new();
+    for base in [1usize, 4usize] {
+        let Some(gid) = opt_i64(card, base)? else {
+            continue;
+        };
+        let comp_raw = card
+            .fields
+            .get(base + 1)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let dofs = if comp_raw.is_empty() || comp_raw == "0" {
+            Vec::new()
+        } else {
+            parse_nastran_dofs(comp_raw, card)?
+        };
+        let scale = opt_f64(card, base + 2)?.unwrap_or(0.0);
+        out.push(RawDarea {
+            sid,
+            gid,
+            dofs,
+            scale,
+            file: card.file.clone(),
+            line: card.line,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_table_id_or_const(
+    card: &RawBulkCard,
+    idx: usize,
+    field_name: &str,
+) -> Result<(Option<u32>, Option<f64>), DeckError> {
+    let raw = card.fields.get(idx).map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return Ok((None, None));
+    }
+    let looks_float = raw.contains('.')
+        || raw.contains('e')
+        || raw.contains('E')
+        || raw.contains('d')
+        || raw.contains('D')
+        || raw[1..].contains('+')
+        || raw[1..].contains('-');
+    if looks_float {
+        let v = parse_nastran_f64(raw).map_err(|e| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some(&card.name),
+                format!("field {field_name}: {e}"),
+            )
+        })?;
+        return Ok((None, Some(v)));
+    }
+    match parse_nastran_i64(raw) {
+        Ok(0) => Ok((None, None)),
+        Ok(id) if id > 0 => Ok((Some(id as u32), None)),
+        Ok(id) => Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!("field {field_name}: invalid negative table ID {id}"),
+        )),
+        Err(_) => {
+            let v = parse_nastran_f64(raw).map_err(|e| {
+                DeckError::parse_error(
+                    card.file.as_deref(),
+                    card.line,
+                    Some(&card.name),
+                    format!("field {field_name}: {e}"),
+                )
+            })?;
+            Ok((None, Some(v)))
+        }
+    }
+}
+
+fn parse_dynamic_load_type(card: &RawBulkCard, idx: usize) -> Result<DynamicLoadType, DeckError> {
+    let raw = card
+        .fields
+        .get(idx)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    match raw.as_str() {
+        "" | "0" | "LOAD" | "LOA" | "FORCE" => Ok(DynamicLoadType::Load),
+        "1" | "DISP" | "DIS" => Ok(DynamicLoadType::Disp),
+        "2" | "VELO" | "VEL" => Ok(DynamicLoadType::Velo),
+        "3" | "ACCE" | "ACC" => Ok(DynamicLoadType::Acce),
+        other => Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!("unsupported {} TYPE `{other}`", card.name),
+        )),
+    }
+}
+
+fn parse_rload1(card: &RawBulkCard) -> Result<Rload1, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RLOAD1"),
+            format!("RLOAD1 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let excite_raw = req_i64(card, 1, "EXCITEID")?;
+    let excite_id = u32::try_from(excite_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RLOAD1"),
+            format!("RLOAD1 EXCITEID {excite_raw} must be positive"),
+        )
+    })?;
+    let delay = opt_f64(card, 2)?.unwrap_or(0.0);
+    let dphase = opt_f64(card, 3)?.unwrap_or(0.0);
+    let (tc_table_id, tc_const) = parse_table_id_or_const(card, 4, "TC")?;
+    let (td_table_id, td_const) = parse_table_id_or_const(card, 5, "TD")?;
+    let load_type = parse_dynamic_load_type(card, 6)?;
+    Ok(Rload1 {
+        sid,
+        excite_id,
+        delay,
+        dphase,
+        tc_table_id,
+        td_table_id,
+        tc_const,
+        td_const,
+        load_type,
+    })
+}
+
+fn parse_rload2(card: &RawBulkCard) -> Result<Rload2, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RLOAD2"),
+            format!("RLOAD2 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let excite_raw = req_i64(card, 1, "EXCITEID")?;
+    let excite_id = u32::try_from(excite_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RLOAD2"),
+            format!("RLOAD2 EXCITEID {excite_raw} must be positive"),
+        )
+    })?;
+    let delay = opt_f64(card, 2)?.unwrap_or(0.0);
+    let dphase = opt_f64(card, 3)?.unwrap_or(0.0);
+    let (tb_table_id, tb_const) = parse_table_id_or_const(card, 4, "TB")?;
+    let (tp_table_id, tp_const) = parse_table_id_or_const(card, 5, "TP")?;
+    let load_type = parse_dynamic_load_type(card, 6)?;
+    Ok(Rload2 {
+        sid,
+        excite_id,
+        delay,
+        dphase,
+        tb_table_id,
+        tp_table_id,
+        tb_const,
+        tp_const,
+        load_type,
+    })
+}
+
+fn parse_dload_combo(card: &RawBulkCard) -> Result<DloadCombo, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("DLOAD"),
+            format!("DLOAD SID {sid_raw} must be positive"),
+        )
+    })?;
+    let scale = opt_f64(card, 1)?.unwrap_or(1.0);
+    let non_empty: Vec<&str> = card
+        .fields
+        .get(2..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() % 2 != 0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("DLOAD"),
+            format!("DLOAD {sid} expects (Si, Li) pairs"),
+        ));
+    }
+    let mut terms = Vec::with_capacity(non_empty.len() / 2);
+    for pair in non_empty.chunks_exact(2) {
+        let si = parse_nastran_f64(pair[0]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("DLOAD"), e)
+        })?;
+        let li_raw = parse_nastran_i64(pair[1]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("DLOAD"), e)
+        })?;
+        let li = u32::try_from(li_raw).map_err(|_| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("DLOAD"),
+                format!("DLOAD {sid} load ID {li_raw} must be positive"),
+            )
+        })?;
+        terms.push((si, li));
+    }
+    Ok(DloadCombo { sid, scale, terms })
+}
+
+fn parse_lseq(card: &RawBulkCard) -> Result<LseqEntry, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("LSEQ"),
+            format!("LSEQ SID {sid_raw} must be positive"),
+        )
+    })?;
+    let excite_raw = req_i64(card, 1, "DAREA")?;
+    let excite_id = u32::try_from(excite_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("LSEQ"),
+            format!("LSEQ DAREA {excite_raw} must be positive"),
+        )
+    })?;
+    let load_set_id = match opt_i64(card, 2)? {
+        Some(v) if v > 0 => Some(v as u32),
+        _ => None,
+    };
+    let temp_load_set_id = match opt_i64(card, 3)? {
+        Some(v) if v > 0 => Some(v as u32),
+        _ => None,
+    };
+    Ok(LseqEntry {
+        sid,
+        excite_id,
+        load_set_id,
+        temp_load_set_id,
+    })
 }

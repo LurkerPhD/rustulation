@@ -1438,6 +1438,17 @@ fn build_abaqus_case_ir(
         sol_type: kits::variational::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
+        frequency_tables: BTreeMap::new(),
+        table_d1s: BTreeMap::new(),
+        darea_loads: Vec::new(),
+        rload1s: Vec::new(),
+        rload2s: Vec::new(),
+        dload_combos: BTreeMap::new(),
+        lseqs: Vec::new(),
+        tabdmp1s: BTreeMap::new(),
+        param_g: 0.0,
+        param_w3: 0.0,
+        param_w4: 0.0,
     };
 
     case.validate()?;

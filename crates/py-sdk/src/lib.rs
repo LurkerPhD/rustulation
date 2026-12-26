@@ -6,6 +6,7 @@ mod deck_io;
 mod eigen_py;
 mod errors;
 mod field_buffer;
+mod freq_py;
 mod p2_ext;
 mod session;
 mod sol106;
@@ -23,6 +24,9 @@ use crate::eigen_py::{
 };
 use crate::errors::register_exceptions;
 use crate::field_buffer::PyFieldBuffer;
+use crate::freq_py::{
+    PyFreqResponsePoint, PyFreqResponseSubcaseResult, PySol108Result, PySol111Result,
+};
 use crate::p2_ext::{run_explicit_chunk_demo, PyExplicitStepper, PyExpr};
 use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
@@ -84,6 +88,10 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol106Result>()?;
     m.add_class::<PySol106Stepper>()?;
     m.add_class::<PySol106Anchor>()?;
+    m.add_class::<PyFreqResponsePoint>()?;
+    m.add_class::<PyFreqResponseSubcaseResult>()?;
+    m.add_class::<PySol108Result>()?;
+    m.add_class::<PySol111Result>()?;
     m.add_class::<PyStateBag>()?;
     m.add_class::<PyExpr>()?;
     m.add_class::<PyExplicitStepper>()?;

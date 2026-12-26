@@ -1972,11 +1972,13 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
         ("sol_103", rsl.trace_canonical_sol_103),
         ("sol_105", rsl.trace_canonical_sol_105),
         ("sol_106", rsl.trace_canonical_sol_106),
+        ("sol_108", rsl.trace_canonical_sol_108),
+        ("sol_111", rsl.trace_canonical_sol_111),
     ],
 )
 def test_w10_mandatory_ci_drift_guard_embedded_sol_workflows(sol_name: str, trace_fn):
-    """Mandatory CI drift-guard (§8.5): live-traces `sol_{101,103,105,106}.py` and asserts
-    exact canonical JSON equality against `crates/control/workflows/sol_{101,103,105,106}.workflow.json`."""
+    """Mandatory CI drift-guard (§8.5): live-traces `sol_{101,103,105,106,108,111}.py` and asserts
+    exact canonical JSON equality against `crates/control/workflows/sol_{101,103,105,106,108,111}.workflow.json`."""
     embedded_path = REPO_ROOT / "crates" / "control" / "workflows" / f"{sol_name}.workflow.json"
     assert embedded_path.is_file(), f"Missing embedded workflow JSON: {embedded_path}"
 
@@ -2201,6 +2203,121 @@ def test_w10_trace_and_portable_replay_all_four_sols_and_callback_rejection(tmp_
     assert rep105["sol105"][0]["preload_subcase_id"] == 1
     assert rep105["sol105"][0]["num_modes"] == 2
     assert rep105["sol105"][0]["max_eigen_residual"] < 1e-8
+
+
+def test_w11_sol108_and_sol111_eager_session_and_portable_replay(tmp_path: Path):
+    """Wave 11: Verify SOL 108 (Direct) and SOL 111 (Modal) white-box Eager, Session.solve_sol108/111,
+    and Portable workflow trace/replay match analytical SDOF response to < 1e-12."""
+    import math
+
+    k_val = 4000.0
+    m_val = 1.0
+    g_val = 0.05
+    f0 = 10.0
+    f_res = math.sqrt(k_val / m_val) / (2.0 * math.pi)
+    freqs = [0.0, 5.0, f_res, 20.0]
+
+    bdf108 = tmp_path / "sdof_108.bdf"
+    bdf108.write_text(
+        "\n".join(
+            [
+                "SOL 108",
+                "CEND",
+                "SPC = 1",
+                "FREQUENCY = 10",
+                "DLOAD = 20",
+                "BEGIN BULK",
+                f"PARAM,G,{g_val}",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 1.0, 0.0, 0.0",
+                "SPC1, 1, 123456, 1",
+                "SPC1, 1, 23456, 2",
+                f"CELAS2, 1, {k_val}, 1, 1, 2, 1",
+                f"CONM2, 2, 2, 0, {m_val}",
+                f"DAREA, 30, 2, 1, {f0}",
+                "TABLED1, 40",
+                ", 0.0, 1.0, 100.0, 1.0, ENDT",
+                "RLOAD1, 20, 30, , , 40",
+                f"FREQ, 10, {freqs[0]}, {freqs[1]}, {freqs[2]:.12f}, {freqs[3]}",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bdf111 = tmp_path / "sdof_111.bdf"
+    bdf111.write_text(
+        "\n".join(
+            [
+                "SOL 111",
+                "CEND",
+                "SPC = 1",
+                "METHOD = 1",
+                "FREQUENCY = 10",
+                "DLOAD = 20",
+                "BEGIN BULK",
+                f"PARAM,G,{g_val}",
+                "EIGRL, 1, , , 1",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 1.0, 0.0, 0.0",
+                "SPC1, 1, 123456, 1",
+                "SPC1, 1, 23456, 2",
+                f"CELAS2, 1, {k_val}, 1, 1, 2, 1",
+                f"CONM2, 2, 2, 0, {m_val}",
+                f"DAREA, 30, 2, 1, {f0}",
+                "TABLED1, 40",
+                ", 0.0, 1.0, 100.0, 1.0, ENDT",
+                "RLOAD1, 20, 30, , , 40",
+                f"FREQ, 10, {freqs[0]}, {freqs[1]}, {freqs[2]:.12f}, {freqs[3]}",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sess108 = Session.from_bdf(str(bdf108))
+    out108 = rsl.run_sol_108(sess108)
+    direct_res = sess108.solve_sol108()
+    sc108_eager = out108.result.first_subcase()
+    sc108_sess = direct_res.first_subcase()
+    assert sc108_eager.num_frequencies == 4
+    assert sc108_eager.max_backward_error < 1e-12
+
+    sess111 = Session.from_bdf(str(bdf111))
+    out111 = rsl.run_sol_111(sess111, eigen_tol=1e-12)
+    modal_res = sess111.solve_sol111(eigen_tol=1e-12)
+    sc111_eager = out111.result.first_subcase()
+    sc111_sess = modal_res.first_subcase()
+    assert sc111_eager.num_modes_used == 1
+    assert sc111_eager.num_frequencies == 4
+
+    for idx, f_hz in enumerate(freqs):
+        omega = 2.0 * math.pi * f_hz
+        z_re = k_val - m_val * omega * omega
+        z_im = g_val * k_val
+        u_amp_exact = f0 / math.hypot(z_re, z_im)
+        for sc in (sc108_eager, sc108_sess, sc111_eager, sc111_sess):
+            pt = sc.response(idx)
+            assert abs(pt.max_displacement_mag - u_amp_exact) / u_amp_exact < 1e-12
+
+    # Trace + pure-Rust Portable replay for BOTH SOL 108 and SOL 111
+    with trace_workflow("w11_traced_sol108", tier=ExecutionTier.TRACEABLE) as wf108:
+        m108 = ops.load_deck(bdf108)
+        rsl.run_sol_108(m108)
+    rep108 = wf108.replay()
+    assert len(rep108["sol108"]) == 1
+    assert rep108["sol108"][0]["max_backward_error"] < 1e-12
+
+    with trace_workflow("w11_traced_sol111", tier=ExecutionTier.TRACEABLE) as wf111:
+        m111 = ops.load_deck(bdf111)
+        rsl.run_sol_111(m111, eigen_tol=1e-12)
+    rep111 = wf111.replay()
+    assert len(rep111["sol111"]) == 1
+    assert rep111["sol111"][0]["num_modes_used"] == 1
+    assert abs(rep111["sol111"][0]["peak_displacement_mag"] - rep108["sol108"][0]["peak_displacement_mag"]) < 1e-12
+
 
 
 

@@ -39,12 +39,14 @@ use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
 use crate::sol106::{Sol106Config, Sol106RunResult};
 use crate::sol_ops::{
     AttemptIdArtifact, Sol101OverrideConfigsArtifact, Sol103ConfigArtifact, Sol105ConfigArtifact,
-    Sol106ConfigArtifact, SLOT_SOL101_ATTEMPT_ID, SLOT_SOL101_OVERRIDE_CONFIGS,
-    SLOT_SOL103_CONFIG_OVERRIDE, SLOT_SOL105_CONFIG_OVERRIDE, SLOT_SOL106_CONFIG_OVERRIDE,
+    Sol106ConfigArtifact, Sol108ConfigArtifact, Sol111ConfigArtifact, SLOT_SOL101_ATTEMPT_ID,
+    SLOT_SOL101_OVERRIDE_CONFIGS, SLOT_SOL103_CONFIG_OVERRIDE, SLOT_SOL105_CONFIG_OVERRIDE,
+    SLOT_SOL106_CONFIG_OVERRIDE, SLOT_SOL108_CONFIG_OVERRIDE, SLOT_SOL111_CONFIG_OVERRIDE,
 };
 use crate::solver_runner::{
     run_sol101, validate_subcase_solve_config, Sol101RunResult, Sol103Config, Sol103RunResult,
-    Sol105Config, Sol105RunResult, SolverCache, SubcaseSolveConfig,
+    Sol105Config, Sol105RunResult, Sol108Config, Sol108RunResult, Sol111Config, Sol111RunResult,
+    SolverCache, SubcaseSolveConfig,
 };
 use crate::state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 use crate::workflow::{builtin_sol_workflow_with_subcases, PortableExecutor};
@@ -1575,6 +1577,74 @@ impl ControlSession {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
                 "SOL 106 workflow did not produce a Sol106RunResult",
+            )
+        })
+    }
+
+    /// Executes `SOL 108` (Direct Frequency Response) on the active snapshot via the canonical
+    /// embedded `sol_108.workflow.json` executed on `PortableExecutor` (§8.5).
+    pub fn solve_sol108(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        config: Option<&Sol108Config>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol108RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::DirectFreqResponse108,
+            subcase_ids.map(|s| s.to_vec()),
+        );
+        let mut state_bag = StateBag::new();
+        if let Some(cfg) = config {
+            state_bag.insert(
+                SLOT_SOL108_CONFIG_OVERRIDE,
+                Arc::new(Sol108ConfigArtifact(cfg.clone())),
+            );
+        }
+        let default_cancel = CancellationToken::new();
+        let cancel_ref = cancel.unwrap_or(&default_cancel);
+        let executor = PortableExecutor::new();
+        let report =
+            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        report.last_sol108.ok_or_else(|| {
+            control_error(
+                control_error_code::UNSOLVED_SNAPSHOT,
+                "SOL 108 workflow did not produce a Sol108RunResult",
+            )
+        })
+    }
+
+    /// Executes `SOL 111` (Modal Frequency Response) on the active snapshot via the canonical
+    /// embedded `sol_111.workflow.json` executed on `PortableExecutor` (§8.5).
+    pub fn solve_sol111(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        config: Option<&Sol111Config>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol111RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::ModalFreqResponse111,
+            subcase_ids.map(|s| s.to_vec()),
+        );
+        let mut state_bag = StateBag::new();
+        if let Some(cfg) = config {
+            state_bag.insert(
+                SLOT_SOL111_CONFIG_OVERRIDE,
+                Arc::new(Sol111ConfigArtifact(cfg.clone())),
+            );
+        }
+        let default_cancel = CancellationToken::new();
+        let cancel_ref = cancel.unwrap_or(&default_cancel);
+        let executor = PortableExecutor::new();
+        let report =
+            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        report.last_sol111.ok_or_else(|| {
+            control_error(
+                control_error_code::UNSOLVED_SNAPSHOT,
+                "SOL 111 workflow did not produce a Sol111RunResult",
             )
         })
     }

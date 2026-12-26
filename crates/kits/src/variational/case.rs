@@ -745,6 +745,315 @@ pub enum SolutionType {
     LinearBuckling105,
     /// Nonlinear Static (`SOL 106` / `NLSTATIC`).
     NonlinearStatic106,
+    /// Direct Frequency Response (`SOL 108` / `SEDFREQ` / `DFREQ`).
+    DirectFreqResponse108,
+    /// Modal Frequency Response (`SOL 111` / `SEMFREQ` / `MFREQ`).
+    ModalFreqResponse111,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Frequency sweep entry (`FREQ`, `FREQ1`, `FREQ2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FrequencySpec {
+    /// Explicit frequency list in Hz (`FREQ`).
+    Explicit(Vec<f64>),
+    /// Uniform linear frequency grid (`FREQ1`: `f_k = f1 + k * df` for `k = 0..=ndf`).
+    Linear { f1: f64, df: f64, ndf: usize },
+    /// Logarithmic frequency grid (`FREQ2`: `f_k = f1 * (f2 / f1)^(k / ndf)` for `k = 0..=ndf`).
+    Logarithmic { f1: f64, f2: f64, ndf: usize },
+}
+
+/// Named collection of frequency excitation specifications (`FREQ` / `FREQ1` / `FREQ2` sharing `SID`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrequencyTable {
+    pub id: u32,
+    #[serde(default)]
+    pub specs: Vec<FrequencySpec>,
+}
+
+impl FrequencyTable {
+    /// Expands all `FREQ`/`FREQ1`/`FREQ2` entries into a sorted, deduplicated list of frequencies (Hz).
+    pub fn evaluate_frequencies(&self) -> Vec<f64> {
+        let mut raw = Vec::new();
+        for spec in &self.specs {
+            match spec {
+                FrequencySpec::Explicit(vals) => {
+                    raw.extend(vals.iter().copied().filter(|f| f.is_finite()));
+                }
+                FrequencySpec::Linear { f1, df, ndf } => {
+                    for k in 0..=*ndf {
+                        let f = f1 + (k as f64) * df;
+                        if f.is_finite() {
+                            raw.push(f);
+                        }
+                    }
+                }
+                FrequencySpec::Logarithmic { f1, f2, ndf } => {
+                    if *ndf == 0 {
+                        if f1.is_finite() {
+                            raw.push(*f1);
+                        }
+                    } else if *f1 > 0.0 && *f2 > 0.0 {
+                        let ratio = f2 / f1;
+                        let n = *ndf as f64;
+                        for k in 0..=*ndf {
+                            let f = if k == 0 {
+                                *f1
+                            } else if k == *ndf {
+                                *f2
+                            } else {
+                                f1 * ratio.powf((k as f64) / n)
+                            };
+                            if f.is_finite() {
+                                raw.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        raw.sort_by(|a, b| a.total_cmp(b));
+        let mut dedup: Vec<f64> = Vec::with_capacity(raw.len());
+        for f in raw {
+            if let Some(&prev) = dedup.last() {
+                let tol = 1e-12 * prev.abs().max(1.0);
+                if (f - prev).abs() <= tol {
+                    continue;
+                }
+            }
+            dedup.push(f);
+        }
+        dedup
+    }
+}
+
+/// Interpolation axis scale for `TABLED1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TableInterpMode {
+    #[default]
+    Linear,
+    Log,
+}
+
+/// Piecewise-linear (or log-axis) dynamic excitation table (`TABLED1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableD1 {
+    pub id: u32,
+    #[serde(default)]
+    pub x_axis: TableInterpMode,
+    #[serde(default)]
+    pub y_axis: TableInterpMode,
+    #[serde(default)]
+    pub points: Vec<(f64, f64)>,
+}
+
+impl TableD1 {
+    /// Evaluates `y(x)` using linear/log interpolation and linear extrapolation outside bounds.
+    pub fn evaluate(&self, x: f64) -> f64 {
+        eval_piecewise_table(&self.points, x, self.x_axis, self.y_axis)
+    }
+}
+
+fn eval_piecewise_table(
+    points: &[(f64, f64)],
+    x: f64,
+    x_mode: TableInterpMode,
+    y_mode: TableInterpMode,
+) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if points.len() == 1 {
+        return points[0].1;
+    }
+
+    // Locate bracketing segment [idx, idx+1], clamping to first/last segment for extrapolation.
+    let seg_idx = if x <= points[0].0 {
+        0
+    } else if x >= points[points.len() - 1].0 {
+        points.len() - 2
+    } else {
+        let mut lo = 0usize;
+        let mut hi = points.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if points[mid].0 <= x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+
+    let (x0, y0) = points[seg_idx];
+    let (x1, y1) = points[seg_idx + 1];
+    if (x1 - x0).abs() <= 1e-30 * x0.abs().max(1.0) {
+        return y0;
+    }
+
+    let t = match x_mode {
+        TableInterpMode::Linear => (x - x0) / (x1 - x0),
+        TableInterpMode::Log => {
+            if x > 0.0 && x0 > 0.0 && x1 > 0.0 {
+                (x.ln() - x0.ln()) / (x1.ln() - x0.ln())
+            } else {
+                (x - x0) / (x1 - x0)
+            }
+        }
+    };
+
+    match y_mode {
+        TableInterpMode::Linear => y0 + t * (y1 - y0),
+        TableInterpMode::Log => {
+            if y0 > 0.0 && y1 > 0.0 {
+                (y0.ln() + t * (y1.ln() - y0.ln())).exp()
+            } else {
+                y0 + t * (y1 - y0)
+            }
+        }
+    }
+}
+
+/// Dynamic excitation spatial scale factor at a grid point DOF (`DAREA`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DareaLoad {
+    pub sid: u32,
+    pub node_id: NodeId,
+    pub dof: DofKind,
+    pub scale: f64,
+}
+
+/// Dynamic excitation type for `RLOAD1` / `RLOAD2` (`LOAD`, `DISP`, `VELO`, `ACCE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DynamicLoadType {
+    #[default]
+    Load,
+    Disp,
+    Velo,
+    Acce,
+}
+
+/// Frequency-dependent dynamic load in real/imaginary form (`RLOAD1`):
+/// `P(f) = A * [C(f) + i D(f)] * exp(i * (dphase_rad - 2π f * delay))`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rload1 {
+    pub sid: u32,
+    pub excite_id: u32,
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default)]
+    pub dphase: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tc_table_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub td_table_id: Option<u32>,
+    /// Constant `C` when `RLOAD1` field 5 is a real scalar instead of a `TABLED1` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tc_const: Option<f64>,
+    /// Constant `D` when `RLOAD1` field 6 is a real scalar instead of a `TABLED1` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub td_const: Option<f64>,
+    #[serde(default)]
+    pub load_type: DynamicLoadType,
+}
+
+/// Frequency-dependent dynamic load in magnitude/phase form (`RLOAD2`):
+/// `P(f) = A * B(f) * exp(i * (phi_rad(f) + dphase_rad - 2π f * delay))`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rload2 {
+    pub sid: u32,
+    pub excite_id: u32,
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default)]
+    pub dphase: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tb_table_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tp_table_id: Option<u32>,
+    /// Constant `B` when `RLOAD2` field 5 is a real scalar instead of a `TABLED1` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tb_const: Option<f64>,
+    /// Constant phase `phi` (deg) when `RLOAD2` field 6 is a real scalar instead of a `TABLED1` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tp_const: Option<f64>,
+    #[serde(default)]
+    pub load_type: DynamicLoadType,
+}
+
+/// Linear combination of dynamic load sets (`DLOAD`: `P(f) = scale * Σ s_i * P_{l_i}(f)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DloadCombo {
+    pub sid: u32,
+    pub scale: f64,
+    #[serde(default)]
+    pub terms: Vec<(f64, u32)>,
+}
+
+/// Static-to-dynamic spatial load mapping (`LSEQ`: maps `excite_id` under `LOADSET = sid`
+/// to static load set `load_set_id` and/or thermal load set `temp_load_set_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LseqEntry {
+    pub sid: u32,
+    pub excite_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_set_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_load_set_id: Option<u32>,
+}
+
+/// Modal damping type for `TABDMP1` (`G`, `CRIT`, or `Q`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ModalDampingType {
+    /// Structural damping `g` (`ω_j^2 (1 + i g)`).
+    #[default]
+    G,
+    /// Critical damping ratio `ζ = c / c_cr` (`2 i ζ ω_j ω`).
+    Crit,
+    /// Quality / amplification factor `Q = 1 / g = 1 / (2 ζ)`.
+    Q,
+}
+
+/// Modal damping vs frequency table (`TABDMP1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabDmp1 {
+    pub id: u32,
+    #[serde(default)]
+    pub damping_type: ModalDampingType,
+    #[serde(default)]
+    pub points: Vec<(f64, f64)>,
+}
+
+impl TabDmp1 {
+    /// Evaluates the raw tabular damping value at `freq_hz` (piecewise linear with linear extrapolation).
+    pub fn evaluate_raw(&self, freq_hz: f64) -> f64 {
+        eval_piecewise_table(
+            &self.points,
+            freq_hz,
+            TableInterpMode::Linear,
+            TableInterpMode::Linear,
+        )
+    }
+
+    /// Evaluates `(structural_g, critical_zeta)` contribution for a mode at natural frequency `freq_hz`.
+    pub fn evaluate_g_and_zeta(&self, freq_hz: f64) -> (f64, f64) {
+        let v = self.evaluate_raw(freq_hz);
+        match self.damping_type {
+            ModalDampingType::G => (v, 0.0),
+            ModalDampingType::Crit => (0.0, v),
+            ModalDampingType::Q => {
+                if v.abs() > 1e-30 {
+                    (0.0, 1.0 / (2.0 * v))
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+        }
+    }
 }
 
 /// Eigenvector normalization convention (`EIGRL` / `EIGR` / `EIGB` `NORM`).
@@ -797,6 +1106,18 @@ pub struct IndependentLoadCase {
     /// Selected static preload subcase ID (`Case Control STATSUB = sid` for `SOL 105`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statsub_id: Option<u32>,
+    /// Selected excitation frequency table ID (`Case Control FREQUENCY = sid` for `SOL 108`/`111`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_set_id: Option<u32>,
+    /// Selected dynamic load set ID (`Case Control DLOAD = sid` for `SOL 108`/`111`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dload_set_id: Option<u32>,
+    /// Selected modal damping table ID (`Case Control SDAMPING = sid` for `SOL 111`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdamping_set_id: Option<u32>,
+    /// Selected static-to-dynamic load sequence ID (`Case Control LOADSET = sid` for `LSEQ`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loadset_id: Option<u32>,
 }
 
 /// History-dependent sequential analysis step (e.g. Abaqus `*STEP` / `SOL 106`).
@@ -889,6 +1210,39 @@ pub struct CaseIR {
     /// Coupled (consistent) mass matrix flag (`PARAM,COUPMASS,1` / `> 0`; default `false` = lumped).
     #[serde(default)]
     pub coupled_mass: bool,
+    /// Frequency sweep tables (`FREQ`, `FREQ1`, `FREQ2`) keyed by `SID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frequency_tables: BTreeMap<u32, FrequencyTable>,
+    /// Dynamic excitation interpolation tables (`TABLED1`) keyed by `TID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_d1s: BTreeMap<u32, TableD1>,
+    /// Dynamic spatial scale loads (`DAREA`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub darea_loads: Vec<DareaLoad>,
+    /// Frequency-dependent dynamic loads in real/imaginary form (`RLOAD1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rload1s: Vec<Rload1>,
+    /// Frequency-dependent dynamic loads in magnitude/phase form (`RLOAD2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rload2s: Vec<Rload2>,
+    /// Dynamic load combinations (`DLOAD`) keyed by `SID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dload_combos: BTreeMap<u32, DloadCombo>,
+    /// Static-to-dynamic load sequence mappings (`LSEQ`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lseqs: Vec<LseqEntry>,
+    /// Modal damping vs frequency tables (`TABDMP1`) keyed by `TID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tabdmp1s: BTreeMap<u32, TabDmp1>,
+    /// Global uniform structural damping coefficient (`PARAM,G`, default `0.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub param_g: f64,
+    /// Reference angular frequency for uniform structural damping (`PARAM,W3`, default `0.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub param_w3: f64,
+    /// Reference angular frequency for element structural damping (`PARAM,W4`, default `0.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub param_w4: f64,
 }
 
 impl CaseIR {
@@ -1390,9 +1744,122 @@ impl CaseIR {
             }
         }
 
+        if !self.param_g.is_finite() || !self.param_w3.is_finite() || !self.param_w4.is_finite() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                format!(
+                    "CaseIR damping parameters must be finite (param_g={}, param_w3={}, param_w4={})",
+                    self.param_g, self.param_w3, self.param_w4
+                ),
+            ));
+        }
+
+        for da in &self.darea_loads {
+            if da.node_id.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "DareaLoad (sid={}) node_id {:?} out of bounds (num_nodes = {})",
+                        da.sid, da.node_id, n_nodes
+                    ),
+                ));
+            }
+            if !da.scale.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("DareaLoad (sid={}) has non-finite scale", da.sid),
+                ));
+            }
+        }
+
+        for (&tid, tbl) in &self.table_d1s {
+            for &(x, y) in &tbl.points {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("TableD1 {tid} contains non-finite point ({x}, {y})"),
+                    ));
+                }
+            }
+        }
+
+        for (&tid, td) in &self.tabdmp1s {
+            for &(f, v) in &td.points {
+                if !f.is_finite() || !v.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("TabDmp1 {tid} contains non-finite point ({f}, {v})"),
+                    ));
+                }
+            }
+        }
+
+        for (&fid, ft) in &self.frequency_tables {
+            for spec in &ft.specs {
+                match spec {
+                    FrequencySpec::Explicit(vals) => {
+                        if vals.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidMaterialParams,
+                                format!("FrequencyTable {fid} FREQ contains invalid frequency"),
+                            ));
+                        }
+                    }
+                    FrequencySpec::Linear { f1, df, .. } => {
+                        if !f1.is_finite() || !df.is_finite() || *f1 < 0.0 {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidMaterialParams,
+                                format!("FrequencyTable {fid} FREQ1 contains invalid (f1={f1}, df={df})"),
+                            ));
+                        }
+                    }
+                    FrequencySpec::Logarithmic { f1, f2, .. } => {
+                        if !f1.is_finite() || !f2.is_finite() || *f1 <= 0.0 || *f2 <= 0.0 {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidMaterialParams,
+                                format!("FrequencyTable {fid} FREQ2 requires finite f1>0, f2>0"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         match &self.analysis {
             AnalysisSequence::IndependentCases(cases) => {
                 for lc in cases {
+                    if let Some(fid) = lc.frequency_set_id {
+                        if !self.frequency_tables.contains_key(&fid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing frequency_set_id {}",
+                                    lc.id, fid
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(sdid) = lc.sdamping_set_id {
+                        if !self.tabdmp1s.contains_key(&sdid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing sdamping_set_id {}",
+                                    lc.id, sdid
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(mid) = lc.method_id {
                         if !self.eigen_methods.contains_key(&mid) {
                             return Err(domain_error(
@@ -1600,6 +2067,17 @@ mod tests {
             sol_type: SolutionType::Static101,
             eigen_methods: BTreeMap::new(),
             coupled_mass: false,
+            frequency_tables: BTreeMap::new(),
+            table_d1s: BTreeMap::new(),
+            darea_loads: Vec::new(),
+            rload1s: Vec::new(),
+            rload2s: Vec::new(),
+            dload_combos: BTreeMap::new(),
+            lseqs: Vec::new(),
+            tabdmp1s: BTreeMap::new(),
+            param_g: 0.0,
+            param_w3: 0.0,
+            param_w4: 0.0,
         };
         assert!(good_case.validate().is_ok());
 
@@ -1615,5 +2093,67 @@ mod tests {
             constraint_set_id: None,
         }]);
         assert!(bad_case.validate().is_err());
+    }
+
+    #[test]
+    fn frequency_table_tabled1_and_tabdmp1_evaluation() {
+        let ft = FrequencyTable {
+            id: 1,
+            specs: vec![
+                FrequencySpec::Explicit(vec![50.0, 10.0, 20.0]),
+                FrequencySpec::Linear {
+                    f1: 10.0,
+                    df: 10.0,
+                    ndf: 2,
+                },
+                FrequencySpec::Logarithmic {
+                    f1: 10.0,
+                    f2: 1000.0,
+                    ndf: 2,
+                },
+            ],
+        };
+        let freqs = ft.evaluate_frequencies();
+        assert_eq!(freqs.len(), 6);
+        let expected = [10.0, 20.0, 30.0, 50.0, 100.0, 1000.0];
+        for (a, b) in freqs.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-11, "got {a}, expected {b}");
+        }
+
+        let td_lin = TableD1 {
+            id: 1,
+            x_axis: TableInterpMode::Linear,
+            y_axis: TableInterpMode::Linear,
+            points: vec![(0.0, 1.0), (10.0, 3.0)],
+        };
+        assert!((td_lin.evaluate(5.0) - 2.0).abs() < 1e-14);
+        assert!((td_lin.evaluate(20.0) - 5.0).abs() < 1e-14);
+        assert!((td_lin.evaluate(-5.0) - 0.0).abs() < 1e-14);
+
+        let td_log = TableD1 {
+            id: 2,
+            x_axis: TableInterpMode::Log,
+            y_axis: TableInterpMode::Log,
+            points: vec![(1.0, 1.0), (100.0, 10000.0)],
+        };
+        assert!((td_log.evaluate(10.0) - 100.0).abs() < 1e-11);
+
+        let dmp_crit = TabDmp1 {
+            id: 10,
+            damping_type: ModalDampingType::Crit,
+            points: vec![(0.0, 0.02), (100.0, 0.04)],
+        };
+        let (g, zeta) = dmp_crit.evaluate_g_and_zeta(50.0);
+        assert_eq!(g, 0.0);
+        assert!((zeta - 0.03).abs() < 1e-15);
+
+        let dmp_q = TabDmp1 {
+            id: 11,
+            damping_type: ModalDampingType::Q,
+            points: vec![(0.0, 25.0), (100.0, 25.0)],
+        };
+        let (gq, zq) = dmp_q.evaluate_g_and_zeta(40.0);
+        assert_eq!(gq, 0.0);
+        assert!((zq - 0.02).abs() < 1e-15);
     }
 }

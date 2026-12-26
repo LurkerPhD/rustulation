@@ -1259,6 +1259,47 @@ impl AutoSpcPass {
             new_values,
         )
     }
+
+    /// Restricts a vector `v` to the surviving DOFs recorded in `token` (`v_kept = Z^T v`).
+    pub fn transform_vector(&self, v: &[f64], token: &UndoToken) -> KernelResult<Vec<f64>> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        let (full_dim, free_to_full) = match &token.payload {
+            UndoPayload::DofElimination {
+                full_dim,
+                free_to_full,
+                ..
+            } => (*full_dim, free_to_full),
+            _ => {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::UndoTokenMismatch,
+                    "UndoToken payload mismatch in AutoSpcPass::transform_vector",
+                ));
+            }
+        };
+        if v.len() != full_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "AutoSpcPass::transform_vector length mismatch: {}, expected {}",
+                    v.len(),
+                    full_dim
+                ),
+            ));
+        }
+        Ok(free_to_full.iter().map(|&idx| v[idx]).collect())
+    }
 }
 
 impl Default for AutoSpcPass {

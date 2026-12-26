@@ -689,8 +689,12 @@ pub(crate) fn resolve_subcases_to_run(
                 constraint_set_id: s.constraint_set_id,
                 temp_load_set_id: None,
                 temp_init_set_id: None,
-method_id: None,
-statsub_id: None,
+                method_id: None,
+                statsub_id: None,
+                frequency_set_id: None,
+                dload_set_id: None,
+                sdamping_set_id: None,
+                loadset_id: None,
             })
             .collect(),
     };
@@ -2179,6 +2183,251 @@ impl Sol105RunResult {
     pub fn first_subcase(&self) -> Option<&Sol105SubcaseResult> {
         self.subcases.values().next()
     }
+}
+
+/// Configuration overrides for `SOL 108` (Direct Frequency Response).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol108Config {
+    /// Optional coupled/consistent mass override (`None` inherits `CaseIR.coupled_mass`).
+    pub coupled_mass: Option<bool>,
+    /// Optional uniform structural damping `g` override (`None` inherits `CaseIR.param_g`).
+    pub structural_damping_g: Option<f64>,
+    /// Rayleigh mass-proportional viscous damping `α` (`C = α M + β K`, default `0.0`).
+    pub rayleigh_alpha: f64,
+    /// Rayleigh stiffness-proportional viscous damping `β` (`C = α M + β K`, default `0.0`).
+    pub rayleigh_beta: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol108Config {
+    fn default() -> Self {
+        Self {
+            coupled_mass: None,
+            structural_damping_g: None,
+            rayleigh_alpha: 0.0,
+            rayleigh_beta: 0.0,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Configuration overrides for `SOL 111` (Modal Frequency Response).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol111Config {
+    /// Optional override for number of modes `ND` (otherwise uses `EIGRL`/`EIGR` or default `10`).
+    pub num_modes: Option<usize>,
+    /// Optional lower frequency bound in Hz for modal extraction.
+    pub v1_hz: Option<f64>,
+    /// Optional upper frequency bound in Hz for modal extraction.
+    pub v2_hz: Option<f64>,
+    /// Optional explicit spectral shift `σ` for modal extraction.
+    pub shift: Option<f64>,
+    /// Optional coupled/consistent mass override (`None` inherits `CaseIR.coupled_mass`).
+    pub coupled_mass: Option<bool>,
+    /// Per-mode eigenvalue residual convergence tolerance (default `1e-6`).
+    pub eigen_tol: f64,
+    /// Optional uniform structural damping `g` override (`None` inherits `CaseIR.param_g`).
+    pub structural_damping_g: Option<f64>,
+    /// Rayleigh mass-proportional viscous damping `α` (default `0.0`).
+    pub rayleigh_alpha: f64,
+    /// Rayleigh stiffness-proportional viscous damping `β` (default `0.0`).
+    pub rayleigh_beta: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol111Config {
+    fn default() -> Self {
+        Self {
+            num_modes: None,
+            v1_hz: None,
+            v2_hz: None,
+            shift: None,
+            coupled_mass: None,
+            eigen_tol: 1e-6,
+            structural_damping_g: None,
+            rayleigh_alpha: 0.0,
+            rayleigh_beta: 0.0,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Complex harmonic displacement response at a single excitation frequency `f` (Hz).
+#[derive(Debug, Clone)]
+pub struct FreqResponsePoint {
+    pub frequency_hz: f64,
+    pub omega_rad_s: f64,
+    /// Full physical-space real displacement vector matching `dof_layout`.
+    pub u_re_full: Arc<[f64]>,
+    /// Full physical-space imaginary displacement vector matching `dof_layout`.
+    pub u_im_full: Arc<[f64]>,
+    /// Nodal translational real displacement field (`[num_nodes, 3]`).
+    pub displacement_re_field: FieldBuffer,
+    /// Nodal translational imaginary displacement field (`[num_nodes, 3]`).
+    pub displacement_im_field: FieldBuffer,
+    /// Nodal translational displacement magnitude field (`[num_nodes, 3]`, `|u_c| = hypot(re, im)`).
+    pub displacement_mag_field: FieldBuffer,
+    /// Maximum nodal complex displacement magnitude `max_i sqrt(|ux|^2 + |uy|^2 + |uz|^2)`.
+    pub max_displacement_mag: f64,
+    pub max_displacement_ext_node: Option<i64>,
+    /// Complex linear solver backward error (`SOL 108`) or `0.0` (`SOL 111`).
+    pub backward_error: f64,
+}
+
+impl FreqResponsePoint {
+    /// Returns `(re, im)` for `(node, dof)` in full physical space.
+    pub fn dof_complex(
+        &self,
+        layout: &DofLayout,
+        node: kits::variational::NodeId,
+        dof: DofKind,
+    ) -> Option<(f64, f64)> {
+        let idx = layout.node_dof(node, dof)?;
+        Some((self.u_re_full[idx], self.u_im_full[idx]))
+    }
+
+    /// Returns `(amplitude, phase_deg)` for `(node, dof)` in full physical space.
+    pub fn dof_amp_phase_deg(
+        &self,
+        layout: &DofLayout,
+        node: kits::variational::NodeId,
+        dof: DofKind,
+    ) -> Option<(f64, f64)> {
+        let (re, im) = self.dof_complex(layout, node, dof)?;
+        Some((re.hypot(im), im.atan2(re).to_degrees()))
+    }
+}
+
+/// Full frequency-sweep results for a single `SOL 108` or `SOL 111` subcase.
+#[derive(Debug, Clone)]
+pub struct FreqResponseSubcaseResult {
+    pub subcase_id: u32,
+    /// `"direct"` for `SOL 108`, `"modal"` for `SOL 111`.
+    pub method: String,
+    pub dof_layout: DofLayout,
+    pub external_ids: ExternalIdMap,
+    pub coupled_mass: bool,
+    pub num_modes_used: Option<usize>,
+    pub modal_frequencies_hz: Vec<f64>,
+    pub responses: Vec<FreqResponsePoint>,
+    pub max_backward_error: f64,
+    pub peak_displacement_mag: f64,
+    pub peak_frequency_hz: f64,
+}
+
+impl FreqResponseSubcaseResult {
+    pub fn frequencies_hz(&self) -> Vec<f64> {
+        self.responses.iter().map(|r| r.frequency_hz).collect()
+    }
+}
+
+/// Aggregated results for a `SOL 108` Direct Frequency Response run.
+#[derive(Debug, Clone)]
+pub struct Sol108RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, FreqResponseSubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol108RunResult {
+    pub fn first_subcase(&self) -> Option<&FreqResponseSubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Aggregated results for a `SOL 111` Modal Frequency Response run.
+#[derive(Debug, Clone)]
+pub struct Sol111RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, FreqResponseSubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol111RunResult {
+    pub fn first_subcase(&self) -> Option<&FreqResponseSubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Builds `(re_field, im_field, mag_field, max_mag, max_ext_node)` from full physical-space
+/// complex displacement vectors `(u_re, u_im)`.
+pub(crate) fn build_complex_nodal_fields(
+    case: &CaseIR,
+    layout: &DofLayout,
+    u_re: &[f64],
+    u_im: &[f64],
+) -> KernelResult<(FieldBuffer, FieldBuffer, FieldBuffer, f64, Option<i64>)> {
+    let n_nodes = case.mesh.num_nodes();
+    let dofs = [DofKind::Tx, DofKind::Ty, DofKind::Tz];
+    let mut re_data = vec![0.0_f64; n_nodes * 3];
+    let mut im_data = vec![0.0_f64; n_nodes * 3];
+    let mut mag_data = vec![0.0_f64; n_nodes * 3];
+    let mut max_mag = 0.0_f64;
+    let mut max_node: Option<i64> = None;
+
+    for i in 0..n_nodes {
+        let nid = kits::variational::NodeId(i);
+        let mut sq = 0.0_f64;
+        for (c, &dk) in dofs.iter().enumerate() {
+            let (vr, vi) = layout
+                .node_dof(nid, dk)
+                .map(|idx| (u_re[idx], u_im[idx]))
+                .unwrap_or((0.0, 0.0));
+            re_data[i * 3 + c] = vr;
+            im_data[i * 3 + c] = vi;
+            mag_data[i * 3 + c] = vr.hypot(vi);
+            sq += vr * vr + vi * vi;
+        }
+        let mag = sq.sqrt();
+        if mag > max_mag || max_node.is_none() {
+            max_mag = mag;
+            max_node = case.mesh.external_ids.external_node_id(nid);
+        }
+    }
+
+    // Fallback to rotational DOFs if translational magnitude is zero (e.g. pure torsion/rotation model).
+    if max_mag == 0.0 {
+        for (&r, &im) in u_re.iter().zip(u_im.iter()) {
+            max_mag = max_mag.max(r.hypot(im));
+        }
+    }
+
+    let loc = kits::diagnostics::LocationKind::Node.to_tag();
+    let units = case.mesh.units_tag.clone();
+    let re_field = FieldBuffer::new_f64(
+        "displacement_re",
+        vec![n_nodes, 3],
+        loc.clone(),
+        units.clone(),
+        re_data,
+    )?;
+    let im_field = FieldBuffer::new_f64(
+        "displacement_im",
+        vec![n_nodes, 3],
+        loc.clone(),
+        units.clone(),
+        im_data,
+    )?;
+    let mag_field = FieldBuffer::new_f64(
+        "displacement_mag",
+        vec![n_nodes, 3],
+        loc,
+        units,
+        mag_data,
+    )?;
+    Ok((re_field, im_field, mag_field, max_mag, max_node))
 }
 
 /// Builds a `FemAssembler` with all valid continuum constitutive models registered.

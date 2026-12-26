@@ -386,6 +386,107 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                 );
             }
         }
+        SolutionType::DirectFreqResponse108 => {
+            let result = report
+                .last_sol108
+                .ok_or_else(|| "SOL 108 workflow produced no Sol108RunResult".to_string())?;
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "num_frequencies": sc.responses.len(),
+                            "frequencies_hz": sc.frequencies_hz(),
+                            "peak_displacement_mag": sc.peak_displacement_mag,
+                            "peak_frequency_hz": sc.peak_frequency_hz,
+                            "max_backward_error": sc.max_backward_error,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 108",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 108 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    println!(
+                        "  Subcase {}: {} freq(s), peak|u|={:.6e} @ {:.4} Hz, max_berr={:.3e}",
+                        sc.subcase_id,
+                        sc.responses.len(),
+                        sc.peak_displacement_mag,
+                        sc.peak_frequency_hz,
+                        sc.max_backward_error
+                    );
+                }
+            }
+        }
+        SolutionType::ModalFreqResponse111 => {
+            let result = report
+                .last_sol111
+                .ok_or_else(|| "SOL 111 workflow produced no Sol111RunResult".to_string())?;
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "num_modes_used": sc.num_modes_used,
+                            "modal_frequencies_hz": sc.modal_frequencies_hz,
+                            "num_frequencies": sc.responses.len(),
+                            "frequencies_hz": sc.frequencies_hz(),
+                            "peak_displacement_mag": sc.peak_displacement_mag,
+                            "peak_frequency_hz": sc.peak_frequency_hz,
+                            "max_backward_error": sc.max_backward_error,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 111",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 111 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    println!(
+                        "  Subcase {}: {} mode(s), {} freq(s), peak|u|={:.6e} @ {:.4} Hz, max_res={:.3e}",
+                        sc.subcase_id,
+                        sc.num_modes_used.unwrap_or(0),
+                        sc.responses.len(),
+                        sc.peak_displacement_mag,
+                        sc.peak_frequency_hz,
+                        sc.max_backward_error
+                    );
+                }
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -457,6 +558,43 @@ fn print_workflow_report(
                 "max_kappa": r.fields.max_kappa,
             })
         });
+        let sol108_summaries: Vec<_> = report
+            .last_sol108
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "num_frequencies": sc.responses.len(),
+                            "peak_displacement_mag": sc.peak_displacement_mag,
+                            "peak_frequency_hz": sc.peak_frequency_hz,
+                            "max_backward_error": sc.max_backward_error,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sol111_summaries: Vec<_> = report
+            .last_sol111
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "num_modes_used": sc.num_modes_used,
+                            "num_frequencies": sc.responses.len(),
+                            "peak_displacement_mag": sc.peak_displacement_mag,
+                            "peak_frequency_hz": sc.peak_frequency_hz,
+                            "max_backward_error": sc.max_backward_error,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let payload = serde_json::json!({
             "workflow": report.workflow_name,
             "executed_nodes": report.executed_nodes,
@@ -465,6 +603,8 @@ fn print_workflow_report(
             "sol103": sol103_summaries,
             "sol105": sol105_summaries,
             "sol106": sol106_summary,
+            "sol108": sol108_summaries,
+            "sol111": sol111_summaries,
             "target_evaluations": report.target_evaluations,
         });
         println!(
@@ -521,6 +661,30 @@ fn print_workflow_report(
                 sol106.fields.max_displacement,
                 sol106.fields.max_kappa
             );
+        }
+        if let Some(sol108) = &report.last_sol108 {
+            for sc in sol108.subcases.values() {
+                println!(
+                    "  SOL 108 Subcase {}: {} freq(s), peak|u|={:.6e} @ {:.4} Hz, max_berr={:.3e}",
+                    sc.subcase_id,
+                    sc.responses.len(),
+                    sc.peak_displacement_mag,
+                    sc.peak_frequency_hz,
+                    sc.max_backward_error
+                );
+            }
+        }
+        if let Some(sol111) = &report.last_sol111 {
+            for sc in sol111.subcases.values() {
+                println!(
+                    "  SOL 111 Subcase {}: {} mode(s), {} freq(s), peak|u|={:.6e} @ {:.4} Hz",
+                    sc.subcase_id,
+                    sc.num_modes_used.unwrap_or(0),
+                    sc.responses.len(),
+                    sc.peak_displacement_mag,
+                    sc.peak_frequency_hz
+                );
+            }
         }
         for eval in &report.target_evaluations {
             println!(

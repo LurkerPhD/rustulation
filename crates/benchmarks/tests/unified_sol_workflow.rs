@@ -285,6 +285,10 @@ fn w10_for_each_subcase_reuses_solver_cache_factorization_across_multi_subcases(
         temp_init_set_id: None,
         method_id: None,
         statsub_id: None,
+            frequency_set_id: None,
+            dload_set_id: None,
+            sdamping_set_id: None,
+            loadset_id: None,
     }];
     for sc_id in 2u32..=6 {
         let scale = sc_id as f64;
@@ -314,6 +318,10 @@ fn w10_for_each_subcase_reuses_solver_cache_factorization_across_multi_subcases(
             temp_init_set_id: None,
             method_id: None,
             statsub_id: None,
+            frequency_set_id: None,
+            dload_set_id: None,
+            sdamping_set_id: None,
+            loadset_id: None,
         });
     }
     case.analysis = AnalysisSequence::IndependentCases(load_cases);

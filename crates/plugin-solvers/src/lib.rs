@@ -20,6 +20,9 @@ pub mod passes;
 pub mod spc;
 
 #[cfg(feature = "backend-faer")]
+pub mod complex_solver;
+
+#[cfg(feature = "backend-faer")]
 pub mod eigen;
 
 #[cfg(feature = "backend-faer")]
@@ -56,6 +59,12 @@ pub use spc::{
     elimination_mpc_descriptor, spc_elimination_descriptor, EliminationConstraintPass,
     SpcEliminationPass, CONSTRAINT_ELIMINATION_ID, CONSTRAINT_ELIMINATION_MPC_ID,
     CONSTRAINT_PASS_SLOT,
+};
+
+#[cfg(feature = "backend-faer")]
+pub use complex_solver::{
+    complex_backward_error, complex_direct_descriptor, ComplexDirectSolver, ComplexHarmonicSweep,
+    ComplexSolveOutput, ComplexSolverConfig, SOLVER_COMPLEX_DIRECT_ID,
 };
 
 #[cfg(feature = "backend-faer")]
@@ -132,6 +141,7 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
     {
         descriptors.push(faer_llt_descriptor());
         descriptors.push(faer_lu_descriptor());
+        descriptors.push(complex_direct_descriptor());
         descriptors.push(eigen_lanczos_descriptor());
         descriptors.push(eigen_subspace_descriptor());
         descriptors.push(jacobi_precond_descriptor());
@@ -303,6 +313,8 @@ mod tests {
             assert_send_sync::<FaerLuSolver>();
             assert_send_sync::<FaerLuSymbolicFactor>();
             assert_send_sync::<FaerLuNumericFactor>();
+            assert_send_sync::<ComplexDirectSolver>();
+            assert_send_sync::<ComplexHarmonicSweep>();
             assert_send_sync::<ShiftInvertLanczosSolver>();
             assert_send_sync::<SubspaceIterationSolver>();
             assert_send_sync::<JacobiPrecondPlugin>();

@@ -397,6 +397,48 @@ impl SpcEliminationPass {
         )
     }
 
+    /// Extracts the free-DOF subvector `v_f` of a full-space vector `v` matching the
+    /// homogeneous elimination recorded in `token`.
+    pub fn transform_vector(&self, v: &[f64], token: &UndoToken) -> KernelResult<Vec<f64>> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        let (full_dim, free_to_full) = match &token.payload {
+            UndoPayload::DofElimination {
+                full_dim,
+                free_to_full,
+                ..
+            } => (*full_dim, free_to_full),
+            _ => {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::UndoTokenMismatch,
+                    "UndoToken payload mismatch in SpcEliminationPass::transform_vector",
+                ));
+            }
+        };
+        if v.len() != full_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "SpcEliminationPass::transform_vector length mismatch: {}, expected {}",
+                    v.len(),
+                    full_dim
+                ),
+            ));
+        }
+        Ok(free_to_full.iter().map(|&idx| v[idx]).collect())
+    }
+
     /// Transforms only the RHS (`f_f - K_fc g`) for an additional load case (`SUBCASE`)
     /// sharing the same stiffness matrix `k_orig` and constrained DOF indices as `base_token`.
     ///
@@ -1358,6 +1400,47 @@ impl EliminationConstraintPass {
             }
         }
         CscMatrix::from_triplets(undo.master_dim, undo.master_dim, storage, &triplets)
+    }
+
+    /// Applies the exact nullspace projection `v_red = P_full^T v` to a full-space vector `v`
+    /// (for homogeneous constraints `g = 0`, matching `transform_matrix`).
+    pub fn transform_vector(&self, v: &[f64], token: &UndoToken) -> KernelResult<Vec<f64>> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        let undo = extract_mpc_undo(token)?;
+        if v.len() != undo.full_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "EliminationConstraintPass::transform_vector length mismatch: {}, expected {}",
+                    v.len(),
+                    undo.full_dim
+                ),
+            ));
+        }
+        if undo.support_rows + undo.mpc_rows == 0 {
+            return Ok(v.to_vec());
+        }
+        let mut out = vec![0.0_f64; undo.master_dim];
+        for (r, &vr) in v.iter().enumerate() {
+            if vr == 0.0 {
+                continue;
+            }
+            for &(a, pa) in &undo.p_rows[r] {
+                out[a] += pa * vr;
+            }
+        }
+        Ok(out)
     }
 }
 
