@@ -1,0 +1,736 @@
+//! FVM algebraic solve driver reusing `kits::algebra` (`LinearSolver`, `IterativeLinearSolver`,
+//! `Preconditioner`) via `plugin-solvers` (`FaerLuSolver`, `KrystPcgSolver`, `KrystGmresSolver`),
+//! plus microkernel control-plane integration (`FvmCaseArtifact`, `FvmDomainAdapter`,
+//! `FvmSolveScalarTransportOperator` -> `fvm.solve_scalar_transport`).
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use control::{
+    control_error, control_error_code, DomainAdapter, DomainCatalog, DomainEntityEntry,
+    DomainMutationPreview, GenericMutation, MutationDiff, MutationDiffEntry, MutationWarning,
+    OperatorContext, OperatorRegistry, StateArtifact, StateBag, StateDiff, WarningSeverity,
+    WorkflowOperator,
+};
+use kernel::data_plane::{FieldBuffer, LocationTag};
+use kernel::pass::VersionChain;
+use kernel::telemetry::{ErrorCode, KernelResult};
+use kits::algebra::{IterativeLinearSolver, LinearOperator, LinearSolver, Preconditioner};
+use plugin_solvers::{
+    FaerLuConfig, FaerLuSolver, JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver,
+    KrystPcgConfig, KrystPcgSolver,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::discretize::{
+    assemble_scalar_transport, compute_flux_balance, green_gauss_gradient, BoundaryCondition,
+    ConvectionScheme, FluxBalanceReport, ScalarTransportSpec,
+};
+use crate::fvm_error;
+use crate::mesh::FvMesh;
+
+/// Canonical `StateBag` slot storing [`FvmCaseArtifact`].
+pub const SLOT_FVM_CASE: &str = "fvm.case";
+
+/// Canonical `StateBag` slot storing [`FvmResultArtifact`].
+pub const SLOT_FVM_RESULT: &str = "fvm.result";
+
+/// Canonical `OperatorRegistry` identifier for cell-centered FVM scalar transport solve.
+pub const OP_FVM_SOLVE_SCALAR_TRANSPORT: &str = "fvm.solve_scalar_transport";
+
+/// Selectable `kits::algebra` linear solver backend for FVM scalar transport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum FvmLinearSolverChoice {
+    /// Sparse direct partial-pivoting LU (`plugin_solvers::FaerLuSolver`).
+    FaerLu,
+    /// Preconditioned Conjugate Gradient (`plugin_solvers::KrystPcgSolver` + `JacobiPrecondPlugin`).
+    /// Appropriate for symmetric positive definite pure-diffusion systems.
+    KrystPcg { tol: f64, max_iters: usize },
+    /// Restarted GMRES (`plugin_solvers::KrystGmresSolver` + `JacobiPrecondPlugin`).
+    /// Appropriate for general unsymmetric convection-diffusion systems.
+    KrystGmres {
+        restart: usize,
+        tol: f64,
+        max_iters: usize,
+    },
+}
+
+impl Default for FvmLinearSolverChoice {
+    fn default() -> Self {
+        Self::FaerLu
+    }
+}
+
+/// Complete FVM scalar transport solve result with `LocationTag("Cell")` `FieldBuffer`s.
+#[derive(Debug, Clone)]
+pub struct FvmSolveResult {
+    pub phi: FieldBuffer,
+    pub gradient: FieldBuffer,
+    pub flux_balance: FluxBalanceReport,
+    pub residual_norm: f64,
+    pub solver_id: String,
+    pub iterations: Option<usize>,
+    pub non_orthogonal_correctors: usize,
+}
+
+impl FvmSolveResult {
+    pub fn phi_slice(&self) -> &[f64] {
+        self.phi.as_f64_slice().expect("phi FieldBuffer has F64 dtype")
+    }
+
+    pub fn gradient_slice(&self) -> &[f64] {
+        self.gradient
+            .as_f64_slice()
+            .expect("grad_phi FieldBuffer has F64 dtype")
+    }
+}
+
+/// Discretizes and solves the cell-centered FVM scalar convection-diffusion equation directly
+/// through `kits::algebra` (`LinearSolver` / `IterativeLinearSolver` / `Preconditioner`) with
+/// ZERO dependency on `kits::variational` or `plugin-fem`.
+pub fn solve_scalar_transport(
+    mesh: &FvMesh,
+    spec: &ScalarTransportSpec,
+    solver_choice: &FvmLinearSolverChoice,
+    non_orth_correctors: usize,
+) -> KernelResult<FvmSolveResult> {
+    let n_cells = mesh.num_cells();
+    let mut prev_grad: Option<Vec<[f64; 3]>> = None;
+    let mut phi = vec![0.0; n_cells];
+    let mut last_solver_id = String::new();
+    let mut last_iters: Option<usize> = None;
+    let mut last_res_norm = 0.0;
+
+    let total_passes = 1 + non_orth_correctors;
+    for _pass in 0..total_passes {
+        let sys = assemble_scalar_transport(mesh, spec, prev_grad.as_deref())?;
+        let versions = VersionChain::new();
+
+        match solver_choice {
+            FvmLinearSolverChoice::FaerLu => {
+                let solver = FaerLuSolver::new(FaerLuConfig {
+                    deterministic: true,
+                    thread_budget: 1,
+                    ..Default::default()
+                })?;
+                let pattern = sys.matrix.pattern();
+                let symbolic = solver.analyze(&pattern, versions.pattern)?;
+                let numeric = solver.factorize(symbolic.as_ref(), &sys.matrix, versions.numeric)?;
+                numeric.solve(&sys.rhs, &mut phi)?;
+                last_solver_id = solver.descriptor().id;
+                last_iters = None;
+            }
+            FvmLinearSolverChoice::KrystPcg { tol, max_iters } => {
+                let solver = KrystPcgSolver::new(KrystPcgConfig { deterministic: true });
+                let mut precond = JacobiPrecondPlugin::new();
+                precond.setup(&sys.matrix)?;
+                let stats =
+                    solver.solve(&sys.matrix, Some(&precond), &sys.rhs, &mut phi, *tol, *max_iters)?;
+                if !stats.converged {
+                    return Err(fvm_error(
+                        ErrorCode::NUMERICAL_FAILURE,
+                        format!(
+                            "KrystPcgSolver failed to converge in {} iterations (res={:.3e})",
+                            stats.iterations, stats.final_residual
+                        ),
+                    ));
+                }
+                last_solver_id = solver.descriptor().id;
+                last_iters = Some(stats.iterations);
+            }
+            FvmLinearSolverChoice::KrystGmres {
+                restart,
+                tol,
+                max_iters,
+            } => {
+                let solver = KrystGmresSolver::try_new(KrystGmresConfig {
+                    restart: *restart,
+                    deterministic: true,
+                })?;
+                let mut precond = JacobiPrecondPlugin::new();
+                precond.setup(&sys.matrix)?;
+                let stats =
+                    solver.solve(&sys.matrix, Some(&precond), &sys.rhs, &mut phi, *tol, *max_iters)?;
+                if !stats.converged {
+                    return Err(fvm_error(
+                        ErrorCode::NUMERICAL_FAILURE,
+                        format!(
+                            "KrystGmresSolver failed to converge in {} iterations (res={:.3e})",
+                            stats.iterations, stats.final_residual
+                        ),
+                    ));
+                }
+                last_solver_id = solver.descriptor().id;
+                last_iters = Some(stats.iterations);
+            }
+        }
+
+        // Compute true relative linear residual ||A phi - b||_2 / max(||b||_2, 1.0)
+        let mut ax = vec![0.0; n_cells];
+        sys.matrix.apply(&phi, &mut ax)?;
+        let res_sq: f64 = ax
+            .iter()
+            .zip(sys.rhs.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let rhs_sq: f64 = sys.rhs.iter().map(|b| b * b).sum();
+        last_res_norm = res_sq.sqrt() / rhs_sq.sqrt().max(1.0);
+
+        let grad = green_gauss_gradient(mesh, &phi, &spec.boundaries, &spec.boundary_face_values);
+        prev_grad = Some(grad);
+    }
+
+    let final_grad = prev_grad.unwrap_or_else(|| vec![[0.0; 3]; n_cells]);
+    let flux_balance = compute_flux_balance(mesh, spec, &phi, Some(&final_grad));
+
+    let mut grad_flat = Vec::with_capacity(3 * n_cells);
+    for g in &final_grad {
+        grad_flat.extend_from_slice(g);
+    }
+
+    let cell_loc = LocationTag::new("Cell");
+    let phi_buf = FieldBuffer::new_f64("phi", vec![n_cells], cell_loc.clone(), None, phi)?;
+    let grad_buf = FieldBuffer::new_f64("grad_phi", vec![n_cells, 3], cell_loc, None, grad_flat)?;
+
+    Ok(FvmSolveResult {
+        phi: phi_buf,
+        gradient: grad_buf,
+        flux_balance,
+        residual_norm: last_res_norm,
+        solver_id: last_solver_id,
+        iterations: last_iters,
+        non_orthogonal_correctors: non_orth_correctors,
+    })
+}
+
+// ============================================================================
+// Control-Plane Integration: StateArtifact, FvmDomainAdapter, fvm.solve_scalar_transport
+// ============================================================================
+
+/// Immutable FVM case artifact stored in `StateBag` at [`SLOT_FVM_CASE`].
+///
+/// Structurally shares `mesh: Arc<FvMesh>` zero-copy across boundary/parameter mutations.
+#[derive(Debug, Clone)]
+pub struct FvmCaseArtifact {
+    pub mesh: Arc<FvMesh>,
+    pub spec: ScalarTransportSpec,
+    pub solver: FvmLinearSolverChoice,
+    pub non_orth_correctors: usize,
+}
+
+impl FvmCaseArtifact {
+    pub fn new(
+        mesh: Arc<FvMesh>,
+        spec: ScalarTransportSpec,
+        solver: FvmLinearSolverChoice,
+    ) -> Self {
+        Self {
+            mesh,
+            spec,
+            solver,
+            non_orth_correctors: 0,
+        }
+    }
+
+    pub fn into_state_bag(self) -> StateBag {
+        let mut bag = StateBag::new();
+        bag.insert(SLOT_FVM_CASE, Arc::new(self));
+        bag
+    }
+}
+
+impl StateArtifact for FvmCaseArtifact {
+    fn type_tag(&self) -> &'static str {
+        "fvm.case_state"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.mesh.estimated_bytes() + self.spec.source.len() * std::mem::size_of::<f64>()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// FVM solve result artifact stored in `StateBag` at [`SLOT_FVM_RESULT`].
+#[derive(Debug, Clone)]
+pub struct FvmResultArtifact {
+    pub result: FvmSolveResult,
+}
+
+impl StateArtifact for FvmResultArtifact {
+    fn type_tag(&self) -> &'static str {
+        "fvm.solve_result"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + (self.result.phi.len() + self.result.gradient.len()) * std::mem::size_of::<f64>()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Domain-agnostic `control::DomainAdapter` implementation for cell-centered FVM (`domain_id = "fvm"`).
+///
+/// Supports transactional mutations over `StateBag`:
+/// - `"set_boundary_value"`: `target = patch_name`, `params = { "value": f64 }`
+/// - `"set_diffusivity"`: `params = { "diffusivity": f64 }`
+/// - `"set_velocity"`: `params = { "velocity": [ux, uy, uz] }`
+/// - `"set_convection_scheme"`: `params = { "scheme": "upwind" | "central" }`
+#[derive(Debug, Clone, Default)]
+pub struct FvmDomainAdapter;
+
+impl FvmDomainAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn require_case<'a>(state: &'a StateBag) -> KernelResult<&'a FvmCaseArtifact> {
+        state.get::<FvmCaseArtifact>(SLOT_FVM_CASE).ok_or_else(|| {
+            control_error(
+                control_error_code::ENTITY_NOT_FOUND,
+                format!("StateBag does not contain FVM case at slot '{SLOT_FVM_CASE}'"),
+            )
+        })
+    }
+}
+
+impl DomainAdapter for FvmDomainAdapter {
+    fn domain_id(&self) -> &str {
+        "fvm"
+    }
+
+    fn catalog(&self, state: &StateBag) -> KernelResult<DomainCatalog> {
+        let art = Self::require_case(state)?;
+        let mut entities = Vec::new();
+        for patch in art.mesh.boundary_patches.values() {
+            let bc = art.spec.boundaries.get(&patch.name);
+            entities.push(DomainEntityEntry {
+                kind: "boundary_patch".to_string(),
+                id: patch.name.clone(),
+                name: patch.name.clone(),
+                metadata: json!({
+                    "patch_type": patch.patch_type,
+                    "start_face": patch.start_face,
+                    "num_faces": patch.num_faces,
+                    "bc": bc,
+                }),
+            });
+        }
+        Ok(DomainCatalog {
+            domain_id: "fvm".to_string(),
+            summary: json!({
+                "num_cells": art.mesh.num_cells(),
+                "num_faces": art.mesh.num_faces(),
+                "num_internal_faces": art.mesh.num_internal_faces(),
+                "diffusivity": art.spec.diffusivity,
+                "velocity": art.spec.velocity,
+                "scheme": art.spec.scheme,
+                "solver": art.solver,
+            }),
+            entities,
+        })
+    }
+
+    fn preview_mutation(
+        &self,
+        state: &StateBag,
+        mutation: &GenericMutation,
+    ) -> KernelResult<DomainMutationPreview> {
+        let art = Self::require_case(state)?;
+        match mutation.op.as_str() {
+            "set_boundary_value" => {
+                let patch_name = mutation.target.as_deref().ok_or_else(|| {
+                    control_error(
+                        control_error_code::INVALID_MUTATION,
+                        "set_boundary_value requires target patch name",
+                    )
+                })?;
+                if !art.mesh.boundary_patches.contains_key(patch_name) {
+                    return Err(control_error(
+                        control_error_code::ENTITY_NOT_FOUND,
+                        format!("Unknown FVM boundary patch '{patch_name}'"),
+                    ));
+                }
+                let value = mutation
+                    .params
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::INVALID_MUTATION,
+                            "set_boundary_value requires numeric param 'value'",
+                        )
+                    })?;
+                let valid = value.is_finite();
+                let mut warnings = Vec::new();
+                if !valid {
+                    warnings.push(MutationWarning {
+                        code: "NON_FINITE_BC".to_string(),
+                        severity: WarningSeverity::Error,
+                        message: "Boundary value must be finite".to_string(),
+                    });
+                }
+                let before = art.spec.boundaries.get(patch_name).copied();
+                Ok(DomainMutationPreview {
+                    domain_id: "fvm".to_string(),
+                    op: mutation.op.clone(),
+                    valid,
+                    diffs: vec![MutationDiffEntry {
+                        field: format!("boundary.{patch_name}"),
+                        before: serde_json::to_value(before).unwrap_or(Value::Null),
+                        after: serde_json::to_value(BoundaryCondition::FixedValue { value })
+                            .unwrap_or(Value::Null),
+                    }],
+                    invalidates_topology: false,
+                    invalidates_pattern: false,
+                    warnings,
+                    details: json!({ "patch": patch_name }),
+                })
+            }
+            "set_diffusivity" => {
+                let diff = mutation
+                    .params
+                    .get("diffusivity")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::INVALID_MUTATION,
+                            "set_diffusivity requires numeric param 'diffusivity'",
+                        )
+                    })?;
+                let valid = diff.is_finite() && diff >= 0.0;
+                Ok(DomainMutationPreview {
+                    domain_id: "fvm".to_string(),
+                    op: mutation.op.clone(),
+                    valid,
+                    diffs: vec![MutationDiffEntry {
+                        field: "spec.diffusivity".to_string(),
+                        before: json!(art.spec.diffusivity),
+                        after: json!(diff),
+                    }],
+                    invalidates_topology: false,
+                    invalidates_pattern: false,
+                    warnings: Vec::new(),
+                    details: Value::Null,
+                })
+            }
+            "set_velocity" => {
+                let vel: [f64; 3] = serde_json::from_value(
+                    mutation
+                        .params
+                        .get("velocity")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+                .map_err(|e| {
+                    control_error(
+                        control_error_code::INVALID_MUTATION,
+                        format!("Invalid velocity vector: {e}"),
+                    )
+                })?;
+                let valid = vel.iter().all(|v| v.is_finite());
+                Ok(DomainMutationPreview {
+                    domain_id: "fvm".to_string(),
+                    op: mutation.op.clone(),
+                    valid,
+                    diffs: vec![MutationDiffEntry {
+                        field: "spec.velocity".to_string(),
+                        before: json!(art.spec.velocity),
+                        after: json!(vel),
+                    }],
+                    invalidates_topology: false,
+                    invalidates_pattern: false,
+                    warnings: Vec::new(),
+                    details: Value::Null,
+                })
+            }
+            "set_convection_scheme" => {
+                let scheme: ConvectionScheme = serde_json::from_value(
+                    mutation
+                        .params
+                        .get("scheme")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+                .map_err(|e| {
+                    control_error(
+                        control_error_code::INVALID_MUTATION,
+                        format!("Invalid convection scheme: {e}"),
+                    )
+                })?;
+                Ok(DomainMutationPreview {
+                    domain_id: "fvm".to_string(),
+                    op: mutation.op.clone(),
+                    valid: true,
+                    diffs: vec![MutationDiffEntry {
+                        field: "spec.scheme".to_string(),
+                        before: serde_json::to_value(art.spec.scheme).unwrap_or(Value::Null),
+                        after: serde_json::to_value(scheme).unwrap_or(Value::Null),
+                    }],
+                    invalidates_topology: false,
+                    invalidates_pattern: false,
+                    warnings: Vec::new(),
+                    details: Value::Null,
+                })
+            }
+            other => Err(control_error(
+                control_error_code::INVALID_MUTATION,
+                format!("Unsupported FVM mutation op '{other}'"),
+            )),
+        }
+    }
+
+    fn apply_mutation(
+        &self,
+        state: &StateBag,
+        mutation: &GenericMutation,
+    ) -> KernelResult<(StateBag, MutationDiff)> {
+        let preview = self.preview_mutation(state, mutation)?;
+        if !preview.valid {
+            return Err(control_error(
+                control_error_code::INVALID_MUTATION,
+                format!("FVM mutation '{}' failed validation", mutation.op),
+            ));
+        }
+        let art = Self::require_case(state)?;
+        let mut next = art.clone(); // Arc<FvMesh> cloned zero-copy!
+        match mutation.op.as_str() {
+            "set_boundary_value" => {
+                let patch_name = mutation.target.as_deref().unwrap_or_default();
+                let value = mutation.params["value"].as_f64().unwrap_or(0.0);
+                next.spec
+                    .boundaries
+                    .insert(patch_name.to_string(), BoundaryCondition::FixedValue { value });
+                // Clear any per-face overrides on that patch so the new uniform BC takes effect.
+                if let Some(patch) = next.mesh.boundary_patches.get(patch_name) {
+                    for f in patch.face_range() {
+                        next.spec.boundary_face_values.remove(&f);
+                    }
+                }
+            }
+            "set_diffusivity" => {
+                next.spec.diffusivity = mutation.params["diffusivity"].as_f64().unwrap_or(1.0);
+            }
+            "set_velocity" => {
+                next.spec.velocity = serde_json::from_value(mutation.params["velocity"].clone())
+                    .map_err(|e| {
+                        control_error(
+                            control_error_code::INVALID_MUTATION,
+                            format!("Invalid velocity vector: {e}"),
+                        )
+                    })?;
+            }
+            "set_convection_scheme" => {
+                next.spec.scheme = serde_json::from_value(mutation.params["scheme"].clone())
+                    .map_err(|e| {
+                        control_error(
+                            control_error_code::INVALID_MUTATION,
+                            format!("Invalid convection scheme: {e}"),
+                        )
+                    })?;
+            }
+            _ => unreachable!("validated in preview_mutation"),
+        }
+
+        let mut new_bag = state.clone();
+        new_bag.insert(SLOT_FVM_CASE, Arc::new(next));
+
+        let diff = MutationDiff {
+            domain_id: "fvm".to_string(),
+            op: mutation.op.clone(),
+            entries: preview.diffs,
+            invalidates_pattern: false,
+            summary: format!("Applied FVM mutation '{}'", mutation.op),
+        };
+        Ok((new_bag, diff))
+    }
+
+    fn diff_states(&self, state_a: &StateBag, state_b: &StateBag) -> KernelResult<StateDiff> {
+        let a = Self::require_case(state_a)?;
+        let b = Self::require_case(state_b)?;
+        let mut entries = Vec::new();
+        let mut metrics = BTreeMap::new();
+
+        if (a.spec.diffusivity - b.spec.diffusivity).abs() > 0.0 {
+            entries.push(MutationDiffEntry {
+                field: "spec.diffusivity".to_string(),
+                before: json!(a.spec.diffusivity),
+                after: json!(b.spec.diffusivity),
+            });
+            metrics.insert(
+                "delta.diffusivity".to_string(),
+                b.spec.diffusivity - a.spec.diffusivity,
+            );
+        }
+        if a.spec.velocity != b.spec.velocity {
+            entries.push(MutationDiffEntry {
+                field: "spec.velocity".to_string(),
+                before: json!(a.spec.velocity),
+                after: json!(b.spec.velocity),
+            });
+        }
+        if a.spec.scheme != b.spec.scheme {
+            entries.push(MutationDiffEntry {
+                field: "spec.scheme".to_string(),
+                before: serde_json::to_value(a.spec.scheme).unwrap_or(Value::Null),
+                after: serde_json::to_value(b.spec.scheme).unwrap_or(Value::Null),
+            });
+        }
+        for name in a
+            .spec
+            .boundaries
+            .keys()
+            .chain(b.spec.boundaries.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let ba = a.spec.boundaries.get(name);
+            let bb = b.spec.boundaries.get(name);
+            if ba != bb {
+                entries.push(MutationDiffEntry {
+                    field: format!("boundary.{name}"),
+                    before: serde_json::to_value(ba).unwrap_or(Value::Null),
+                    after: serde_json::to_value(bb).unwrap_or(Value::Null),
+                });
+                if let (
+                    Some(BoundaryCondition::FixedValue { value: va }),
+                    Some(BoundaryCondition::FixedValue { value: vb }),
+                ) = (ba, bb)
+                {
+                    metrics.insert(format!("delta.boundary.{name}"), vb - va);
+                }
+            }
+        }
+
+        let mut changed_slots = Vec::new();
+        if !entries.is_empty() || !Arc::ptr_eq(&a.mesh, &b.mesh) {
+            changed_slots.push(SLOT_FVM_CASE.to_string());
+        }
+
+        Ok(StateDiff {
+            domain_id: "fvm".to_string(),
+            changed_slots,
+            entries,
+            metrics,
+        })
+    }
+}
+
+/// Pure-Rust `WorkflowOperator` executing `fvm.solve_scalar_transport` through `PortableExecutor`
+/// with ZERO FEM `ControlSession` dependency.
+pub struct FvmSolveScalarTransportOperator {
+    initial_case: Option<Arc<FvmCaseArtifact>>,
+}
+
+impl Default for FvmSolveScalarTransportOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FvmSolveScalarTransportOperator {
+    pub fn new() -> Self {
+        Self { initial_case: None }
+    }
+
+    /// Binds an initial [`FvmCaseArtifact`] fallback used when `ctx.state_bag` does not already
+    /// hold a case at [`SLOT_FVM_CASE`] (for standalone `PortableExecutor::execute`).
+    pub fn with_initial_case(case: Arc<FvmCaseArtifact>) -> Self {
+        Self {
+            initial_case: Some(case),
+        }
+    }
+}
+
+impl WorkflowOperator for FvmSolveScalarTransportOperator {
+    fn op_id(&self) -> &str {
+        OP_FVM_SOLVE_SCALAR_TRANSPORT
+    }
+
+    fn version(&self) -> &str {
+        crate::crate_version()
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<Value> {
+        ctx.cancel.check()?;
+        let case_slot = ctx
+            .inputs
+            .get("case")
+            .map(String::as_str)
+            .unwrap_or(SLOT_FVM_CASE);
+        let result_slot = ctx
+            .outputs
+            .get("result")
+            .map(String::as_str)
+            .unwrap_or(SLOT_FVM_RESULT);
+
+        let art = ctx
+            .state_bag
+            .get::<FvmCaseArtifact>(case_slot)
+            .cloned()
+            .or_else(|| self.initial_case.as_deref().cloned())
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::ENTITY_NOT_FOUND,
+                    format!(
+                        "Operator '{OP_FVM_SOLVE_SCALAR_TRANSPORT}' missing FVM case at slot '{case_slot}'"
+                    ),
+                )
+            })?;
+
+        let solver_choice: FvmLinearSolverChoice = match ctx.params.get("solver") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!("Invalid FVM solver override: {e}"),
+                )
+            })?,
+            _ => art.solver.clone(),
+        };
+        let non_orth = ctx
+            .params
+            .get("non_orth_correctors")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(art.non_orth_correctors);
+
+        let res = solve_scalar_transport(&art.mesh, &art.spec, &solver_choice, non_orth)?;
+        let phi = res.phi_slice();
+        let min_phi = phi.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_phi = phi.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean_phi = phi.iter().sum::<f64>() / (phi.len().max(1) as f64);
+
+        let summary = json!({
+            "num_cells": art.mesh.num_cells(),
+            "solver_id": res.solver_id,
+            "iterations": res.iterations,
+            "residual_norm": res.residual_norm,
+            "flux_imbalance": res.flux_balance.imbalance,
+            "min_phi": min_phi,
+            "max_phi": max_phi,
+            "mean_phi": mean_phi,
+            "location": res.phi.meta().location.as_str(),
+        });
+
+        ctx.state_bag
+            .insert(result_slot.to_string(), Arc::new(FvmResultArtifact { result: res }));
+
+        Ok(summary)
+    }
+}
+
+/// Registers built-in FVM workflow operators (`fvm.solve_scalar_transport`) into an `OperatorRegistry`.
+pub fn register_fvm_operators(registry: &mut OperatorRegistry) -> KernelResult<()> {
+    registry.register(Arc::new(FvmSolveScalarTransportOperator::new()))
+}
