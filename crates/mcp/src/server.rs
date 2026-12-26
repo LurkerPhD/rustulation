@@ -10,9 +10,10 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use control::{
-    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlSession, GoldenTarget,
-    LinearSolverChoice, ModelMutation, PrecondChoice, Sol101RunResult, Sol103Config,
-    Sol103RunResult, Sol105Config, Sol105RunResult, Sol106Config, Sol106RunResult,
+    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlSession,
+    FreqResponseSubcaseResult, GoldenTarget, LinearSolverChoice, ModelMutation, PrecondChoice,
+    Sol101RunResult, Sol103Config, Sol103RunResult, Sol105Config, Sol105RunResult, Sol106Config,
+    Sol106RunResult, Sol108Config, Sol108RunResult, Sol111Config, Sol111RunResult,
     SubcaseSolveConfig,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, ImportReport};
@@ -475,7 +476,7 @@ impl McpServer {
     }
 
     // ------------------------------------------------------------------------
-    // Tool 4: solve (SOL 101 / 103 / 105 / 106)
+    // Tool 4: solve (SOL 101 / 103 / 105 / 106 / 108 / 111)
     // ------------------------------------------------------------------------
     fn tool_solve(&mut self, args: &Map<String, Value>) -> KernelResult<Value> {
         let (sid, session) = self.get_session_mut(args)?;
@@ -510,6 +511,16 @@ impl McpServer {
                 let cfg = build_sol106_config(args)?;
                 let res = session.solve_sol106(cfg.as_ref(), Some(&cancel))?;
                 Ok(summarize_sol106_result(&sid, session.current_snapshot_id(), &res))
+            }
+            SolutionType::DirectFreqResponse108 => {
+                let cfg = build_sol108_config(args)?;
+                let res = session.solve_sol108(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
+                Ok(summarize_sol108_result(&sid, session.current_snapshot_id(), &res))
+            }
+            SolutionType::ModalFreqResponse111 => {
+                let cfg = build_sol111_config(args)?;
+                let res = session.solve_sol111(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
+                Ok(summarize_sol111_result(&sid, session.current_snapshot_id(), &res))
             }
         }
     }
@@ -1080,16 +1091,18 @@ fn parse_solution_type(val: &Value) -> KernelResult<SolutionType> {
             103 => Ok(SolutionType::NormalModes103),
             105 => Ok(SolutionType::LinearBuckling105),
             106 => Ok(SolutionType::NonlinearStatic106),
+            108 => Ok(SolutionType::DirectFreqResponse108),
+            111 => Ok(SolutionType::ModalFreqResponse111),
             other => Err(mcp_error(
                 "INVALID_ARGUMENT",
-                format!("Unsupported SOL number {other} (expected 101, 103, 105, or 106)"),
+                format!("Unsupported SOL number {other} (expected 101, 103, 105, 106, 108, or 111)"),
             )),
         };
     }
     let s = val.as_str().ok_or_else(|| {
         mcp_error(
             "INVALID_ARGUMENT",
-            "Parameter 'sol' must be a string or integer (101, 103, 105, 106)",
+            "Parameter 'sol' must be a string or integer (101, 103, 105, 106, 108, 111)",
         )
     })?;
     match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
@@ -1103,9 +1116,13 @@ fn parse_solution_type(val: &Value) -> KernelResult<SolutionType> {
         "106" | "sol106" | "sol_106" | "nonlinearstatic106" | "nonlinear" => {
             Ok(SolutionType::NonlinearStatic106)
         }
+        "108" | "sol108" | "sol_108" | "directfreqresponse108" | "direct_freq_response"
+        | "direct_freq" | "freq_direct" => Ok(SolutionType::DirectFreqResponse108),
+        "111" | "sol111" | "sol_111" | "modalfreqresponse111" | "modal_freq_response"
+        | "modal_freq" | "freq_modal" => Ok(SolutionType::ModalFreqResponse111),
         other => Err(mcp_error(
             "INVALID_ARGUMENT",
-            format!("Unsupported SOL '{other}' (expected 101, 103, 105, or 106)"),
+            format!("Unsupported SOL '{other}' (expected 101, 103, 105, 106, 108, or 111)"),
         )),
     }
 }
@@ -1536,6 +1553,111 @@ fn build_sol106_config(args: &Map<String, Value>) -> KernelResult<Option<Sol106C
     Ok(Some(cfg))
 }
 
+fn build_sol108_config(args: &Map<String, Value>) -> KernelResult<Option<Sol108Config>> {
+    let keys = [
+        "coupled_mass",
+        "structural_damping_g",
+        "rayleigh_alpha",
+        "rayleigh_beta",
+        "enable_local_rotation",
+        "enable_auto_spc",
+        "auto_spc_tol",
+        "deterministic",
+    ];
+    if !keys.iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null())) {
+        return Ok(None);
+    }
+    let mut cfg = Sol108Config::default();
+    if let Some(v) = optional_bool(args, "coupled_mass")? {
+        cfg.coupled_mass = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "structural_damping_g")? {
+        cfg.structural_damping_g = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "rayleigh_alpha")? {
+        cfg.rayleigh_alpha = v;
+    }
+    if let Some(v) = optional_f64(args, "rayleigh_beta")? {
+        cfg.rayleigh_beta = v;
+    }
+    if let Some(v) = optional_bool(args, "enable_local_rotation")? {
+        cfg.enable_local_rotation = v;
+    }
+    if let Some(v) = optional_bool(args, "enable_auto_spc")? {
+        cfg.enable_auto_spc = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "auto_spc_tol")? {
+        cfg.auto_spc_tol = v;
+    }
+    if let Some(v) = optional_bool(args, "deterministic")? {
+        cfg.deterministic = v;
+    }
+    Ok(Some(cfg))
+}
+
+fn build_sol111_config(args: &Map<String, Value>) -> KernelResult<Option<Sol111Config>> {
+    let keys = [
+        "num_modes",
+        "v1_hz",
+        "v2_hz",
+        "shift",
+        "coupled_mass",
+        "eigen_tol",
+        "tol",
+        "structural_damping_g",
+        "rayleigh_alpha",
+        "rayleigh_beta",
+        "enable_local_rotation",
+        "enable_auto_spc",
+        "auto_spc_tol",
+        "deterministic",
+    ];
+    if !keys.iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null())) {
+        return Ok(None);
+    }
+    let mut cfg = Sol111Config::default();
+    if let Some(v) = optional_usize(args, "num_modes")? {
+        cfg.num_modes = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "v1_hz")? {
+        cfg.v1_hz = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "v2_hz")? {
+        cfg.v2_hz = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "shift")? {
+        cfg.shift = Some(v);
+    }
+    if let Some(v) = optional_bool(args, "coupled_mass")? {
+        cfg.coupled_mass = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "eigen_tol")?.or(optional_f64(args, "tol")?) {
+        cfg.eigen_tol = v;
+    }
+    if let Some(v) = optional_f64(args, "structural_damping_g")? {
+        cfg.structural_damping_g = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "rayleigh_alpha")? {
+        cfg.rayleigh_alpha = v;
+    }
+    if let Some(v) = optional_f64(args, "rayleigh_beta")? {
+        cfg.rayleigh_beta = v;
+    }
+    if let Some(v) = optional_bool(args, "enable_local_rotation")? {
+        cfg.enable_local_rotation = v;
+    }
+    if let Some(v) = optional_bool(args, "enable_auto_spc")? {
+        cfg.enable_auto_spc = Some(v);
+    }
+    if let Some(v) = optional_f64(args, "auto_spc_tol")? {
+        cfg.auto_spc_tol = v;
+    }
+    if let Some(v) = optional_bool(args, "deterministic")? {
+        cfg.deterministic = v;
+    }
+    Ok(Some(cfg))
+}
+
 // ============================================================================
 // Compact Result Summarizers
 // ============================================================================
@@ -1727,6 +1849,85 @@ fn summarize_sol106_result(
         "increments": res.increments,
         "anchor_count": res.anchors.len(),
         "path_cursor": res.path_cursor,
+    })
+}
+
+fn summarize_freq_response_subcase(sc: &FreqResponseSubcaseResult) -> Value {
+    let responses: Vec<Value> = sc
+        .responses
+        .iter()
+        .map(|pt| {
+            json!({
+                "frequency_hz": pt.frequency_hz,
+                "omega_rad_s": pt.omega_rad_s,
+                "max_displacement_mag": pt.max_displacement_mag,
+                "max_displacement_ext_node": pt.max_displacement_ext_node,
+                "backward_error": pt.backward_error,
+            })
+        })
+        .collect();
+    json!({
+        "subcase_id": sc.subcase_id,
+        "method": sc.method,
+        "coupled_mass": sc.coupled_mass,
+        "num_modes_used": sc.num_modes_used,
+        "modal_frequencies_hz": sc.modal_frequencies_hz,
+        "num_frequencies": sc.responses.len(),
+        "frequencies_hz": sc.frequencies_hz(),
+        "peak_displacement_mag": sc.peak_displacement_mag,
+        "peak_frequency_hz": sc.peak_frequency_hz,
+        "max_backward_error": sc.max_backward_error,
+        "responses": responses,
+    })
+}
+
+fn summarize_sol108_result(
+    session_id: &str,
+    snapshot_id: SnapshotId,
+    res: &Sol108RunResult,
+) -> Value {
+    let subcases: Vec<Value> = res
+        .subcases
+        .values()
+        .map(summarize_freq_response_subcase)
+        .collect();
+    let first = res.first_subcase();
+    json!({
+        "sol": "SOL 108",
+        "session_id": session_id,
+        "snapshot_id": snapshot_id.0,
+        "elapsed_ms": res.elapsed_ms,
+        "frequencies_hz": first.map(|s| s.frequencies_hz()).unwrap_or_default(),
+        "peak_displacement_mag": first.map(|s| s.peak_displacement_mag),
+        "peak_frequency_hz": first.map(|s| s.peak_frequency_hz),
+        "max_backward_error": first.map(|s| s.max_backward_error),
+        "subcases": subcases,
+    })
+}
+
+fn summarize_sol111_result(
+    session_id: &str,
+    snapshot_id: SnapshotId,
+    res: &Sol111RunResult,
+) -> Value {
+    let subcases: Vec<Value> = res
+        .subcases
+        .values()
+        .map(summarize_freq_response_subcase)
+        .collect();
+    let first = res.first_subcase();
+    json!({
+        "sol": "SOL 111",
+        "session_id": session_id,
+        "snapshot_id": snapshot_id.0,
+        "elapsed_ms": res.elapsed_ms,
+        "num_modes_used": first.and_then(|s| s.num_modes_used),
+        "modal_frequencies_hz": first.map(|s| &s.modal_frequencies_hz),
+        "frequencies_hz": first.map(|s| s.frequencies_hz()).unwrap_or_default(),
+        "peak_displacement_mag": first.map(|s| s.peak_displacement_mag),
+        "peak_frequency_hz": first.map(|s| s.peak_frequency_hz),
+        "max_backward_error": first.map(|s| s.max_backward_error),
+        "subcases": subcases,
     })
 }
 
@@ -2054,8 +2255,8 @@ fn solve_tool_definition() -> Value {
         "sol".to_string(),
         json!({
             "oneOf": [
-                { "type": "integer", "enum": [101, 103, 105, 106] },
-                { "type": "string", "enum": ["101", "103", "105", "106", "sol101", "sol103", "sol105", "sol106", "static", "modal", "buckling", "nonlinear"] }
+                { "type": "integer", "enum": [101, 103, 105, 106, 108, 111] },
+                { "type": "string", "enum": ["101", "103", "105", "106", "108", "111", "sol101", "sol103", "sol105", "sol106", "sol108", "sol111", "static", "modal", "buckling", "nonlinear", "direct_freq", "modal_freq"] }
             ],
             "description": "Optional SOL sequence override (auto-dispatched from model sol_type when omitted)."
         }),
@@ -2236,10 +2437,26 @@ fn solve_tool_definition() -> Value {
         "max_anchors".to_string(),
         json!({ "type": "integer", "minimum": 0, "description": "Maximum retained converged path anchors (SOL 106)." }),
     );
+    props.insert(
+        "eigen_tol".to_string(),
+        json!({ "type": "number", "description": "Per-mode eigenvalue residual convergence tolerance (SOL 111)." }),
+    );
+    props.insert(
+        "structural_damping_g".to_string(),
+        json!({ "type": "number", "description": "Uniform structural damping coefficient g override (SOL 108 / SOL 111)." }),
+    );
+    props.insert(
+        "rayleigh_alpha".to_string(),
+        json!({ "type": "number", "description": "Rayleigh mass-proportional viscous damping alpha (SOL 108 / SOL 111)." }),
+    );
+    props.insert(
+        "rayleigh_beta".to_string(),
+        json!({ "type": "number", "description": "Rayleigh stiffness-proportional viscous damping beta (SOL 108 / SOL 111)." }),
+    );
 
     json!({
         "name": "solve",
-        "description": "Execute SOL 101 (linear static), SOL 103 (normal modes), SOL 105 (linear buckling), or SOL 106 (material nonlinear static), auto-dispatched by model sol_type or explicit 'sol'. Uses transactional attempt isolation (P0-2): failed attempts leave accepted snapshot results intact and populate last_failed_attempt.",
+        "description": "Execute SOL 101 (linear static), SOL 103 (normal modes), SOL 105 (linear buckling), SOL 106 (material nonlinear static), SOL 108 (direct frequency response), or SOL 111 (modal frequency response), auto-dispatched by model sol_type or explicit 'sol'. Uses transactional attempt isolation (P0-2): failed attempts leave accepted snapshot results intact and populate last_failed_attempt.",
         "inputSchema": {
             "type": "object",
             "required": ["session_id"],

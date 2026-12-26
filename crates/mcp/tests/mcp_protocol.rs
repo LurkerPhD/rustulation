@@ -1022,3 +1022,137 @@ fn mcp_sol103_sol105_sol106_auto_dispatch_and_protocol_edge_cases() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_sol108_sol111_frequency_response_dispatch_and_schema() {
+    let dir = temp_dir("freq_sol108_111");
+    let mut server = McpServer::new();
+
+    // Verify solve tool schema advertises 108 and 111 (integer & string forms)
+    let list_resp = rpc_call(&mut server, 1, "tools/list", json!({}));
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let solve_tool = tools.iter().find(|t| t["name"] == "solve").unwrap();
+    let sol_one_of = solve_tool["inputSchema"]["properties"]["sol"]["oneOf"]
+        .as_array()
+        .unwrap();
+    let int_enum = sol_one_of[0]["enum"].as_array().unwrap();
+    let str_enum = sol_one_of[1]["enum"].as_array().unwrap();
+    assert!(int_enum.contains(&json!(108)));
+    assert!(int_enum.contains(&json!(111)));
+    assert!(str_enum.contains(&json!("108")));
+    assert!(str_enum.contains(&json!("111")));
+
+    // SDOF harmonic oscillator: k = 4000 N/m, m = 1.0 kg, g = 0.04, F0 = 25.0 N
+    let k = 4000.0_f64;
+    let m = 1.0_f64;
+    let g = 0.04_f64;
+    let f0 = 25.0_f64;
+    let f_n = (k / m).sqrt() / (2.0 * std::f64::consts::PI);
+    let expected_peak = f0 / (g * k);
+
+    let bdf_108 = format!(
+        "\
+SOL 108
+CEND
+SPC = 1
+FREQUENCY = 10
+DLOAD = 50
+BEGIN BULK
+PARAM,G,{g}
+GRID, 1, , 0.0, 0.0, 0.0
+GRID, 2, , 1.0, 0.0, 0.0
+SPC1, 1, 123456, 1
+SPC1, 1, 23456, 2
+CELAS2, 1, {k}, 1, 1, 2, 1
+CONM2, 2, 2, 0, {m}
+DAREA, 30, 2, 1, {f0}
+TABLED1, 40
+, 0.0, 1.0, 100.0, 1.0, ENDT
+RLOAD1, 20, 30, , , 40
+DLOAD, 50, 1.0, 1.0, 20
+FREQ, 10, 0.0, {f_n:.12}, 25.0
+ENDDATA
+"
+    );
+    let bdf_111 = format!(
+        "\
+SOL 111
+CEND
+SPC = 1
+METHOD = 1
+FREQUENCY = 10
+DLOAD = 50
+BEGIN BULK
+PARAM,G,{g}
+EIGRL, 1, , , 1
+GRID, 1, , 0.0, 0.0, 0.0
+GRID, 2, , 1.0, 0.0, 0.0
+SPC1, 1, 123456, 1
+SPC1, 1, 23456, 2
+CELAS2, 1, {k}, 1, 1, 2, 1
+CONM2, 2, 2, 0, {m}
+DAREA, 30, 2, 1, {f0}
+TABLED1, 40
+, 0.0, 1.0, 100.0, 1.0, ENDT
+RLOAD1, 20, 30, , , 40
+DLOAD, 50, 1.0, 1.0, 20
+FREQ, 10, 0.0, {f_n:.12}, 25.0
+ENDDATA
+"
+    );
+
+    let path_108 = dir.join("sdof_108.bdf");
+    let path_111 = dir.join("sdof_111.bdf");
+    fs::write(&path_108, bdf_108).expect("write sol108 bdf");
+    fs::write(&path_111, bdf_111).expect("write sol111 bdf");
+
+    // SOL 108 auto-dispatch
+    let (is_err, load108) = tool_call(
+        &mut server,
+        2,
+        "load_deck",
+        json!({ "path": path_108.to_str().unwrap() }),
+    );
+    assert!(!is_err, "load sol108 failed: {load108}");
+    let sid108 = load108["session_id"].as_str().unwrap().to_string();
+
+    let (is_err, res108) = tool_call(&mut server, 3, "solve", json!({ "session_id": sid108 }));
+    assert!(!is_err, "SOL 108 solve failed: {res108}");
+    assert_eq!(res108["sol"], "SOL 108");
+    assert_eq!(res108["frequencies_hz"].as_array().unwrap().len(), 3);
+    let peak108 = res108["peak_displacement_mag"].as_f64().unwrap();
+    assert!(
+        (peak108 - expected_peak).abs() / expected_peak < 1e-11,
+        "SOL 108 peak mismatch: got {peak108}, expected {expected_peak}"
+    );
+    assert!(res108["max_backward_error"].as_f64().unwrap() < 1e-12);
+
+    // SOL 111 auto-dispatch + explicit sol="111" override
+    let (is_err, load111) = tool_call(
+        &mut server,
+        4,
+        "load_deck",
+        json!({ "path": path_111.to_str().unwrap() }),
+    );
+    assert!(!is_err, "load sol111 failed: {load111}");
+    let sid111 = load111["session_id"].as_str().unwrap().to_string();
+
+    let (is_err, res111) = tool_call(
+        &mut server,
+        5,
+        "solve",
+        json!({ "session_id": sid111, "sol": "111", "num_modes": 1 }),
+    );
+    assert!(!is_err, "SOL 111 solve failed: {res111}");
+    assert_eq!(res111["sol"], "SOL 111");
+    assert_eq!(res111["num_modes_used"], 1);
+    assert_eq!(res111["frequencies_hz"].as_array().unwrap().len(), 3);
+    let peak111 = res111["peak_displacement_mag"].as_f64().unwrap();
+    assert!(
+        (peak111 - expected_peak).abs() / expected_peak < 1e-11,
+        "SOL 111 peak mismatch: got {peak111}, expected {expected_peak}"
+    );
+    assert!((peak111 - peak108).abs() / peak108 < 1e-11);
+
+    let _ = fs::remove_dir_all(&dir);
+}

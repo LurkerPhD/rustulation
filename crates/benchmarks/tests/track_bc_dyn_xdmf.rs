@@ -346,6 +346,10 @@ fn build_3d_hex8_cantilever_case(e: f64, nu: f64) -> CaseIR {
             temp_init_set_id: None,
             method_id: None,
             statsub_id: None,
+            frequency_set_id: None,
+            dload_set_id: None,
+            sdamping_set_id: None,
+            loadset_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -359,6 +363,17 @@ fn build_3d_hex8_cantilever_case(e: f64, nu: f64) -> CaseIR {
         sol_type: SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
+        frequency_tables: BTreeMap::new(),
+        table_d1s: BTreeMap::new(),
+        darea_loads: Vec::new(),
+        rload1s: Vec::new(),
+        rload2s: Vec::new(),
+        dload_combos: BTreeMap::new(),
+        lseqs: Vec::new(),
+        tabdmp1s: BTreeMap::new(),
+        param_g: 0.0,
+        param_w3: 0.0,
+        param_w4: 0.0,
     }
 }
 
