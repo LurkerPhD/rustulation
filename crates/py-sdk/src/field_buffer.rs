@@ -31,6 +31,7 @@ pub struct PyFieldBuffer {
     pub(crate) inner: FieldBuffer,
     pub(crate) attempt_id: Option<u64>,
     pub(crate) effective_config: Option<SubcaseSolveConfig>,
+    pub(crate) whitebox_meta: Option<Arc<crate::whitebox::WhiteboxSolutionMeta>>,
 }
 
 impl PyFieldBuffer {
@@ -39,6 +40,7 @@ impl PyFieldBuffer {
             inner,
             attempt_id: None,
             effective_config: None,
+            whitebox_meta: None,
         }
     }
 
@@ -51,6 +53,19 @@ impl PyFieldBuffer {
             inner,
             attempt_id: Some(attempt_id),
             effective_config: Some(effective_config),
+            whitebox_meta: None,
+        }
+    }
+
+    pub(crate) fn from_kernel_with_whitebox_meta(
+        inner: FieldBuffer,
+        meta: Arc<crate::whitebox::WhiteboxSolutionMeta>,
+    ) -> Self {
+        Self {
+            inner,
+            attempt_id: None,
+            effective_config: None,
+            whitebox_meta: Some(meta),
         }
     }
 
@@ -89,6 +104,7 @@ impl PyFieldBuffer {
             inner: buf,
             attempt_id: None,
             effective_config: None,
+            whitebox_meta: None,
         })
     }
 
@@ -220,6 +236,7 @@ impl PyFieldBuffer {
             inner: updated,
             attempt_id: None,
             effective_config: None,
+            whitebox_meta: None,
         })
     }
 }

@@ -1126,3 +1126,544 @@ def test_gil_released_during_heavy_rust_compute(tmp_path: Path):
     assert ticks > 0
 
 
+# ---------------------------------------------------------------------------
+# 14. P1 White-Box: Zero-Copy Read-Only `CscMatrix` + SciPy Interop + Triplets
+# ---------------------------------------------------------------------------
+
+
+def test_p1_csc_matrix_zero_copy_readonly_and_scipy():
+    import scipy.sparse as sp
+
+    # (a) Build from vectorized NumPy triplets (summing duplicates)
+    rows = np.array([0, 1, 1, 2, 2, 1], dtype=np.int64)
+    cols = np.array([0, 0, 1, 1, 2, 1], dtype=np.int64)
+    vals = np.array([10.0, -2.0, 15.0, -4.0, 20.0, 5.0], dtype=np.float64)
+    mat = rsl.CscMatrix.from_triplets(3, 3, rows, cols, vals, storage="SymmetricLower")
+    assert mat.nrows == 3
+    assert mat.ncols == 3
+    assert mat.shape == (3, 3)
+    assert mat.nnz == 5
+    assert mat.storage == "SymmetricLower"
+    assert mat.pattern_version is None
+    assert mat.numeric_version is None
+
+    # Zero-copy read-only NumPy views sharing exact Rust pointers
+    ptrs_np = mat.col_ptrs()
+    rows_np = mat.row_indices()
+    vals_np = mat.values()
+
+    assert ptrs_np.ctypes.data == mat.col_ptrs_ptr()
+    assert rows_np.ctypes.data == mat.row_indices_ptr()
+    assert vals_np.ctypes.data == mat.values_ptr()
+    assert ptrs_np.flags.writeable is False
+    assert rows_np.flags.writeable is False
+    assert vals_np.flags.writeable is False
+    assert vals_np.flags.owndata is False
+
+    # Mutating any view MUST raise ValueError: assignment destination is read-only
+    with pytest.raises(ValueError, match="read-only"):
+        vals_np[0] = 999.0
+    with pytest.raises(ValueError, match="read-only"):
+        rows_np[0] = 0
+    with pytest.raises(ValueError, match="read-only"):
+        ptrs_np[0] = 0
+    with pytest.raises(ValueError):
+        vals_np.flags.writeable = True
+
+    # matvec honors SymmetricLower (sums both lower and reflected upper entries!)
+    x = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    y = mat.matvec(x)
+    # Full symmetric matrix: [[10, -2, 0], [-2, 20, -4], [0, -4, 20]]
+    expected_dense = np.array(
+        [[10.0, -2.0, 0.0], [-2.0, 20.0, -4.0], [0.0, -4.0, 20.0]],
+        dtype=np.float64,
+    )
+    assert np.allclose(y, expected_dense @ x, rtol=1e-14, atol=1e-14)
+
+    # Expand to General and verify zero-value-copy read-only SciPy CSC interop
+    mat_gen = mat.expand_to_general()
+    assert mat_gen.storage == "General"
+    assert mat_gen.nnz == 7
+    sp_csc = mat_gen.to_scipy_csc()
+    assert isinstance(sp_csc, sp.csc_matrix)
+    assert sp_csc.shape == (3, 3)
+    assert sp_csc.data.ctypes.data == mat_gen.values_ptr()
+    assert sp_csc.data.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        sp_csc.data[0] = 123.0
+    assert np.allclose(sp_csc.toarray(), expected_dense, rtol=1e-14, atol=1e-14)
+    assert np.allclose(sp_csc @ x, mat_gen.matvec(x), rtol=1e-14, atol=1e-14)
+
+    # add_triplets updates sparse matrix cleanly without Python scalar loops
+    mat_added = mat.add_triplets([0, 2], [0, 2], [5.0, 10.0])
+    assert np.allclose(
+        mat_added.expand_to_general().to_scipy_csc().toarray(),
+        expected_dense + np.diag([5.0, 0.0, 10.0]),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+    # Dropping Python CscMatrix holder keeps zero-copy NumPy views valid via ArcCscOwner
+    vals_copy = vals_np.copy()
+    del mat
+    gc.collect()
+    assert np.allclose(vals_np, vals_copy)
+
+    # Verify version properties are populated on assembled PhysicalSystem / AlgebraicSystem matrices
+    s = Session.from_builtin_uniaxial(length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
+    phys = s.assemble_linear_system()
+    k_phys = phys.stiffness()
+    assert k_phys.nrows == phys.num_dofs
+    assert k_phys.ncols == phys.num_dofs
+    assert k_phys.pattern_version is not None
+    assert k_phys.numeric_version is not None
+    assert k_phys.values().ctypes.data == k_phys.values_ptr()
+    assert k_phys.values().flags.writeable is False
+
+
+# ---------------------------------------------------------------------------
+# 15. P1 White-Box SOL 101: Exact Match vs `solve_sol101` across Constraints,
+#     Solvers, and Rotated `CD != 0` + `RBE2`
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "constraint,solver,precond,tol",
+    [
+        ("elimination", "faer_llt", "identity", 1e-12),
+        ("elimination", "faer_lu", "identity", 1e-12),
+        ("elimination", "pcg", "jacobi", 1e-13),
+        ("elimination", "gmres", "ilu0", 1e-13),
+        ("elimination", "minres", "jacobi", 1e-13),
+        ("penalty", "faer_llt", "identity", 1e-12),
+        ("penalty", "faer_lu", "identity", 1e-12),
+        ("lagrange", "faer_lu", "identity", 1e-12),
+        ("lagrange", "gmres", "identity", 1e-13),
+        ("lagrange", "minres", "identity", 1e-13),
+    ],
+)
+def test_p1_whitebox_sol101_matches_composite_across_constraints_and_solvers(
+    constraint: str, solver: str, precond: str, tol: float
+):
+    s_ref = Session.from_builtin_uniaxial(length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
+    ref = s_ref.solve_sol101(
+        constraint=constraint,
+        penalty_alpha=1e9,
+        solver=solver,
+        precond=precond,
+        tol=tol,
+        max_iters=5000,
+        deterministic=True,
+        smooth_stress=False,
+    ).first_subcase()
+
+    s_wb = Session.from_builtin_uniaxial(length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
+    out_wb = run_sol_101(
+        s_wb,
+        mode="whitebox",
+        constraint=constraint,
+        penalty_alpha=1e9,
+        solver=solver,
+        precond=precond,
+        tol=tol,
+        max_iters=5000,
+        deterministic=True,
+        smooth_stress=False,
+    )
+    wb = out_wb.result.first_subcase()
+
+    assert np.allclose(
+        wb.displacement().as_numpy(), ref.displacement().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.reaction().as_numpy(), ref.reaction().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.stress_gp().as_numpy(), ref.stress_gp().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.strain_gp().as_numpy(), ref.strain_gp().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert wb.max_displacement == pytest.approx(ref.max_displacement, rel=1e-12, abs=1e-12)
+    assert wb.max_constraint_residual == pytest.approx(
+        ref.max_constraint_residual, rel=1e-10, abs=1e-12
+    )
+    assert wb.equilibrium()["force_error"] < 1e-10
+    assert wb.equilibrium()["moment_error"] < 1e-10
+    assert wb.backward_error < 1e-10
+
+
+@pytest.mark.parametrize(
+    "constraint,solver",
+    [
+        ("elimination", "faer_llt"),
+        ("elimination", "faer_lu"),
+        ("penalty", "faer_llt"),
+        ("lagrange", "faer_lu"),
+    ],
+)
+def test_p1_whitebox_sol101_rotated_cd_and_rbe2_exact_match(
+    constraint: str, solver: str, tmp_path: Path
+):
+    s_ref = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    ref = s_ref.solve_sol101(
+        subcases=[10],
+        constraint=constraint,
+        penalty_alpha=1e11,
+        penalty_cond_warn=1e15,
+        solver=solver,
+        deterministic=True,
+        smooth_stress=False,
+    ).subcase(10)
+
+    s_wb = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    phys = s_wb.assemble_linear_system(subcase_id=10, deterministic=True)
+    assert phys.subcase_id == 10
+    assert phys.has_local_frames is True
+    assert phys.has_constraints is True
+
+    out_wb = run_sol_101(
+        s_wb,
+        mode="whitebox",
+        subcases=[10],
+        constraint=constraint,
+        penalty_alpha=1e11,
+        penalty_cond_warn=1e15,
+        solver=solver,
+        deterministic=True,
+        smooth_stress=True,
+        smoothing_method="average",
+        export_vtu_dir=tmp_path / f"wb_{constraint}_{solver}" if constraint == "elimination" and solver == "faer_llt" else None,
+    )
+    wb = out_wb.result.subcase(10)
+
+    assert np.allclose(
+        wb.displacement().as_numpy(), ref.displacement().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.reaction().as_numpy(), ref.reaction().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.stress_gp().as_numpy(), ref.stress_gp().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.strain_gp().as_numpy(), ref.strain_gp().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert wb.max_displacement == pytest.approx(ref.max_displacement, rel=1e-12, abs=1e-12)
+    eq_tol = 1e-8 if constraint == "penalty" else 1e-10
+    assert wb.equilibrium()["force_error"] == pytest.approx(
+        ref.equilibrium()["force_error"], rel=1e-10, abs=1e-12
+    )
+    assert wb.equilibrium()["moment_error"] == pytest.approx(
+        ref.equilibrium()["moment_error"], rel=1e-10, abs=1e-12
+    )
+    assert wb.equilibrium()["force_error"] < eq_tol
+    assert wb.equilibrium()["moment_error"] < eq_tol
+    assert 10 in out_wb.smoothed_stresses and len(out_wb.smoothed_stresses[10]) >= 1
+    if constraint == "elimination" and solver == "faer_llt":
+        assert out_wb.vtu_export is not None
+        assert Path(out_wb.vtu_export["pvd_path"]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# 16. P1 White-Box: 3-Stage `analyze -> factorize -> solve` Multi-RHS Reuse
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("solver_name,expand", [("faer_llt", False), ("faer_lu", True)])
+def test_p1_linear_solver_3stage_multi_rhs_reuse(solver_name: str, expand: bool):
+    session = Session.from_builtin_uniaxial(length=1.0, nx=3, ny=2, e=1000.0, nu=0.3, traction=10.0)
+    phys = session.assemble_linear_system(deterministic=True)
+    sys, stack = phys.to_algebraic()
+    sys = stack.apply_pass(sys, "elimination")
+    if expand:
+        sys = stack.apply_pass(sys, "expand_symmetry")
+
+    solver = rsl.LinearSolver(name=solver_name, deterministic=True)
+    assert solver.is_direct is True
+    sym = solver.analyze(sys)
+    fac = solver.factorize(sys, sym)
+    assert solver.symbolic_analyze_count == 1
+    assert solver.factorize_count == 1
+    assert sym.dim == sys.num_dofs
+    assert fac.dim == sys.num_dofs
+
+    rhs1 = sys.rhs().as_numpy().copy()
+    rhs2 = 2.5 * rhs1 + np.linspace(0.1, 1.0, sys.num_dofs)
+
+    u1_buf, berr1 = solver.solve(fac, rhs1)
+    u2_buf, berr2 = solver.solve(fac, rhs2)
+
+    # Same factorization reused across both solves (no extra analyze or factorize!)
+    assert solver.symbolic_analyze_count == 1
+    assert solver.factorize_count == 1
+    assert berr1 < 1e-13
+    assert berr2 < 1e-13
+
+    k_red = sys.stiffness()
+    assert np.linalg.norm(k_red.matvec(u1_buf) - rhs1, ord=np.inf) < 1e-11
+    assert np.linalg.norm(k_red.matvec(u2_buf) - rhs2, ord=np.inf) < 1e-11
+
+    # Also verify solve(fac, sys) produces identical result to solve(fac, rhs1)
+    u1_sys_buf, berr1_sys = solver.solve(fac, sys)
+    assert berr1_sys < 1e-13
+    assert np.allclose(u1_sys_buf.as_numpy(), u1_buf.as_numpy(), rtol=1e-14, atol=1e-14)
+
+    # Full recovery from u1 matches composite SOL 101
+    u_phys = stack.recover(u1_buf)
+    res = phys.recover_fields(u_phys, backward_error=berr1)
+    ref = session.solve_sol101(solver=solver_name, deterministic=True, smooth_stress=False).first_subcase()
+    assert np.allclose(
+        res.displacement().as_numpy(), ref.displacement().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+
+
+# ---------------------------------------------------------------------------
+# 17. P1 White-Box: Lagrange + AutoSPC Refused with `CapabilityMismatchError`
+# ---------------------------------------------------------------------------
+
+
+def test_p1_whitebox_lagrange_plus_auto_spc_rejected():
+    session = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+
+    # (a) Low-level primitive stack rejects auto_spc after lagrange
+    phys = session.assemble_linear_system(subcase_id=10, deterministic=True)
+    sys, stack = phys.to_algebraic()
+    sys = stack.apply_pass(sys, "local_rotation")
+    sys = stack.apply_pass(sys, "lagrange")
+    assert sys.is_saddle_point is True
+
+    with pytest.raises(CapabilityMismatchError) as exc_low:
+        stack.apply_pass(sys, "auto_spc", tol=1e-12)
+    assert exc_low.value.code == "CAPABILITY_MISMATCH"
+
+    # (b) High-level `run_sol_101(..., mode="whitebox")` rejects lagrange + auto_spc
+    with pytest.raises(CapabilityMismatchError) as exc_hi:
+        run_sol_101(
+            session,
+            mode="whitebox",
+            subcases=[10],
+            constraint="lagrange",
+            solver="faer_lu",
+            enable_auto_spc=True,
+            smooth_stress=False,
+        )
+    assert exc_hi.value.code == "CAPABILITY_MISMATCH"
+
+    # (c) Also rejects lagrange + faer_llt in whitebox mode
+    with pytest.raises(CapabilityMismatchError) as exc_llt:
+        run_sol_101(
+            session,
+            mode="whitebox",
+            subcases=[10],
+            constraint="lagrange",
+            solver="faer_llt",
+            smooth_stress=False,
+        )
+    assert exc_llt.value.code == "CAPABILITY_MISMATCH"
+
+
+# ---------------------------------------------------------------------------
+# 18. P1 White-Box: Custom Python Pass Hook `(forward_fn, recover_fn)` in NumPy
+# ---------------------------------------------------------------------------
+
+
+def test_p1_whitebox_custom_python_diagonal_scaling_pass():
+    session = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    ref = session.solve_sol101(
+        subcases=[10],
+        constraint="elimination",
+        solver="faer_llt",
+        deterministic=True,
+        smooth_stress=False,
+    ).subcase(10)
+
+    hook_calls = {"forward": 0, "recover": 0}
+
+    def numpy_diag_scale_forward(sys):
+        """Pure-NumPy symmetric diagonal scaling D K D y = D f via zero-copy CSC views."""
+        hook_calls["forward"] += 1
+        k = sys.stiffness()
+        ptrs = k.col_ptrs()
+        rows = k.row_indices()
+        vals = k.values()
+        n = k.nrows
+        assert vals.flags.writeable is False
+
+        # Extract diagonal entries in vectorized NumPy
+        col_ids = np.repeat(np.arange(n, dtype=np.int64), np.diff(ptrs).astype(np.intp))
+        diag_mask = rows.astype(np.int64) == col_ids
+        diag = np.zeros(n, dtype=np.float64)
+        diag[col_ids[diag_mask]] = vals[diag_mask]
+        d = 1.0 / np.sqrt(np.maximum(np.abs(diag), 1e-30))
+
+        scaled_vals = vals * d[rows.astype(np.int64)] * d[col_ids]
+        k_scaled = k.with_updated_values(scaled_vals)
+        rhs_scaled = d * sys.rhs().as_numpy()
+        return sys.with_system(k_scaled, rhs_scaled), d
+
+    def numpy_diag_scale_recover(u_scaled, d):
+        hook_calls["recover"] += 1
+        assert u_scaled.flags.writeable is False
+        return d * u_scaled
+
+    out = run_sol_101(
+        session,
+        mode="whitebox",
+        subcases=[10],
+        constraint="elimination",
+        solver="faer_llt",
+        deterministic=True,
+        custom_passes=[(numpy_diag_scale_forward, numpy_diag_scale_recover)],
+        smooth_stress=False,
+    )
+    wb = out.result.subcase(10)
+
+    assert hook_calls == {"forward": 1, "recover": 1}
+    assert np.allclose(
+        wb.displacement().as_numpy(), ref.displacement().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.reaction().as_numpy(), ref.reaction().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert np.allclose(
+        wb.stress_gp().as_numpy(), ref.stress_gp().as_numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert wb.equilibrium()["force_error"] < 1e-10
+    assert wb.equilibrium()["moment_error"] < 1e-10
+
+    # Also test closure-style `(forward_fn(sys) -> new_sys, recover_fn(u) -> u)` + built-in scaling & reordering!
+    closure_state: dict[str, np.ndarray] = {}
+
+    def closure_scale_fwd(sys):
+        k = sys.stiffness()
+        scale = 3.0
+        closure_state["scale"] = np.array([scale])
+        return sys.with_system(k.with_updated_values(k.values() * scale), sys.rhs().as_numpy() * scale)
+
+    def closure_scale_rec(u_in):
+        assert closure_state["scale"][0] == 3.0
+        return u_in
+
+    out_combo = run_sol_101(
+        session,
+        mode="whitebox",
+        subcases=[10],
+        constraint="elimination",
+        solver="faer_llt",
+        enable_scaling=True,
+        enable_reordering=True,
+        deterministic=True,
+        custom_passes=[(closure_scale_fwd, closure_scale_rec)],
+        smooth_stress=False,
+    )
+    assert np.allclose(
+        out_combo.result.subcase(10).displacement().as_numpy(),
+        ref.displacement().as_numpy(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Also verify tracing with `custom_passes` cleanly flags NonPortableWorkflowError on freeze()
+    with trace_workflow("sol101_custom_pass", tier=ExecutionTier.TRACEABLE) as tr:
+        s_tr = ops.load_deck(CANTILEVER_BDF, units_tag="N-mm")
+        run_sol_101(
+            s_tr,
+            mode="whitebox",
+            subcases=[10],
+            custom_passes=[(numpy_diag_scale_forward, numpy_diag_scale_recover)],
+        )
+    with pytest.raises(NonPortableWorkflowError):
+        tr.freeze()
+
+
+# ---------------------------------------------------------------------------
+# 19. P1 Tier-2: `PythonBatchConstitutive` — 1,000 GPs in EXACTLY 1 Python Call
+# ---------------------------------------------------------------------------
+
+
+def test_p1_python_batch_constitutive_1000_gps_single_call():
+    E = 210_000.0
+    nu = 0.3
+    lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    mu = E / (2.0 * (1.0 + nu))
+    c_iso = np.array(
+        [
+            [lam + 2.0 * mu, lam, lam, 0.0, 0.0, 0.0],
+            [lam, lam + 2.0 * mu, lam, 0.0, 0.0, 0.0],
+            [lam, lam, lam + 2.0 * mu, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, mu, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, mu, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, mu],
+        ],
+        dtype=np.float64,
+    )
+
+    n_gp = 1000
+    rng = np.random.default_rng(2026)
+    strains = rng.normal(scale=1e-3, size=(n_gp, 6)).astype(np.float64)
+
+    call_count = 0
+
+    def isotropic_elastic_batch(strains_2d, state):
+        nonlocal call_count
+        call_count += 1
+        assert state is None
+        assert strains_2d.shape == (n_gp, 6)
+        assert strains_2d.flags.writeable is False
+        stresses = strains_2d @ c_iso.T
+        tangents = np.broadcast_to(c_iso, (strains_2d.shape[0], 6, 6))
+        return stresses, tangents
+
+    stresses_out, tangents_out = rsl.eval_constitutive_batch_with_python(
+        isotropic_elastic_batch,
+        strains,
+        mode="solid_3d",
+        compute_tangents=True,
+    )
+
+    assert call_count == 1, f"Expected exactly 1 batched Python call for {n_gp} GPs, got {call_count}"
+    assert stresses_out.shape == (n_gp, 6)
+    assert tangents_out.shape == (n_gp, 6, 6)
+
+    expected_stresses = strains @ c_iso.T
+    expected_tangents = np.broadcast_to(c_iso, (n_gp, 6, 6))
+    assert np.allclose(stresses_out, expected_stresses, rtol=1e-14, atol=1e-12)
+    assert np.allclose(tangents_out, expected_tangents, rtol=1e-14, atol=1e-12)
+
+    # Also test reusable PythonBatchConstitutive object with history state vars
+    state_calls = 0
+
+    def stateful_batch(strains_2d, state):
+        nonlocal state_calls
+        state_calls += 1
+        assert state is not None
+        assert state.shape == (1, n_gp)
+        assert state.flags.writeable is False
+        eq_strain = np.sqrt(np.sum(strains_2d**2, axis=1))[None, :]
+        trial_state = state + eq_strain
+        stresses = strains_2d @ c_iso.T
+        return stresses, None, trial_state
+
+    model = rsl.PythonBatchConstitutive(
+        stateful_batch, id="python.iso_stateful", state_vars=["kappa"]
+    )
+    assert model.id == "python.iso_stateful"
+    assert model.state_vars == ["kappa"]
+    init_state = np.full((1, n_gp), 0.5, dtype=np.float64)
+    s2, t2, ts2 = model.evaluate_batch(
+        strains, mode="solid_3d", compute_tangents=False, state=init_state
+    )
+    assert state_calls == 1
+    assert t2 is None
+    assert np.allclose(s2, expected_stresses, rtol=1e-14, atol=1e-12)
+    assert ts2.shape == (1, n_gp)
+    assert np.allclose(
+        ts2,
+        init_state + np.sqrt(np.sum(strains**2, axis=1))[None, :],
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+
+

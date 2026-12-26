@@ -58,6 +58,15 @@ _ext = _load_native_extension()
 
 # Native classes
 FieldBuffer = _ext.FieldBuffer
+CscMatrix = _ext.CscMatrix
+PhysicalSystem = _ext.PhysicalSystem
+AlgebraicSystem = _ext.AlgebraicSystem
+RecoveryStack = _ext.RecoveryStack
+LinearSolver = _ext.LinearSolver
+SymbolicFactor = _ext.SymbolicFactor
+NumericFactor = _ext.NumericFactor
+WhiteboxSubcaseResult = _ext.WhiteboxSubcaseResult
+PythonBatchConstitutive = _ext.PythonBatchConstitutive
 CaseModel = _ext.CaseModel
 ImportReport = _ext.ImportReport
 ExportReport = _ext.ExportReport
@@ -79,6 +88,7 @@ export_inp = _ext.export_inp
 validate_workflow = _ext.validate_workflow
 freeze_portable_workflow = _ext.freeze_portable_workflow
 replay_portable_workflow = _ext.replay_portable_workflow
+eval_constitutive_batch_with_python = _ext.eval_constitutive_batch_with_python
 
 # Native exceptions
 RustulationError = _ext.RustulationError
@@ -94,7 +104,7 @@ VersionMismatchError = _ext.VersionMismatchError
 
 # Python white-box modules & tracer
 from . import ops, sol_101, sol_106, trace  # noqa: E402
-from .sol_101 import Sol101Output, run_sol_101  # noqa: E402
+from .sol_101 import Sol101Output, WhiteboxSol101Result, run_sol_101  # noqa: E402
 from .sol_106 import Sol106StepOutput, run_sol_106  # noqa: E402
 from .trace import (  # noqa: E402
     ExecutionTier,
@@ -108,12 +118,22 @@ from .trace import (  # noqa: E402
 
 __all__ = [
     "FieldBuffer",
+    "CscMatrix",
+    "PhysicalSystem",
+    "AlgebraicSystem",
+    "RecoveryStack",
+    "LinearSolver",
+    "SymbolicFactor",
+    "NumericFactor",
+    "WhiteboxSubcaseResult",
+    "PythonBatchConstitutive",
     "CaseModel",
     "ImportReport",
     "ExportReport",
     "Session",
     "Sol101Result",
     "SubcaseResult",
+    "WhiteboxSol101Result",
     "Sol106Result",
     "Sol106Stepper",
     "Sol106Anchor",
@@ -129,6 +149,7 @@ __all__ = [
     "validate_workflow",
     "freeze_portable_workflow",
     "replay_portable_workflow",
+    "eval_constitutive_batch_with_python",
     "RustulationError",
     "UnsupportedAlterCardError",
     "UnsupportedPhysicsError",

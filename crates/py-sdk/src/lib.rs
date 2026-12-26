@@ -7,6 +7,7 @@ mod errors;
 mod field_buffer;
 mod session;
 mod sol106;
+mod whitebox;
 
 use pyo3::prelude::*;
 
@@ -21,6 +22,11 @@ use crate::session::{
     PySol101Result, PySubcaseResult,
 };
 use crate::sol106::{PySol106Anchor, PySol106Result, PySol106Stepper};
+use crate::whitebox::{
+    eval_constitutive_batch_with_python, PyAlgebraicSystem, PyCscMatrix, PyLinearSolver,
+    PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
+    PySymbolicFactor, PyWhiteboxSubcaseResult,
+};
 
 /// Returns the Rustulation `py-sdk` version string.
 #[pyfunction]
@@ -43,8 +49,18 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(freeze_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(replay_portable_workflow_fn, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_constitutive_batch_with_python, m)?)?;
 
     m.add_class::<PyFieldBuffer>()?;
+    m.add_class::<PyCscMatrix>()?;
+    m.add_class::<PyPhysicalSystem>()?;
+    m.add_class::<PyAlgebraicSystem>()?;
+    m.add_class::<PyRecoveryStack>()?;
+    m.add_class::<PyLinearSolver>()?;
+    m.add_class::<PySymbolicFactor>()?;
+    m.add_class::<PyNumericFactor>()?;
+    m.add_class::<PyWhiteboxSubcaseResult>()?;
+    m.add_class::<PyPythonBatchConstitutive>()?;
     m.add_class::<PyCaseModel>()?;
     m.add_class::<PyImportReport>()?;
     m.add_class::<PyExportReport>()?;

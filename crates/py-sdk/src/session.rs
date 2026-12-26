@@ -33,6 +33,7 @@ use crate::sol106::{
     build_builtin_drucker_prager_case, run_sol106_composite_kernel, PySol106Result,
     PySol106Stepper,
 };
+use crate::whitebox::{assemble_linear_system_from_case, PyPhysicalSystem};
 
 /// Zero-copy result wrapper for a single solved SOL 101 subcase.
 #[pyclass(name = "SubcaseResult")]
@@ -556,6 +557,24 @@ impl PySession {
             }
         }
         Ok(())
+    }
+
+    /// Assembles the untransformed physical-space linear system (`K`, `f_ext`, `C_s`, `C_m`,
+    /// local `CD` frames) for white-box Python SOL 101 orchestration, releasing the GIL.
+    #[pyo3(signature = (subcase_id=None, deterministic=false))]
+    fn assemble_linear_system(
+        &self,
+        py: Python<'_>,
+        subcase_id: Option<u32>,
+        deterministic: bool,
+    ) -> PyResult<PyPhysicalSystem> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
+        let versions = self.inner.tree().current().versions;
+        let thread_budget = self.inner.budget().max_threads.max(1);
+        py.detach(move || {
+            assemble_linear_system_from_case(case, versions, subcase_id, deterministic, thread_budget)
+        })
+        .map_err(diag_to_pyerr)
     }
 
     /// Solves SOL 101 on the active snapshot with configurable constraint pass, solver, preconditioner,
