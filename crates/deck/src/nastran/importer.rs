@@ -1,0 +1,2225 @@
+//! Stage 2 NASTRAN `.bdf`/`.dat` semantic resolver and `CaseIR` builder.
+//!
+//! Resolves out-of-order declarations (`CORD2R/C/S` with chained `RID`, `GRID` with `CP`/`CD`,
+//! elements with VTK canonical node permutation, `PSOLID`/`PSHELL`, `MAT1`, `SPC`/`SPC1`/`SPCADD`,
+//! `MPC`/`MPCADD`, `RBE2`, `FORCE`/`MOMENT`/`PLOAD4`/`GRAV`/`LOAD`), maps NASTRAN `SUBCASE`
+//! strictly to `IndependentLoadCase`, enforces Fail-Closed `UnsupportedPhysics`, and runs
+//! positive-Jacobian mesh quality inspection.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use kits::variational::{
+    AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
+    ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
+    IndependentLoadCase, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec,
+    MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
+    SurfaceTraction,
+};
+
+use crate::error::DeckError;
+use crate::nastran::lexer::{
+    lex_nastran, parse_nastran_f64, parse_nastran_i64, ParsedNastranDeck, RawBulkCard,
+    RawCaseLine, SemanticName,
+};
+use crate::protocol::{DeckFormat, DeckImporter, ImportOptions};
+use crate::quality::inspect_mesh_quality;
+use crate::report::{ImportReport, ReportItem};
+use crate::topology::{apply_permutation, nastran_to_vtk_perm};
+
+const ELASTIC_PLUGIN_ID: &str = "mat.elastic";
+
+/// NASTRAN `.bdf` / `.dat` two-stage streaming importer.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NastranImporter;
+
+impl DeckImporter for NastranImporter {
+    fn format(&self) -> DeckFormat {
+        DeckFormat::NastranBdf
+    }
+
+    fn import_str(
+        &self,
+        input: &str,
+        options: &ImportOptions,
+    ) -> Result<(CaseIR, ImportReport), DeckError> {
+        let parsed = lex_nastran(input, None, options)?;
+        build_case_ir(parsed, None, options)
+    }
+
+    fn import_path(
+        &self,
+        path: &std::path::Path,
+        options: &ImportOptions,
+    ) -> Result<(CaseIR, ImportReport), DeckError> {
+        let content = std::fs::read_to_string(path)?;
+        let mut opts = options.clone();
+        if opts.base_dir.is_none() {
+            opts.base_dir = path.parent().map(std::path::Path::to_path_buf);
+        }
+        let path_str = path.display().to_string();
+        let parsed = lex_nastran(&content, Some(&path_str), &opts)?;
+        build_case_ir(parsed, Some(path_str), &opts)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawCord2 {
+    cid: i64,
+    rid: i64,
+    kind: FrameKind,
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawGrid {
+    gid: i64,
+    cp: i64,
+    coords: [f64; 3],
+    cd: i64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawElement {
+    eid: i64,
+    pid: i64,
+    cell_type: CellType,
+    nodes_ext: Vec<i64>,
+    card_name: String,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawSpcEntry {
+    sid: i64,
+    gid: i64,
+    dofs: Vec<DofKind>,
+    value: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawSpc1Range {
+    sid: i64,
+    dofs: Vec<DofKind>,
+    nodes: Vec<i64>,
+    thru: Option<(i64, i64)>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawMpcEntry {
+    sid: i64,
+    terms: Vec<(i64, DofKind, f64)>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawRbe2 {
+    eid: i64,
+    gn: i64,
+    dofs: Vec<DofKind>,
+    gms: Vec<i64>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawForceMoment {
+    sid: i64,
+    gid: i64,
+    cid: i64,
+    scale: f64,
+    dir: [f64; 3],
+    is_moment: bool,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawPload4 {
+    sid: i64,
+    eid: i64,
+    pressures: [f64; 4],
+    g1: Option<i64>,
+    g34: Option<i64>,
+    cid: i64,
+    dir: Option<[f64; 3]>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawGrav {
+    sid: i64,
+    cid: i64,
+    scale: f64,
+    dir: [f64; 3],
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawLoadCombo {
+    sid: i64,
+    overall_scale: f64,
+    components: Vec<(f64, i64)>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedSubcase {
+    id: u32,
+    label: Option<String>,
+    spc: Option<i64>,
+    mpc: Option<i64>,
+    load: Option<i64>,
+}
+
+fn build_case_ir(
+    parsed: ParsedNastranDeck,
+    source_path: Option<String>,
+    options: &ImportOptions,
+) -> Result<(CaseIR, ImportReport), DeckError> {
+    let mut report = ImportReport::new(DeckFormat::NastranBdf, source_path);
+    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+    let mut model_name = String::from("nastran_model");
+
+    // --- 1. Executive Control ---
+    if let Some(ref sol) = parsed.executive.sol {
+        metadata.insert("nastran.sol".to_string(), sol.clone());
+        match sol.as_str() {
+            "101" | "SESTATIC" | "SESTATICS" => {
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 101".to_string()),
+                    "Linear static analysis (SOL 101)",
+                ));
+            }
+            "106" | "NLSTATIC" | "NLSTATICS" => {
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 106".to_string()),
+                    "Nonlinear static analysis (SOL 106)",
+                ));
+            }
+            other => {
+                report.record(ReportItem::unsupported_physics(
+                    format!("SOL {other}"),
+                    format!("NASTRAN solution sequence SOL {other} is not supported in Tier 1"),
+                ));
+            }
+        }
+    }
+
+    // --- 2. Case Control ---
+    let (case_title, subcases) = parse_case_control(&parsed.case_control, &mut report, &mut metadata);
+    if let Some(title) = case_title {
+        if !title.is_empty() {
+            model_name = title.clone();
+            metadata.insert("nastran.title".to_string(), title);
+        }
+    }
+
+    // --- 3. Collect semantic comments ($ HMNAME / $ ANSA_NAME) ---
+    let mut mat_names: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut prop_names: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut load_names: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut spc_names: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut group_names: Vec<SemanticName> = Vec::new();
+
+    for sem in &parsed.semantic_names {
+        let key = format!(
+            "semantic.{}.{}.{}",
+            sem.source_tag.to_ascii_lowercase(),
+            sem.entity_kind.to_ascii_lowercase(),
+            sem.external_id
+        );
+        metadata.insert(key, sem.name.clone());
+        match sem.entity_kind.as_str() {
+            "MAT" | "MAT1" | "MATERIAL" => {
+                mat_names.entry(sem.external_id).or_default().push(sem.name.clone());
+            }
+            "COMP" | "PROP" | "PSOLID" | "PSHELL" | "PROPERTY" => {
+                prop_names.entry(sem.external_id).or_default().push(sem.name.clone());
+            }
+            "LOADCOL" | "LOAD" | "FORCE" | "PLOAD4" => {
+                load_names.entry(sem.external_id).or_default().push(sem.name.clone());
+                spc_names.entry(sem.external_id).or_default().push(sem.name.clone());
+            }
+            "SPC" | "SPC1" | "MPC" => {
+                spc_names.entry(sem.external_id).or_default().push(sem.name.clone());
+            }
+            _ => {
+                group_names.push(sem.clone());
+            }
+        }
+    }
+
+    // --- 4. Parse Bulk Data cards into intermediate tables (order-independent) ---
+    let mut raw_cords: BTreeMap<i64, RawCord2> = BTreeMap::new();
+    let mut raw_grids: Vec<RawGrid> = Vec::new();
+    let mut raw_elems: Vec<RawElement> = Vec::new();
+    let mut raw_materials: BTreeMap<i64, MaterialSpec> = BTreeMap::new();
+    let mut raw_properties: BTreeMap<i64, (i64, SectionSpec, Option<String>)> = BTreeMap::new();
+    let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
+    let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
+    let mut raw_spcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut raw_mpcs: Vec<RawMpcEntry> = Vec::new();
+    let mut raw_mpcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut raw_rbe2s: Vec<RawRbe2> = Vec::new();
+    let mut raw_forces: Vec<RawForceMoment> = Vec::new();
+    let mut raw_pload4s: Vec<RawPload4> = Vec::new();
+    let mut raw_gravs: Vec<RawGrav> = Vec::new();
+    let mut raw_load_combos: Vec<RawLoadCombo> = Vec::new();
+
+    for card in &parsed.bulk_cards {
+        match card.name.as_str() {
+            "CORD2R" | "CORD2C" | "CORD2S" => {
+                let c = parse_cord2(card)?;
+                raw_cords.insert(c.cid, c);
+                report.record(
+                    ReportItem::exact(
+                        &card.name,
+                        Some(format!("Frame({})", card.fields.first().cloned().unwrap_or_default())),
+                        format!("Coordinate frame {}", card.name),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "GRID" => {
+                let g = parse_grid(card)?;
+                raw_grids.push(g);
+                report.record(
+                    ReportItem::exact("GRID", None, "Grid point")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CTRIA3" | "CQUAD4" | "CQUAD8" | "CTETRA" | "CHEXA" => {
+                let el = parse_element(card)?;
+                report.record(
+                    ReportItem::exact(
+                        &card.name,
+                        Some(format!("{:?}", el.cell_type)),
+                        format!("Element {} -> {:?}", el.eid, el.cell_type),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+                raw_elems.push(el);
+            }
+            "MAT1" => {
+                let (mid, mat) = parse_mat1(card, &mat_names)?;
+                raw_materials.insert(mid, mat);
+                report.record(
+                    ReportItem::exact(
+                        "MAT1",
+                        Some(format!("Material({mid})")),
+                        "Isotropic linear elastic material",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PSOLID" => {
+                let pid = req_i64(card, 0, "PID")?;
+                let mid = req_i64(card, 1, "MID")?;
+                raw_properties.insert(pid, (mid, SectionSpec::Solid3D, None));
+                report.record(
+                    ReportItem::exact(
+                        "PSOLID",
+                        Some(format!("Property({pid})")),
+                        "3D solid property",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PSHELL" => {
+                let pid = req_i64(card, 0, "PID")?;
+                let mid1 = req_i64(card, 1, "MID1")?;
+                let t = opt_f64(card, 2)?.unwrap_or(1.0);
+                let mid2 = opt_i64(card, 3)?;
+                let (section, fidelity_item) = match mid2 {
+                    Some(m2) if m2 > 0 => (
+                        SectionSpec::Shell { thickness: t },
+                        ReportItem::exact(
+                            "PSHELL",
+                            Some(format!("Property({pid})")),
+                            format!("Shell property (t={t}, MID2={m2})"),
+                        ),
+                    ),
+                    _ => (
+                        SectionSpec::Solid2DPlaneStress { thickness: t },
+                        ReportItem::equivalent(
+                            "PSHELL",
+                            Some(format!("Property({pid})")),
+                            format!("Membrane PSHELL (no MID2) mapped to Solid2DPlaneStress (t={t})"),
+                        ),
+                    ),
+                };
+                raw_properties.insert(pid, (mid1, section, None));
+                report.record(fidelity_item.with_source(card.file.clone(), Some(card.line)));
+            }
+            "SPC" => {
+                let entries = parse_spc(card)?;
+                raw_spcs.extend(entries);
+                report.record(
+                    ReportItem::exact("SPC", None, "Single-point constraint")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "SPC1" => {
+                let entry = parse_spc1(card)?;
+                raw_spc1s.push(entry);
+                report.record(
+                    ReportItem::exact("SPC1", None, "Single-point zero constraint set")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "SPCADD" => {
+                let sid = req_i64(card, 0, "SID")?;
+                let mut refs = Vec::new();
+                for idx in 1..card.fields.len() {
+                    if let Some(r) = opt_i64(card, idx)? {
+                        refs.push(r);
+                    }
+                }
+                raw_spcadds.entry(sid).or_default().extend(refs);
+                report.record(
+                    ReportItem::exact("SPCADD", Some(format!("SPCADD({sid})")), "Combined SPC set")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MPC" => {
+                let entry = parse_mpc(card)?;
+                raw_mpcs.push(entry);
+                report.record(
+                    ReportItem::exact("MPC", None, "Multi-point linear constraint")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MPCADD" => {
+                let sid = req_i64(card, 0, "SID")?;
+                let mut refs = Vec::new();
+                for idx in 1..card.fields.len() {
+                    if let Some(r) = opt_i64(card, idx)? {
+                        refs.push(r);
+                    }
+                }
+                raw_mpcadds.entry(sid).or_default().extend(refs);
+                report.record(
+                    ReportItem::exact("MPCADD", Some(format!("MPCADD({sid})")), "Combined MPC set")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "RBE2" => {
+                let entry = parse_rbe2(card)?;
+                report.record(
+                    ReportItem::equivalent(
+                        "RBE2",
+                        Some(format!("RBE2({})", entry.eid)),
+                        "Rigid body element expanded to exact linearized kinematic C_m u = 0 rows",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+                raw_rbe2s.push(entry);
+            }
+            "FORCE" => {
+                let f = parse_force_or_moment(card, false)?;
+                raw_forces.push(f);
+                report.record(
+                    ReportItem::exact("FORCE", None, "Concentrated nodal force")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MOMENT" => {
+                let m = parse_force_or_moment(card, true)?;
+                raw_forces.push(m);
+                report.record(
+                    ReportItem::exact("MOMENT", None, "Concentrated nodal moment")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PLOAD4" => {
+                let p = parse_pload4(card)?;
+                raw_pload4s.push(p);
+                report.record(
+                    ReportItem::exact("PLOAD4", None, "Face pressure traction")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "GRAV" => {
+                let g = parse_grav(card)?;
+                raw_gravs.push(g);
+                report.record(
+                    ReportItem::exact("GRAV", None, "Gravity body force acceleration")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "LOAD" => {
+                let lc = parse_load_combo(card)?;
+                raw_load_combos.push(lc);
+                report.record(
+                    ReportItem::exact("LOAD", None, "Linear load combination")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PARAM" => {
+                classify_param_card(card, &mut report, &mut metadata);
+            }
+            "PLOTEL" => {
+                report.record(
+                    ReportItem::ignored_non_physical(
+                        "PLOTEL",
+                        "Display-only dummy plotting element ignored",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "NLPARM" => {
+                report.record(
+                    ReportItem::ignored_non_physical(
+                        "NLPARM",
+                        "Nonlinear solver iteration control parameter recorded in metadata",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+                if let Some(id) = card.fields.first() {
+                    metadata.insert(format!("nastran.nlparm.{id}"), card.fields.join(","));
+                }
+            }
+            other => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        other,
+                        format!(
+                            "Unsupported NASTRAN bulk card `{other}` (Fail-Closed: cannot prove physics-neutral)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+    }
+
+    // --- 5. Fail-Closed gate on UnsupportedPhysics ---
+    let unconfirmed = report.evaluate_unsupported_physics(&options.downgrade_confirmations);
+    if !unconfirmed.is_empty() && options.fail_on_unsupported_physics {
+        return Err(DeckError::unsupported_physics_blocked(unconfirmed));
+    }
+
+    // --- 6. Resolve Coordinate Frames (topologically handling chained RID) ---
+    let mut frames: BTreeMap<FrameId, LocalFrame> = BTreeMap::new();
+    frames.insert(FrameId(0), LocalFrame::global());
+    let mut ext_cid_to_frame: HashMap<i64, FrameId> = HashMap::new();
+    ext_cid_to_frame.insert(0, FrameId(0));
+
+    let resolved_frames = resolve_cord2_frames(&raw_cords)?;
+    for (cid, frame) in resolved_frames {
+        let fid = FrameId(u32::try_from(cid).map_err(|_| {
+            DeckError::InvalidModel(format!("CORD2 CID {cid} must be non-negative u32"))
+        })?);
+        frames.insert(
+            fid,
+            LocalFrame {
+                id: fid,
+                ..frame
+            },
+        );
+        ext_cid_to_frame.insert(cid, fid);
+    }
+
+    // --- 7. Resolve GRID nodes (CP transform -> global coords, CD -> node_frames) ---
+    raw_grids.sort_by_key(|g| g.gid);
+    let mut coords = Vec::with_capacity(raw_grids.len());
+    let mut external_ids = ExternalIdMap::default();
+    let mut node_frames: BTreeMap<NodeId, FrameId> = BTreeMap::new();
+
+    for g in &raw_grids {
+        if external_ids.node_ext_to_int.contains_key(&g.gid) {
+            return Err(DeckError::parse_error(
+                g.file.as_deref(),
+                g.line,
+                Some("GRID"),
+                format!("duplicate GRID ID {}", g.gid),
+            ));
+        }
+        let cp_fid = *ext_cid_to_frame.get(&g.cp).ok_or_else(|| {
+            DeckError::parse_error(
+                g.file.as_deref(),
+                g.line,
+                Some("GRID"),
+                format!("GRID {} references undefined CP frame {}", g.gid, g.cp),
+            )
+        })?;
+        let cp_frame = frames[&cp_fid];
+        let global_xyz = transform_point_to_global(&cp_frame, g.coords);
+
+        let nid = NodeId(coords.len());
+        coords.push(global_xyz);
+        external_ids.node_int_to_ext.push(g.gid);
+        external_ids.node_ext_to_int.insert(g.gid, nid);
+
+        if g.cd != 0 {
+            let cd_fid = *ext_cid_to_frame.get(&g.cd).ok_or_else(|| {
+                DeckError::parse_error(
+                    g.file.as_deref(),
+                    g.line,
+                    Some("GRID"),
+                    format!("GRID {} references undefined CD frame {}", g.gid, g.cd),
+                )
+            })?;
+            node_frames.insert(nid, cd_fid);
+        }
+    }
+
+    // --- 8. Resolve Materials & Properties ---
+    let mut materials: BTreeMap<MaterialId, MaterialSpec> = BTreeMap::new();
+    for (ext_mid, mut mat) in raw_materials {
+        let mid = MaterialId(u32::try_from(ext_mid).map_err(|_| {
+            DeckError::InvalidModel(format!("MAT1 MID {ext_mid} must be non-negative u32"))
+        })?);
+        mat.id = mid;
+        external_ids.mat_int_to_ext.insert(mid, ext_mid);
+        external_ids.mat_ext_to_int.insert(ext_mid, mid);
+        materials.insert(mid, mat);
+    }
+
+    let mut properties: BTreeMap<PropertyId, PropertySpec> = BTreeMap::new();
+    for (ext_pid, (ext_mid, section, _)) in raw_properties {
+        let pid = PropertyId(u32::try_from(ext_pid).map_err(|_| {
+            DeckError::InvalidModel(format!("Property PID {ext_pid} must be non-negative u32"))
+        })?);
+        let mid = *external_ids.mat_ext_to_int.get(&ext_mid).ok_or_else(|| {
+            DeckError::InvalidModel(format!(
+                "Property PID {ext_pid} references undefined MAT1 MID {ext_mid}"
+            ))
+        })?;
+        let names = prop_names.get(&ext_pid);
+        let (name, aliases) = match names {
+            Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
+            _ => (format!("PROP_{ext_pid}"), Vec::new()),
+        };
+        external_ids.prop_int_to_ext.insert(pid, ext_pid);
+        external_ids.prop_ext_to_int.insert(ext_pid, pid);
+        properties.insert(
+            pid,
+            PropertySpec {
+                id: pid,
+                name,
+                material_id: mid,
+                section,
+                aliases,
+            },
+        );
+    }
+
+    // --- 9. Resolve Elements into (CellType, PropertyId) SoA ElementBlocks with VTK permutation ---
+    raw_elems.sort_by_key(|e| e.eid);
+    let mut blocks_map: BTreeMap<(CellType, PropertyId), ElementBlock> = BTreeMap::new();
+    let mut elem_lookup: HashMap<i64, (ElemId, CellType, Vec<NodeId>)> = HashMap::new();
+    let mut prop_elems: BTreeMap<PropertyId, Vec<ElemId>> = BTreeMap::new();
+
+    for el in &raw_elems {
+        if external_ids.elem_ext_to_int.contains_key(&el.eid) {
+            return Err(DeckError::parse_error(
+                el.file.as_deref(),
+                el.line,
+                Some(&el.card_name),
+                format!("duplicate element ID {}", el.eid),
+            ));
+        }
+        let pid = *external_ids.prop_ext_to_int.get(&el.pid).ok_or_else(|| {
+            DeckError::parse_error(
+                el.file.as_deref(),
+                el.line,
+                Some(&el.card_name),
+                format!(
+                    "Element {} references undefined property PID {}",
+                    el.eid, el.pid
+                ),
+            )
+        })?;
+
+        let mut raw_node_ids = Vec::with_capacity(el.nodes_ext.len());
+        for &gid in &el.nodes_ext {
+            let nid = external_ids.internal_node_id(gid).ok_or_else(|| {
+                DeckError::parse_error(
+                    el.file.as_deref(),
+                    el.line,
+                    Some(&el.card_name),
+                    format!("Element {} references undefined GRID {}", el.eid, gid),
+                )
+            })?;
+            raw_node_ids.push(nid);
+        }
+
+        let perm = nastran_to_vtk_perm(el.cell_type);
+        let vtk_nodes = apply_permutation(&raw_node_ids, perm);
+
+        let elem_id = ElemId(external_ids.elem_int_to_ext.len());
+        external_ids.elem_int_to_ext.push(el.eid);
+        external_ids.elem_ext_to_int.insert(el.eid, elem_id);
+
+        let block = blocks_map
+            .entry((el.cell_type, pid))
+            .or_insert_with(|| ElementBlock::new(el.cell_type, pid));
+        block.push_element(elem_id, &vtk_nodes)?;
+
+        prop_elems.entry(pid).or_default().push(elem_id);
+        elem_lookup.insert(el.eid, (elem_id, el.cell_type, vtk_nodes));
+    }
+
+    let blocks: Vec<ElementBlock> = blocks_map.into_values().collect();
+
+    // Build PhysicalGroups from named properties ($ HMNAME COMP / $ ANSA_NAME) + extra groups.
+    let mut groups: Vec<PhysicalGroup> = Vec::new();
+    let mut next_group_id = 1u32;
+    for (pid, elems) in &prop_elems {
+        if let Some(pspec) = properties.get(pid) {
+            groups.push(PhysicalGroup {
+                id: GroupId(next_group_id),
+                name: pspec.name.clone(),
+                aliases: pspec.aliases.clone(),
+                nodes: Vec::new(),
+                elements: elems.clone(),
+            });
+            next_group_id += 1;
+        }
+    }
+    for sem in group_names {
+        groups.push(PhysicalGroup {
+            id: GroupId(next_group_id),
+            name: sem.name,
+            aliases: vec![format!("{}_{}", sem.entity_kind, sem.external_id)],
+            nodes: Vec::new(),
+            elements: Vec::new(),
+        });
+        next_group_id += 1;
+    }
+
+    let mesh = MeshIR {
+        coords,
+        blocks,
+        groups,
+        frames,
+        node_frames,
+        external_ids,
+        units_tag: None,
+    };
+
+    // --- 10. Resolve Constraints (SPC, SPC1, SPCADD, MPC, MPCADD, RBE2) ---
+    let mut spc_sets: BTreeMap<i64, Vec<LinearConstraintRow>> = BTreeMap::new();
+    let mut next_cid = 1u32;
+
+    for spc in &raw_spcs {
+        let nid = mesh.external_ids.internal_node_id(spc.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                spc.file.as_deref(),
+                spc.line,
+                Some("SPC"),
+                format!("SPC {} references undefined GRID {}", spc.sid, spc.gid),
+            )
+        })?;
+        for &dof in &spc.dofs {
+            spc_sets.entry(spc.sid).or_default().push(LinearConstraintRow {
+                id: ConstraintId(next_cid),
+                kind: ConstraintRowKind::Support,
+                terms: vec![ConstraintTerm {
+                    node: nid,
+                    dof,
+                    coeff: 1.0,
+                }],
+                rhs: spc.value,
+                label: None,
+            });
+            next_cid += 1;
+        }
+    }
+
+    for spc1 in &raw_spc1s {
+        let mut target_gids: Vec<i64> = spc1.nodes.clone();
+        if let Some((start_g, end_g)) = spc1.thru {
+            for &gid in &mesh.external_ids.node_int_to_ext {
+                if gid >= start_g && gid <= end_g {
+                    target_gids.push(gid);
+                }
+            }
+        }
+        for gid in target_gids {
+            let nid = mesh.external_ids.internal_node_id(gid).ok_or_else(|| {
+                DeckError::parse_error(
+                    spc1.file.as_deref(),
+                    spc1.line,
+                    Some("SPC1"),
+                    format!("SPC1 {} references undefined GRID {}", spc1.sid, gid),
+                )
+            })?;
+            for &dof in &spc1.dofs {
+                spc_sets.entry(spc1.sid).or_default().push(LinearConstraintRow {
+                    id: ConstraintId(next_cid),
+                    kind: ConstraintRowKind::Support,
+                    terms: vec![ConstraintTerm {
+                        node: nid,
+                        dof,
+                        coeff: 1.0,
+                    }],
+                    rhs: 0.0,
+                    label: None,
+                });
+                next_cid += 1;
+            }
+        }
+    }
+
+    // Expand SPCADD.
+    for (&sid, refs) in &raw_spcadds {
+        let mut expanded = Vec::new();
+        let mut visited = BTreeSet::new();
+        expand_set_refs(sid, refs, &raw_spcadds, &spc_sets, &mut visited, &mut expanded);
+        spc_sets.entry(sid).or_default().extend(expanded);
+    }
+
+    let mut mpc_sets: BTreeMap<i64, Vec<LinearConstraintRow>> = BTreeMap::new();
+    for mpc in &raw_mpcs {
+        let mut terms = Vec::with_capacity(mpc.terms.len());
+        for &(gid, dof, coeff) in &mpc.terms {
+            let nid = mesh.external_ids.internal_node_id(gid).ok_or_else(|| {
+                DeckError::parse_error(
+                    mpc.file.as_deref(),
+                    mpc.line,
+                    Some("MPC"),
+                    format!("MPC {} references undefined GRID {}", mpc.sid, gid),
+                )
+            })?;
+            terms.push(ConstraintTerm {
+                node: nid,
+                dof,
+                coeff,
+            });
+        }
+        mpc_sets.entry(mpc.sid).or_default().push(LinearConstraintRow {
+            id: ConstraintId(next_cid),
+            kind: ConstraintRowKind::InternalMpc,
+            terms,
+            rhs: 0.0,
+            label: Some(format!("MPC:{}", mpc.sid)),
+        });
+        next_cid += 1;
+    }
+    for (&sid, refs) in &raw_mpcadds {
+        let mut expanded = Vec::new();
+        let mut visited = BTreeSet::new();
+        expand_set_refs(sid, refs, &raw_mpcadds, &mpc_sets, &mut visited, &mut expanded);
+        mpc_sets.entry(sid).or_default().extend(expanded);
+    }
+
+    // Expand model-level RBE2 rigid body kinematic equations:
+    //   u_m - u_n - theta_n x (x_m - x_n) = 0,  theta_m - theta_n = 0
+    let mut rbe2_rows: Vec<LinearConstraintRow> = Vec::new();
+    for rbe in &raw_rbe2s {
+        let gn = mesh.external_ids.internal_node_id(rbe.gn).ok_or_else(|| {
+            DeckError::parse_error(
+                rbe.file.as_deref(),
+                rbe.line,
+                Some("RBE2"),
+                format!("RBE2 {} references undefined independent GRID {}", rbe.eid, rbe.gn),
+            )
+        })?;
+        let xn = mesh.coord(gn);
+        for &gm_ext in &rbe.gms {
+            let gm = mesh.external_ids.internal_node_id(gm_ext).ok_or_else(|| {
+                DeckError::parse_error(
+                    rbe.file.as_deref(),
+                    rbe.line,
+                    Some("RBE2"),
+                    format!("RBE2 {} references undefined dependent GRID {}", rbe.eid, gm_ext),
+                )
+            })?;
+            let xm = mesh.coord(gm);
+            let rx = xm[0] - xn[0];
+            let ry = xm[1] - xn[1];
+            let rz = xm[2] - xn[2];
+
+            for &dof in &rbe.dofs {
+                let mut terms = vec![
+                    ConstraintTerm {
+                        node: gm,
+                        dof,
+                        coeff: 1.0,
+                    },
+                    ConstraintTerm {
+                        node: gn,
+                        dof,
+                        coeff: -1.0,
+                    },
+                ];
+                match dof {
+                    DofKind::Tx => {
+                        if rz.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Ry,
+                                coeff: -rz,
+                            });
+                        }
+                        if ry.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Rz,
+                                coeff: ry,
+                            });
+                        }
+                    }
+                    DofKind::Ty => {
+                        if rz.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Rx,
+                                coeff: rz,
+                            });
+                        }
+                        if rx.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Rz,
+                                coeff: -rx,
+                            });
+                        }
+                    }
+                    DofKind::Tz => {
+                        if ry.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Rx,
+                                coeff: -ry,
+                            });
+                        }
+                        if rx.abs() > 1e-15 {
+                            terms.push(ConstraintTerm {
+                                node: gn,
+                                dof: DofKind::Ry,
+                                coeff: rx,
+                            });
+                        }
+                    }
+                    DofKind::Rx | DofKind::Ry | DofKind::Rz => {}
+                    _ => {}
+                }
+                rbe2_rows.push(LinearConstraintRow {
+                    id: ConstraintId(next_cid),
+                    kind: ConstraintRowKind::InternalMpc,
+                    terms,
+                    rhs: 0.0,
+                    label: Some(format!("RBE2:{}", rbe.eid)),
+                });
+                next_cid += 1;
+            }
+        }
+    }
+
+    // --- 11. Resolve Loads (FORCE, MOMENT, PLOAD4, GRAV, LOAD combinations) ---
+    let mut base_loads: BTreeMap<i64, LoadSet> = BTreeMap::new();
+
+    for fm in &raw_forces {
+        let nid = mesh.external_ids.internal_node_id(fm.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                fm.file.as_deref(),
+                fm.line,
+                Some(if fm.is_moment { "MOMENT" } else { "FORCE" }),
+                format!("Load {} references undefined GRID {}", fm.sid, fm.gid),
+            )
+        })?;
+        let fid = *ext_cid_to_frame.get(&fm.cid).ok_or_else(|| {
+            DeckError::parse_error(
+                fm.file.as_deref(),
+                fm.line,
+                Some(if fm.is_moment { "MOMENT" } else { "FORCE" }),
+                format!("Load {} references undefined CID {}", fm.sid, fm.cid),
+            )
+        })?;
+        let frame = mesh.frames[&fid];
+        let basis = frame.basis_at(mesh.coord(nid));
+        let vec_g = rotate_vector(&basis, [
+            fm.scale * fm.dir[0],
+            fm.scale * fm.dir[1],
+            fm.scale * fm.dir[2],
+        ]);
+        let dofs = if fm.is_moment {
+            [DofKind::Rx, DofKind::Ry, DofKind::Rz]
+        } else {
+            [DofKind::Tx, DofKind::Ty, DofKind::Tz]
+        };
+        let lset = base_loads.entry(fm.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&fm.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", fm.sid));
+            LoadSet {
+                id: fm.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        for k in 0..3 {
+            if vec_g[k].abs() > 0.0 {
+                lset.nodal_loads.push(NodalLoad {
+                    node: nid,
+                    dof: dofs[k],
+                    value: vec_g[k],
+                });
+            }
+        }
+    }
+
+    for pl in &raw_pload4s {
+        let (elem_id, cell_type, vtk_nodes) = elem_lookup.get(&pl.eid).ok_or_else(|| {
+            DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} references undefined element {}", pl.sid, pl.eid),
+            )
+        })?;
+        let p_avg = 0.25 * (pl.pressures[0] + pl.pressures[1] + pl.pressures[2] + pl.pressures[3]);
+        let face_idx = resolve_pload4_face(
+            *cell_type,
+            vtk_nodes,
+            pl.g1.and_then(|g| mesh.external_ids.internal_node_id(g)),
+            pl.g34.and_then(|g| mesh.external_ids.internal_node_id(g)),
+            pl,
+        )?;
+        let traction = if let Some(dir_vec) = pl.dir {
+            let fid = *ext_cid_to_frame.get(&pl.cid).ok_or_else(|| {
+                DeckError::parse_error(
+                    pl.file.as_deref(),
+                    pl.line,
+                    Some("PLOAD4"),
+                    format!("PLOAD4 {} references undefined CID {}", pl.sid, pl.cid),
+                )
+            })?;
+            let frame = mesh.frames[&fid];
+            let norm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
+            let unit = if norm > 1e-15 {
+                [dir_vec[0] / norm, dir_vec[1] / norm, dir_vec[2] / norm]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let g_dir = rotate_vector(&frame.axes, unit);
+            [p_avg * g_dir[0], p_avg * g_dir[1], p_avg * g_dir[2]]
+        } else {
+            let n_out = compute_face_outward_normal(*cell_type, vtk_nodes, face_idx, &mesh.coords);
+            // NASTRAN positive pressure acts inward (-outward_normal) in tension-positive convention.
+            [-p_avg * n_out[0], -p_avg * n_out[1], -p_avg * n_out[2]]
+        };
+
+        let lset = base_loads.entry(pl.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&pl.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", pl.sid));
+            LoadSet {
+                id: pl.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        lset.tractions.push(SurfaceTraction {
+            elem: *elem_id,
+            face_idx,
+            traction,
+        });
+    }
+
+    for gr in &raw_gravs {
+        let fid = *ext_cid_to_frame.get(&gr.cid).ok_or_else(|| {
+            DeckError::parse_error(
+                gr.file.as_deref(),
+                gr.line,
+                Some("GRAV"),
+                format!("GRAV {} references undefined CID {}", gr.sid, gr.cid),
+            )
+        })?;
+        let frame = mesh.frames[&fid];
+        let accel_g = rotate_vector(&frame.axes, [
+            gr.scale * gr.dir[0],
+            gr.scale * gr.dir[1],
+            gr.scale * gr.dir[2],
+        ]);
+        let lset = base_loads.entry(gr.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&gr.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", gr.sid));
+            LoadSet {
+                id: gr.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        if properties.is_empty() {
+            lset.body_forces.push(BodyForce {
+                property_id: None,
+                force_per_vol: accel_g,
+            });
+        } else {
+            for (&pid, pspec) in &properties {
+                let rho = materials
+                    .get(&pspec.material_id)
+                    .and_then(|m| m.params.get("rho").copied())
+                    .unwrap_or(0.0);
+                lset.body_forces.push(BodyForce {
+                    property_id: Some(pid),
+                    force_per_vol: [rho * accel_g[0], rho * accel_g[1], rho * accel_g[2]],
+                });
+            }
+        }
+    }
+
+    // Resolve LOAD linear combinations.
+    let mut final_load_sets: BTreeMap<u32, LoadSet> = BTreeMap::new();
+    for (&sid, lset) in &base_loads {
+        let id_u32 = u32::try_from(sid).map_err(|_| {
+            DeckError::InvalidModel(format!("Load set SID {sid} must be non-negative u32"))
+        })?;
+        final_load_sets.insert(id_u32, lset.clone());
+    }
+    for combo in &raw_load_combos {
+        let id_u32 = u32::try_from(combo.sid).map_err(|_| {
+            DeckError::InvalidModel(format!("LOAD SID {} must be non-negative u32", combo.sid))
+        })?;
+        let name = load_names
+            .get(&combo.sid)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_else(|| format!("LOAD_{}", combo.sid));
+        let mut combined = LoadSet {
+            id: id_u32,
+            name,
+            ..Default::default()
+        };
+        for &(si, li) in &combo.components {
+            let factor = combo.overall_scale * si;
+            if let Some(src) = base_loads.get(&li) {
+                for nl in &src.nodal_loads {
+                    combined.nodal_loads.push(NodalLoad {
+                        node: nl.node,
+                        dof: nl.dof,
+                        value: factor * nl.value,
+                    });
+                }
+                for tr in &src.tractions {
+                    combined.tractions.push(SurfaceTraction {
+                        elem: tr.elem,
+                        face_idx: tr.face_idx,
+                        traction: [
+                            factor * tr.traction[0],
+                            factor * tr.traction[1],
+                            factor * tr.traction[2],
+                        ],
+                    });
+                }
+                for bf in &src.body_forces {
+                    combined.body_forces.push(BodyForce {
+                        property_id: bf.property_id,
+                        force_per_vol: [
+                            factor * bf.force_per_vol[0],
+                            factor * bf.force_per_vol[1],
+                            factor * bf.force_per_vol[2],
+                        ],
+                    });
+                }
+            } else {
+                return Err(DeckError::parse_error(
+                    combo.file.as_deref(),
+                    combo.line,
+                    Some("LOAD"),
+                    format!("LOAD {} references undefined load set {}", combo.sid, li),
+                ));
+            }
+        }
+        final_load_sets.insert(id_u32, combined);
+    }
+
+    // --- 12. Build IndependentLoadCases (NASTRAN SUBCASE NEVER chained into SequentialSteps!) ---
+    let mut constraint_sets: BTreeMap<u32, ConstraintSet> = BTreeMap::new();
+    let mut combo_cset_cache: BTreeMap<(Option<i64>, Option<i64>), u32> = BTreeMap::new();
+    let mut next_synth_cset_id = spc_sets
+        .keys()
+        .chain(mpc_sets.keys())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(0) as u32
+        + 1;
+
+    let effective_subcases = if subcases.is_empty() {
+        // Synthesize a single default independent load case for bulk-only decks.
+        let default_spc = spc_sets.keys().next().copied();
+        let default_mpc = mpc_sets.keys().next().copied();
+        let default_load = final_load_sets.keys().next().copied().map(|v| v as i64);
+        vec![ParsedSubcase {
+            id: 1,
+            label: Some("DEFAULT".to_string()),
+            spc: default_spc,
+            mpc: default_mpc,
+            load: default_load,
+        }]
+    } else {
+        subcases
+    };
+
+    let mut independent_cases = Vec::with_capacity(effective_subcases.len());
+    for sc in effective_subcases {
+        let load_set_id = match sc.load {
+            Some(lid) => {
+                let uid = u32::try_from(lid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} LOAD={lid} invalid", sc.id))
+                })?;
+                if !final_load_sets.contains_key(&uid) {
+                    // Create empty load set if referenced by Case Control without bulk cards?
+                    // Better: fail clearly on missing load set.
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined LOAD set {lid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+
+        let needs_cset = sc.spc.is_some() || sc.mpc.is_some() || !rbe2_rows.is_empty();
+        let constraint_set_id = if !needs_cset {
+            None
+        } else {
+            let key = (sc.spc, sc.mpc);
+            if let Some(&existing) = combo_cset_cache.get(&key) {
+                Some(existing)
+            } else {
+                let mut rows = Vec::new();
+                if let Some(spc_sid) = sc.spc {
+                    let srows = spc_sets.get(&spc_sid).ok_or_else(|| {
+                        DeckError::InvalidModel(format!(
+                            "SUBCASE {} references undefined SPC set {spc_sid}",
+                            sc.id
+                        ))
+                    })?;
+                    rows.extend(srows.clone());
+                }
+                if let Some(mpc_sid) = sc.mpc {
+                    let mrows = mpc_sets.get(&mpc_sid).ok_or_else(|| {
+                        DeckError::InvalidModel(format!(
+                            "SUBCASE {} references undefined MPC set {mpc_sid}",
+                            sc.id
+                        ))
+                    })?;
+                    rows.extend(mrows.clone());
+                }
+                rows.extend(rbe2_rows.clone());
+
+                let chosen_id = if sc.mpc.is_none() && rbe2_rows.is_empty() {
+                    sc.spc.unwrap() as u32
+                } else if sc.spc.is_some() && sc.mpc.is_none() && !rbe2_rows.is_empty() {
+                    let uid = sc.spc.unwrap() as u32;
+                    if let Some(cs) = constraint_sets.get_mut(&uid) {
+                        cs.rows = rows.clone();
+                    }
+                    uid
+                } else {
+                    let uid = next_synth_cset_id;
+                    next_synth_cset_id += 1;
+                    uid
+                };
+
+                let name = match (sc.spc, sc.mpc) {
+                    (Some(s), Some(m)) => format!("SPC_{s}_MPC_{m}"),
+                    (Some(s), None) => spc_names
+                        .get(&s)
+                        .and_then(|v| v.first())
+                        .cloned()
+                        .unwrap_or_else(|| format!("SPC_{s}")),
+                    (None, Some(m)) => format!("MPC_{m}"),
+                    (None, None) => "RBE2_CONSTRAINTS".to_string(),
+                };
+                let mut cs = ConstraintSet::new(chosen_id, name);
+                cs.rows = rows;
+                constraint_sets.insert(chosen_id, cs);
+                combo_cset_cache.insert(key, chosen_id);
+                Some(chosen_id)
+            }
+        };
+
+        let name = sc
+            .label
+            .unwrap_or_else(|| format!("SUBCASE_{}", sc.id));
+        independent_cases.push(IndependentLoadCase {
+            id: sc.id,
+            name,
+            load_set_id,
+            constraint_set_id,
+        });
+    }
+
+    let case = CaseIR {
+        name: model_name,
+        mesh,
+        materials,
+        properties,
+        load_sets: final_load_sets,
+        constraint_sets,
+        analysis: AnalysisSequence::IndependentCases(independent_cases),
+        metadata,
+    };
+
+    case.validate()?;
+
+    if options.check_mesh_quality {
+        report.mesh_quality = inspect_mesh_quality(&case.mesh);
+    }
+
+    Ok((case, report))
+}
+
+fn parse_case_control(
+    lines: &[RawCaseLine],
+    report: &mut ImportReport,
+    metadata: &mut BTreeMap<String, String>,
+) -> (Option<String>, Vec<ParsedSubcase>) {
+    let mut title: Option<String> = None;
+    let mut global_spc: Option<i64> = None;
+    let mut global_mpc: Option<i64> = None;
+    let mut global_load: Option<i64> = None;
+    let mut global_label: Option<String> = None;
+    let mut subcases: Vec<ParsedSubcase> = Vec::new();
+    let mut in_subcase = false;
+
+    for cl in lines {
+        let text = cl.text.trim();
+        let upper = text.to_ascii_uppercase();
+
+        // SUBCASE <id>
+        if let Some(rest) = strip_keyword_prefix(&upper, "SUBCASE") {
+            let id_str = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+                .split_whitespace()
+                .next()
+                .unwrap_or("1");
+            let id = id_str.parse::<u32>().unwrap_or((subcases.len() + 1) as u32);
+            subcases.push(ParsedSubcase {
+                id,
+                label: global_label.clone(),
+                spc: global_spc,
+                mpc: global_mpc,
+                load: global_load,
+            });
+            in_subcase = true;
+            report.record(
+                ReportItem::exact(
+                    "SUBCASE",
+                    Some(format!("IndependentLoadCase({id})")),
+                    "NASTRAN SUBCASE mapped strictly to IndependentLoadCase",
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
+            continue;
+        }
+
+        // Split key = value (handling parenthesized modifiers like DISPLACEMENT(PLOT) = ALL).
+        let (lhs_raw, rhs_raw) = match text.split_once('=') {
+            Some((l, r)) => (l.trim(), r.trim()),
+            None => (text, ""),
+        };
+        let key_base = lhs_raw
+            .split('(')
+            .next()
+            .unwrap_or(lhs_raw)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        match key_base.as_str() {
+            "TITLE" => {
+                if title.is_none() {
+                    title = Some(rhs_raw.to_string());
+                }
+                report.record(
+                    ReportItem::ignored_non_physical("TITLE", "Display title preserved in metadata")
+                        .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+            "SUBTITLE" => {
+                metadata.insert("nastran.subtitle".to_string(), rhs_raw.to_string());
+                report.record(
+                    ReportItem::ignored_non_physical(
+                        "SUBTITLE",
+                        "Display subtitle preserved in metadata",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+            "LABEL" => {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.label = Some(rhs_raw.to_string());
+                    }
+                } else {
+                    global_label = Some(rhs_raw.to_string());
+                }
+                report.record(
+                    ReportItem::exact("LABEL", None, format!("Subcase label `{rhs_raw}`"))
+                        .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+            "SPC" => {
+                if let Ok(val) = rhs_raw.parse::<i64>() {
+                    if in_subcase {
+                        if let Some(sc) = subcases.last_mut() {
+                            sc.spc = Some(val);
+                        }
+                    } else {
+                        global_spc = Some(val);
+                    }
+                    report.record(
+                        ReportItem::exact("SPC=", Some(format!("SPC({val})")), "Case Control SPC selection")
+                            .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                }
+            }
+            "MPC" => {
+                if let Ok(val) = rhs_raw.parse::<i64>() {
+                    if in_subcase {
+                        if let Some(sc) = subcases.last_mut() {
+                            sc.mpc = Some(val);
+                        }
+                    } else {
+                        global_mpc = Some(val);
+                    }
+                    report.record(
+                        ReportItem::exact("MPC=", Some(format!("MPC({val})")), "Case Control MPC selection")
+                            .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                }
+            }
+            "LOAD" => {
+                if let Ok(val) = rhs_raw.parse::<i64>() {
+                    if in_subcase {
+                        if let Some(sc) = subcases.last_mut() {
+                            sc.load = Some(val);
+                        }
+                    } else {
+                        global_load = Some(val);
+                    }
+                    report.record(
+                        ReportItem::exact("LOAD=", Some(format!("LOAD({val})")), "Case Control LOAD selection")
+                            .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                }
+            }
+            "ECHO"
+            | "DISPLACEMENT"
+            | "DISP"
+            | "STRESS"
+            | "ELSTRESS"
+            | "STRAIN"
+            | "SPCFORCES"
+            | "MPCFORCES"
+            | "OLOAD"
+            | "ELFORCE"
+            | "FORCE"
+            | "GPFORCE"
+            | "ESE"
+            | "SET"
+            | "LINE"
+            | "MAXLINES"
+            | "PAGE"
+            | "OUTPUT"
+            | "NLPARM" => {
+                report.record(
+                    ReportItem::ignored_non_physical(
+                        &key_base,
+                        format!("Non-physical Case Control output/display request `{text}` ignored"),
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+            other => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        other,
+                        format!("Unsupported Case Control directive `{text}` (Fail-Closed)"),
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        }
+    }
+
+    (title, subcases)
+}
+
+fn classify_param_card(
+    card: &RawBulkCard,
+    report: &mut ImportReport,
+    metadata: &mut BTreeMap<String, String>,
+) {
+    let param_name = card
+        .fields
+        .first()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let param_val = card
+        .fields
+        .get(1)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let card_tag = format!("PARAM,{param_name}");
+    metadata.insert(format!("nastran.param.{param_name}"), param_val.clone());
+
+    match param_name.as_str() {
+        "POST"
+        | "PRTMAXIM"
+        | "PRGPST"
+        | "OGEOM"
+        | "OUTOPT"
+        | "NOCOMPS"
+        | "GRDPNT"
+        | "NEWSEQ"
+        | "SRCOMPS"
+        | "OMACHPR" => {
+            report.record(
+                ReportItem::ignored_non_physical(
+                    card_tag,
+                    format!("Output/control parameter PARAM,{param_name},{param_val} ignored"),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        }
+        _ => {
+            report.record(
+                ReportItem::unsupported_physics(
+                    card_tag,
+                    format!(
+                        "Physics-affecting parameter PARAM,{param_name},{param_val} is unsupported (Fail-Closed)"
+                    ),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        }
+    }
+}
+
+fn strip_keyword_prefix<'a>(upper: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = upper.strip_prefix(kw)?;
+    match rest.chars().next() {
+        None => Some(""),
+        Some(c) if c.is_whitespace() || c == '=' => Some(rest),
+        _ => None,
+    }
+}
+
+fn req_i64(card: &RawBulkCard, idx: usize, field_name: &str) -> Result<i64, DeckError> {
+    let raw = card.fields.get(idx).map(|s| s.as_str()).unwrap_or("");
+    parse_nastran_i64(raw).map_err(|e| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!("field {field_name}: {e}"),
+        )
+    })
+}
+
+fn opt_i64(card: &RawBulkCard, idx: usize) -> Result<Option<i64>, DeckError> {
+    let raw = card.fields.get(idx).map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    parse_nastran_i64(raw).map(Some).map_err(|e| {
+        DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+    })
+}
+
+fn opt_f64(card: &RawBulkCard, idx: usize) -> Result<Option<f64>, DeckError> {
+    let raw = card.fields.get(idx).map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    parse_nastran_f64(raw).map(Some).map_err(|e| {
+        DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+    })
+}
+
+fn parse_cord2(card: &RawBulkCard) -> Result<RawCord2, DeckError> {
+    let kind = match card.name.as_str() {
+        "CORD2R" => FrameKind::Rectangular,
+        "CORD2C" => FrameKind::Cylindrical,
+        "CORD2S" => FrameKind::Spherical,
+        _ => unreachable!(),
+    };
+    let cid = req_i64(card, 0, "CID")?;
+    let rid = opt_i64(card, 1)?.unwrap_or(0);
+    let a = [
+        opt_f64(card, 2)?.unwrap_or(0.0),
+        opt_f64(card, 3)?.unwrap_or(0.0),
+        opt_f64(card, 4)?.unwrap_or(0.0),
+    ];
+    let b = [
+        opt_f64(card, 5)?.unwrap_or(0.0),
+        opt_f64(card, 6)?.unwrap_or(0.0),
+        opt_f64(card, 7)?.unwrap_or(0.0),
+    ];
+    let c = [
+        opt_f64(card, 8)?.unwrap_or(0.0),
+        opt_f64(card, 9)?.unwrap_or(0.0),
+        opt_f64(card, 10)?.unwrap_or(0.0),
+    ];
+    Ok(RawCord2 {
+        cid,
+        rid,
+        kind,
+        a,
+        b,
+        c,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_grid(card: &RawBulkCard) -> Result<RawGrid, DeckError> {
+    let gid = req_i64(card, 0, "ID")?;
+    let cp = opt_i64(card, 1)?.unwrap_or(0);
+    let x1 = opt_f64(card, 2)?.unwrap_or(0.0);
+    let x2 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let x3 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let cd = opt_i64(card, 5)?.unwrap_or(0);
+    Ok(RawGrid {
+        gid,
+        cp,
+        coords: [x1, x2, x3],
+        cd,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_element(card: &RawBulkCard) -> Result<RawElement, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let pid = req_i64(card, 1, "PID")?;
+    let mut nodes = Vec::new();
+    let max_nodes = match card.name.as_str() {
+        "CTRIA3" => 3,
+        "CQUAD4" => 4,
+        "CQUAD8" => 8,
+        "CTETRA" => 10,
+        "CHEXA" => 20,
+        _ => unreachable!(),
+    };
+    for i in 0..max_nodes {
+        if let Some(g) = opt_i64(card, 2 + i)? {
+            nodes.push(g);
+        }
+    }
+    let cell_type = match (card.name.as_str(), nodes.len()) {
+        ("CTRIA3", 3) => CellType::Tri3,
+        ("CQUAD4", 4) => CellType::Quad4,
+        ("CQUAD8", 8) => CellType::Quad8,
+        ("CTETRA", 4) => CellType::Tet4,
+        ("CTETRA", 10) => CellType::Tet10,
+        ("CHEXA", 8) => CellType::Hex8,
+        ("CHEXA", 20) => CellType::Hex20,
+        (name, n) => {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some(name),
+                format!("unsupported node count {n} for {name} (EID {eid})"),
+            ));
+        }
+    };
+    Ok(RawElement {
+        eid,
+        pid,
+        cell_type,
+        nodes_ext: nodes,
+        card_name: card.name.clone(),
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_mat1(
+    card: &RawBulkCard,
+    mat_names: &HashMap<i64, Vec<String>>,
+) -> Result<(i64, MaterialSpec), DeckError> {
+    let mid = req_i64(card, 0, "MID")?;
+    let e_opt = opt_f64(card, 1)?;
+    let g_opt = opt_f64(card, 2)?;
+    let nu_opt = opt_f64(card, 3)?;
+    let rho_opt = opt_f64(card, 4)?;
+    let alpha_opt = opt_f64(card, 5)?;
+
+    let (e, nu, g) = match (e_opt, g_opt, nu_opt) {
+        (Some(e), Some(g), Some(nu)) => (e, nu, g),
+        (Some(e), None, Some(nu)) => (e, nu, e / (2.0 * (1.0 + nu))),
+        (Some(e), Some(g), None) => (e, e / (2.0 * g) - 1.0, g),
+        (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), nu, g),
+        _ => {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("MAT1"),
+                format!("MAT1 {mid} requires at least two of (E, G, NU)"),
+            ));
+        }
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("E".to_string(), e);
+    params.insert("nu".to_string(), nu);
+    params.insert("G".to_string(), g);
+    if let Some(rho) = rho_opt {
+        params.insert("rho".to_string(), rho);
+    }
+    if let Some(alpha) = alpha_opt {
+        params.insert("alpha".to_string(), alpha);
+    }
+
+    let (name, aliases) = match mat_names.get(&mid) {
+        Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
+        _ => (format!("MAT_{mid}"), Vec::new()),
+    };
+
+    Ok((
+        mid,
+        MaterialSpec {
+            id: MaterialId(mid as u32),
+            name,
+            model_plugin_id: ELASTIC_PLUGIN_ID.to_string(),
+            params,
+            aliases,
+        },
+    ))
+}
+
+fn parse_nastran_dofs(raw: &str, card: &RawBulkCard) -> Result<Vec<DofKind>, DeckError> {
+    let s = raw.trim();
+    if s.is_empty() || s == "0" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for ch in s.chars() {
+        let dof = match ch {
+            '1' => DofKind::Tx,
+            '2' => DofKind::Ty,
+            '3' => DofKind::Tz,
+            '4' => DofKind::Rx,
+            '5' => DofKind::Ry,
+            '6' => DofKind::Rz,
+            ' ' => continue,
+            other => {
+                return Err(DeckError::parse_error(
+                    card.file.as_deref(),
+                    card.line,
+                    Some(&card.name),
+                    format!("invalid NASTRAN DOF component `{other}` in `{raw}`"),
+                ));
+            }
+        };
+        if !out.contains(&dof) {
+            out.push(dof);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_spc(card: &RawBulkCard) -> Result<Vec<RawSpcEntry>, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let mut out = Vec::new();
+    for slot in [1usize, 4usize] {
+        if let Some(gid) = opt_i64(card, slot)? {
+            let comp_str = card.fields.get(slot + 1).map(|s| s.as_str()).unwrap_or("");
+            let dofs = parse_nastran_dofs(comp_str, card)?;
+            let value = opt_f64(card, slot + 2)?.unwrap_or(0.0);
+            out.push(RawSpcEntry {
+                sid,
+                gid,
+                dofs,
+                value,
+                file: card.file.clone(),
+                line: card.line,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_spc1(card: &RawBulkCard) -> Result<RawSpc1Range, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let comp_str = card.fields.get(1).map(|s| s.as_str()).unwrap_or("");
+    let dofs = parse_nastran_dofs(comp_str, card)?;
+
+    // Check `G1 THRU G2` syntax in fields[2..5].
+    let f3 = card
+        .fields
+        .get(3)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if f3 == "THRU" {
+        let g1 = req_i64(card, 2, "G1")?;
+        let g2 = req_i64(card, 4, "G2")?;
+        return Ok(RawSpc1Range {
+            sid,
+            dofs,
+            nodes: Vec::new(),
+            thru: Some((g1.min(g2), g1.max(g2))),
+            file: card.file.clone(),
+            line: card.line,
+        });
+    }
+
+    let mut nodes = Vec::new();
+    for idx in 2..card.fields.len() {
+        if let Some(g) = opt_i64(card, idx)? {
+            nodes.push(g);
+        }
+    }
+    Ok(RawSpc1Range {
+        sid,
+        dofs,
+        nodes,
+        thru: None,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_mpc(card: &RawBulkCard) -> Result<RawMpcEntry, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let non_empty: Vec<&str> = card.fields[1..]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() < 3 || non_empty.len() % 3 != 0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MPC"),
+            format!(
+                "MPC {sid} expects (G, C, A) triplets, got {} non-empty tokens",
+                non_empty.len()
+            ),
+        ));
+    }
+    let mut terms = Vec::with_capacity(non_empty.len() / 3);
+    for chunk in non_empty.chunks_exact(3) {
+        let gid = parse_nastran_i64(chunk[0]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("MPC"), e)
+        })?;
+        let dofs = parse_nastran_dofs(chunk[1], card)?;
+        if dofs.len() != 1 {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("MPC"),
+                format!("MPC {sid} component `{}` must specify exactly 1 DOF", chunk[1]),
+            ));
+        }
+        let coeff = parse_nastran_f64(chunk[2]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("MPC"), e)
+        })?;
+        terms.push((gid, dofs[0], coeff));
+    }
+    Ok(RawMpcEntry {
+        sid,
+        terms,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_rbe2(card: &RawBulkCard) -> Result<RawRbe2, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let gn = req_i64(card, 1, "GN")?;
+    let cm_str = card.fields.get(2).map(|s| s.as_str()).unwrap_or("");
+    let dofs = parse_nastran_dofs(cm_str, card)?;
+    let mut gms = Vec::new();
+    for idx in 3..card.fields.len() {
+        let tok = card.fields[idx].trim();
+        if tok.is_empty() {
+            continue;
+        }
+        // Optional ALPHA thermal expansion coefficient at the very end is a float; skip if non-int.
+        if let Ok(g) = parse_nastran_i64(tok) {
+            gms.push(g);
+        }
+    }
+    if gms.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RBE2"),
+            format!("RBE2 {eid} has no dependent nodes GM_i"),
+        ));
+    }
+    Ok(RawRbe2 {
+        eid,
+        gn,
+        dofs,
+        gms,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_force_or_moment(
+    card: &RawBulkCard,
+    is_moment: bool,
+) -> Result<RawForceMoment, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let gid = req_i64(card, 1, "G")?;
+    let cid = opt_i64(card, 2)?.unwrap_or(0);
+    let scale = opt_f64(card, 3)?.unwrap_or(0.0);
+    let n1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let n2 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let n3 = opt_f64(card, 6)?.unwrap_or(0.0);
+    Ok(RawForceMoment {
+        sid,
+        gid,
+        cid,
+        scale,
+        dir: [n1, n2, n3],
+        is_moment,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let eid = req_i64(card, 1, "EID")?;
+    let p1 = opt_f64(card, 2)?.unwrap_or(0.0);
+    let p2 = opt_f64(card, 3)?.unwrap_or(p1);
+    let p3 = opt_f64(card, 4)?.unwrap_or(p1);
+    let p4 = opt_f64(card, 5)?.unwrap_or(p1);
+    let g1 = opt_i64(card, 6)?;
+    let g34 = opt_i64(card, 7)?;
+    let cid = opt_i64(card, 8)?.unwrap_or(0);
+    let n1 = opt_f64(card, 9)?;
+    let n2 = opt_f64(card, 10)?;
+    let n3 = opt_f64(card, 11)?;
+    let dir = if n1.is_some() || n2.is_some() || n3.is_some() {
+        Some([n1.unwrap_or(0.0), n2.unwrap_or(0.0), n3.unwrap_or(0.0)])
+    } else {
+        None
+    };
+    Ok(RawPload4 {
+        sid,
+        eid,
+        pressures: [p1, p2, p3, p4],
+        g1,
+        g34,
+        cid,
+        dir,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_grav(card: &RawBulkCard) -> Result<RawGrav, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let cid = opt_i64(card, 1)?.unwrap_or(0);
+    let scale = opt_f64(card, 2)?.unwrap_or(0.0);
+    let n1 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let n2 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let n3 = opt_f64(card, 5)?.unwrap_or(0.0);
+    Ok(RawGrav {
+        sid,
+        cid,
+        scale,
+        dir: [n1, n2, n3],
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_load_combo(card: &RawBulkCard) -> Result<RawLoadCombo, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let overall_scale = opt_f64(card, 1)?.unwrap_or(1.0);
+    let non_empty: Vec<&str> = card.fields[2..]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() % 2 != 0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("LOAD"),
+            format!("LOAD {sid} expects (Si, Li) pairs"),
+        ));
+    }
+    let mut components = Vec::with_capacity(non_empty.len() / 2);
+    for pair in non_empty.chunks_exact(2) {
+        let si = parse_nastran_f64(pair[0]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("LOAD"), e)
+        })?;
+        let li = parse_nastran_i64(pair[1]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("LOAD"), e)
+        })?;
+        components.push((si, li));
+    }
+    Ok(RawLoadCombo {
+        sid,
+        overall_scale,
+        components,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn resolve_cord2_frames(
+    raw: &BTreeMap<i64, RawCord2>,
+) -> Result<BTreeMap<i64, LocalFrame>, DeckError> {
+    let mut resolved: BTreeMap<i64, LocalFrame> = BTreeMap::new();
+    resolved.insert(0, LocalFrame::global());
+
+    let mut remaining: BTreeSet<i64> = raw.keys().copied().collect();
+    while !remaining.is_empty() {
+        let mut progressed = false;
+        let snapshot: Vec<i64> = remaining.iter().copied().collect();
+        for cid in snapshot {
+            let def = &raw[&cid];
+            if let Some(ref_frame) = resolved.get(&def.rid).copied() {
+                let a_g = transform_point_to_global(&ref_frame, def.a);
+                let b_g = transform_point_to_global(&ref_frame, def.b);
+                let c_g = transform_point_to_global(&ref_frame, def.c);
+
+                let z_vec = sub3(b_g, a_g);
+                let e3 = normalize3(z_vec).ok_or_else(|| {
+                    DeckError::parse_error(
+                        def.file.as_deref(),
+                        def.line,
+                        Some("CORD2"),
+                        format!("CORD2 {cid} has degenerate A==B z-axis"),
+                    )
+                })?;
+                let ac = sub3(c_g, a_g);
+                let y_vec = cross3(e3, ac);
+                let e2 = normalize3(y_vec).ok_or_else(|| {
+                    DeckError::parse_error(
+                        def.file.as_deref(),
+                        def.line,
+                        Some("CORD2"),
+                        format!("CORD2 {cid} has collinear points A, B, C"),
+                    )
+                })?;
+                let e1 = cross3(e2, e3);
+                resolved.insert(
+                    cid,
+                    LocalFrame {
+                        id: FrameId(cid as u32),
+                        kind: def.kind,
+                        origin: a_g,
+                        axes: [e1, e2, e3],
+                    },
+                );
+                remaining.remove(&cid);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            let first_cid = *remaining.iter().next().unwrap();
+            let def = &raw[&first_cid];
+            return Err(DeckError::parse_error(
+                def.file.as_deref(),
+                def.line,
+                Some("CORD2"),
+                format!(
+                    "CORD2 {first_cid} references missing or cyclic RID {}",
+                    def.rid
+                ),
+            ));
+        }
+    }
+
+    resolved.remove(&0);
+    Ok(resolved)
+}
+
+/// Transforms a point given in `frame`'s native coordinates (Rectangular `[x,y,z]`,
+/// Cylindrical `[R, theta_deg, z]`, Spherical `[R, theta_deg, phi_deg]`) to global Cartesian.
+pub(crate) fn transform_point_to_global(frame: &LocalFrame, p: [f64; 3]) -> [f64; 3] {
+    let local_cart = match frame.kind {
+        FrameKind::Rectangular => p,
+        FrameKind::Cylindrical => {
+            let r = p[0];
+            let theta = p[1].to_radians();
+            let z = p[2];
+            [r * theta.cos(), r * theta.sin(), z]
+        }
+        FrameKind::Spherical => {
+            let r = p[0];
+            let theta = p[1].to_radians();
+            let phi = p[2].to_radians();
+            [
+                r * theta.sin() * phi.cos(),
+                r * theta.sin() * phi.sin(),
+                r * theta.cos(),
+            ]
+        }
+    };
+    let rotated = rotate_vector(&frame.axes, local_cart);
+    [
+        frame.origin[0] + rotated[0],
+        frame.origin[1] + rotated[1],
+        frame.origin[2] + rotated[2],
+    ]
+}
+
+fn rotate_vector(axes: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        v[0] * axes[0][0] + v[1] * axes[1][0] + v[2] * axes[2][0],
+        v[0] * axes[0][1] + v[1] * axes[1][1] + v[2] * axes[2][1],
+        v[0] * axes[0][2] + v[1] * axes[1][2] + v[2] * axes[2][2],
+    ]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n <= 1e-15 {
+        None
+    } else {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    }
+}
+
+fn expand_set_refs(
+    sid: i64,
+    refs: &[i64],
+    adds: &BTreeMap<i64, Vec<i64>>,
+    sets: &BTreeMap<i64, Vec<LinearConstraintRow>>,
+    visited: &mut BTreeSet<i64>,
+    out: &mut Vec<LinearConstraintRow>,
+) {
+    if !visited.insert(sid) {
+        return;
+    }
+    for &r in refs {
+        if let Some(rows) = sets.get(&r) {
+            out.extend(rows.clone());
+        }
+        if let Some(sub_refs) = adds.get(&r) {
+            expand_set_refs(r, sub_refs, adds, sets, visited, out);
+        }
+    }
+}
+
+fn resolve_pload4_face(
+    cell_type: CellType,
+    vtk_nodes: &[NodeId],
+    g1: Option<NodeId>,
+    g34: Option<NodeId>,
+    pl: &RawPload4,
+) -> Result<usize, DeckError> {
+    let faces = cell_type.canonical_faces();
+    match (cell_type, g1, g34) {
+        (CellType::Tet4 | CellType::Tet10, Some(n1), Some(n_opp)) => {
+            // NASTRAN CTETRA PLOAD4: G1 is on the face, G3/G4 is the corner OPPOSITE the face.
+            for (f_idx, face) in faces.iter().enumerate() {
+                let face_nodes: Vec<NodeId> = face.iter().map(|&i| vtk_nodes[i]).collect();
+                if face_nodes.contains(&n1) && !face_nodes.contains(&n_opp) {
+                    return Ok(f_idx);
+                }
+            }
+            Err(DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} could not match CTETRA face for EID {}", pl.sid, pl.eid),
+            ))
+        }
+        (CellType::Hex8 | CellType::Hex20, Some(n1), Some(n3)) => {
+            // NASTRAN CHEXA PLOAD4: G1 and G3 are diagonally opposite corners on the loaded face.
+            for (f_idx, face) in faces.iter().enumerate() {
+                let face_nodes: Vec<NodeId> = face.iter().map(|&i| vtk_nodes[i]).collect();
+                if face_nodes.contains(&n1) && face_nodes.contains(&n3) {
+                    return Ok(f_idx);
+                }
+            }
+            Err(DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} could not match CHEXA face for EID {}", pl.sid, pl.eid),
+            ))
+        }
+        (CellType::Tri3 | CellType::Quad4 | CellType::Quad8, Some(n1), Some(n2)) => {
+            for (f_idx, edge) in faces.iter().enumerate() {
+                let edge_nodes: Vec<NodeId> = edge.iter().map(|&i| vtk_nodes[i]).collect();
+                if edge_nodes.contains(&n1) && edge_nodes.contains(&n2) {
+                    return Ok(f_idx);
+                }
+            }
+            Ok(0)
+        }
+        (_, None, None) => Ok(0),
+        (_, Some(n1), None) => {
+            for (f_idx, face) in faces.iter().enumerate() {
+                let face_nodes: Vec<NodeId> = face.iter().map(|&i| vtk_nodes[i]).collect();
+                if face_nodes.contains(&n1) {
+                    return Ok(f_idx);
+                }
+            }
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn compute_face_outward_normal(
+    cell_type: CellType,
+    vtk_nodes: &[NodeId],
+    face_idx: usize,
+    coords: &[[f64; 3]],
+) -> [f64; 3] {
+    let face = cell_type.canonical_faces()[face_idx];
+    if cell_type.dimension() == 3 {
+        let p0 = coords[vtk_nodes[face[0]].0];
+        let p1 = coords[vtk_nodes[face[1]].0];
+        let p2 = coords[vtk_nodes[face[2]].0];
+        normalize3(cross3(sub3(p1, p0), sub3(p2, p0))).unwrap_or([0.0, 0.0, 1.0])
+    } else {
+        // 2D edge outward normal in XY plane (CCW boundary -> outward normal = (dy, -dx, 0)).
+        let p0 = coords[vtk_nodes[face[0]].0];
+        let p1 = coords[vtk_nodes[face[1]].0];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        normalize3([dy, -dx, 0.0]).unwrap_or([0.0, 0.0, 1.0])
+    }
+}
