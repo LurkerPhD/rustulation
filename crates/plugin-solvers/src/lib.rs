@@ -15,6 +15,7 @@ use kernel::plugin::{PluginDescriptor, PluginRegistry};
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
+pub mod nonlinear;
 pub mod passes;
 pub mod spc;
 
@@ -30,6 +31,14 @@ pub mod precond;
 #[cfg(feature = "backend-krylov")]
 pub mod krylov;
 
+pub use nonlinear::{
+    estimate_convergence_orders, modified_newton_solver_descriptor, newton_solver_descriptor,
+    step_increment, step_iteration, CutbackConfig, FullNewtonSolver, IncrementRecord,
+    IncrementalNonlinearDriver, IncrementalResult, IterationOutcome, IterationState,
+    LineSearchConfig, ModifiedNewtonSolver, NewtonConfig, NewtonMethod, NonlinearEvaluator,
+    StepOutcome, StepStats, TrialEvaluation, NONLINEAR_MODIFIED_NEWTON_ID, NONLINEAR_NEWTON_ID,
+    NONLINEAR_SOLVER_SLOT,
+};
 pub use passes::{
     auto_spc_descriptor, equilibration_scaling_descriptor, expand_symmetry_descriptor,
     lagrange_constraint_descriptor, local_frame_rotation_descriptor, penalty_constraint_descriptor,
@@ -104,6 +113,8 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         equilibration_scaling_descriptor(),
         reordering_descriptor(),
         verify_matrix_descriptor(),
+        newton_solver_descriptor(),
+        modified_newton_solver_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]
@@ -267,6 +278,9 @@ mod tests {
         assert_send_sync::<EquilibrationScalingPass>();
         assert_send_sync::<ReorderingPass>();
         assert_send_sync::<VerifyMatrixPass>();
+        assert_send_sync::<FullNewtonSolver>();
+        assert_send_sync::<ModifiedNewtonSolver>();
+        assert_send_sync::<IncrementalNonlinearDriver>();
 
         #[cfg(feature = "backend-faer")]
         {
@@ -951,6 +965,8 @@ mod tests {
         assert!(reg.get(PASS_EQUILIBRATION_SCALING_ID).is_some());
         assert!(reg.get(PASS_REORDERING_ID).is_some());
         assert!(reg.get(PASS_VERIFY_MATRIX_ID).is_some());
+        assert!(reg.get(NONLINEAR_NEWTON_ID).is_some());
+        assert!(reg.get(NONLINEAR_MODIFIED_NEWTON_ID).is_some());
 
         #[cfg(feature = "backend-faer")]
         {
@@ -1384,6 +1400,138 @@ mod tests {
                 assert!((z_ilu[i] - z_ic1[i]).abs() < 1e-13);
             }
             ilu0.refactorize_from_csc(&spd2).unwrap();
+        }
+
+        #[test]
+        fn full_newton_with_faer_llt_reuses_symbolic_across_steps_and_faer_lu_handles_unsymmetric_tangent() {
+            struct CoupledPoly {
+                unsymmetric: bool,
+            }
+            impl NonlinearEvaluator for CoupledPoly {
+                type CommittedState = Vec<f64>;
+                type TrialHandle = Vec<f64>;
+                fn num_dofs(&self) -> usize {
+                    2
+                }
+                fn evaluate_trial(
+                    &self,
+                    _committed: &Self::CommittedState,
+                    u: &[f64],
+                    lf: f64,
+                    need_tangent: bool,
+                ) -> KernelResult<TrialEvaluation<Vec<f64>>> {
+                    let (f0, f1, k01, k10) = if self.unsymmetric {
+                        (
+                            3.0 * u[0] + 0.5 * u[0].powi(3) - 0.8 * u[1],
+                            -0.3 * u[0] + 4.0 * u[1] + 0.5 * u[1].powi(3),
+                            -0.8,
+                            -0.3,
+                        )
+                    } else {
+                        (
+                            3.0 * u[0] + 0.5 * u[0].powi(3) - 0.5 * u[1],
+                            -0.5 * u[0] + 4.0 * u[1] + 0.5 * u[1].powi(3),
+                            -0.5,
+                            -0.5,
+                        )
+                    };
+                    let f_int = vec![f0, f1];
+                    let f_ext = vec![8.0 * lf, 6.0 * lf];
+                    let residual = vec![f_ext[0] - f_int[0], f_ext[1] - f_int[1]];
+                    let tangent = if need_tangent {
+                        let k00 = 3.0 + 1.5 * u[0] * u[0];
+                        let k11 = 4.0 + 1.5 * u[1] * u[1];
+                        if self.unsymmetric {
+                            Some(CscMatrix::from_triplets(
+                                2,
+                                2,
+                                MatrixStorage::General,
+                                &[(0, 0, k00), (0, 1, k01), (1, 0, k10), (1, 1, k11)],
+                            )?)
+                        } else {
+                            Some(CscMatrix::from_triplets(
+                                2,
+                                2,
+                                MatrixStorage::SymmetricLower,
+                                &[(0, 0, k00), (1, 0, k10), (1, 1, k11)],
+                            )?)
+                        }
+                    } else {
+                        None
+                    };
+                    Ok(TrialEvaluation {
+                        tangent,
+                        f_int,
+                        f_ext,
+                        residual,
+                        physical_system: None,
+                        trial: u.to_vec(),
+                    })
+                }
+                fn commit_trial(
+                    &self,
+                    _committed: &Self::CommittedState,
+                    u: &[f64],
+                    _lf: f64,
+                    _t: Vec<f64>,
+                ) -> KernelResult<Vec<f64>> {
+                    Ok(u.to_vec())
+                }
+            }
+
+            let newton = FullNewtonSolver::new(NewtonConfig {
+                rel_tol: 1e-12,
+                abs_tol: 1e-12,
+                max_iters: 20,
+                ..Default::default()
+            })
+            .unwrap();
+
+            // 1. Symmetric SPD tangent with FaerLltSolver: symbolic analyzed ONCE across all increments!
+            let llt = FaerLltSolver::default();
+            let res_llt = newton
+                .run_incremental(
+                    CutbackConfig {
+                        initial_step_size: 0.5,
+                        max_step_size: 0.5,
+                        ..Default::default()
+                    },
+                    vec![0.0, 0.0],
+                    &[0.0, 0.0],
+                    0.0,
+                    &[1.0],
+                    &CoupledPoly { unsymmetric: false },
+                    &llt,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(res_llt.increments.len(), 2);
+            assert_eq!(llt.symbolic_analyze_count(), 1);
+            assert!(llt.symbolic_reuse_count() >= 2);
+
+            // 2. Unsymmetric tangent (non-associated plasticity analog) with FaerLuSolver!
+            let lu = FaerLuSolver::default();
+            let res_lu = newton
+                .run_incremental(
+                    CutbackConfig {
+                        initial_step_size: 0.5,
+                        max_step_size: 0.5,
+                        ..Default::default()
+                    },
+                    vec![0.0, 0.0],
+                    &[0.0, 0.0],
+                    0.0,
+                    &[1.0],
+                    &CoupledPoly { unsymmetric: true },
+                    &lu,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(res_lu.increments.len(), 2);
+            assert_eq!(lu.symbolic_analyze_count(), 1);
+            assert!(lu.symbolic_reuse_count() >= 2);
         }
     }
 
