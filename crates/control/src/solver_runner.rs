@@ -16,9 +16,10 @@ use kernel::telemetry::{Event, EventKind, EventSink, KernelResult};
 use kits::continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::variational::{
-    compute_equilibrium_metrics, AnalysisSequence, CaseIR, ConstraintRowKind, ConstraintSet,
-    DofKind, DofLayout, EquilibriumMetrics, ExternalIdMap, IndependentLoadCase, NodeId,
-    PropertyId, RecoveryStack, ResultKey, ResultSink, SystemPass, SystemSolution, UndoToken,
+    compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
+    ConstraintRowKind, ConstraintSet, DofKind, DofLayout, EquilibriumMetrics, ExternalIdMap,
+    IndependentLoadCase, NodeId, PropertyId, RecoveryStack, ResultKey, ResultSink, SystemPass,
+    SystemSolution, UndoToken,
 };
 use plugin_fem::{FemAssembler, FemAssemblyConfig};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
@@ -639,8 +640,17 @@ fn solve_single_subcase(
         None
     };
 
-    let (physical, u_full_vec, lambda_mpc, backward_error, symbolic_reused, factorization_reused, support_dof_mask) =
-        if let Some(entry) = cached_hit {
+    let (
+        physical,
+        u_full_vec,
+        recovered_lambda_mpc,
+        elim_mpc_for_mult,
+        rot_pass,
+        backward_error,
+        symbolic_reused,
+        factorization_reused,
+        support_dof_mask,
+    ) = if let Some(entry) = cached_hit {
             cancel.check()?;
             cache.numeric_hits.fetch_add(1, Ordering::AcqRel);
             cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
@@ -697,7 +707,7 @@ fn solve_single_subcase(
                 lambda_mpc: None,
             })?;
 
-            (phys_sub, recovered.u, None, berr, true, true, mask)
+            (phys_sub, recovered.u, None, None, None, berr, true, true, mask)
         } else {
             cancel.check()?;
             let physical = assembler.assemble_physical_system(
@@ -723,49 +733,22 @@ fn solve_single_subcase(
             let mut reduced = physical.into_initial_reduced();
             let mut stack = RecoveryStack::new();
 
-            // 1. Optional local coordinate frame rotation pass.
-            if cfg.enable_local_rotation && !case.mesh.node_frames.is_empty() {
-                let mut rot_blocks = Vec::new();
-                for (&nid, &fid) in &case.mesh.node_frames {
-                    let frame = case.mesh.frames.get(&fid).ok_or_else(|| {
-                        domain_error(
-                            DOMAIN_VARIATIONAL,
-                            DomainErrorCode::InvalidTopology,
-                            format!("Missing LocalFrame {:?}", fid),
-                        )
-                    })?;
-                    let basis = frame.basis_at(case.mesh.coord(nid));
-                    let tx = physical.dof_layout.node_dof(nid, DofKind::Tx);
-                    let ty = physical.dof_layout.node_dof(nid, DofKind::Ty);
-                    let tz = physical.dof_layout.node_dof(nid, DofKind::Tz);
-                    match (tx, ty, tz) {
-                        (Some(dx), Some(dy), Some(dz)) => {
-                            // LocalFrame::basis_at returns [e1, e2, e3] as column vectors of R:
-                            // u_global = e1 * u1 + e2 * u2 + e3 * u3 => R[row][col] = basis[col][row].
-                            let r = vec![
-                                basis[0][0], basis[1][0], basis[2][0],
-                                basis[0][1], basis[1][1], basis[2][1],
-                                basis[0][2], basis[1][2], basis[2][2],
-                            ];
-                            rot_blocks.push((vec![dx, dy, dz], r));
-                        }
-                        (Some(dx), Some(dy), None) => {
-                            let r = vec![
-                                basis[0][0], basis[1][0],
-                                basis[0][1], basis[1][1],
-                            ];
-                            rot_blocks.push((vec![dx, dy], r));
-                        }
-                        _ => {}
-                    }
-                }
-                if !rot_blocks.is_empty() {
-                    let rot_pass = Arc::new(LocalFrameRotationPass::try_new(rot_blocks)?);
-                    let (next, tok) = rot_pass.forward(reduced)?;
+            // 1. Optional local coordinate frame rotation pass (rotates active Tx/Ty/Tz and Rx/Ry/Rz
+            //    blocks into nodal CD frames: K_loc = T^T K_glob T, f_loc = T^T f_glob).
+            let rot_pass = if cfg.enable_local_rotation && !case.mesh.node_frames.is_empty() {
+                let pass = LocalFrameRotationPass::from_mesh(&case.mesh, &physical.dof_layout)?;
+                if !pass.is_empty() {
+                    let rot_arc = Arc::new(pass);
+                    let (next, tok) = rot_arc.forward(reduced)?;
                     reduced = next;
-                    stack.push(rot_pass, tok);
+                    stack.push(Arc::clone(&rot_arc) as Arc<dyn SystemPass>, tok);
+                    Some(rot_arc)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
 
             // 2. Constraint pass (Elimination / Penalty / Lagrange).
             let mut spc_pass_for_cache: Option<(Arc<SpcEliminationPass>, UndoToken)> = None;
@@ -910,19 +893,12 @@ fn solve_single_subcase(
                 lambda_mpc: None,
             })?;
 
-            // If EliminationConstraintPass handled MPCs, recover exact multipliers for reaction separation.
-            let lambda_mpc = if let Some((elim_pass, tok)) = elim_mpc_for_mult {
-                let rec_tmp = assembler.compute_internal_forces(case, &physical, &recovered.u)?;
-                let (_ls, lm) = elim_pass.recover_multipliers(&rec_tmp.f_int, &physical.f_ext, &tok)?;
-                lm
-            } else {
-                recovered.lambda_mpc
-            };
-
             (
                 physical,
                 recovered.u,
-                lambda_mpc,
+                recovered.lambda_mpc,
+                elim_mpc_for_mult,
+                rot_pass,
                 berr,
                 sym_reused,
                 false,
@@ -932,9 +908,47 @@ fn solve_single_subcase(
 
     cancel.check()?;
 
-    // Physical-space internal force, Gauss-point stress/strain, and reaction recovery.
+    // Physical-space internal force, Gauss-point stress/strain, and frame-consistent reaction recovery.
+    // Constraints (C_s, C_m) live in nodal local CD coordinates (after LocalFrameRotationPass), so:
+    //   1. Transform global f_int, f_ext -> local CD: f_int_loc = T^T f_int, f_ext_loc = T^T f_ext.
+    //   2. Recover MPC multipliers and local support reactions R_s_loc = (f_int_loc - f_ext_loc) + C_m^T lambda_m.
+    //   3. Rotate full reactions R_s_glob = T * R_s_loc back to global Cartesian coordinates.
+    //   4. Mask support DOFs in local CD space BEFORE rotating back to global so partial-DOF
+    //      rotated SPCs (e.g. local Tz fixed at 45 deg CD) contribute their full global reaction
+    //      vector Q_cd * R_local (both forces and moments) to global equilibrium!
     let recovery = assembler.compute_internal_forces(case, &physical, &u_full_vec)?;
-    let reactions_vec = recovery.support_reactions(&physical, lambda_mpc.as_deref())?;
+    let (f_int_loc, f_ext_loc) = match &rot_pass {
+        Some(rot) => (
+            rot.global_to_local(&recovery.f_int)?,
+            rot.global_to_local(&physical.f_ext)?,
+        ),
+        None => (recovery.f_int.clone(), physical.f_ext.clone()),
+    };
+    let lambda_mpc = if let Some((elim_pass, tok)) = elim_mpc_for_mult {
+        let (_ls, lm) = elim_pass.recover_multipliers(&f_int_loc, &f_ext_loc, &tok)?;
+        lm
+    } else {
+        recovered_lambda_mpc
+    };
+    let r_s_loc = compute_support_reactions(
+        &f_int_loc,
+        &f_ext_loc,
+        physical.constraints_mpc.as_ref().map(|(c, _)| c),
+        lambda_mpc.as_deref(),
+    )?;
+    let reactions_vec = match &rot_pass {
+        Some(rot) => rot.local_to_global(&r_s_loc)?,
+        None => r_s_loc.clone(),
+    };
+    let r_s_support_loc: Vec<f64> = r_s_loc
+        .iter()
+        .zip(support_dof_mask.iter())
+        .map(|(&val, &is_sup)| if is_sup { val } else { 0.0 })
+        .collect();
+    let r_s_support_glob = match &rot_pass {
+        Some(rot) => rot.local_to_global(&r_s_support_loc)?,
+        None => r_s_support_loc,
+    };
 
     // Global static equilibrium self-check (§4.3 & §7.2).
     let equilibrium = compute_case_equilibrium(
@@ -943,8 +957,7 @@ fn solve_single_subcase(
         &physical.stiffness,
         &u_full_vec,
         &physical.f_ext,
-        &reactions_vec,
-        &support_dof_mask,
+        &r_s_support_glob,
     )?;
 
     // Build zero-copy self-describing FieldBuffers & extrema summaries.
@@ -1219,17 +1232,19 @@ fn compute_case_equilibrium(
     stiffness: &CscMatrix,
     u_full: &[f64],
     f_ext: &[f64],
-    reactions: &[f64],
-    support_dof_mask: &[bool],
+    support_reactions_global: &[f64],
 ) -> KernelResult<EquilibriumMetrics> {
     let mut actions = Vec::with_capacity(case.mesh.num_nodes() * 2);
     let mut max_f = 0.0_f64;
     let mut max_f_ext = 0.0_f64;
+    let mut max_m_ext = 0.0_f64;
 
     for nid in 0..case.mesh.num_nodes() {
         let pos = case.mesh.coords[nid];
         let mut fe = [0.0; 3];
+        let mut me = [0.0; 3];
         let mut re = [0.0; 3];
+        let mut mr = [0.0; 3];
         let mut has_fe = false;
         let mut has_re = false;
 
@@ -1239,21 +1254,35 @@ fn compute_case_equilibrium(
                     fe[k] = f_ext[idx];
                     has_fe = true;
                 }
-                if support_dof_mask[idx] {
-                    re[k] = reactions[idx];
+                if support_reactions_global[idx] != 0.0 {
+                    re[k] = support_reactions_global[idx];
+                    has_re = true;
+                }
+            }
+        }
+        for (k, dof_kind) in [DofKind::Rx, DofKind::Ry, DofKind::Rz].iter().enumerate() {
+            if let Some(idx) = layout.node_dof(NodeId(nid), *dof_kind) {
+                if f_ext[idx] != 0.0 {
+                    me[k] = f_ext[idx];
+                    has_fe = true;
+                }
+                if support_reactions_global[idx] != 0.0 {
+                    mr[k] = support_reactions_global[idx];
                     has_re = true;
                 }
             }
         }
         if has_fe {
             let fe_mag = (fe[0] * fe[0] + fe[1] * fe[1] + fe[2] * fe[2]).sqrt();
+            let me_mag = (me[0] * me[0] + me[1] * me[1] + me[2] * me[2]).sqrt();
             max_f = max_f.max(fe_mag);
             max_f_ext = max_f_ext.max(fe_mag);
-            actions.push((pos, fe, [0.0; 3]));
+            max_m_ext = max_m_ext.max(me_mag);
+            actions.push((pos, fe, me));
         }
         if has_re {
             max_f = max_f.max((re[0] * re[0] + re[1] * re[1] + re[2] * re[2]).sqrt());
-            actions.push((pos, re, [0.0; 3]));
+            actions.push((pos, re, mr));
         }
     }
 
@@ -1263,7 +1292,11 @@ fn compute_case_equilibrium(
     // ||K||_inf * ||u||_inf so §7.2 relative equilibrium is not artificially inflated by a 1.0 floor.
     let u_inf = u_full.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let k_u_scale = stiffness.norm_inf() * u_inf;
-    let char_force = if max_f_ext == 0.0 && k_u_scale > 0.0 && max_f <= 1e-8 * k_u_scale {
+    let char_force = if max_f_ext == 0.0
+        && max_m_ext == 0.0
+        && k_u_scale > 0.0
+        && max_f <= 1e-8 * k_u_scale
+    {
         k_u_scale.max(1.0)
     } else {
         max_f.max(1.0)

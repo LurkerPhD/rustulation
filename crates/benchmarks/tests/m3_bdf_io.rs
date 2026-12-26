@@ -1439,3 +1439,392 @@ fn m3_gate5_optional_local_golden_dir_hook() {
         );
     }
 }
+
+/// Regression benchmark for Bug S3 & Bug S1:
+/// - Rotated `CD != 0` partial-DOF enforced SPCs (45° rotated `CHEXA` models) must achieve
+///   global force and moment equilibrium `eq_F < 1e-12` and `eq_M < 1e-12` (never 41.4% = √2-1).
+/// - Loaded-node model with rotated `CD != 0` master/slave `Rbe2Spec` + partial local SPC +
+///   external forces/moments must achieve `eq_F < 1e-12`, `eq_M < 1e-12`, and match between
+///   `Elimination` (`FaerLlt`) and `Lagrange` (`FaerLu`) to `< 1e-11`.
+#[test]
+fn bug_s3_s1_rotated_cd_enforced_spc_loaded_node_and_rbe2_equilibrium() {
+    use control::{
+        ConstraintMethod, ControlSession, LinearSolverChoice, SubcaseSolveConfig,
+    };
+    use deck::import_deck_str;
+    use kits::variational::{
+        CellType, ConstraintId, ConstraintSet, ElemId, ElementBlock, ExternalIdMap, FrameKind,
+        IndependentLoadCase, LoadSet, LocalFrame, MaterialId, MaterialSpec, NodalLoad, PropertyId,
+        PropertySpec, SectionSpec,
+    };
+    use plugin_fem::{MpcBuilder, Rbe2Spec};
+    use plugin_materials::ELASTIC_PLUGIN_ID;
+
+    // 1. 45-deg rotated cube with partial local-CD=1 SPC on DOF 3 (repro of NAS S30 rotated bug).
+    let bdf_rot_xz = r#"SOL 101
+CEND
+DISPLACEMENT = ALL
+SPC = 1
+BEGIN BULK
+GRID           1       0   0.0+0   0.0+0   0.0+0       0
+GRID*                  2               0 7.07106781187-4           0.0+0*
+*       -7.07106781187-4               0
+GRID*                  3               0 7.07106781187-4           1.0-3*
+*       -7.07106781187-4               0
+GRID           4       0   0.0+0   1.0-3   0.0+0       0
+GRID*                  5               0 7.07106781187-4           0.0+0*
+*        7.07106781187-4               1
+GRID*                  6               0 1.41421356237-3           0.0+0*
+*       -1.1694812212-18               1
+GRID*                  7               0 1.41421356237-3           1.0-3*
+*       -1.1694812212-18               1
+GRID*                  8               0 7.07106781187-4           1.0-3*
+*        7.07106781187-4               1
+MAT1           1  2.0+11  1.0+11   0.0+0   0.0+0   0.0+0   0.0+0
+CORD2R*                1               0           0.0+0           0.0+0*
+*                  0.0+0 7.07106781187-1           0.0+0 7.07106781187-1*
+*        7.07106781187-1           0.0+0-7.07106781187-1                *
+*
+SPC            1       1       1   0.0+0
+SPC            1       1       2   0.0+0
+SPC            1       1       3   0.0+0
+SPC            1       2       1   0.0+0
+SPC            1       2       2   0.0+0
+SPC            1       2       3   0.0+0
+SPC            1       3       1   0.0+0
+SPC            1       3       2   0.0+0
+SPC            1       3       3   0.0+0
+SPC            1       4       1   0.0+0
+SPC            1       4       2   0.0+0
+SPC            1       4       3   0.0+0
+SPC            1       5       3  -1.0-4
+SPC            1       6       3  -1.0-4
+SPC            1       7       3  -1.0-4
+SPC            1       8       3  -1.0-4
+PSOLID         2       1       0       2               1
+CHEXA          1       2       8       4       3       7       5       1+
++              2       6
+ENDDATA
+"#;
+    let (case1, rep1) = import_deck_str(
+        DeckFormat::NastranBdf,
+        bdf_rot_xz,
+        &ImportOptions::default(),
+    )
+    .expect("import rotated XZ BDF");
+    assert_eq!(rep1.unsupported_physics_count, 0);
+    let mut sess1 = ControlSession::new(case1).unwrap();
+    let res1 = sess1.solve_sol101(None, None).unwrap();
+    let sc1 = res1.first_subcase().unwrap();
+    assert!(
+        sc1.equilibrium.force_error < 1e-12,
+        "Rotated XZ partial-SPC eq_F = {} (expected < 1e-12)",
+        sc1.equilibrium.force_error
+    );
+    assert!(
+        sc1.equilibrium.moment_error < 1e-12,
+        "Rotated XZ partial-SPC eq_M = {} (expected < 1e-12)",
+        sc1.equilibrium.moment_error
+    );
+    // Exact uniaxial compression along rotated e3 = (1/sqrt2, 0, 1/sqrt2) with nu=0:
+    let expected_comp = -1e-4 * std::f64::consts::FRAC_1_SQRT_2;
+    for ext_gid in 5..=8 {
+        let nid = sc1.external_ids.internal_node_id(ext_gid).unwrap();
+        let ux = sc1.u_full[sc1.dof_layout.node_dof(nid, DofKind::Tx).unwrap()];
+        let uy = sc1.u_full[sc1.dof_layout.node_dof(nid, DofKind::Ty).unwrap()];
+        let uz = sc1.u_full[sc1.dof_layout.node_dof(nid, DofKind::Tz).unwrap()];
+        assert!((ux - expected_comp).abs() < 1e-12, "node {ext_gid} ux={ux}");
+        assert!(uy.abs() < 1e-12, "node {ext_gid} uy={uy}");
+        assert!((uz - expected_comp).abs() < 1e-12, "node {ext_gid} uz={uz}");
+    }
+
+    // 2. Unit cube with 45-deg XY rotated CD=1 partial SPCs (repro of chexa_strain_xy_bug).
+    let bdf_rot_xy = r#"SOL 101
+CEND
+DISPLACEMENT = ALL
+SPC = 1
+BEGIN BULK
+GRID*                  1               0              0.              0.*
+*                     0.               0
+GRID*                  2               0              1.              0.*
+*                     0.               1
+GRID*                  3               0              1.              1.*
+*                     0.               1
+GRID*                  4               0              0.              1.*
+*                     0.               1
+GRID*                  5               0              0.              0.*
+*                     1.               0
+GRID*                  6               0              1.              0.*
+*                     1.               1
+GRID*                  7               0              1.              1.*
+*                     1.               1
+GRID*                  8               0              0.              1.*
+*                     1.               1
+MAT1*                  1            100.                              0.*
+*                     0.              0.              0.
+CORD2R*                1               0              0.              0.*
+*                     0.              0.              0.              1.*
+*            0.707106781     0.707106781              0.                *
+*
+SPC*                   1               1               1              0.*
+*
+SPC*                   1               1               2              0.*
+*
+SPC*                   1               1               3              0.*
+*
+SPC*                   1               2               1            0.05*
+*
+SPC*                   1               2               3              0.*
+*
+SPC*                   1               3               1             0.1*
+*
+SPC*                   1               3               3              0.*
+*
+SPC*                   1               4               1            0.05*
+*
+SPC*                   1               4               3              0.*
+*
+SPC*                   1               5               1              0.*
+*
+SPC*                   1               5               2              0.*
+*
+SPC*                   1               6               1            0.05*
+*
+SPC*                   1               7               1             0.1*
+*
+SPC*                   1               8               1            0.05*
+*
+PSOLID*                2               1               0               2*
+*                                   FULL
+CHEXA*                 1               2               1               2*
+*                      3               4               5               6*
+*                      7               8                                *
+*
+ENDDATA
+"#;
+    let (case2, rep2) = import_deck_str(
+        DeckFormat::NastranBdf,
+        bdf_rot_xy,
+        &ImportOptions::default(),
+    )
+    .expect("import rotated XY BDF");
+    assert_eq!(rep2.unsupported_physics_count, 0);
+    let mut sess2 = ControlSession::new(case2).unwrap();
+    let res2 = sess2.solve_sol101(None, None).unwrap();
+    let sc2 = res2.first_subcase().unwrap();
+    assert!(
+        sc2.equilibrium.force_error < 1e-12,
+        "Rotated XY partial-SPC eq_F = {} (expected < 1e-12)",
+        sc2.equilibrium.force_error
+    );
+    assert!(
+        sc2.equilibrium.moment_error < 1e-12,
+        "Rotated XY partial-SPC eq_M = {} (expected < 1e-12)",
+        sc2.equilibrium.moment_error
+    );
+
+    // 3. Programmatic loaded-node model with rotated CD frames on BOTH support nodes AND RBE2
+    //    master/slave nodes + applied global FORCE & MOMENT + partial local SPC on RBE2 master!
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let c30 = (30.0_f64.to_radians()).cos();
+    let s30 = (30.0_f64.to_radians()).sin();
+    let frame1 = LocalFrame {
+        id: FrameId(1),
+        kind: FrameKind::Rectangular,
+        origin: [0.0; 3],
+        axes: [[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]],
+    };
+    let frame2 = LocalFrame {
+        id: FrameId(2),
+        kind: FrameKind::Rectangular,
+        origin: [0.0; 3],
+        axes: [[c30, 0.0, s30], [0.0, 1.0, 0.0], [-s30, 0.0, c30]],
+    };
+
+    let mut block = ElementBlock::new(CellType::Hex8, PropertyId(1));
+    block
+        .push_element(
+            ElemId(0),
+            &[
+                NodeId(0),
+                NodeId(1),
+                NodeId(2),
+                NodeId(3),
+                NodeId(4),
+                NodeId(5),
+                NodeId(6),
+                NodeId(7),
+            ],
+        )
+        .unwrap();
+
+    let mesh3 = MeshIR {
+        coords: vec![
+            [0.0, 0.0, 0.0], // 0 (bottom-left)
+            [1.0, 0.0, 0.0], // 1 (right)
+            [1.0, 1.0, 0.0], // 2 (right)
+            [0.0, 1.0, 0.0], // 3 (left)
+            [0.0, 0.0, 1.0], // 4 (left)
+            [1.0, 0.0, 1.0], // 5 (right)
+            [1.0, 1.0, 1.0], // 6 (right)
+            [0.0, 1.0, 1.0], // 7 (left)
+            [1.5, 0.5, 0.5], // 8 (RBE2 master, rotated CD=1)
+        ],
+        blocks: vec![block],
+        groups: vec![],
+        frames: BTreeMap::from([(FrameId(1), frame1), (FrameId(2), frame2)]),
+        // Rotated CD=2 on left-face node 4 and right-face slave node 5; CD=1 on RBE2 master node 8!
+        node_frames: BTreeMap::from([
+            (NodeId(4), FrameId(2)),
+            (NodeId(5), FrameId(2)),
+            (NodeId(8), FrameId(1)),
+        ]),
+        external_ids: ExternalIdMap::one_based(9, 1),
+        units_tag: Some("SI".to_string()),
+    };
+
+    let mut cbuilder = MpcBuilder::new(1, "rotated_support_and_rbe2");
+    for &nid in &[NodeId(0), NodeId(3), NodeId(4), NodeId(7)] {
+        cbuilder.add_spc(nid, DofKind::Tx, 0.0).unwrap();
+        cbuilder.add_spc(nid, DofKind::Ty, 0.0).unwrap();
+        cbuilder.add_spc(nid, DofKind::Tz, 0.0).unwrap();
+    }
+    // Partial rotated local SPC on RBE2 master node 8: u_loc_x = 0.01 (Ty_loc, Tz_loc, Rx..Rz free!)
+    cbuilder.add_spc(NodeId(8), DofKind::Tx, 0.01).unwrap();
+    let rbe2 = Rbe2Spec::solid_3d(NodeId(8), vec![NodeId(1), NodeId(2), NodeId(5), NodeId(6)]);
+    cbuilder.add_rbe2(&mesh3, &rbe2).unwrap();
+    let cset3: ConstraintSet = cbuilder.build();
+    let _ = ConstraintId(1);
+
+    let lset3 = LoadSet {
+        id: 1,
+        name: "rotated_loads".to_string(),
+        nodal_loads: vec![
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Tx,
+                value: 150.0,
+            },
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Ty,
+                value: -80.0,
+            },
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Tz,
+                value: 60.0,
+            },
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Rx,
+                value: 25.0,
+            },
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Ry,
+                value: -15.0,
+            },
+            NodalLoad {
+                node: NodeId(8),
+                dof: DofKind::Rz,
+                value: 35.0,
+            },
+        ],
+        tractions: vec![],
+        varying_tractions: vec![],
+        body_forces: vec![],
+    };
+
+    let case3 = CaseIR {
+        name: "rotated_cd_loaded_rbe2".to_string(),
+        mesh: mesh3,
+        materials: BTreeMap::from([(
+            MaterialId(1),
+            MaterialSpec {
+                id: MaterialId(1),
+                name: "steel".to_string(),
+                model_plugin_id: ELASTIC_PLUGIN_ID.to_string(),
+                params: BTreeMap::from([("E".to_string(), 1.0e5), ("nu".to_string(), 0.3)]),
+                aliases: vec![],
+            },
+        )]),
+        properties: BTreeMap::from([(
+            PropertyId(1),
+            PropertySpec {
+                id: PropertyId(1),
+                name: "solid".to_string(),
+                material_id: MaterialId(1),
+                section: SectionSpec::Solid3D,
+                aliases: vec![],
+            },
+        )]),
+        load_sets: BTreeMap::from([(1, lset3)]),
+        constraint_sets: BTreeMap::from([(1, cset3)]),
+        analysis: AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
+            id: 1,
+            name: "LC1".to_string(),
+            load_set_id: Some(1),
+            constraint_set_id: Some(1),
+        }]),
+        metadata: BTreeMap::new(),
+    };
+    case3.validate().unwrap();
+
+    // Solve with Elimination + FaerLlt AND cross-validate with Lagrange + FaerLu!
+    let mut sess_elim = ControlSession::new(case3.clone()).unwrap();
+    let res_elim = sess_elim.solve_sol101(None, None).unwrap();
+    let sc_elim = res_elim.first_subcase().unwrap();
+
+    let mut sess_lag = ControlSession::new(case3)
+        .unwrap()
+        .with_default_solve_config(SubcaseSolveConfig {
+            constraint_method: ConstraintMethod::Lagrange,
+            solver: LinearSolverChoice::FaerLu,
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            ..Default::default()
+        });
+    let res_lag = sess_lag.solve_sol101(None, None).unwrap();
+    let sc_lag = res_lag.first_subcase().unwrap();
+
+    for (label, sc) in [("Elimination", sc_elim), ("Lagrange", sc_lag)] {
+        assert!(
+            sc.equilibrium.force_error < 1e-12,
+            "{label} rotated loaded+RBE2 eq_F = {} (expected < 1e-12)",
+            sc.equilibrium.force_error
+        );
+        assert!(
+            sc.equilibrium.moment_error < 1e-12,
+            "{label} rotated loaded+RBE2 eq_M = {} (expected < 1e-12)",
+            sc.equilibrium.moment_error
+        );
+        // Verify partial local-CD=1 SPC on master node 8: e1 . u_m_glob == 0.01.
+        let ux = sc.u_full[sc.dof_layout.node_dof(NodeId(8), DofKind::Tx).unwrap()];
+        let uy = sc.u_full[sc.dof_layout.node_dof(NodeId(8), DofKind::Ty).unwrap()];
+        let uz = sc.u_full[sc.dof_layout.node_dof(NodeId(8), DofKind::Tz).unwrap()];
+        let u_loc = frame1.global_to_local_vec([1.5, 0.5, 0.5], [ux, uy, uz]);
+        assert!(
+            (u_loc[0] - 0.01).abs() < 1e-13,
+            "{label} master local Tx = {} != 0.01",
+            u_loc[0]
+        );
+    }
+
+    let u_scale = sc_lag
+        .u_full
+        .iter()
+        .map(|v| v.abs())
+        .fold(1e-6_f64, f64::max);
+    let max_du = sc_elim
+        .u_full
+        .iter()
+        .zip(sc_lag.u_full.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_du / u_scale < 1e-11,
+        "Elimination vs Lagrange mismatch on rotated RBE2+loaded model: rel={}",
+        max_du / u_scale
+    );
+}

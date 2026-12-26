@@ -343,6 +343,28 @@ impl LocalFrame {
             }
         }
     }
+
+    /// Transforms a 3D vector from this local frame at `point` into global Cartesian coordinates:
+    /// `v_global = Q * v_local = e1 * v_local[0] + e2 * v_local[1] + e3 * v_local[2]`.
+    pub fn local_to_global_vec(&self, point: [f64; 3], v_local: [f64; 3]) -> [f64; 3] {
+        let b = self.basis_at(point);
+        [
+            b[0][0] * v_local[0] + b[1][0] * v_local[1] + b[2][0] * v_local[2],
+            b[0][1] * v_local[0] + b[1][1] * v_local[1] + b[2][1] * v_local[2],
+            b[0][2] * v_local[0] + b[1][2] * v_local[1] + b[2][2] * v_local[2],
+        ]
+    }
+
+    /// Transforms a 3D vector from global Cartesian coordinates into this local frame at `point`:
+    /// `v_local = Q^T * v_global = [e1 · v_global, e2 · v_global, e3 · v_global]`.
+    pub fn global_to_local_vec(&self, point: [f64; 3], v_global: [f64; 3]) -> [f64; 3] {
+        let b = self.basis_at(point);
+        [
+            dot3(b[0], v_global),
+            dot3(b[1], v_global),
+            dot3(b[2], v_global),
+        ]
+    }
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -437,6 +459,38 @@ impl MeshIR {
 
     pub fn coord(&self, node: NodeId) -> [f64; 3] {
         self.coords[node.0]
+    }
+
+    /// Returns the orthonormal local-to-global basis `[e1, e2, e3]` at `node` (its `CD` frame).
+    ///
+    /// Nodes without an entry in `node_frames` use the global Cartesian identity basis.
+    /// Fails closed with `DomainErrorCode::InvalidTopology` if `node` is out of bounds or
+    /// references a missing `FrameId`.
+    pub fn node_basis(&self, node: NodeId) -> KernelResult<[[f64; 3]; 3]> {
+        if node.0 >= self.coords.len() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "NodeId {:?} out of bounds (num_nodes = {})",
+                    node,
+                    self.coords.len()
+                ),
+            ));
+        }
+        match self.node_frames.get(&node) {
+            None => Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            Some(&fid) => {
+                let frame = self.frames.get(&fid).ok_or_else(|| {
+                    domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("node_frames references missing FrameId {:?} for {:?}", fid, node),
+                    )
+                })?;
+                Ok(frame.basis_at(self.coords[node.0]))
+            }
+        }
     }
 
     pub fn group_by_name(&self, name: &str) -> Option<&PhysicalGroup> {
@@ -541,5 +595,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn local_frame_vector_transforms_and_node_basis_round_trip() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let frame_rect = LocalFrame {
+            id: FrameId(1),
+            kind: FrameKind::Rectangular,
+            origin: [0.0; 3],
+            axes: [[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]],
+        };
+        let v_loc = [2.0, -3.0, 5.0];
+        let v_glob = frame_rect.local_to_global_vec([1.0, 2.0, 3.0], v_loc);
+        let v_back = frame_rect.global_to_local_vec([1.0, 2.0, 3.0], v_glob);
+        for k in 0..3 {
+            assert!((v_back[k] - v_loc[k]).abs() < 1e-14);
+        }
+        assert!((v_glob[0] - (5.0 * s)).abs() < 1e-14);
+        assert!((v_glob[1] - (-1.0 * s)).abs() < 1e-14);
+        assert!((v_glob[2] - 5.0).abs() < 1e-14);
+
+        let frame_cyl = LocalFrame {
+            id: FrameId(2),
+            kind: FrameKind::Cylindrical,
+            origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        let pt = [0.0, 2.0, 1.0]; // theta = 90 deg => er = +y, et = -x, ez = +z
+        let mut mesh = MeshIR {
+            coords: vec![[0.0, 0.0, 0.0], pt],
+            frames: BTreeMap::from([(FrameId(1), frame_rect), (FrameId(2), frame_cyl)]),
+            node_frames: BTreeMap::from([(NodeId(1), FrameId(2))]),
+            ..Default::default()
+        };
+        let b0 = mesh.node_basis(NodeId(0)).unwrap();
+        assert_eq!(b0, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let b1 = mesh.node_basis(NodeId(1)).unwrap();
+        assert!((b1[0][1] - 1.0).abs() < 1e-15 && (b1[1][0] + 1.0).abs() < 1e-15);
+
+        mesh.node_frames.insert(NodeId(0), FrameId(99));
+        assert!(mesh.node_basis(NodeId(0)).is_err());
     }
 }

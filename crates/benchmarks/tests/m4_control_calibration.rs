@@ -1530,3 +1530,105 @@ fn m4_gate4_m6_portable_freeze_and_non_python_rustulation_cli_replay() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regression test for Bug S5: `rustulation run --format <auto|bdf|inp|json>` allows NASTRAN-95
+/// `.inp` files (or non-standard extensions) to be executed directly as NASTRAN BDF.
+#[test]
+fn bug_s5_rustulation_run_format_override_executes_nastran_inp_file() {
+    let dir = temp_dir("cli_run_format");
+    let cli = rustulation_cli_bin();
+
+    // Copy a real NASTRAN BDF model to a `.inp` filename (mimicking NASTRAN-95 `.inp` decks).
+    let src_bdf = golden_path("solid_cantilever_cord2r_rbe2/model.bdf");
+    let nastran_inp = dir.join("nastran95_demo.inp");
+    fs::copy(&src_bdf, &nastran_inp).expect("copy golden BDF to .inp");
+
+    // In-process baseline solve for exact `< 1e-12` comparison.
+    let (case_ref, _) =
+        import_deck_path(&src_bdf, Some(DeckFormat::NastranBdf), &ImportOptions::default())
+            .expect("import reference BDF");
+    let mut ref_sess = ControlSession::new(case_ref).expect("ref ControlSession");
+    let ref_solve = ref_sess.solve_sol101(None, None).expect("ref SOL 101");
+
+    // 1. `--format bdf` on a `.inp` file succeeds and matches in-process solve to `< 1e-12`.
+    let run_fmt = Command::new(cli)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .args([
+            "run",
+            "--format",
+            "bdf",
+            nastran_inp.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rustulation run --format bdf");
+    assert!(
+        run_fmt.status.success(),
+        "rustulation run --format bdf failed: {}",
+        String::from_utf8_lossy(&run_fmt.stderr)
+    );
+    let json_out: serde_json::Value =
+        serde_json::from_slice(&run_fmt.stdout).expect("parse CLI JSON");
+    let subcases = json_out["subcases"].as_array().expect("subcases array");
+    assert_eq!(subcases.len(), ref_solve.subcases.len());
+    for entry in subcases {
+        let sc_id = entry["subcase_id"].as_u64().unwrap() as u32;
+        let ref_sc = &ref_solve.subcases[&sc_id];
+        let u_cli = entry["max_displacement"].as_f64().unwrap();
+        let vm_cli = entry["max_von_mises"].as_f64().unwrap();
+        let eq_f = entry["equilibrium_force_error"].as_f64().unwrap();
+        let eq_m = entry["equilibrium_moment_error"].as_f64().unwrap();
+        assert!((u_cli - ref_sc.max_displacement).abs() < 1e-12);
+        assert!((vm_cli - ref_sc.max_von_mises).abs() < 1e-12);
+        assert!(eq_f < 1e-12, "subcase {sc_id} eq_F={eq_f}");
+        assert!(eq_m < 1e-12, "subcase {sc_id} eq_M={eq_m}");
+    }
+
+    // 2. Short flag `-f bdf` also works, and `--format auto` works on `.bdf`.
+    let run_short = Command::new(cli)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .args(["run", "-f", "bdf", nastran_inp.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run rustulation run -f bdf");
+    assert!(
+        run_short.status.success(),
+        "rustulation run -f bdf failed: {}",
+        String::from_utf8_lossy(&run_short.stderr)
+    );
+
+    let run_auto = Command::new(cli)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .args([
+            "run",
+            "--format",
+            "auto",
+            src_bdf.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rustulation run --format auto");
+    assert!(
+        run_auto.status.success(),
+        "rustulation run --format auto failed: {}",
+        String::from_utf8_lossy(&run_auto.stderr)
+    );
+
+    // 3. Unknown `--format` fails cleanly with a descriptive error.
+    let run_bad = Command::new(cli)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .args(["run", "--format", "bogus", nastran_inp.to_str().unwrap()])
+        .output()
+        .expect("run rustulation run --format bogus");
+    assert!(!run_bad.status.success());
+    let stderr = String::from_utf8_lossy(&run_bad.stderr);
+    assert!(
+        stderr.contains("unknown deck format"),
+        "expected unknown deck format error, got: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

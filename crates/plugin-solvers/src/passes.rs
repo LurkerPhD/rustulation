@@ -25,6 +25,7 @@ use kernel::telemetry::{
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use kits::variational::case::{ConstraintRowKind, ConstraintSet};
 use kits::variational::dof::{ConstraintId, DofKind, DofLayout, DofLayoutBuilder, DofOwner};
+use kits::variational::mesh::MeshIR;
 use kits::variational::system::{
     compute_penalty_multipliers, ReducedSystem, SystemPass, SystemSolution, UndoPayload, UndoToken,
 };
@@ -507,8 +508,20 @@ impl SystemPass for ExpandSymmetryPass {
 
 /// Orthogonal nodal coordinate frame rotation pass (`K' = T^T K T`, `f' = T^T f`; `u = T u'`).
 ///
-/// Each block `(dofs, R_row_major)` defines `u_global[dofs] = R * u_local[dofs]` with
-/// `R^T R = I`. Preserves symmetry, SPD structure, and `MatrixStorage`.
+/// ## Coordinate-Frame Invariant (NASTRAN `CD` Convention)
+/// - Each block `(dofs, R_row_major)` defines `u_global[dofs] = Q * u_local[dofs]` with
+///   `Q^T Q = I`, where `Q` is stored row-major and its columns are the orthonormal local
+///   basis vectors `[e1, e2, e3]` returned by `LocalFrame::basis_at(coord)`
+///   (`Q[row][col] = basis[col][row]`).
+/// - `forward` rotates global stiffness and external loads into nodal local `CD` coordinates
+///   (`K_loc = T^T K_glob T`, `f_loc = T^T f_glob`), preserving symmetry, SPD structure, and
+///   `MatrixStorage`.
+/// - Downstream constraint passes (`C_s` SPCs and `C_m` MPCs/RBE2) operate directly in nodal
+///   local `CD` coordinates (`C_s u_loc = g_s`, `C_m u_loc = g_m`).
+/// - `backward` unwinds solved displacements back to global Cartesian coordinates (`u_glob = T u_loc`).
+/// - Reaction recovery in local `CD` space uses `f_int_loc = T^T f_int_glob`, `f_ext_loc = T^T f_ext_glob`,
+///   `R_s_loc = (f_int_loc - f_ext_loc) + C_m^T lambda_m`, and rotates support reactions/moments
+///   back to global Cartesian coordinates via `R_s_glob = T * R_s_loc` (`local_to_global`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalFrameRotationPass {
     blocks: Vec<(Vec<usize>, Vec<f64>)>,
@@ -623,6 +636,118 @@ impl LocalFrameRotationPass {
             blocks.push((dofs.to_vec(), flat));
         }
         Self::try_new(blocks)
+    }
+
+    /// Builds a `LocalFrameRotationPass` directly from `mesh.node_frames` (`CD` frames) and
+    /// `layout`, rotating BOTH active translational `(Tx, Ty, Tz)` (or 2D `(Tx, Ty)`) and
+    /// active rotational `(Rx, Ry, Rz)` DOF triplets with the node's `Q_cd` column-basis matrix.
+    pub fn from_mesh(mesh: &MeshIR, layout: &DofLayout) -> KernelResult<Self> {
+        let mut blocks = Vec::new();
+        for (&nid, &fid) in &mesh.node_frames {
+            let frame = mesh.frames.get(&fid).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing LocalFrame {:?} for {:?}", fid, nid),
+                )
+            })?;
+            let basis = frame.basis_at(mesh.coord(nid));
+            let r3 = vec![
+                basis[0][0], basis[1][0], basis[2][0],
+                basis[0][1], basis[1][1], basis[2][1],
+                basis[0][2], basis[1][2], basis[2][2],
+            ];
+
+            let tx = layout.node_dof(nid, DofKind::Tx);
+            let ty = layout.node_dof(nid, DofKind::Ty);
+            let tz = layout.node_dof(nid, DofKind::Tz);
+            match (tx, ty, tz) {
+                (Some(dx), Some(dy), Some(dz)) => {
+                    blocks.push((vec![dx, dy, dz], r3.clone()));
+                }
+                (Some(dx), Some(dy), None) => {
+                    let r2 = vec![
+                        basis[0][0], basis[1][0],
+                        basis[0][1], basis[1][1],
+                    ];
+                    blocks.push((vec![dx, dy], r2));
+                }
+                _ => {}
+            }
+
+            let rx = layout.node_dof(nid, DofKind::Rx);
+            let ry = layout.node_dof(nid, DofKind::Ry);
+            let rz = layout.node_dof(nid, DofKind::Rz);
+            if let (Some(drx), Some(dry), Some(drz)) = (rx, ry, rz) {
+                blocks.push((vec![drx, dry, drz], r3));
+            }
+        }
+        Self::try_new(blocks)
+    }
+
+    /// Returns `true` when this pass contains no nodal rotation blocks.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Transforms a full-DOF vector from global Cartesian coordinates into nodal local `CD`
+    /// coordinates: `v_local = T^T * v_global`.
+    pub fn global_to_local(&self, v_global: &[f64]) -> KernelResult<Vec<f64>> {
+        let mut v_local = v_global.to_vec();
+        let n = v_local.len();
+        for (dofs, r) in &self.blocks {
+            let k = dofs.len();
+            let mut g_vals = Vec::with_capacity(k);
+            for &d in dofs {
+                if d >= n {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Rotation DOF {} out of bounds for vector len {}", d, n),
+                    ));
+                }
+                g_vals.push(v_global[d]);
+            }
+            // v_local[j] = sum_i Q[i][j] * v_global[i] = (Q^T * v_global)[j]
+            for (j, &d_j) in dofs.iter().enumerate() {
+                let mut acc = 0.0;
+                for i in 0..k {
+                    acc += r[i * k + j] * g_vals[i];
+                }
+                v_local[d_j] = acc;
+            }
+        }
+        Ok(v_local)
+    }
+
+    /// Transforms a full-DOF vector from nodal local `CD` coordinates into global Cartesian
+    /// coordinates: `v_global = T * v_local`.
+    pub fn local_to_global(&self, v_local: &[f64]) -> KernelResult<Vec<f64>> {
+        let mut v_global = v_local.to_vec();
+        let n = v_global.len();
+        for (dofs, r) in &self.blocks {
+            let k = dofs.len();
+            let mut l_vals = Vec::with_capacity(k);
+            for &d in dofs {
+                if d >= n {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Rotation DOF {} out of bounds for vector len {}", d, n),
+                    ));
+                }
+                l_vals.push(v_local[d]);
+            }
+            // v_global[i] = sum_j Q[i][j] * v_local[j] = (Q * v_local)[i]
+            for (i, &d_i) in dofs.iter().enumerate() {
+                let mut acc = 0.0;
+                for j in 0..k {
+                    acc += r[i * k + j] * l_vals[j];
+                }
+                v_global[d_i] = acc;
+            }
+        }
+        Ok(v_global)
     }
 
     pub fn descriptor(&self) -> PluginDescriptor {
@@ -2364,5 +2489,80 @@ impl SystemPass for VerifyMatrixPass {
         }
         sol.versions = token.before_versions;
         Ok(sol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kits::variational::mesh::{FrameId, FrameKind, LocalFrame, NodeId};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn local_frame_rotation_from_mesh_rotates_trans_and_rot_dofs_and_round_trips() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let frame = LocalFrame {
+            id: FrameId(1),
+            kind: FrameKind::Rectangular,
+            origin: [0.0; 3],
+            // 45 deg rotation in XZ plane: e1 = (s, 0, -s), e2 = (0, 1, 0), e3 = (s, 0, s)
+            axes: [[s, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, s]],
+        };
+        let mesh = MeshIR {
+            coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 1.0]],
+            frames: BTreeMap::from([(FrameId(1), frame)]),
+            node_frames: BTreeMap::from([(NodeId(1), FrameId(1))]),
+            ..Default::default()
+        };
+
+        let mut b = DofLayoutBuilder::new();
+        for kind in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+            b.activate(DofOwner::Node(NodeId(0)), kind);
+        }
+        for kind in [
+            DofKind::Tx,
+            DofKind::Ty,
+            DofKind::Tz,
+            DofKind::Rx,
+            DofKind::Ry,
+            DofKind::Rz,
+        ] {
+            b.activate(DofOwner::Node(NodeId(1)), kind);
+        }
+        let layout = b.build_serial();
+
+        let pass = LocalFrameRotationPass::from_mesh(&mesh, &layout).unwrap();
+        assert!(!pass.is_empty());
+
+        // Pure local-z reaction force and local-x moment at node 1.
+        let mut r_loc = vec![0.0; layout.num_dofs()];
+        r_loc[layout.node_dof(NodeId(0), DofKind::Tx).unwrap()] = -10.0;
+        r_loc[layout.node_dof(NodeId(1), DofKind::Tz).unwrap()] = 10.0;
+        r_loc[layout.node_dof(NodeId(1), DofKind::Rx).unwrap()] = 4.0;
+
+        let r_glob = pass.local_to_global(&r_loc).unwrap();
+        // Node 0 unchanged (CD=0).
+        assert!((r_glob[layout.node_dof(NodeId(0), DofKind::Tx).unwrap()] + 10.0).abs() < 1e-15);
+        // Node 1 force: 10 * e3 = (10*s, 0, 10*s).
+        assert!(
+            (r_glob[layout.node_dof(NodeId(1), DofKind::Tx).unwrap()] - 10.0 * s).abs() < 1e-14
+        );
+        assert!(r_glob[layout.node_dof(NodeId(1), DofKind::Ty).unwrap()].abs() < 1e-15);
+        assert!(
+            (r_glob[layout.node_dof(NodeId(1), DofKind::Tz).unwrap()] - 10.0 * s).abs() < 1e-14
+        );
+        // Node 1 moment: 4 * e1 = (4*s, 0, -4*s).
+        assert!(
+            (r_glob[layout.node_dof(NodeId(1), DofKind::Rx).unwrap()] - 4.0 * s).abs() < 1e-14
+        );
+        assert!(
+            (r_glob[layout.node_dof(NodeId(1), DofKind::Rz).unwrap()] + 4.0 * s).abs() < 1e-14
+        );
+
+        // Round-trip global -> local restores exact r_loc.
+        let r_back = pass.global_to_local(&r_glob).unwrap();
+        for (a, b) in r_loc.iter().zip(r_back.iter()) {
+            assert!((a - b).abs() < 1e-14);
+        }
     }
 }

@@ -17,13 +17,19 @@ use serde::{Deserialize, Serialize};
 /// Kinematic rigid-body element (`RBE2`) coupling an independent master node `m` to
 /// dependent slave nodes `s ∈ slaves` via small-rotation kinematics:
 ///
-/// `u_s = u_m + θ_m × (x_s - x_m)`
+/// `u_s_glob = u_m_glob + θ_m_glob × (x_s - x_m)`, `θ_s_glob = θ_m_glob`
 ///
-/// Each generated `InternalMpc` row places the dependent slave DOF first with coefficient `+1.0`:
-/// - `Tx`: `u_sx - u_mx - r_z θ_my + r_y θ_mz = 0`
-/// - `Ty`: `u_sy - u_my + r_z θ_mx - r_x θ_mz = 0`
-/// - `Tz`: `u_sz - u_mz - r_y θ_mx + r_x θ_my = 0`
-/// - `Rx/Ry/Rz` (when included in `slave_dofs`): `θ_s - θ_m = 0`
+/// When master and/or slave nodes carry local displacement coordinate frames (`mesh.node_frames`,
+/// matching NASTRAN `CD` and `LocalFrameRotationPass` where `u_glob = Q * u_loc`), each row is
+/// expressed directly in the nodal local `CD` coordinates:
+/// - Translations (`Tx/Ty/Tz`, row `a ∈ 0..3`):
+///   `u_s_loc[a] - Σ_b (e_{s,a} · e_{m,b}) u_m_loc[b] + Σ_b (e_{s,a} · (r × e_{m,b})) θ_m_loc[b] = 0`
+/// - Rotations (`Rx/Ry/Rz`, row `a ∈ 0..3`):
+///   `θ_s_loc[a] - Σ_b (e_{s,a} · e_{m,b}) θ_m_loc[b] = 0`
+///
+/// Each generated `InternalMpc` row places the dependent slave DOF first with coefficient `+1.0`,
+/// dropping near-zero coefficients (`|coeff| <= 1e-15`). When `Q_m = Q_s = I`, this reduces
+/// identically to the standard global-frame equations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rbe2Spec {
     pub master: NodeId,
@@ -296,85 +302,92 @@ impl MpcBuilder {
             }
         }
 
+        let basis_m = mesh.node_basis(spec.master)?;
+        let trans_dofs = [DofKind::Tx, DofKind::Ty, DofKind::Tz];
+        let rot_dofs = [DofKind::Rx, DofKind::Ry, DofKind::Rz];
+        const COEFF_EPS: f64 = 1e-15;
+
         let base_label = spec.label.as_deref().unwrap_or("rbe2");
         for &slave in &spec.slaves {
             let xs = mesh.coords[slave.0];
-            let rx = xs[0] - xm[0];
-            let ry = xs[1] - xm[1];
-            let rz = xs[2] - xm[2];
+            let basis_s = mesh.node_basis(slave)?;
+            let r = [xs[0] - xm[0], xs[1] - xm[1], xs[2] - xm[2]];
 
             for &dof in &spec.slave_dofs {
-                let mut terms = Vec::with_capacity(4);
+                let mut terms = Vec::with_capacity(7);
                 // Always put the dependent slave DOF first with coefficient +1.0.
                 terms.push(ConstraintTerm {
                     node: slave,
                     dof,
                     coeff: 1.0,
                 });
-                terms.push(ConstraintTerm {
-                    node: spec.master,
-                    dof,
-                    coeff: -1.0,
-                });
 
-                if spec.couple_master_rotation {
-                    match dof {
-                        DofKind::Tx => {
-                            // u_sx - u_mx - rz * theta_my + ry * theta_mz = 0
-                            if spec.is_3d && rz != 0.0 {
+                match dof {
+                    DofKind::Tx | DofKind::Ty | DofKind::Tz => {
+                        let a = match dof {
+                            DofKind::Tx => 0,
+                            DofKind::Ty => 1,
+                            DofKind::Tz => 2,
+                            _ => unreachable!(),
+                        };
+                        let e_sa = basis_s[a];
+                        if !spec.is_3d && dot3(e_sa, basis_m[2]).abs() > 1e-12 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Planar 2D RBE2 cannot couple rotated out-of-plane frame between master {:?} and slave {:?}",
+                                    spec.master, slave
+                                ),
+                            ));
+                        }
+                        let trans_range = if spec.is_3d { 0..3 } else { 0..2 };
+                        for b in trans_range {
+                            let c_u = -dot3(e_sa, basis_m[b]);
+                            if c_u.abs() > COEFF_EPS {
                                 terms.push(ConstraintTerm {
                                     node: spec.master,
-                                    dof: DofKind::Ry,
-                                    coeff: -rz,
-                                });
-                            }
-                            if ry != 0.0 {
-                                terms.push(ConstraintTerm {
-                                    node: spec.master,
-                                    dof: DofKind::Rz,
-                                    coeff: ry,
+                                    dof: trans_dofs[b],
+                                    coeff: c_u,
                                 });
                             }
                         }
-                        DofKind::Ty => {
-                            // u_sy - u_my + rz * theta_mx - rx * theta_mz = 0
-                            if spec.is_3d && rz != 0.0 {
-                                terms.push(ConstraintTerm {
-                                    node: spec.master,
-                                    dof: DofKind::Rx,
-                                    coeff: rz,
-                                });
-                            }
-                            if rx != 0.0 {
-                                terms.push(ConstraintTerm {
-                                    node: spec.master,
-                                    dof: DofKind::Rz,
-                                    coeff: -rx,
-                                });
+                        if spec.couple_master_rotation {
+                            let rot_range = if spec.is_3d { 0..3 } else { 2..3 };
+                            for b in rot_range {
+                                let r_cross_emb = cross3(r, basis_m[b]);
+                                let c_th = dot3(e_sa, r_cross_emb);
+                                if c_th.abs() > COEFF_EPS {
+                                    terms.push(ConstraintTerm {
+                                        node: spec.master,
+                                        dof: rot_dofs[b],
+                                        coeff: c_th,
+                                    });
+                                }
                             }
                         }
-                        DofKind::Tz => {
-                            // u_sz - u_mz - ry * theta_mx + rx * theta_my = 0
-                            if ry != 0.0 {
-                                terms.push(ConstraintTerm {
-                                    node: spec.master,
-                                    dof: DofKind::Rx,
-                                    coeff: -ry,
-                                });
-                            }
-                            if rx != 0.0 {
-                                terms.push(ConstraintTerm {
-                                    node: spec.master,
-                                    dof: DofKind::Ry,
-                                    coeff: rx,
-                                });
-                            }
-                        }
-                        DofKind::Rx | DofKind::Ry | DofKind::Rz => {
-                            // Pure rotational coupling: theta_s - theta_m = 0 (already added).
-                        }
-                        _ => unreachable!(),
                     }
+                    DofKind::Rx | DofKind::Ry | DofKind::Rz => {
+                        let a = match dof {
+                            DofKind::Rx => 0,
+                            DofKind::Ry => 1,
+                            DofKind::Rz => 2,
+                            _ => unreachable!(),
+                        };
+                        let e_sa = basis_s[a];
+                        let rot_range = if spec.is_3d { 0..3 } else { 2..3 };
+                        for b in rot_range {
+                            let c_th = -dot3(e_sa, basis_m[b]);
+                            if c_th.abs() > COEFF_EPS {
+                                terms.push(ConstraintTerm {
+                                    node: spec.master,
+                                    dof: rot_dofs[b],
+                                    coeff: c_th,
+                                });
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
                 }
 
                 let row_label = format!("{base_label}_n{}_{:?}", slave.0, dof);
@@ -609,4 +622,123 @@ pub fn assemble_constraint_matrices_with_pruned_count(
     };
 
     Ok(((support, mpc), pruned_inactive_spcs))
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kits::variational::{FrameId, FrameKind, LocalFrame};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn rbe2_with_rotated_master_and_slave_cd_frames_satisfies_exact_rigid_kinematics() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        // Master CD=1: 45 deg around Z.
+        let frame_m = LocalFrame {
+            id: FrameId(1),
+            kind: FrameKind::Rectangular,
+            origin: [0.0; 3],
+            axes: [[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]],
+        };
+        // Slave CD=2: 30 deg around X.
+        let c30 = (30.0_f64.to_radians()).cos();
+        let s30 = (30.0_f64.to_radians()).sin();
+        let frame_s = LocalFrame {
+            id: FrameId(2),
+            kind: FrameKind::Rectangular,
+            origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, c30, s30], [0.0, -s30, c30]],
+        };
+
+        let xm = [0.2, -0.3, 1.0];
+        let xs1 = [1.5, 0.7, 0.0]; // rotated slave (CD=2)
+        let xs2 = [0.5, 1.2, -0.4]; // global slave (CD=0)
+        let mesh = MeshIR {
+            coords: vec![xm, xs1, xs2],
+            frames: BTreeMap::from([(FrameId(1), frame_m), (FrameId(2), frame_s)]),
+            node_frames: BTreeMap::from([(NodeId(0), FrameId(1)), (NodeId(1), FrameId(2))]),
+            ..Default::default()
+        };
+
+        let spec = Rbe2Spec::solid_3d_full(NodeId(0), vec![NodeId(1), NodeId(2)]);
+        let mut builder = MpcBuilder::new(1, "rotated_rbe2");
+        builder.add_rbe2(&mesh, &spec).unwrap();
+        let cset = builder.build();
+        assert_eq!(cset.rows.len(), 12);
+
+        // Construct an arbitrary global rigid-body motion (u_m_glob, theta_m_glob).
+        let u_m_glob = [0.11, -0.07, 0.05];
+        let th_m_glob = [0.02, -0.03, 0.04];
+
+        let u_m_loc = frame_m.global_to_local_vec(xm, u_m_glob);
+        let th_m_loc = frame_m.global_to_local_vec(xm, th_m_glob);
+
+        let r1 = [xs1[0] - xm[0], xs1[1] - xm[1], xs1[2] - xm[2]];
+        let u_s1_glob = {
+            let rot = cross3(th_m_glob, r1);
+            [u_m_glob[0] + rot[0], u_m_glob[1] + rot[1], u_m_glob[2] + rot[2]]
+        };
+        let u_s1_loc = frame_s.global_to_local_vec(xs1, u_s1_glob);
+        let th_s1_loc = frame_s.global_to_local_vec(xs1, th_m_glob);
+
+        let r2 = [xs2[0] - xm[0], xs2[1] - xm[1], xs2[2] - xm[2]];
+        let u_s2_glob = {
+            let rot = cross3(th_m_glob, r2);
+            [u_m_glob[0] + rot[0], u_m_glob[1] + rot[1], u_m_glob[2] + rot[2]]
+        };
+
+        let dof_val = |node: NodeId, dof: DofKind| -> f64 {
+            match (node.0, dof) {
+                (0, DofKind::Tx) => u_m_loc[0],
+                (0, DofKind::Ty) => u_m_loc[1],
+                (0, DofKind::Tz) => u_m_loc[2],
+                (0, DofKind::Rx) => th_m_loc[0],
+                (0, DofKind::Ry) => th_m_loc[1],
+                (0, DofKind::Rz) => th_m_loc[2],
+                (1, DofKind::Tx) => u_s1_loc[0],
+                (1, DofKind::Ty) => u_s1_loc[1],
+                (1, DofKind::Tz) => u_s1_loc[2],
+                (1, DofKind::Rx) => th_s1_loc[0],
+                (1, DofKind::Ry) => th_s1_loc[1],
+                (1, DofKind::Rz) => th_s1_loc[2],
+                (2, DofKind::Tx) => u_s2_glob[0],
+                (2, DofKind::Ty) => u_s2_glob[1],
+                (2, DofKind::Tz) => u_s2_glob[2],
+                (2, DofKind::Rx) => th_m_glob[0],
+                (2, DofKind::Ry) => th_m_glob[1],
+                (2, DofKind::Rz) => th_m_glob[2],
+                _ => unreachable!(),
+            }
+        };
+
+        for row in &cset.rows {
+            let residual: f64 = row
+                .terms
+                .iter()
+                .map(|t| t.coeff * dof_val(t.node, t.dof))
+                .sum::<f64>()
+                - row.rhs;
+            assert!(
+                residual.abs() < 1e-14,
+                "Row {:?} ({:?}) violated rigid kinematics: residual = {}",
+                row.id,
+                row.label,
+                residual
+            );
+        }
+    }
 }

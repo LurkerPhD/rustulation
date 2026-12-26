@@ -49,6 +49,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<PathBuf> = None;
+    let mut format_override: Option<DeckFormat> = None;
     let mut threads: usize = 1;
     let mut json_out = false;
     let mut subcase_filter: Option<Vec<u32>> = None;
@@ -59,9 +60,16 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]"
+                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]"
                 );
                 return Ok(ExitCode::SUCCESS);
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--format requires auto|bdf|inp|json")?;
+                format_override = parse_format_arg(v)?;
             }
             "--threads" | "-j" => {
                 i += 1;
@@ -107,11 +115,15 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let path = input.ok_or("missing <workflow.json|model.bdf|model.inp> argument")?;
-    let is_json = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| e.eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
+    let is_json = match format_override {
+        Some(DeckFormat::CaseIrJson) => true,
+        Some(_) => false,
+        None => path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false),
+    };
 
     if is_json {
         // Attempt WorkflowSpec replay first; if not a WorkflowSpec, fall back to CaseIR JSON.
@@ -192,7 +204,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
 
     // Deck execution path (.bdf / .inp / CaseIR .json)
     let (case, _import_report) =
-        import_deck_path(&path, None, &import_opts).map_err(|e| e.to_string())?;
+        import_deck_path(&path, format_override, &import_opts).map_err(|e| e.to_string())?;
     let mut session = ControlSession::new(case)
         .map_err(|e| e.to_string())?
         .with_budget(Budget {
@@ -265,17 +277,16 @@ fn cmd_catalog(args: &[String]) -> Result<ExitCode, String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]"
+                    "Usage: rustulation catalog <model.bdf|model.inp|model.json> [--format <auto|bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             "--format" | "-f" => {
                 i += 1;
-                let v = args.get(i).ok_or("--format requires bdf|inp|json")?;
-                format_override = Some(
-                    DeckFormat::from_str_name(v)
-                        .ok_or_else(|| format!("unknown deck format `{v}`"))?,
-                );
+                let v = args
+                    .get(i)
+                    .ok_or("--format requires auto|bdf|inp|json")?;
+                format_override = parse_format_arg(v)?;
             }
             "--allow-downgrade" => {
                 i += 1;
@@ -573,6 +584,15 @@ fn cmd_history(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn parse_format_arg(v: &str) -> Result<Option<DeckFormat>, String> {
+    if v.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    DeckFormat::from_str_name(v)
+        .map(Some)
+        .ok_or_else(|| format!("unknown deck format `{v}` (expected auto|bdf|inp|json)"))
+}
+
 fn parse_downgrade_arg(spec: &str) -> Result<LossyDowngradeConfirmation, String> {
     let (card, rationale) = match spec.split_once(':') {
         Some((c, r)) => {
@@ -597,8 +617,8 @@ fn print_usage() {
     println!("rustulation {} — Rustulation control-plane & portable replay CLI", crate_version());
     println!();
     println!("USAGE:");
-    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]");
-    println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]");
+    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]");
+    println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <auto|bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]");
     println!("  rustulation validate <workflow.json> [--portable]");
     println!("  rustulation history <db_path> [--session <id>] [--search <query>] [--json]");
 }
