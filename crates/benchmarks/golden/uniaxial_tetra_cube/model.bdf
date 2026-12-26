@@ -1,0 +1,38 @@
+SOL 101
+CEND
+TITLE = M3 UNIAXIAL TENSION TETRAHEDRAL UNIT CUBE
+ECHO = NONE
+SUBCASE 1
+  LABEL = UNIAXIAL_X_TENSION
+  SPC = 1
+  LOAD = 1
+BEGIN BULK
+$ 8 corners of unit cube [0,1]^3 with custom 100-based GRID IDs
+GRID,101,0,0.0,0.0,0.0
+GRID,102,0,1.0,0.0,0.0
+GRID,103,0,1.0,1.0,0.0
+GRID,104,0,0.0,1.0,0.0
+GRID,105,0,0.0,0.0,1.0
+GRID,106,0,1.0,0.0,1.0
+GRID,107,0,1.0,1.0,1.0
+GRID,108,0,0.0,1.0,1.0
+$ 6 conforming Kuhn CTETRA elements filling [0,1]^3 (diagonal 101 -> 107)
+CTETRA,201,1,101,102,103,107
+CTETRA,202,1,101,102,107,106
+CTETRA,203,1,101,103,104,107
+CTETRA,204,1,101,104,108,107
+CTETRA,205,1,101,108,105,107
+CTETRA,206,1,101,105,106,107
+PSOLID,1,1
+MAT1,1,1.0+5,,0.25
+$ Minimal statically determinate uniaxial tension supports:
+$ x=0 face fixed in Tx; (0,0,0) pinned in Ty & Tz; (0,1,0) pinned in Tz
+SPC1,1,1,101,104,105,108
+SPC1,1,23,101
+SPC1,1,3,104
+$ Uniform tensile traction t = +100.0 (PLOAD4 p = -100.0) on x=1 face:
+$   elem 201 face (102,103,107) has opposite corner G34=101
+$   elem 202 face (102,107,106) has opposite corner G34=101
+PLOAD4,1,201,-100.0,-100.0,-100.0,,102,101
+PLOAD4,1,202,-100.0,-100.0,-100.0,,102,101
+ENDDATA

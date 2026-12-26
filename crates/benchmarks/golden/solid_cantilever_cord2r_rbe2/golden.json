@@ -1,0 +1,20 @@
+{
+  "name": "solid_cantilever_cord2r_rbe2",
+  "license": "Apache-2.0",
+  "source": "Rustulation self-contained M3 golden fixture (clean-room)",
+  "units_tag": "mm-N-MPa",
+  "coord_frame": "global",
+  "expected_num_nodes": 13,
+  "expected_num_elements": 2,
+  "expected_subcase_ids": [10, 20],
+  "expected_external_node_ids": [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 9001],
+  "expected_external_elem_ids": [5001, 5002],
+  "expected_hmname_comp": "HEX_CANTILEVER",
+  "expected_hmname_mat": "STEEL_ISO",
+  "subcase_20_expected_total_fx": 100.0,
+  "tolerances": {
+    "l1_displacement_rel": 1e-11,
+    "equilibrium_max": 1e-11,
+    "linear_backward_error": 1e-12
+  }
+}

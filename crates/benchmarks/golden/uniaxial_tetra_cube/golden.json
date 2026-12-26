@@ -1,0 +1,22 @@
+{
+  "name": "uniaxial_tetra_cube",
+  "license": "Apache-2.0",
+  "source": "Rustulation self-contained M3 analytical 3D CTETRA fixture (clean-room)",
+  "units_tag": "mm-N-MPa",
+  "coord_frame": "global",
+  "material": { "E": 100000.0, "nu": 0.25 },
+  "traction_xx": 100.0,
+  "analytical": {
+    "ux_at_x1": 0.001,
+    "uy_at_y1": -0.00025,
+    "uz_at_z1": -0.00025,
+    "sigma_xx": 100.0,
+    "left_face_total_rx": -100.0
+  },
+  "tolerances": {
+    "l1_displacement_rel": 1e-12,
+    "l1_stress_rel": 1e-12,
+    "equilibrium_max": 1e-11,
+    "linear_backward_error": 1e-12
+  }
+}

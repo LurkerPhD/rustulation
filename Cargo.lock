@@ -79,11 +79,18 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "benchmarks"
 version = "0.1.0"
 dependencies = [
+ "deck",
  "kernel",
  "kits",
  "plugin-fem",
+ "plugin-io",
  "plugin-materials",
  "plugin-solvers",
+ "plugin-tui",
+ "quick-xml",
+ "ratatui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

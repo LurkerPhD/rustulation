@@ -1,0 +1,17 @@
+{
+  "name": "multi_subcase_dual_spring",
+  "license": "Apache-2.0",
+  "source": "docs/architecture.md §7.2 dual-spring cache invalidation benchmark (k1=1, k2=2)",
+  "units_tag": "dimensionless",
+  "coord_frame": "global",
+  "expected_middle_ux": {
+    "subcase_1": 1.0,
+    "subcase_2": 0.5,
+    "subcase_3": 3.0
+  },
+  "tolerances": {
+    "l1_displacement_abs": 1e-12,
+    "equilibrium_max": 1e-11,
+    "linear_backward_error": 1e-12
+  }
+}

@@ -7,6 +7,15 @@ license.workspace = true
 [dependencies]
 kernel = { workspace = true }
 kits = { workspace = true }
+deck = { workspace = true }
 plugin-fem = { workspace = true }
 plugin-materials = { workspace = true }
 plugin-solvers = { workspace = true }
+plugin-io = { workspace = true }
+plugin-tui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+quick-xml = "0.43.0"
+ratatui = "0.30.2"

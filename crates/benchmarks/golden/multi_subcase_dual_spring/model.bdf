@@ -1,0 +1,44 @@
+SOL 101
+CEND
+TITLE = M3 DUAL SPRING SERIES CACHE INVALIDATION BENCHMARK (§7.2)
+ECHO = NONE
+SUBCASE 1
+  LABEL = FIX_LEFT_K1_UNIT_LOAD
+  SPC = 10
+  LOAD = 10
+SUBCASE 2
+  LABEL = FIX_RIGHT_K2_UNIT_LOAD
+  SPC = 20
+  LOAD = 10
+SUBCASE 3
+  LABEL = FIX_LEFT_K1_TRIPLE_LOAD_REUSE
+  SPC = 10
+  LOAD = 20
+BEGIN BULK
+$ Two 1x1 unit-thickness CQUAD4 elements in series with nu=0 and u_y=0 on all nodes:
+$   Element 1 ([0,1]x[0,1], E=1.0, t=1.0) => exact axial stiffness k1 = 1.0
+$   Element 2 ([1,2]x[0,1], E=2.0, t=1.0) => exact axial stiffness k2 = 2.0
+GRID,1,0,0.0,0.0,0.0
+GRID,2,0,1.0,0.0,0.0
+GRID,3,0,2.0,0.0,0.0
+GRID,4,0,0.0,1.0,0.0
+GRID,5,0,1.0,1.0,0.0
+GRID,6,0,2.0,1.0,0.0
+CQUAD4,1,1,1,2,5,4
+CQUAD4,2,2,2,3,6,5
+PSHELL,1,1,1.0
+PSHELL,2,2,1.0
+MAT1,1,1.0,,0.0
+MAT1,2,2.0,,0.0
+$ All nodes constrained in Ty (pure 1D axial mode) in both SPC sets
+SPC1,10,2,1,THRU,6
+SPC1,10,1,1,4
+SPC1,20,2,1,THRU,6
+SPC1,20,1,3,6
+$ LOAD 10: unit total axial force F=1.0 on middle edge (nodes 2 and 5)
+FORCE,10,2,0,0.5,1.0,0.0,0.0
+FORCE,10,5,0,0.5,1.0,0.0,0.0
+$ LOAD 20: triple total axial force F=3.0 on middle edge (reuses SUBCASE 1 factorization)
+FORCE,20,2,0,1.5,1.0,0.0,0.0
+FORCE,20,5,0,1.5,1.0,0.0,0.0
+ENDDATA
