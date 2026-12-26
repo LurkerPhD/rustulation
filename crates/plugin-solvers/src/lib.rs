@@ -20,6 +20,9 @@ pub mod passes;
 pub mod spc;
 
 #[cfg(feature = "backend-faer")]
+pub mod eigen;
+
+#[cfg(feature = "backend-faer")]
 pub mod faer_llt;
 
 #[cfg(feature = "backend-faer")]
@@ -53,6 +56,14 @@ pub use spc::{
     elimination_mpc_descriptor, spc_elimination_descriptor, EliminationConstraintPass,
     SpcEliminationPass, CONSTRAINT_ELIMINATION_ID, CONSTRAINT_ELIMINATION_MPC_ID,
     CONSTRAINT_PASS_SLOT,
+};
+
+#[cfg(feature = "backend-faer")]
+pub use eigen::{
+    eigen_lanczos_descriptor, eigen_subspace_descriptor, EigenConfig, EigenMode,
+    EigenNormalization, EigenProblemKind, EigenSolution, EigenSolver, EigenStats, EigenTarget,
+    EigenWindow, ShiftInvertLanczosSolver, SubspaceIterationSolver, EIGEN_SOLVER_SLOT,
+    SOLVER_EIGEN_LANCZOS_ID, SOLVER_EIGEN_SUBSPACE_ID,
 };
 
 #[cfg(feature = "backend-faer")]
@@ -121,6 +132,8 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
     {
         descriptors.push(faer_llt_descriptor());
         descriptors.push(faer_lu_descriptor());
+        descriptors.push(eigen_lanczos_descriptor());
+        descriptors.push(eigen_subspace_descriptor());
         descriptors.push(jacobi_precond_descriptor());
         descriptors.push(ic0_precond_descriptor());
         descriptors.push(ilu0_precond_descriptor());
@@ -290,6 +303,8 @@ mod tests {
             assert_send_sync::<FaerLuSolver>();
             assert_send_sync::<FaerLuSymbolicFactor>();
             assert_send_sync::<FaerLuNumericFactor>();
+            assert_send_sync::<ShiftInvertLanczosSolver>();
+            assert_send_sync::<SubspaceIterationSolver>();
             assert_send_sync::<JacobiPrecondPlugin>();
             assert_send_sync::<Ic0PrecondPlugin>();
             assert_send_sync::<Ilu0PrecondPlugin>();
@@ -972,6 +987,8 @@ mod tests {
         {
             assert!(reg.get(SOLVER_FAER_LLT_ID).is_some());
             assert!(reg.get(SOLVER_FAER_LU_ID).is_some());
+            assert!(reg.get(SOLVER_EIGEN_LANCZOS_ID).is_some());
+            assert!(reg.get(SOLVER_EIGEN_SUBSPACE_ID).is_some());
             assert!(reg.get(PRECOND_JACOBI_ID).is_some());
             assert!(reg.get(PRECOND_IC0_ID).is_some());
             assert!(reg.get(PRECOND_ILU0_ID).is_some());
