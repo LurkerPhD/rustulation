@@ -237,6 +237,54 @@ pub fn rod_body_forces_12(geom: &RodGeometry, f_line_global: [f64; 3]) -> [f64; 
     ]
 }
 
+/// Consistent thermal load vector for a 6-DOF rod (`N_th = E A α ΔT_avg`).
+///
+/// Positive `ΔT` pushes end A toward `-e1` and end B toward `+e1` (`[-N_th e1, +N_th e1]`).
+pub fn rod_thermal_loads_6(
+    geom: &RodGeometry,
+    mat: BeamMaterial,
+    props: RodProperties,
+    alpha: f64,
+    delta_t_avg: f64,
+) -> [f64; 6] {
+    let n_th = mat.e * props.area * alpha * delta_t_avg;
+    let e = geom.e1;
+    [
+        -n_th * e[0],
+        -n_th * e[1],
+        -n_th * e[2],
+        n_th * e[0],
+        n_th * e[1],
+        n_th * e[2],
+    ]
+}
+
+/// Consistent thermal load vector for a 12-DOF rod (`N_th = E A α ΔT_avg`).
+pub fn rod_thermal_loads_12(
+    geom: &RodGeometry,
+    mat: BeamMaterial,
+    props: RodProperties,
+    alpha: f64,
+    delta_t_avg: f64,
+) -> [f64; 12] {
+    let n_th = mat.e * props.area * alpha * delta_t_avg;
+    let e = geom.e1;
+    [
+        -n_th * e[0],
+        -n_th * e[1],
+        -n_th * e[2],
+        0.0,
+        0.0,
+        0.0,
+        n_th * e[0],
+        n_th * e[1],
+        n_th * e[2],
+        0.0,
+        0.0,
+        0.0,
+    ]
+}
+
 /// Recovers internal nodal forces `f_int = K_e u_e`, axial strain, and axial/torsional stress for a 6-DOF rod.
 pub fn rod_recover_6(
     geom: &RodGeometry,
@@ -244,18 +292,31 @@ pub fn rod_recover_6(
     props: RodProperties,
     u_e: &[f64; 6],
 ) -> ([f64; 6], EngineeringStrain, Stress) {
+    rod_recover_6_with_thermal(geom, mat, props, u_e, 0.0, 0.0)
+}
+
+/// Thermal-aware recovery for a 6-DOF rod (`f_int = K_e u_e - f_th`, `σ = E (ε - α ΔT)`).
+pub fn rod_recover_6_with_thermal(
+    geom: &RodGeometry,
+    mat: BeamMaterial,
+    props: RodProperties,
+    u_e: &[f64; 6],
+    alpha: f64,
+    delta_t_avg: f64,
+) -> ([f64; 6], EngineeringStrain, Stress) {
     let ke = rod_stiffness_6x6(geom, mat, props);
+    let f_th = rod_thermal_loads_6(geom, mat, props, alpha, delta_t_avg);
     let mut f_int = [0.0; 6];
     for i in 0..6 {
         let mut s = 0.0;
         for j in 0..6 {
             s += ke[i][j] * u_e[j];
         }
-        f_int[i] = s;
+        f_int[i] = s - f_th[i];
     }
     let du = [u_e[3] - u_e[0], u_e[4] - u_e[1], u_e[5] - u_e[2]];
     let eps_axial = dot3(du, geom.e1) / geom.length;
-    let sig_axial = mat.e * eps_axial;
+    let sig_axial = mat.e * (eps_axial - alpha * delta_t_avg);
     (
         f_int,
         EngineeringStrain([eps_axial, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -270,19 +331,32 @@ pub fn rod_recover_12(
     props: RodProperties,
     u_e: &[f64; 12],
 ) -> ([f64; 12], EngineeringStrain, Stress) {
+    rod_recover_12_with_thermal(geom, mat, props, u_e, 0.0, 0.0)
+}
+
+/// Thermal-aware recovery for a 12-DOF rod (`f_int = K_e u_e - f_th`, `σ = E (ε - α ΔT)`).
+pub fn rod_recover_12_with_thermal(
+    geom: &RodGeometry,
+    mat: BeamMaterial,
+    props: RodProperties,
+    u_e: &[f64; 12],
+    alpha: f64,
+    delta_t_avg: f64,
+) -> ([f64; 12], EngineeringStrain, Stress) {
     let ke = rod_stiffness_12x12(geom, mat, props);
+    let f_th = rod_thermal_loads_12(geom, mat, props, alpha, delta_t_avg);
     let mut f_int = [0.0; 12];
     for i in 0..12 {
         let mut s = 0.0;
         for j in 0..12 {
             s += ke[i][j] * u_e[j];
         }
-        f_int[i] = s;
+        f_int[i] = s - f_th[i];
     }
     let du = [u_e[6] - u_e[0], u_e[7] - u_e[1], u_e[8] - u_e[2]];
     let dth = [u_e[9] - u_e[3], u_e[10] - u_e[4], u_e[11] - u_e[5]];
     let eps_axial = dot3(du, geom.e1) / geom.length;
-    let sig_axial = mat.e * eps_axial;
+    let sig_axial = mat.e * (eps_axial - alpha * delta_t_avg);
     let dphi_dx = dot3(dth, geom.e1) / geom.length;
     let tau_torsion = if props.j > 0.0 && props.stress_coeff_c > 0.0 {
         props.stress_coeff_c * mat.g * props.j * dphi_dx
@@ -1061,6 +1135,47 @@ pub fn beam_recover(
         EngineeringStrain([eps_axial, 0.0, 0.0, 0.0, 0.0, 0.0]),
         Stress([sig_axial, 0.0, 0.0, 0.0, 0.0, 0.0]),
     )
+}
+
+/// Consistent 12-DOF global thermal load vector for a 3D beam (`N_th = E A α ΔT_avg`)
+/// accounting for pin releases (`PA`/`PB`) and rigid end offsets (`wa`/`wb`, generating exact `w × N_th` moments).
+pub fn beam_thermal_loads_global(
+    geom: &BeamGeometry,
+    mat: BeamMaterial,
+    props: BeamProperties,
+    alpha: f64,
+    delta_t_avg: f64,
+) -> [f64; 12] {
+    let n_th = mat.e * props.area * alpha * delta_t_avg;
+    if n_th == 0.0 {
+        return [0.0; 12];
+    }
+    let mut f_loc = [0.0; 12];
+    f_loc[0] = -n_th;
+    f_loc[6] = n_th;
+    beam_local_load_to_global(geom, mat, props, &f_loc)
+}
+
+/// Thermal-aware recovery for a 3D beam (`f_int = K_glob u_e - f_th`, `σ = E (ε - α ΔT)`).
+pub fn beam_recover_with_thermal(
+    geom: &BeamGeometry,
+    mat: BeamMaterial,
+    props: BeamProperties,
+    u_e: &[f64; 12],
+    alpha: f64,
+    delta_t_avg: f64,
+) -> ([f64; 12], EngineeringStrain, Stress) {
+    let (mut f_int, eps, _) = beam_recover(geom, mat, props, u_e);
+    let f_th = beam_thermal_loads_global(geom, mat, props, alpha, delta_t_avg);
+    for i in 0..12 {
+        f_int[i] -= f_th[i];
+    }
+    let sig_axial = if (geom.pa & 1) != 0 || (geom.pb & 1) != 0 {
+        0.0
+    } else {
+        mat.e * (eps.0[0] - alpha * delta_t_avg)
+    };
+    (f_int, eps, Stress([sig_axial, 0.0, 0.0, 0.0, 0.0, 0.0]))
 }
 
 /// Exact 4×4 SPD matrix inverse via Gauss-Jordan elimination with partial pivoting.

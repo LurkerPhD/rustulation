@@ -27,11 +27,11 @@ use numpy::{
     PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use plugin_fem::{
-    smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, InternalForceRecovery, SmoothingConfig,
-    SmoothingMethod,
+    smooth_nodal_stresses, ExtraNeumannLoads, FemAssembler, FemAssemblyConfig,
+    InternalForceRecovery, SmoothingConfig, SmoothingMethod,
 };
 use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
-use plugin_materials::Elastic;
+use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
     AutoSpcPass, EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
     FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuNumericFactor, FaerLuSolver,
@@ -494,6 +494,8 @@ fn resolve_single_subcase(
                 name: s.name.clone(),
                 load_set_id: s.load_set_id,
                 constraint_set_id: s.constraint_set_id,
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             })
             .collect(),
     };
@@ -539,8 +541,8 @@ pub(crate) fn assemble_linear_system_from_case(
         subcase_id: lc.id,
     });
     for (&mat_id, spec) in &case.materials {
-        let elastic = Arc::new(Elastic::from_spec(spec)?);
-        assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+        let model = constitutive_model_from_spec(spec)?;
+        assembler.register_material(mat_id, model);
     }
 
     let cset = match lc.constraint_set_id {
@@ -559,10 +561,13 @@ pub(crate) fn assemble_linear_system_from_case(
         None => None,
     };
 
-    let physical = assembler.assemble_physical_system(
+    let physical = assembler.assemble_physical_system_with_thermal(
         &case,
         lc.load_set_id,
+        &ExtraNeumannLoads::default(),
         lc.constraint_set_id,
+        lc.temp_load_set_id,
+        lc.temp_init_set_id,
         versions,
     )?;
 
@@ -2502,11 +2507,42 @@ fn recover_whitebox_fields(
         subcase_id: ctx.physical.subcase_id,
     });
     for (&mat_id, spec) in &ctx.case.materials {
-        let elastic = Arc::new(Elastic::from_spec(spec)?);
-        assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+        let model = constitutive_model_from_spec(spec)?;
+        assembler.register_material(mat_id, model);
     }
 
-    let recovery = assembler.compute_internal_forces(&ctx.case, &ctx.physical, &u_full_vec)?;
+    let (temp_load_set_id, temp_init_set_id) = match &ctx.case.analysis {
+        AnalysisSequence::IndependentCases(cases) => cases
+            .iter()
+            .find(|c| c.id == ctx.physical.subcase_id)
+            .map(|c| (c.temp_load_set_id, c.temp_init_set_id))
+            .unwrap_or((None, None)),
+        AnalysisSequence::SequentialSteps(_) => (None, None),
+    };
+
+    let recovery = assembler.compute_internal_forces_with_thermal(
+        &ctx.case,
+        &ctx.physical,
+        &u_full_vec,
+        temp_load_set_id,
+        temp_init_set_id,
+    )?;
+    let f_mech_glob: Vec<f64> = if temp_load_set_id.is_some() {
+        let f_th = assembler.assemble_thermal_load_vector(
+            &ctx.case,
+            &ctx.physical.dof_layout,
+            temp_load_set_id,
+            temp_init_set_id,
+        )?;
+        ctx.physical
+            .f_ext
+            .iter()
+            .zip(f_th.iter())
+            .map(|(&fe, &ft)| fe - ft)
+            .collect()
+    } else {
+        ctx.physical.f_ext.clone()
+    };
 
     let use_rot = match &meta {
         Some(m) => m.rot_applied,
@@ -2521,9 +2557,9 @@ fn recover_whitebox_fields(
     let (f_int_loc, f_ext_loc) = match active_rot {
         Some(rot) => (
             rot.global_to_local(&recovery.f_int)?,
-            rot.global_to_local(&ctx.physical.f_ext)?,
+            rot.global_to_local(&f_mech_glob)?,
         ),
-        None => (recovery.f_int.clone(), ctx.physical.f_ext.clone()),
+        None => (recovery.f_int.clone(), f_mech_glob.clone()),
     };
 
     let lambda_mpc: Option<Vec<f64>> = if let Some(m) = &meta {
@@ -2564,7 +2600,7 @@ fn recover_whitebox_fields(
         &ctx.physical.dof_layout,
         &ctx.physical.stiffness,
         &u_full_vec,
-        &ctx.physical.f_ext,
+        &f_mech_glob,
         &r_s_support_glob,
     )?;
 

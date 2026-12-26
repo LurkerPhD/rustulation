@@ -100,6 +100,12 @@ impl DeckExporter for NastranExporter {
                     if let Some(lid) = lc.load_set_id {
                         writeln!(out, "  LOAD = {lid}").unwrap();
                     }
+                    if let Some(tid) = lc.temp_init_set_id {
+                        writeln!(out, "  TEMPERATURE(INITIAL) = {tid}").unwrap();
+                    }
+                    if let Some(tid) = lc.temp_load_set_id {
+                        writeln!(out, "  TEMPERATURE(LOAD) = {tid}").unwrap();
+                    }
                     report.record(ReportItem::exact(
                         "SUBCASE",
                         Some(format!("SUBCASE {}", lc.id)),
@@ -300,7 +306,7 @@ impl DeckExporter for NastranExporter {
             let pid_ext = ext_prop(pid);
             let mid_ext = ext_mat(pspec.material_id);
             writeln!(out, "$HMNAME COMP {pid_ext} \"{}\"", pspec.name).unwrap();
-            match pspec.section {
+            match &pspec.section {
                 SectionSpec::Solid3D => {
                     let hex8_form = case
                         .mesh
@@ -393,7 +399,7 @@ impl DeckExporter for NastranExporter {
                         &[
                             pid_ext.to_string(),
                             mid_ext.to_string(),
-                            fmt_f64(thickness, options.nastran_field_format),
+                            fmt_f64(*thickness, options.nastran_field_format),
                         ],
                         options.nastran_field_format,
                     );
@@ -410,10 +416,11 @@ impl DeckExporter for NastranExporter {
                     bending_inertia_ratio,
                     shear_material_id,
                     shear_thickness_ratio,
+                    coupling_material_id,
                     ..
                 } => {
                     let mid1_str = match membrane_material_id {
-                        Some(m) => ext_mat(m).to_string(),
+                        Some(m) => ext_mat(*m).to_string(),
                         None if bending_material_id.is_none() => mid_ext.to_string(),
                         None => String::new(),
                     };
@@ -421,7 +428,7 @@ impl DeckExporter for NastranExporter {
                         .map(|m| ext_mat(m).to_string())
                         .unwrap_or_default();
                     let r12_str = if (bending_inertia_ratio - 1.0).abs() > 1e-14 {
-                        fmt_f64(bending_inertia_ratio, options.nastran_field_format)
+                        fmt_f64(*bending_inertia_ratio, options.nastran_field_format)
                     } else {
                         String::new()
                     };
@@ -429,19 +436,25 @@ impl DeckExporter for NastranExporter {
                         .map(|m| ext_mat(m).to_string())
                         .unwrap_or_default();
                     let tst_str = if (shear_thickness_ratio - 5.0 / 6.0).abs() > 1e-12 {
-                        fmt_f64(shear_thickness_ratio, options.nastran_field_format)
+                        fmt_f64(*shear_thickness_ratio, options.nastran_field_format)
                     } else {
                         String::new()
                     };
                     let mut fields = vec![
                         pid_ext.to_string(),
                         mid1_str,
-                        fmt_f64(thickness, options.nastran_field_format),
+                        fmt_f64(*thickness, options.nastran_field_format),
                         mid2_str,
                         r12_str,
                         mid3_str,
                         tst_str,
                     ];
+                    if let Some(m4) = coupling_material_id {
+                        fields.push(String::new()); // NSM
+                        fields.push(String::new()); // Z1
+                        fields.push(String::new()); // Z2
+                        fields.push(ext_mat(*m4).to_string());
+                    }
                     while fields.len() > 3 && fields.last().map(|s| s.is_empty()).unwrap_or(false) {
                         fields.pop();
                     }
@@ -450,6 +463,47 @@ impl DeckExporter for NastranExporter {
                         "PSHELL",
                         Some(format!("Property({pid_ext})")),
                         "Shell property",
+                    ));
+                }
+                SectionSpec::CompositeShell {
+                    z0,
+                    plies,
+                    symmetric,
+                    nsm,
+                    tref,
+                    ..
+                } => {
+                    let mut fields = vec![
+                        pid_ext.to_string(),
+                        z0.map(|v| fmt_f64(v, options.nastran_field_format))
+                            .unwrap_or_default(),
+                        if nsm.abs() > 0.0 {
+                            fmt_f64(*nsm, options.nastran_field_format)
+                        } else {
+                            String::new()
+                        },
+                        String::new(),
+                        String::new(),
+                        tref.map(|v| fmt_f64(v, options.nastran_field_format))
+                            .unwrap_or_default(),
+                        String::new(),
+                        if *symmetric {
+                            "SYM".to_string()
+                        } else {
+                            String::new()
+                        },
+                    ];
+                    for ply in plies {
+                        fields.push(ext_mat(ply.material_id).to_string());
+                        fields.push(fmt_f64(ply.thickness, options.nastran_field_format));
+                        fields.push(fmt_f64(ply.theta_deg, options.nastran_field_format));
+                        fields.push(if ply.sout { "YES" } else { "NO" }.to_string());
+                    }
+                    write_card(&mut out, "PCOMP", &fields, options.nastran_field_format);
+                    report.record(ReportItem::exact(
+                        "PCOMP",
+                        Some(format!("Property({pid_ext})")),
+                        "Composite laminate shell property",
                     ));
                 }
                 SectionSpec::Solid2DPlaneStrain => {
@@ -483,10 +537,10 @@ impl DeckExporter for NastranExporter {
                         &[
                             pid_ext.to_string(),
                             mid_ext.to_string(),
-                            fmt_f64(area, options.nastran_field_format),
-                            fmt_f64(torsional_constant, options.nastran_field_format),
-                            fmt_f64(stress_coeff_c, options.nastran_field_format),
-                            fmt_f64(nsm, options.nastran_field_format),
+                            fmt_f64(*area, options.nastran_field_format),
+                            fmt_f64(*torsional_constant, options.nastran_field_format),
+                            fmt_f64(*stress_coeff_c, options.nastran_field_format),
+                            fmt_f64(*nsm, options.nastran_field_format),
                         ],
                         options.nastran_field_format,
                     );
@@ -510,11 +564,11 @@ impl DeckExporter for NastranExporter {
                         &[
                             pid_ext.to_string(),
                             mid_ext.to_string(),
-                            fmt_f64(area, options.nastran_field_format),
-                            fmt_f64(iy, options.nastran_field_format),
-                            fmt_f64(iz, options.nastran_field_format),
-                            fmt_f64(j, options.nastran_field_format),
-                            fmt_f64(nsm, options.nastran_field_format),
+                            fmt_f64(*area, options.nastran_field_format),
+                            fmt_f64(*iy, options.nastran_field_format),
+                            fmt_f64(*iz, options.nastran_field_format),
+                            fmt_f64(*j, options.nastran_field_format),
+                            fmt_f64(*nsm, options.nastran_field_format),
                         ],
                         options.nastran_field_format,
                     );

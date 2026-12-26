@@ -353,12 +353,15 @@ fn make_single_subcase_case(
         materials,
         properties,
         load_sets,
+        thermal_load_sets: BTreeMap::new(),
         constraint_sets: BTreeMap::from([(cid, cset)]),
         analysis: AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
             id: 1,
             name: "SOL101_LC1".to_string(),
             load_set_id,
             constraint_set_id: Some(cid),
+            temp_load_set_id: None,
+            temp_init_set_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -769,7 +772,10 @@ fn m1_gate2_distorted_2x2_quad4_patch_test_normal_shear_and_combined() {
         ),
     ];
 
-    for &(label, section, a_mat, b_vec) in patch_cases {
+    for (label, section, a_mat, b_vec) in patch_cases {
+        let label = *label;
+        let a_mat = *a_mat;
+        let b_vec = *b_vec;
         let mut cset = ConstraintSet::new(1, format!("patch_boundary_{label}"));
         let mut cid = 1u32;
         for &nid in &mesh.group_by_name("boundary").unwrap().nodes {
@@ -782,7 +788,7 @@ fn m1_gate2_distorted_2x2_quad4_patch_test_normal_shear_and_combined() {
             cid += 1;
         }
 
-        let case = make_single_subcase_case(label, mesh.clone(), e, nu, section, None, cset);
+        let case = make_single_subcase_case(label, mesh.clone(), e, nu, section.clone(), None, cset);
         let out =
             run_sol101_closed_loop(&case, MatrixStorage::SymmetricLower, true, 1, false).unwrap();
 
@@ -808,7 +814,7 @@ fn m1_gate2_distorted_2x2_quad4_patch_test_normal_shear_and_combined() {
         assert!(e_u < 1e-12, "Patch case {label}: e_u = {e_u} >= 1e-12");
 
         // Exact constant Gauss-point stress field from independent closed-form Hooke's law.
-        let exact_s = closed_form_affine_stress(e, nu, section, a_mat);
+        let exact_s = closed_form_affine_stress(e, nu, section.clone(), a_mat);
         let gp_stresses = &out.recovery.blocks[0].stresses;
         assert_eq!(gp_stresses.len(), 16);
         let exact_stresses = vec![exact_s; gp_stresses.len()];

@@ -448,6 +448,233 @@ impl EngineeringStrain {
     }
 }
 
+// ============================================================================
+// Exact 2D & 3D Voigt Rotation Primitives (Tension-Positive, [xx, yy, zz, xy, yz, zx])
+// ============================================================================
+
+/// 2D engineering-strain transformation matrix `T_ε(θ)` mapping element-local
+/// `[ε_xx, ε_yy, γ_xy]` to material-frame `[ε_11, ε_22, γ_12]` where material 1-axis
+/// is rotated counter-clockwise by `theta_rad` about `+e3` from element local x-axis:
+/// `ε_mat = T_ε(θ) * ε_elem`.
+#[inline]
+pub fn strain_transform_2d(theta_rad: f64) -> [[f64; 3]; 3] {
+    let (s, c) = theta_rad.sin_cos();
+    let c2 = c * c;
+    let s2 = s * s;
+    let cs = c * s;
+    [
+        [c2, s2, cs],
+        [s2, c2, -cs],
+        [-2.0 * cs, 2.0 * cs, c2 - s2],
+    ]
+}
+
+/// Rotates a symmetric 3×3 in-plane stiffness matrix from material axes (at angle `theta_rad`
+/// CCW from element x-axis) into element local coordinates: `Q_bar = T_ε(θ)^T Q_mat T_ε(θ)`.
+#[inline]
+pub fn rotate_stiffness_2d(q_mat: &[[f64; 3]; 3], theta_rad: f64) -> [[f64; 3]; 3] {
+    if theta_rad == 0.0 {
+        return *q_mat;
+    }
+    let t = strain_transform_2d(theta_rad);
+    let mut tmp = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            tmp[i][j] = q_mat[i][0] * t[0][j] + q_mat[i][1] * t[1][j] + q_mat[i][2] * t[2][j];
+        }
+    }
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in i..3 {
+            let v = t[0][i] * tmp[0][j] + t[1][i] * tmp[1][j] + t[2][i] * tmp[2][j];
+            out[i][j] = v;
+            out[j][i] = v;
+        }
+    }
+    out
+}
+
+/// Rotates a 2×2 transverse shear stiffness matrix `[γ_1z, γ_2z]` from material axes
+/// (at angle `theta_rad` CCW from element x-axis) into element local `[γ_xz, γ_yz]`:
+/// `G_s_bar = R^T G_s R`, where `R = [[c, s], [-s, c]]`.
+#[inline]
+pub fn rotate_shear_2x2(gs_mat: &[[f64; 2]; 2], theta_rad: f64) -> [[f64; 2]; 2] {
+    if theta_rad == 0.0 {
+        return *gs_mat;
+    }
+    let (s, c) = theta_rad.sin_cos();
+    let r = [[c, s], [-s, c]];
+    let mut tmp = [[0.0; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            tmp[i][j] = gs_mat[i][0] * r[0][j] + gs_mat[i][1] * r[1][j];
+        }
+    }
+    let mut out = [[0.0; 2]; 2];
+    for i in 0..2 {
+        for j in i..2 {
+            let v = r[0][i] * tmp[0][j] + r[1][i] * tmp[1][j];
+            out[i][j] = v;
+            out[j][i] = v;
+        }
+    }
+    out
+}
+
+/// Rotates a 2D in-plane stress / stress-resultant vector `[σ_11, σ_22, τ_12]` from material axes
+/// (at angle `theta_rad` CCW from element x-axis) into element local coordinates:
+/// `σ_elem = T_ε(θ)^T * σ_mat`.
+#[inline]
+pub fn rotate_stress_vec_2d(s_mat: [f64; 3], theta_rad: f64) -> [f64; 3] {
+    if theta_rad == 0.0 {
+        return s_mat;
+    }
+    let t = strain_transform_2d(theta_rad);
+    [
+        t[0][0] * s_mat[0] + t[1][0] * s_mat[1] + t[2][0] * s_mat[2],
+        t[0][1] * s_mat[0] + t[1][1] * s_mat[1] + t[2][1] * s_mat[2],
+        t[0][2] * s_mat[0] + t[1][2] * s_mat[1] + t[2][2] * s_mat[2],
+    ]
+}
+
+/// Rotates a 2D engineering strain / CTE vector `[ε_11, ε_22, γ_12]` from material axes
+/// (at angle `theta_rad` CCW from element x-axis) into element local coordinates:
+/// `ε_elem = T_ε(-θ) * ε_mat`.
+#[inline]
+pub fn rotate_strain_vec_2d_mat_to_elem(e_mat: [f64; 3], theta_rad: f64) -> [f64; 3] {
+    if theta_rad == 0.0 {
+        return e_mat;
+    }
+    let t_inv = strain_transform_2d(-theta_rad);
+    [
+        t_inv[0][0] * e_mat[0] + t_inv[0][1] * e_mat[1] + t_inv[0][2] * e_mat[2],
+        t_inv[1][0] * e_mat[0] + t_inv[1][1] * e_mat[1] + t_inv[1][2] * e_mat[2],
+        t_inv[2][0] * e_mat[0] + t_inv[2][1] * e_mat[1] + t_inv[2][2] * e_mat[2],
+    ]
+}
+
+/// Builds the 6×6 3D engineering-strain transformation matrix `T_ε(R)` for any 3×3 orthogonal
+/// matrix `R` (rows `r[a]`), mapping engineering strains `[xx, yy, zz, γ_xy, γ_yz, γ_zx]` via
+/// `ε_target = T_ε(R) * ε_source` where tensor components transform as `E_target = R * E_source * R^T`.
+#[inline]
+pub fn strain_transform_3d_from_matrix(r: &[[f64; 3]; 3]) -> [[f64; 6]; 6] {
+    const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
+    let mut t = [[0.0; 6]; 6];
+    for p in 0..6 {
+        let (a, b) = PAIRS[p];
+        for q in 0..6 {
+            let (i, j) = PAIRS[q];
+            t[p][q] = match (p < 3, q < 3) {
+                (true, true) => r[a][i] * r[a][i],
+                (true, false) => r[a][i] * r[a][j],
+                (false, true) => 2.0 * r[a][i] * r[b][i],
+                (false, false) => r[a][i] * r[b][j] + r[a][j] * r[b][i],
+            };
+        }
+    }
+    t
+}
+
+/// Builds the 6×6 engineering-strain transformation matrix `T_ε` mapping global Cartesian
+/// engineering strain into local material frame `basis = [e1, e2, e3]`: `ε_local = T_ε * ε_global`.
+#[inline]
+pub fn strain_transform_3d_global_to_local(basis: &[[f64; 3]; 3]) -> [[f64; 6]; 6] {
+    strain_transform_3d_from_matrix(basis)
+}
+
+/// Builds the 6×6 engineering-strain transformation matrix `T_ε^{-1} = T_ε(Q)` mapping
+/// local material engineering strain into global Cartesian coordinates: `ε_global = T_ε(Q) * ε_local`.
+#[inline]
+pub fn strain_transform_3d_local_to_global(basis: &[[f64; 3]; 3]) -> [[f64; 6]; 6] {
+    let q = [
+        [basis[0][0], basis[1][0], basis[2][0]],
+        [basis[0][1], basis[1][1], basis[2][1]],
+        [basis[0][2], basis[1][2], basis[2][2]],
+    ];
+    strain_transform_3d_from_matrix(&q)
+}
+
+/// Rotates a 6×6 row-major 3D constitutive matrix from local material frame `basis = [e1, e2, e3]`
+/// into global Cartesian coordinates: `D_global = T_ε^T * D_local * T_ε`.
+pub fn rotate_stiffness_3d(d_local: &[f64; 36], basis: &[[f64; 3]; 3]) -> [f64; 36] {
+    let t = strain_transform_3d_global_to_local(basis);
+    let mut tmp = [[0.0; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            let mut sum = 0.0;
+            for k in 0..6 {
+                sum += d_local[6 * i + k] * t[k][j];
+            }
+            tmp[i][j] = sum;
+        }
+    }
+    let mut out = [0.0; 36];
+    for i in 0..6 {
+        for j in 0..6 {
+            let mut sum = 0.0;
+            for k in 0..6 {
+                sum += t[k][i] * tmp[k][j];
+            }
+            out[6 * i + j] = sum;
+        }
+    }
+    out
+}
+
+/// Rotates a 3D Cauchy stress vector from local material frame `basis = [e1, e2, e3]` into
+/// global Cartesian coordinates: `σ_global = T_ε^T * σ_local`.
+#[inline]
+pub fn rotate_stress_3d_local_to_global(sig_local: Stress, basis: &[[f64; 3]; 3]) -> Stress {
+    let t = strain_transform_3d_global_to_local(basis);
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        let mut sum = 0.0;
+        for k in 0..6 {
+            sum += t[k][i] * sig_local.0[k];
+        }
+        out[i] = sum;
+    }
+    Stress(out)
+}
+
+/// Rotates a 3D engineering strain vector from global Cartesian coordinates into local material
+/// frame `basis = [e1, e2, e3]`: `ε_local = T_ε * ε_global`.
+#[inline]
+pub fn rotate_strain_3d_global_to_local(
+    eps_global: EngineeringStrain,
+    basis: &[[f64; 3]; 3],
+) -> EngineeringStrain {
+    let t = strain_transform_3d_global_to_local(basis);
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        let mut sum = 0.0;
+        for k in 0..6 {
+            sum += t[i][k] * eps_global.0[k];
+        }
+        out[i] = sum;
+    }
+    EngineeringStrain(out)
+}
+
+/// Rotates a 3D engineering strain (or CTE) vector from local material frame `basis = [e1, e2, e3]`
+/// into global Cartesian coordinates: `ε_global = T_ε(Q) * ε_local`.
+#[inline]
+pub fn rotate_strain_3d_local_to_global(
+    eps_local: [f64; 6],
+    basis: &[[f64; 3]; 3],
+) -> [f64; 6] {
+    let t_inv = strain_transform_3d_local_to_global(basis);
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        let mut sum = 0.0;
+        for k in 0..6 {
+            sum += t_inv[i][k] * eps_local[k];
+        }
+        out[i] = sum;
+    }
+    out
+}
+
 /// Continuum analysis mode controlling plane stress condensation, plane strain `σ_zz`
 /// retention, and 3D constitutive evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

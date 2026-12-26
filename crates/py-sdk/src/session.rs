@@ -16,12 +16,11 @@ use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::session::{Budget, CancellationToken, SnapshotId};
-use kits::continuum::ConstitutiveModel;
 use kits::diagnostics::LocationKind;
 use kits::variational::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
 use plugin_fem::{smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, SmoothingConfig, SmoothingMethod};
 use plugin_io::{InteractionRecord, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
-use plugin_materials::Elastic;
+use plugin_materials::constitutive_model_from_spec;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -755,8 +754,8 @@ impl PySession {
                     subcase_id: sc_subcase_id,
                 });
                 for (&mat_id, spec) in &case.materials {
-                    let elastic = Arc::new(Elastic::from_spec(spec)?);
-                    assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+                    let model = constitutive_model_from_spec(spec)?;
+                    assembler.register_material(mat_id, model);
                 }
                 let physical =
                     assembler.assemble_linear_subcase(&case, sc_subcase_id, VersionChain::new())?;

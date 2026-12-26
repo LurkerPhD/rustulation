@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
-    AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, ConstraintId, ConstraintRowKind,
-    ConstraintSet, ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId,
-    FrameKind, GroupId, IndependentLoadCase, Line2ElementAux, LineDistributedLoad, LineLoadScale,
-    LineLoadType, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR,
-    NodalLoad, NodeId, PhysicalGroup, PointMassElement, PropertyId, PropertySpec,
-    RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec, Solid3DFormulation,
-    SurfaceTraction, VaryingSurfaceTraction,
+    AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, CompositePly, ConstraintId,
+    ConstraintRowKind, ConstraintSet, ConstraintTerm, DofKind, ElemId, ElementBlock,
+    ExternalIdMap, FrameId, FrameKind, GroupId, IndependentLoadCase, Line2ElementAux,
+    LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
+    MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PointMassElement,
+    PropertyId, PropertySpec, RotationalBodyForce, ScalarMassElement, ScalarSpringElement,
+    SectionSpec, ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SurfaceTraction,
+    ThermalLoadSet, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -31,6 +32,9 @@ use crate::report::{ImportReport, ReportItem};
 use crate::topology::{apply_permutation, nastran_to_vtk_perm};
 
 const ELASTIC_PLUGIN_ID: &str = "mat.elastic";
+const ORTHOTROPIC2D_PLUGIN_ID: &str = "mat.orthotropic2d";
+const ANISOTROPIC2D_PLUGIN_ID: &str = "mat.anisotropic2d";
+const ANISOTROPIC3D_PLUGIN_ID: &str = "mat.anisotropic3d";
 
 /// NASTRAN `.bdf` / `.dat` two-stage streaming importer.
 #[derive(Debug, Default, Clone, Copy)]
@@ -74,6 +78,66 @@ struct RawCord2 {
     a: [f64; 3],
     b: [f64; 3],
     c: [f64; 3],
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawCord1 {
+    cid: i64,
+    kind: FrameKind,
+    g1: i64,
+    g2: i64,
+    g3: i64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RawShellOrient {
+    ThetaDeg(f64),
+    Mcid(i64),
+}
+
+impl Default for RawShellOrient {
+    fn default() -> Self {
+        Self::ThetaDeg(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawPcompPly {
+    mid_ext: i64,
+    thickness: f64,
+    theta_deg: f64,
+    sout: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawPcompSpec {
+    z0: Option<f64>,
+    nsm: f64,
+    tref: Option<f64>,
+    symmetric: bool,
+    plies: Vec<RawPcompPly>,
+}
+
+#[derive(Debug, Clone)]
+struct RawTempEntry {
+    sid: i64,
+    gid: i64,
+    temp: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawTempp1Entry {
+    sid: i64,
+    eids: Vec<i64>,
+    eid_ranges: Vec<(i64, i64)>,
+    t_avg: f64,
+    t_prime: f64,
     file: Option<String>,
     line: usize,
 }
@@ -127,6 +191,7 @@ struct RawElement {
     cell_type: CellType,
     nodes_ext: Vec<i64>,
     z_offset: f64,
+    shell_orient: RawShellOrient,
     is_kirchhoff: bool,
     beam_aux: Option<RawBeamAux>,
     /// Inline property for `CONROD` `(mid_ext, SectionSpec::Rod { .. })`.
@@ -158,6 +223,7 @@ struct RawPshellSpec {
     bending_inertia_ratio: f64,
     mid3: Option<i64>,
     shear_thickness_ratio: f64,
+    mid4: Option<i64>,
     nsm: f64,
     z1: Option<f64>,
     z2: Option<f64>,
@@ -410,6 +476,8 @@ struct ParsedSubcase {
     spc: Option<i64>,
     mpc: Option<i64>,
     load: Option<i64>,
+    temp_load: Option<i64>,
+    temp_init: Option<i64>,
 }
 
 fn build_case_ir(
@@ -478,10 +546,10 @@ fn build_case_ir(
         );
         metadata.insert(key, sem.name.clone());
         match sem.entity_kind.as_str() {
-            "MAT" | "MAT1" | "MATERIAL" => {
+            "MAT" | "MAT1" | "MAT2" | "MAT8" | "MAT9" | "MATERIAL" => {
                 mat_names.entry(sem.external_id).or_default().push(sem.name.clone());
             }
-            "COMP" | "PROP" | "PSOLID" | "PSHELL" | "PROPERTY" => {
+            "COMP" | "PROP" | "PSOLID" | "PSHELL" | "PCOMP" | "PCOMPG" | "PROPERTY" => {
                 prop_names.entry(sem.external_id).or_default().push(sem.name.clone());
             }
             "LOADCOL" | "LOAD" | "FORCE" | "PLOAD4" => {
@@ -499,6 +567,7 @@ fn build_case_ir(
 
     // --- 4. Parse Bulk Data cards into intermediate tables (order-independent) ---
     let mut raw_cords: BTreeMap<i64, RawCord2> = BTreeMap::new();
+    let mut raw_cord1s: BTreeMap<i64, RawCord1> = BTreeMap::new();
     let mut raw_grdset: Option<RawGrdset> = None;
     let mut raw_baror: Option<RawBaror> = None;
     let mut raw_beamor: Option<RawBaror> = None;
@@ -508,7 +577,12 @@ fn build_case_ir(
     let mut incomplete_mat1s: BTreeMap<i64, (&'static str, Option<String>, usize)> = BTreeMap::new();
     let mut raw_properties: BTreeMap<i64, (i64, SectionSpec, Option<String>)> = BTreeMap::new();
     let mut raw_pshells: BTreeMap<i64, RawPshellSpec> = BTreeMap::new();
+    let mut raw_pcomps: BTreeMap<i64, RawPcompSpec> = BTreeMap::new();
     let mut raw_psolid_formulations: BTreeMap<i64, Solid3DFormulation> = BTreeMap::new();
+    let mut raw_psolid_cordm: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut raw_temps: Vec<RawTempEntry> = Vec::new();
+    let mut raw_tempds: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut raw_tempp1s: Vec<RawTempp1Entry> = Vec::new();
     let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
     let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
     let mut raw_spcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
@@ -547,6 +621,21 @@ fn build_case_ir(
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
+            }
+            "CORD1R" | "CORD1C" | "CORD1S" => {
+                let entries = parse_cord1(card)?;
+                for c in entries {
+                    let cid = c.cid;
+                    raw_cord1s.insert(cid, c);
+                    report.record(
+                        ReportItem::exact(
+                            &card.name,
+                            Some(format!("Frame({cid})")),
+                            format!("Grid-referenced coordinate frame {}", card.name),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
             }
             "BAROR" | "BEAMOR" => {
                 match parse_baror_or_beamor(card)? {
@@ -766,6 +855,134 @@ fn build_case_ir(
                     );
                 }
             }
+            "MAT8" => {
+                let (mid, mat) = parse_mat8(card, &mat_names)?;
+                raw_materials.insert(mid, mat);
+                report.record(
+                    ReportItem::exact(
+                        "MAT8",
+                        Some(format!("Material({mid})")),
+                        "2D orthotropic plane-stress + transverse shear material",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MAT2" => {
+                let (mid, mat) = parse_mat2(card, &mat_names)?;
+                raw_materials.insert(mid, mat);
+                report.record(
+                    ReportItem::exact(
+                        "MAT2",
+                        Some(format!("Material({mid})")),
+                        "2D general anisotropic plane-stress material",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MAT9" => {
+                let (mid, mat) = parse_mat9(card, &mat_names)?;
+                raw_materials.insert(mid, mat);
+                report.record(
+                    ReportItem::exact(
+                        "MAT9",
+                        Some(format!("Material({mid})")),
+                        "3D general anisotropic linear elastic material",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PCOMP" => {
+                let (pid, pcomp_spec) = parse_pcomp(card)?;
+                let first_mid = pcomp_spec.plies[0].mid_ext;
+                let n_plies = pcomp_spec.plies.len();
+                let is_sym = pcomp_spec.symmetric;
+                raw_pcomps.insert(pid, pcomp_spec);
+                raw_properties.insert(
+                    pid,
+                    (
+                        first_mid,
+                        SectionSpec::CompositeShell {
+                            z0: None,
+                            plies: Vec::new(),
+                            symmetric: is_sym,
+                            nsm: 0.0,
+                            tref: None,
+                            k6rot: 100.0,
+                            z_offset: 0.0,
+                        },
+                        None,
+                    ),
+                );
+                report.record(
+                    ReportItem::exact(
+                        "PCOMP",
+                        Some(format!("Property({pid})")),
+                        format!(
+                            "Composite laminate shell PCOMP ({n_plies} listed plies, sym={is_sym})"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PCOMPG" => {
+                let (pid, pcomp_spec) = parse_pcompg(card)?;
+                let first_mid = pcomp_spec.plies[0].mid_ext;
+                let n_plies = pcomp_spec.plies.len();
+                let is_sym = pcomp_spec.symmetric;
+                raw_pcomps.insert(pid, pcomp_spec);
+                raw_properties.insert(
+                    pid,
+                    (
+                        first_mid,
+                        SectionSpec::CompositeShell {
+                            z0: None,
+                            plies: Vec::new(),
+                            symmetric: is_sym,
+                            nsm: 0.0,
+                            tref: None,
+                            k6rot: 100.0,
+                            z_offset: 0.0,
+                        },
+                        None,
+                    ),
+                );
+                report.record(
+                    ReportItem::exact(
+                        "PCOMPG",
+                        Some(format!("Property({pid})")),
+                        format!(
+                            "Composite laminate shell PCOMPG ({n_plies} listed plies, sym={is_sym})"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TEMP" => {
+                let entries = parse_temp(card)?;
+                raw_temps.extend(entries);
+                report.record(
+                    ReportItem::exact("TEMP", None, "Grid point temperature load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TEMPD" => {
+                let entries = parse_tempd(card)?;
+                for (sid, t) in entries {
+                    raw_tempds.insert(sid, t);
+                }
+                report.record(
+                    ReportItem::exact("TEMPD", None, "Default grid point temperature load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TEMPP1" => {
+                let entry = parse_tempp1(card)?;
+                raw_tempp1s.push(entry);
+                report.record(
+                    ReportItem::exact("TEMPP1", None, "Shell element thermal gradient load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
             "PROD" => {
                 let (pid, mid, section) = parse_prod(card)?;
                 raw_properties.insert(pid, (mid, section, None));
@@ -848,6 +1065,7 @@ fn build_case_ir(
             "PSOLID" => {
                 let pid = req_i64(card, 0, "PID")?;
                 let mid = req_i64(card, 1, "MID")?;
+                let cordm_opt = opt_i64(card, 2)?;
                 let in_opt = card
                     .fields
                     .get(3)
@@ -910,6 +1128,11 @@ fn build_case_ir(
 
                 raw_properties.insert(pid, (mid, SectionSpec::Solid3D, None));
                 raw_psolid_formulations.insert(pid, formulation);
+                if let Some(cordm) = cordm_opt {
+                    if cordm > 0 {
+                        raw_psolid_cordm.insert(pid, cordm);
+                    }
+                }
                 report.record(item.with_source(card.file.clone(), Some(card.line)));
             }
             "PSHELL" => {
@@ -935,38 +1158,8 @@ fn build_case_ir(
                         )
                         .with_source(card.file.clone(), Some(card.line)),
                     );
-                } else if let Some(m4) = mid4_opt {
-                    let fallback_mid = mid1_opt.or(mid2_opt).or(mid3_opt).unwrap_or(m4);
-                    raw_properties.insert(
-                        pid,
-                        (
-                            fallback_mid,
-                            SectionSpec::Shell {
-                                thickness: t,
-                                membrane_material_id: None,
-                                bending_material_id: None,
-                                bending_inertia_ratio: r12,
-                                shear_material_id: None,
-                                shear_thickness_ratio: tst,
-                                z1,
-                                z2,
-                                k6rot: 100.0,
-                                z_offset: 0.0,
-                            },
-                            None,
-                        ),
-                    );
-                    report.record(
-                        ReportItem::unsupported_physics(
-                            "PSHELL",
-                            format!(
-                                "PSHELL (PID={pid}) specifies membrane-bending coupling MID4={m4}, which is unsupported (Fail-Closed)"
-                            ),
-                        )
-                        .with_source(card.file.clone(), Some(card.line)),
-                    );
-                } else if mid2_opt.is_some() {
-                    let primary_mid = mid1_opt.or(mid2_opt).unwrap_or(0);
+                } else if mid2_opt.is_some() || mid4_opt.is_some() {
+                    let primary_mid = mid1_opt.or(mid2_opt).or(mid4_opt).unwrap_or(0);
                     raw_pshells.insert(
                         pid,
                         RawPshellSpec {
@@ -976,6 +1169,7 @@ fn build_case_ir(
                             bending_inertia_ratio: r12,
                             mid3: mid3_opt,
                             shear_thickness_ratio: tst,
+                            mid4: mid4_opt,
                             nsm,
                             z1,
                             z2,
@@ -992,6 +1186,7 @@ fn build_case_ir(
                                 bending_inertia_ratio: r12,
                                 shear_material_id: None,
                                 shear_thickness_ratio: tst,
+                                coupling_material_id: None,
                                 z1,
                                 z2,
                                 k6rot: 100.0,
@@ -1005,12 +1200,16 @@ fn build_case_ir(
                     } else {
                         "Kirchhoff thin-plate limit (MID3 blank)".to_string()
                     };
+                    let coupling_desc = match mid4_opt {
+                        Some(m4) => format!(", MID4={m4} coupling"),
+                        None => String::new(),
+                    };
                     report.record(
                         ReportItem::exact(
                             "PSHELL",
                             Some(format!("Property({pid})")),
                             format!(
-                                "3D 6-DOF bending shell PSHELL (t={t}, MID1={mid1_opt:?}, MID2={mid2_opt:?}, 12I/T^3={r12}, {shear_desc})"
+                                "3D 6-DOF bending shell PSHELL (t={t}, MID1={mid1_opt:?}, MID2={mid2_opt:?}, 12I/T^3={r12}, {shear_desc}{coupling_desc})"
                             ),
                         )
                         .with_source(card.file.clone(), Some(card.line)),
@@ -1299,12 +1498,12 @@ fn build_case_ir(
             if *prop_mid != mid {
                 continue;
             }
-            let ok_for_single_const = match *section {
+            let ok_for_single_const = match &section {
                 SectionSpec::Rod {
                     torsional_constant, ..
-                } => is_e_only && torsional_constant == 0.0,
+                } => is_e_only && *torsional_constant == 0.0,
                 SectionSpec::Beam { j, k1, k2, .. } => {
-                    is_e_only && j == 0.0 && k1.is_none() && k2.is_none()
+                    is_e_only && *j == 0.0 && k1.is_none() && k2.is_none()
                 }
                 _ => false,
             };
@@ -1313,16 +1512,24 @@ fn build_case_ir(
             }
         }
         for el in &raw_elems {
-            if let Some((cmid, SectionSpec::Rod { torsional_constant, .. })) = el.conrod_prop {
-                if cmid == mid && !(is_e_only && torsional_constant == 0.0) {
+            if let Some((cmid, SectionSpec::Rod { torsional_constant, .. })) = &el.conrod_prop {
+                if *cmid == mid && !(is_e_only && *torsional_constant == 0.0) {
                     bad_pids.push(el.eid);
                 }
             }
         }
         for (&pid, ps) in &raw_pshells {
-            if (ps.mid1 == Some(mid) || ps.mid2 == Some(mid) || ps.mid3 == Some(mid))
+            if (ps.mid1 == Some(mid)
+                || ps.mid2 == Some(mid)
+                || ps.mid3 == Some(mid)
+                || ps.mid4 == Some(mid))
                 && !bad_pids.contains(&pid)
             {
+                bad_pids.push(pid);
+            }
+        }
+        for (&pid, pc) in &raw_pcomps {
+            if pc.plies.iter().any(|p| p.mid_ext == mid) && !bad_pids.contains(&pid) {
                 bad_pids.push(pid);
             }
         }
@@ -1356,7 +1563,10 @@ fn build_case_ir(
     let is_bending_shell_elem = |eid: i64| -> bool {
         raw_elem_info
             .get(&eid)
-            .map(|&(ct, pid)| ct.dimension() == 2 && raw_pshells.contains_key(&pid))
+            .map(|&(ct, pid)| {
+                ct.dimension() == 2
+                    && (raw_pshells.contains_key(&pid) || raw_pcomps.contains_key(&pid))
+            })
             .unwrap_or(false)
     };
 
@@ -1377,12 +1587,10 @@ fn build_case_ir(
                 }
             }
         }
-        let non_shell_eid = target_eids.iter().copied().find(|&eid| {
-            raw_elem_info
-                .get(&eid)
-                .map(|&(ct, pid)| ct.dimension() != 2 || !raw_pshells.contains_key(&pid))
-                .unwrap_or(false)
-        });
+        let non_shell_eid = target_eids
+            .iter()
+            .copied()
+            .find(|&eid| !is_bending_shell_elem(eid));
         if let Some(bad_eid) = non_shell_eid {
             report.record(
                 ReportItem::unsupported_physics(
@@ -1474,16 +1682,18 @@ fn build_case_ir(
         return Err(DeckError::unsupported_physics_blocked(unconfirmed));
     }
 
-    // --- 6. Resolve Coordinate Frames (topologically handling chained RID) ---
+    // --- 6 & 7. Joint Topological Resolution of CORD2*, CORD1*, and GRID nodes ---
+    // Handles arbitrary dependencies: CORD2 -> GRID -> CORD1 -> GRID -> CORD1 ...
     let mut frames: BTreeMap<FrameId, LocalFrame> = BTreeMap::new();
     frames.insert(FrameId(0), LocalFrame::global());
     let mut ext_cid_to_frame: HashMap<i64, FrameId> = HashMap::new();
     ext_cid_to_frame.insert(0, FrameId(0));
 
-    let resolved_frames = resolve_cord2_frames(&raw_cords)?;
+    let (resolved_frames, resolved_grid_xyz) =
+        resolve_frames_and_grids(&raw_cords, &raw_cord1s, &raw_grids, raw_grdset.as_ref())?;
     for (cid, frame) in resolved_frames {
         let fid = FrameId(u32::try_from(cid).map_err(|_| {
-            DeckError::InvalidModel(format!("CORD2 CID {cid} must be non-negative u32"))
+            DeckError::InvalidModel(format!("CORD CID {cid} must be non-negative u32"))
         })?);
         frames.insert(
             fid,
@@ -1495,7 +1705,6 @@ fn build_case_ir(
         ext_cid_to_frame.insert(cid, fid);
     }
 
-    // --- 7. Resolve GRID nodes (CP transform -> global coords, CD -> node_frames, PS -> perm SPCs) ---
     raw_grids.sort_by_key(|g| g.gid);
     let mut coords = Vec::with_capacity(raw_grids.len());
     let mut external_ids = ExternalIdMap::default();
@@ -1511,10 +1720,6 @@ fn build_case_ir(
                 format!("duplicate GRID ID {}", g.gid),
             ));
         }
-        let cp = g
-            .cp
-            .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.cp))
-            .unwrap_or(0);
         let cd = g
             .cd
             .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.cd))
@@ -1525,16 +1730,7 @@ fn build_case_ir(
             .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.ps.as_deref()))
             .unwrap_or(&[]);
 
-        let cp_fid = *ext_cid_to_frame.get(&cp).ok_or_else(|| {
-            DeckError::parse_error(
-                g.file.as_deref(),
-                g.line,
-                Some("GRID"),
-                format!("GRID {} references undefined CP frame {}", g.gid, cp),
-            )
-        })?;
-        let cp_frame = frames[&cp_fid];
-        let global_xyz = transform_point_to_global(&cp_frame, g.coords);
+        let global_xyz = resolved_grid_xyz[&g.gid];
 
         let nid = NodeId(coords.len());
         coords.push(global_xyz);
@@ -1623,6 +1819,14 @@ fn build_case_ir(
                 })?),
                 None => None,
             };
+            let m4 = match ps.mid4 {
+                Some(m) => Some(*external_ids.mat_ext_to_int.get(&m).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "PSHELL PID {ext_pid} references undefined MID4 {m}"
+                    ))
+                })?),
+                None => None,
+            };
             section = SectionSpec::Shell {
                 thickness: ps.thickness,
                 membrane_material_id: m1,
@@ -1630,6 +1834,7 @@ fn build_case_ir(
                 bending_inertia_ratio: ps.bending_inertia_ratio,
                 shear_material_id: m3,
                 shear_thickness_ratio: ps.shear_thickness_ratio,
+                coupling_material_id: m4,
                 z1: ps.z1,
                 z2: ps.z2,
                 k6rot: k6rot_value,
@@ -1638,6 +1843,32 @@ fn build_case_ir(
             if ps.nsm > 0.0 {
                 prop_nsm.insert(pid, ps.nsm);
             }
+        } else if let Some(pc) = raw_pcomps.get(&ext_pid) {
+            let mut plies = Vec::with_capacity(pc.plies.len());
+            for (k, rp) in pc.plies.iter().enumerate() {
+                let pmid = *external_ids.mat_ext_to_int.get(&rp.mid_ext).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "PCOMP/PCOMPG PID {ext_pid} ply {} references undefined MID {}",
+                        k + 1,
+                        rp.mid_ext
+                    ))
+                })?;
+                plies.push(CompositePly {
+                    material_id: pmid,
+                    thickness: rp.thickness,
+                    theta_deg: rp.theta_deg,
+                    sout: rp.sout,
+                });
+            }
+            section = SectionSpec::CompositeShell {
+                z0: pc.z0,
+                plies,
+                symmetric: pc.symmetric,
+                nsm: pc.nsm,
+                tref: pc.tref,
+                k6rot: k6rot_value,
+                z_offset: 0.0,
+            };
         }
         let names = prop_names.get(&ext_pid);
         let (name, aliases) = match names {
@@ -1693,8 +1924,8 @@ fn build_case_ir(
             el.pid
         };
 
-        let base_pid = if let Some((mid_ext, section)) = el.conrod_prop {
-            let mid = *external_ids.mat_ext_to_int.get(&mid_ext).ok_or_else(|| {
+        let base_pid = if let Some((mid_ext, section)) = &el.conrod_prop {
+            let mid = *external_ids.mat_ext_to_int.get(mid_ext).ok_or_else(|| {
                 DeckError::parse_error(
                     el.file.as_deref(),
                     el.line,
@@ -1710,7 +1941,7 @@ fn build_case_ir(
                     id: spid,
                     name: format!("CONROD_{}", el.eid),
                     material_id: mid,
-                    section,
+                    section: section.clone(),
                     aliases: Vec::new(),
                 },
             );
@@ -1744,16 +1975,21 @@ fn build_case_ir(
                             next_synth_pid += 1;
                             let mut pspec = properties[&base_pid].clone();
                             pspec.id = spid;
-                            if let SectionSpec::Shell {
-                                ref mut z_offset,
-                                ref mut shear_material_id,
-                                ..
-                            } = pspec.section
-                            {
-                                *z_offset = el.z_offset;
-                                if el.is_kirchhoff {
-                                    *shear_material_id = None;
+                            match &mut pspec.section {
+                                SectionSpec::Shell {
+                                    z_offset,
+                                    shear_material_id,
+                                    ..
+                                } => {
+                                    *z_offset = el.z_offset;
+                                    if el.is_kirchhoff {
+                                        *shear_material_id = None;
+                                    }
                                 }
+                                SectionSpec::CompositeShell { z_offset, .. } => {
+                                    *z_offset = el.z_offset;
+                                }
+                                _ => {}
                             }
                             if let Some(&nsm_v) = prop_nsm.get(&base_pid) {
                                 prop_nsm.insert(spid, nsm_v);
@@ -1765,16 +2001,21 @@ fn build_case_ir(
             } else {
                 base_pid_first_variant.insert(base_pid, key_variant);
                 if let Some(pspec) = properties.get_mut(&base_pid) {
-                    if let SectionSpec::Shell {
-                        ref mut z_offset,
-                        ref mut shear_material_id,
-                        ..
-                    } = pspec.section
-                    {
-                        *z_offset = el.z_offset;
-                        if el.is_kirchhoff {
-                            *shear_material_id = None;
+                    match &mut pspec.section {
+                        SectionSpec::Shell {
+                            z_offset,
+                            shear_material_id,
+                            ..
+                        } => {
+                            *z_offset = el.z_offset;
+                            if el.is_kirchhoff {
+                                *shear_material_id = None;
+                            }
                         }
+                        SectionSpec::CompositeShell { z_offset, .. } => {
+                            *z_offset = el.z_offset;
+                        }
+                        _ => {}
                     }
                 }
                 base_pid
@@ -1843,12 +2084,49 @@ fn build_case_ir(
         external_ids.elem_int_to_ext.push(el.eid);
         external_ids.elem_ext_to_int.insert(el.eid, elem_id);
 
+        let cordm_fid = if let Some(&cordm_cid) = raw_psolid_cordm.get(&el.pid) {
+            Some(*ext_cid_to_frame.get(&cordm_cid).ok_or_else(|| {
+                DeckError::parse_error(
+                    el.file.as_deref(),
+                    el.line,
+                    Some(&el.card_name),
+                    format!(
+                        "PSOLID {} references undefined CORDM coordinate system {}",
+                        el.pid, cordm_cid
+                    ),
+                )
+            })?)
+        } else {
+            None
+        };
+
+        let resolved_shell_orient = match el.shell_orient {
+            RawShellOrient::ThetaDeg(deg) => ShellMaterialOrientation::ThetaDeg(deg),
+            RawShellOrient::Mcid(cid) => {
+                let fid = *ext_cid_to_frame.get(&cid).ok_or_else(|| {
+                    DeckError::parse_error(
+                        el.file.as_deref(),
+                        el.line,
+                        Some(&el.card_name),
+                        format!(
+                            "{} {} references undefined MCID coordinate system {}",
+                            el.card_name, el.eid, cid
+                        ),
+                    )
+                })?;
+                ShellMaterialOrientation::Frame(fid)
+            }
+        };
+
         let block = blocks_map.entry((el.cell_type, pid)).or_insert_with(|| {
             let mut blk = ElementBlock::new(el.cell_type, pid);
             if el.cell_type == CellType::Hex8 {
                 if let Some(&formulation) = raw_psolid_formulations.get(&el.pid) {
                     blk.solid3d_formulation = formulation;
                 }
+            }
+            if let Some(fid) = cordm_fid {
+                blk.material_frame_id = Some(fid);
             }
             blk
         });
@@ -1940,6 +2218,8 @@ fn build_case_ir(
                     wb,
                 },
             )?;
+        } else if el.cell_type.dimension() == 2 {
+            block.push_shell_element_with_orient(elem_id, &vtk_nodes, resolved_shell_orient)?;
         } else {
             block.push_element(elem_id, &vtk_nodes)?;
         }
@@ -3143,22 +3423,49 @@ fn build_case_ir(
                     .get(&pspec.material_id)
                     .and_then(|m| m.params.get("rho").copied())
                     .unwrap_or(0.0);
-                if let SectionSpec::Shell { thickness, .. } = pspec.section {
-                    if let Some(&nsm) = prop_nsm.get(&pid) {
-                        if thickness > 0.0 {
-                            rho += nsm / thickness;
+                match &pspec.section {
+                    SectionSpec::Shell { thickness, .. } => {
+                        if let Some(&nsm) = prop_nsm.get(&pid) {
+                            if *thickness > 0.0 {
+                                rho += nsm / *thickness;
+                            }
                         }
                     }
-                } else if let SectionSpec::Rod { area, nsm, .. }
-                | SectionSpec::Beam { area, nsm, .. } = pspec.section
-                {
-                    if nsm > 0.0 {
-                        if area > 0.0 {
-                            rho += nsm / area;
+                    SectionSpec::CompositeShell {
+                        plies,
+                        symmetric,
+                        nsm,
+                        ..
+                    } => {
+                        let mult = if *symmetric { 2.0 } else { 1.0 };
+                        let total_t: f64 = mult * plies.iter().map(|p| p.thickness).sum::<f64>();
+                        let ply_mass: f64 = mult
+                            * plies
+                                .iter()
+                                .map(|p| {
+                                    let r = materials
+                                        .get(&p.material_id)
+                                        .map(|m| m.density())
+                                        .unwrap_or(0.0);
+                                    r * p.thickness
+                                })
+                                .sum::<f64>();
+                        rho = if total_t > 0.0 {
+                            (ply_mass + *nsm) / total_t
                         } else {
-                            rho = nsm;
+                            0.0
+                        };
+                    }
+                    SectionSpec::Rod { area, nsm, .. } | SectionSpec::Beam { area, nsm, .. } => {
+                        if *nsm > 0.0 {
+                            if *area > 0.0 {
+                                rho += *nsm / *area;
+                            } else {
+                                rho = *nsm;
+                            }
                         }
                     }
+                    _ => {}
                 }
                 let rho_phys = wtmass * rho;
                 lset.body_forces.push(BodyForce {
@@ -3350,6 +3657,83 @@ fn build_case_ir(
         }
     }
 
+    // --- 11b. Resolve Thermal Load Sets (TEMP, TEMPD, TEMPP1) ---
+    let mut thermal_load_sets: BTreeMap<u32, ThermalLoadSet> = BTreeMap::new();
+    for (&sid, &t_def) in &raw_tempds {
+        let uid = u32::try_from(sid).map_err(|_| {
+            DeckError::InvalidModel(format!("TEMPD SID {sid} must be non-negative u32"))
+        })?;
+        let tls = thermal_load_sets.entry(uid).or_insert_with(|| ThermalLoadSet {
+            id: uid,
+            name: format!("TEMP_{uid}"),
+            ..Default::default()
+        });
+        tls.default_temp = Some(t_def);
+    }
+    for te in &raw_temps {
+        let uid = u32::try_from(te.sid).map_err(|_| {
+            DeckError::parse_error(
+                te.file.as_deref(),
+                te.line,
+                Some("TEMP"),
+                format!("TEMP SID {} must be non-negative u32", te.sid),
+            )
+        })?;
+        let nid = mesh.external_ids.internal_node_id(te.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                te.file.as_deref(),
+                te.line,
+                Some("TEMP"),
+                format!("TEMP {} references undefined GRID {}", te.sid, te.gid),
+            )
+        })?;
+        let tls = thermal_load_sets.entry(uid).or_insert_with(|| ThermalLoadSet {
+            id: uid,
+            name: format!("TEMP_{uid}"),
+            ..Default::default()
+        });
+        tls.nodal_temps.insert(nid, te.temp);
+    }
+    for tp1 in &raw_tempp1s {
+        let uid = u32::try_from(tp1.sid).map_err(|_| {
+            DeckError::parse_error(
+                tp1.file.as_deref(),
+                tp1.line,
+                Some("TEMPP1"),
+                format!("TEMPP1 SID {} must be non-negative u32", tp1.sid),
+            )
+        })?;
+        let tls = thermal_load_sets.entry(uid).or_insert_with(|| ThermalLoadSet {
+            id: uid,
+            name: format!("TEMP_{uid}"),
+            ..Default::default()
+        });
+        let load = ShellThermalLoad {
+            t_avg: tp1.t_avg,
+            t_prime: tp1.t_prime,
+        };
+        for &eid_ext in &tp1.eids {
+            if let Some(&(eid, _, _, _)) = elem_lookup.get(&eid_ext) {
+                tls.shell_temp_gradients.insert(eid, load);
+            } else {
+                return Err(DeckError::parse_error(
+                    tp1.file.as_deref(),
+                    tp1.line,
+                    Some("TEMPP1"),
+                    format!("TEMPP1 {} references undefined EID {}", tp1.sid, eid_ext),
+                ));
+            }
+        }
+        for &(start, end) in &tp1.eid_ranges {
+            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            for (&eid_ext, &(eid, _, _, _)) in &elem_lookup {
+                if eid_ext >= lo && eid_ext <= hi {
+                    tls.shell_temp_gradients.insert(eid, load);
+                }
+            }
+        }
+    }
+
     // --- 12. Build IndependentLoadCases (NASTRAN SUBCASE NEVER chained into SequentialSteps!) ---
     let mut constraint_sets: BTreeMap<u32, ConstraintSet> = BTreeMap::new();
     let mut combo_cset_cache: BTreeMap<(Option<i64>, Option<i64>), u32> = BTreeMap::new();
@@ -3367,12 +3751,15 @@ fn build_case_ir(
         let default_spc = spc_sets.keys().next().copied();
         let default_mpc = mpc_sets.keys().next().copied();
         let default_load = final_load_sets.keys().next().copied().map(|v| v as i64);
+        let default_temp = thermal_load_sets.keys().next().copied().map(|v| v as i64);
         vec![ParsedSubcase {
             id: 1,
             label: Some("DEFAULT".to_string()),
             spc: default_spc,
             mpc: default_mpc,
             load: default_load,
+            temp_load: default_temp,
+            temp_init: None,
         }]
     } else {
         subcases
@@ -3386,10 +3773,38 @@ fn build_case_ir(
                     DeckError::InvalidModel(format!("SUBCASE {} LOAD={lid} invalid", sc.id))
                 })?;
                 if !final_load_sets.contains_key(&uid) {
-                    // Create empty load set if referenced by Case Control without bulk cards?
-                    // Better: fail clearly on missing load set.
                     return Err(DeckError::InvalidModel(format!(
                         "SUBCASE {} references undefined LOAD set {lid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let temp_load_set_id = match sc.temp_load {
+            Some(tid) => {
+                let uid = u32::try_from(tid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} TEMP(LOAD)={tid} invalid", sc.id))
+                })?;
+                if !thermal_load_sets.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined TEMPERATURE set {tid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let temp_init_set_id = match sc.temp_init {
+            Some(tid) => {
+                let uid = u32::try_from(tid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} TEMP(INIT)={tid} invalid", sc.id))
+                })?;
+                if !thermal_load_sets.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined TEMPERATURE(INITIAL) set {tid}",
                         sc.id
                     )));
                 }
@@ -3477,6 +3892,8 @@ fn build_case_ir(
             name,
             load_set_id,
             constraint_set_id,
+            temp_load_set_id,
+            temp_init_set_id,
         });
     }
 
@@ -3494,10 +3911,11 @@ fn build_case_ir(
             "NO" | "N" => Some(false),
             _ => None,
         })
-        .or(if has_discrete_or_1d {
+        .or(if has_discrete_or_1d || k6rot_value == 0.0 {
             // NASTRAN SOL 101 defaults AUTOSPC=YES; enabling it when 1D/RBE3/bushing/spring
-            // elements are present removes uncoupled local zero-stiffness nodal DOFs (e.g.
-            // transverse CROD DOFs) while preserving RHS-only factorization reuse on solid models.
+            // elements or PARAM,K6ROT,0.0 are present removes uncoupled local zero-stiffness
+            // nodal DOFs (e.g. transverse CROD DOFs or coplanar shell RZ) while preserving
+            // RHS-only factorization reuse on solid models.
             Some(true)
         } else {
             None
@@ -3524,6 +3942,7 @@ fn build_case_ir(
         scalar_masses,
         scalar_points,
         wtmass,
+        thermal_load_sets,
     };
 
     case.validate()?;
@@ -3564,6 +3983,8 @@ fn parse_case_control(
     let mut global_spc: Option<i64> = None;
     let mut global_mpc: Option<i64> = None;
     let mut global_load: Option<i64> = None;
+    let mut global_temp_load: Option<i64> = None;
+    let mut global_temp_init: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -3586,6 +4007,8 @@ fn parse_case_control(
                 spc: global_spc,
                 mpc: global_mpc,
                 load: global_load,
+                temp_load: global_temp_load,
+                temp_init: global_temp_init,
             });
             in_subcase = true;
             report.record(
@@ -3701,6 +4124,59 @@ fn parse_case_control(
                     ReportItem::exact("LOAD=", Some(format!("LOAD({val})")), "Case Control LOAD selection")
                         .with_source(cl.file.clone(), Some(cl.line)),
                 );
+            }
+        } else if matches_nastran_abbrev(&key_base, "TEMPERATURE", 4) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                let modifier = lhs_raw
+                    .split_once('(')
+                    .and_then(|(_, after)| after.split(')').next())
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                let is_init = matches_nastran_abbrev(&modifier, "INITIAL", 4);
+                let is_mat_only = matches_nastran_abbrev(&modifier, "MATERIAL", 3);
+                if is_init {
+                    if in_subcase {
+                        if let Some(sc) = subcases.last_mut() {
+                            sc.temp_init = Some(val);
+                        }
+                    } else {
+                        global_temp_init = Some(val);
+                    }
+                    report.record(
+                        ReportItem::exact(
+                            "TEMPERATURE(INITIAL)",
+                            Some(format!("TEMP_INIT({val})")),
+                            "Case Control initial reference temperature selection",
+                        )
+                        .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                } else if is_mat_only {
+                    report.record(
+                        ReportItem::ignored_non_physical(
+                            "TEMPERATURE(MATERIAL)",
+                            format!("Material temperature reference set {val} noted"),
+                        )
+                        .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                } else {
+                    // Bare TEMPERATURE=sid, TEMPERATURE(LOAD)=sid, or TEMPERATURE(BOTH)=sid
+                    // all select the static thermal load set `sid` (with T_ref from INITIAL or MAT.TREF).
+                    if in_subcase {
+                        if let Some(sc) = subcases.last_mut() {
+                            sc.temp_load = Some(val);
+                        }
+                    } else {
+                        global_temp_load = Some(val);
+                    }
+                    report.record(
+                        ReportItem::exact(
+                            "TEMPERATURE",
+                            Some(format!("TEMP_LOAD({val})")),
+                            "Case Control static thermal load selection",
+                        )
+                        .with_source(cl.file.clone(), Some(cl.line)),
+                    );
+                }
             }
         } else if is_non_physical_case_control_key(&key_base) {
             report.record(
@@ -3842,23 +4318,15 @@ fn classify_param_card(
             parse_nastran_f64(&param_val)
         };
         match parsed_val {
-            Ok(v) if v.is_finite() && v > 0.0 => {
+            Ok(v) if v.is_finite() && v >= 0.0 => {
+                let desc = if v == 0.0 {
+                    "Shell drilling stiffness disabled (PARAM,K6ROT,0.0; AutoSpc handles zero-stiffness coplanar drilling DOFs)".to_string()
+                } else {
+                    format!("Shell drilling stiffness parameter PARAM,K6ROT,{v}")
+                };
                 report.record(
-                    ReportItem::exact(
-                        card_tag,
-                        Some(format!("Shell.k6rot({v})")),
-                        format!("Shell drilling stiffness parameter PARAM,K6ROT,{v}"),
-                    )
-                    .with_source(card.file.clone(), Some(card.line)),
-                );
-            }
-            Ok(v) if v == 0.0 => {
-                report.record(
-                    ReportItem::unsupported_physics(
-                        card_tag,
-                        "PARAM,K6ROT,0.0 disables shell drilling stiffness and requires AUTOSPC for coplanar shell nodes (Fail-Closed)",
-                    )
-                    .with_source(card.file.clone(), Some(card.line)),
+                    ReportItem::exact(card_tag, Some(format!("Shell.k6rot({v})")), desc)
+                        .with_source(card.file.clone(), Some(card.line)),
                 );
             }
             _ => {
@@ -4173,6 +4641,7 @@ fn parse_crod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
         cell_type: CellType::Line2,
         nodes_ext: vec![g1, g2],
         z_offset: 0.0,
+        shell_orient: RawShellOrient::default(),
         is_kirchhoff: false,
         beam_aux: None,
         conrod_prop: None,
@@ -4197,6 +4666,7 @@ fn parse_conrod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
         cell_type: CellType::Line2,
         nodes_ext: vec![g1, g2],
         z_offset: 0.0,
+        shell_orient: RawShellOrient::default(),
         is_kirchhoff: false,
         beam_aux: None,
         conrod_prop: Some((
@@ -4327,6 +4797,7 @@ fn parse_cbar_or_cbeam(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckEr
             cell_type: CellType::Line2,
             nodes_ext: vec![ga, gb],
             z_offset: 0.0,
+            shell_orient: RawShellOrient::default(),
             is_kirchhoff: false,
             beam_aux: Some(RawBeamAux {
                 pid_explicit: pid_opt.is_some(),
@@ -4813,6 +5284,12 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
         });
     }
 
+    let shell_orient = match card.name.as_str() {
+        "CTRIA3" | "CTRIA3K" => parse_shell_orient_field(card, 5)?,
+        "CQUAD4" | "CQUAD4K" => parse_shell_orient_field(card, 6)?,
+        "CQUAD8" => parse_shell_orient_field(card, 14)?,
+        _ => RawShellOrient::default(),
+    };
     let z_offset = match card.name.as_str() {
         "CTRIA3" | "CTRIA3K" => opt_f64(card, 6)?.unwrap_or(0.0),
         "CQUAD4" | "CQUAD4K" => opt_f64(card, 7)?.unwrap_or(0.0),
@@ -4943,6 +5420,7 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
             cell_type,
             nodes_ext: nodes,
             z_offset,
+            shell_orient,
             is_kirchhoff,
             beam_aux: None,
             conrod_prop: None,
@@ -4964,6 +5442,7 @@ fn parse_mat1(
     let nu_opt = opt_f64(card, 3)?;
     let rho_opt = opt_f64(card, 4)?;
     let alpha_opt = opt_f64(card, 5)?;
+    let tref_opt = opt_f64(card, 6)?;
 
     let mut params = BTreeMap::new();
     let incomplete_reason = match (e_opt, g_opt, nu_opt) {
@@ -5016,6 +5495,9 @@ fn parse_mat1(
     }
     if let Some(alpha) = alpha_opt {
         params.insert("alpha".to_string(), alpha);
+    }
+    if let Some(tref) = tref_opt {
+        params.insert("tref".to_string(), tref);
     }
 
     let (name, aliases) = match mat_names.get(&mid) {
@@ -5497,73 +5979,613 @@ fn parse_load_combo(card: &RawBulkCard) -> Result<RawLoadCombo, DeckError> {
     })
 }
 
-fn resolve_cord2_frames(
-    raw: &BTreeMap<i64, RawCord2>,
-) -> Result<BTreeMap<i64, LocalFrame>, DeckError> {
-    let mut resolved: BTreeMap<i64, LocalFrame> = BTreeMap::new();
-    resolved.insert(0, LocalFrame::global());
+fn parse_cord1(card: &RawBulkCard) -> Result<Vec<RawCord1>, DeckError> {
+    let kind = match card.name.as_str() {
+        "CORD1R" => FrameKind::Rectangular,
+        "CORD1C" => FrameKind::Cylindrical,
+        "CORD1S" => FrameKind::Spherical,
+        _ => unreachable!(),
+    };
+    let mut out = Vec::new();
+    for base in [0usize, 4usize] {
+        if let Some(cid) = opt_i64(card, base)? {
+            let g1 = req_i64(card, base + 1, "G1")?;
+            let g2 = req_i64(card, base + 2, "G2")?;
+            let g3 = req_i64(card, base + 3, "G3")?;
+            out.push(RawCord1 {
+                cid,
+                kind,
+                g1,
+                g2,
+                g3,
+                file: card.file.clone(),
+                line: card.line,
+            });
+        }
+    }
+    Ok(out)
+}
 
-    let mut remaining: BTreeSet<i64> = raw.keys().copied().collect();
-    while !remaining.is_empty() {
+fn parse_shell_orient_field(card: &RawBulkCard, idx: usize) -> Result<RawShellOrient, DeckError> {
+    let raw = card.fields.get(idx).map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return Ok(RawShellOrient::ThetaDeg(0.0));
+    }
+    if looks_like_nastran_float(raw) {
+        let deg = parse_nastran_f64(raw).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        Ok(RawShellOrient::ThetaDeg(deg))
+    } else {
+        let cid = parse_nastran_i64(raw).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        if cid < 0 {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some(&card.name),
+                format!("MCID must be non-negative, got {cid}"),
+            ));
+        }
+        Ok(RawShellOrient::Mcid(cid))
+    }
+}
+
+fn parse_mat8(
+    card: &RawBulkCard,
+    mat_names: &HashMap<i64, Vec<String>>,
+) -> Result<(i64, MaterialSpec), DeckError> {
+    let mid = req_i64(card, 0, "MID")?;
+    let e1 = opt_f64(card, 1)?.ok_or_else(|| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MAT8"),
+            format!("MAT8 {mid} requires E1"),
+        )
+    })?;
+    let e2 = opt_f64(card, 2)?.ok_or_else(|| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MAT8"),
+            format!("MAT8 {mid} requires E2"),
+        )
+    })?;
+    let nu12 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let g12 = opt_f64(card, 4)?.ok_or_else(|| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MAT8"),
+            format!("MAT8 {mid} requires G12"),
+        )
+    })?;
+    let g1z = opt_f64(card, 5)?.filter(|&v| v > 0.0).unwrap_or(g12);
+    let g2z = opt_f64(card, 6)?.filter(|&v| v > 0.0).unwrap_or(g12);
+    let rho = opt_f64(card, 7)?;
+    let a1 = opt_f64(card, 8)?;
+    let a2 = opt_f64(card, 9)?;
+    let tref = opt_f64(card, 10)?;
+
+    let mut params = BTreeMap::new();
+    params.insert("E1".to_string(), e1);
+    params.insert("E2".to_string(), e2);
+    params.insert("nu12".to_string(), nu12);
+    params.insert("G12".to_string(), g12);
+    params.insert("G1Z".to_string(), g1z);
+    params.insert("G2Z".to_string(), g2z);
+    if let Some(v) = rho {
+        params.insert("rho".to_string(), v);
+    }
+    if let Some(v) = a1 {
+        params.insert("a1".to_string(), v);
+    }
+    if let Some(v) = a2 {
+        params.insert("a2".to_string(), v);
+    }
+    if let Some(v) = tref {
+        params.insert("tref".to_string(), v);
+    }
+
+    let (name, aliases) = match mat_names.get(&mid) {
+        Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
+        _ => (format!("MAT_{mid}"), Vec::new()),
+    };
+
+    Ok((
+        mid,
+        MaterialSpec {
+            id: MaterialId(mid as u32),
+            name,
+            model_plugin_id: ORTHOTROPIC2D_PLUGIN_ID.to_string(),
+            params,
+            aliases,
+        },
+    ))
+}
+
+fn parse_mat2(
+    card: &RawBulkCard,
+    mat_names: &HashMap<i64, Vec<String>>,
+) -> Result<(i64, MaterialSpec), DeckError> {
+    let mid = req_i64(card, 0, "MID")?;
+    let g11 = opt_f64(card, 1)?.unwrap_or(0.0);
+    let g12 = opt_f64(card, 2)?.unwrap_or(0.0);
+    let g13 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let g22 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let g23 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let g33 = opt_f64(card, 6)?.unwrap_or(0.0);
+    let rho = opt_f64(card, 7)?;
+    let a1 = opt_f64(card, 8)?;
+    let a2 = opt_f64(card, 9)?;
+    let a3 = opt_f64(card, 10)?;
+    let tref = opt_f64(card, 11)?;
+
+    let mut params = BTreeMap::new();
+    params.insert("G11".to_string(), g11);
+    params.insert("G12".to_string(), g12);
+    params.insert("G13".to_string(), g13);
+    params.insert("G22".to_string(), g22);
+    params.insert("G23".to_string(), g23);
+    params.insert("G33".to_string(), g33);
+    if let Some(v) = rho {
+        params.insert("rho".to_string(), v);
+    }
+    if let Some(v) = a1 {
+        params.insert("a1".to_string(), v);
+    }
+    if let Some(v) = a2 {
+        params.insert("a2".to_string(), v);
+    }
+    if let Some(v) = a3 {
+        params.insert("a3".to_string(), v);
+    }
+    if let Some(v) = tref {
+        params.insert("tref".to_string(), v);
+    }
+
+    let (name, aliases) = match mat_names.get(&mid) {
+        Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
+        _ => (format!("MAT_{mid}"), Vec::new()),
+    };
+
+    Ok((
+        mid,
+        MaterialSpec {
+            id: MaterialId(mid as u32),
+            name,
+            model_plugin_id: ANISOTROPIC2D_PLUGIN_ID.to_string(),
+            params,
+            aliases,
+        },
+    ))
+}
+
+fn parse_mat9(
+    card: &RawBulkCard,
+    mat_names: &HashMap<i64, Vec<String>>,
+) -> Result<(i64, MaterialSpec), DeckError> {
+    let mid = req_i64(card, 0, "MID")?;
+    const KEYS: [&str; 21] = [
+        "G11", "G12", "G13", "G14", "G15", "G16", "G22", "G23", "G24", "G25", "G26", "G33",
+        "G34", "G35", "G36", "G44", "G45", "G46", "G55", "G56", "G66",
+    ];
+    let mut params = BTreeMap::new();
+    for (offset, key) in KEYS.iter().enumerate() {
+        let val = opt_f64(card, 1 + offset)?.unwrap_or(0.0);
+        params.insert((*key).to_string(), val);
+    }
+    if let Some(rho) = opt_f64(card, 22)? {
+        params.insert("rho".to_string(), rho);
+    }
+    for (k, key) in ["a1", "a2", "a3", "a4", "a5", "a6"].iter().enumerate() {
+        if let Some(v) = opt_f64(card, 23 + k)? {
+            params.insert((*key).to_string(), v);
+        }
+    }
+    if let Some(tref) = opt_f64(card, 29)? {
+        params.insert("tref".to_string(), tref);
+    }
+
+    let (name, aliases) = match mat_names.get(&mid) {
+        Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
+        _ => (format!("MAT_{mid}"), Vec::new()),
+    };
+
+    Ok((
+        mid,
+        MaterialSpec {
+            id: MaterialId(mid as u32),
+            name,
+            model_plugin_id: ANISOTROPIC3D_PLUGIN_ID.to_string(),
+            params,
+            aliases,
+        },
+    ))
+}
+
+fn parse_pcomp(card: &RawBulkCard) -> Result<(i64, RawPcompSpec), DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let z0 = opt_f64(card, 1)?;
+    let nsm = opt_f64(card, 2)?.unwrap_or(0.0);
+    let tref = opt_f64(card, 5)?;
+    let lam = card
+        .fields
+        .get(7)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let symmetric = lam == "SYM";
+    if !lam.is_empty() && !symmetric {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("PCOMP"),
+            format!("PCOMP {pid} has unsupported LAM option `{lam}` (only blank or SYM supported)"),
+        ));
+    }
+
+    let mut plies = Vec::new();
+    let mut last_mid: Option<i64> = None;
+    let mut pos = 8usize;
+    while pos < card.fields.len() {
+        let mid_opt = opt_i64(card, pos)?;
+        let t_opt = opt_f64(card, pos + 1)?;
+        let theta = opt_f64(card, pos + 2)?.unwrap_or(0.0);
+        let sout = card
+            .fields
+            .get(pos + 3)
+            .map(|s| s.trim().eq_ignore_ascii_case("YES"))
+            .unwrap_or(false);
+        if mid_opt.is_none() && t_opt.is_none() {
+            pos += 4;
+            continue;
+        }
+        let mid_ext = mid_opt.or(last_mid).ok_or_else(|| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PCOMP"),
+                format!("PCOMP {pid} ply missing MID"),
+            )
+        })?;
+        let thickness = t_opt.ok_or_else(|| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PCOMP"),
+                format!("PCOMP {pid} ply missing thickness T"),
+            )
+        })?;
+        last_mid = Some(mid_ext);
+        plies.push(RawPcompPly {
+            mid_ext,
+            thickness,
+            theta_deg: theta,
+            sout,
+        });
+        pos += 4;
+    }
+
+    if plies.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("PCOMP"),
+            format!("PCOMP {pid} defines zero plies"),
+        ));
+    }
+
+    Ok((
+        pid,
+        RawPcompSpec {
+            z0,
+            nsm,
+            tref,
+            symmetric,
+            plies,
+        },
+    ))
+}
+
+fn parse_pcompg(card: &RawBulkCard) -> Result<(i64, RawPcompSpec), DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let z0 = opt_f64(card, 1)?;
+    let nsm = opt_f64(card, 2)?.unwrap_or(0.0);
+    let tref = opt_f64(card, 5)?;
+    let lam = card
+        .fields
+        .get(7)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let symmetric = lam == "SYM";
+    if !lam.is_empty() && !symmetric {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("PCOMPG"),
+            format!("PCOMPG {pid} has unsupported LAM option `{lam}` (only blank or SYM supported)"),
+        ));
+    }
+
+    let mut plies = Vec::new();
+    let mut last_mid: Option<i64> = None;
+    let mut pos = 8usize;
+    while pos < card.fields.len() {
+        let gplyid = opt_i64(card, pos)?;
+        let mid_opt = opt_i64(card, pos + 1)?;
+        let t_opt = opt_f64(card, pos + 2)?;
+        let theta = opt_f64(card, pos + 3)?.unwrap_or(0.0);
+        let sout = card
+            .fields
+            .get(pos + 4)
+            .map(|s| s.trim().eq_ignore_ascii_case("YES"))
+            .unwrap_or(false);
+        if gplyid.is_none() && mid_opt.is_none() && t_opt.is_none() {
+            pos += 8;
+            continue;
+        }
+        let mid_ext = mid_opt.or(last_mid).ok_or_else(|| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PCOMPG"),
+                format!("PCOMPG {pid} ply missing MID"),
+            )
+        })?;
+        let thickness = t_opt.ok_or_else(|| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PCOMPG"),
+                format!("PCOMPG {pid} ply missing thickness T"),
+            )
+        })?;
+        last_mid = Some(mid_ext);
+        plies.push(RawPcompPly {
+            mid_ext,
+            thickness,
+            theta_deg: theta,
+            sout,
+        });
+        pos += 8;
+    }
+
+    if plies.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("PCOMPG"),
+            format!("PCOMPG {pid} defines zero plies"),
+        ));
+    }
+
+    Ok((
+        pid,
+        RawPcompSpec {
+            z0,
+            nsm,
+            tref,
+            symmetric,
+            plies,
+        },
+    ))
+}
+
+fn parse_temp(card: &RawBulkCard) -> Result<Vec<RawTempEntry>, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let mut out = Vec::new();
+    for slot in [1usize, 3, 5] {
+        if let Some(gid) = opt_i64(card, slot)? {
+            let temp = opt_f64(card, slot + 1)?.unwrap_or(0.0);
+            out.push(RawTempEntry {
+                sid,
+                gid,
+                temp,
+                file: card.file.clone(),
+                line: card.line,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_tempd(card: &RawBulkCard) -> Result<Vec<(i64, f64)>, DeckError> {
+    let mut out = Vec::new();
+    for slot in [0usize, 2, 4, 6] {
+        if let Some(sid) = opt_i64(card, slot)? {
+            let temp = opt_f64(card, slot + 1)?.unwrap_or(0.0);
+            out.push((sid, temp));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_tempp1(card: &RawBulkCard) -> Result<RawTempp1Entry, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let eid1 = req_i64(card, 1, "EID1")?;
+    let t_avg = opt_f64(card, 2)?.unwrap_or(0.0);
+    let t_prime = opt_f64(card, 3)?.unwrap_or(0.0);
+    let mut eids = vec![eid1];
+    let mut eid_ranges = Vec::new();
+    if card.fields.len() > 8 {
+        let (extra_eids, extra_ranges) = parse_int_list_with_thru(&card.fields[8..], card, false)?;
+        eids.extend(extra_eids);
+        for (a, b, _step) in extra_ranges {
+            eid_ranges.push((a, b));
+        }
+    }
+    Ok(RawTempp1Entry {
+        sid,
+        eids,
+        eid_ranges,
+        t_avg,
+        t_prime,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn build_local_frame_from_points(
+    cid: i64,
+    kind: FrameKind,
+    a_g: [f64; 3],
+    b_g: [f64; 3],
+    c_g: [f64; 3],
+    card_tag: &str,
+    file: Option<&str>,
+    line: usize,
+) -> Result<LocalFrame, DeckError> {
+    let z_vec = sub3(b_g, a_g);
+    let e3 = normalize3(z_vec).ok_or_else(|| {
+        DeckError::parse_error(
+            file,
+            line,
+            Some(card_tag),
+            format!("{card_tag} {cid} has degenerate A==B z-axis"),
+        )
+    })?;
+    let ac = sub3(c_g, a_g);
+    let y_vec = cross3(e3, ac);
+    let e2 = normalize3(y_vec).ok_or_else(|| {
+        DeckError::parse_error(
+            file,
+            line,
+            Some(card_tag),
+            format!("{card_tag} {cid} has collinear points A, B, C"),
+        )
+    })?;
+    let e1 = cross3(e2, e3);
+    Ok(LocalFrame {
+        id: FrameId(cid as u32),
+        kind,
+        origin: a_g,
+        axes: [e1, e2, e3],
+    })
+}
+
+fn resolve_frames_and_grids(
+    raw_cord2s: &BTreeMap<i64, RawCord2>,
+    raw_cord1s: &BTreeMap<i64, RawCord1>,
+    raw_grids: &[RawGrid],
+    raw_grdset: Option<&RawGrdset>,
+) -> Result<(BTreeMap<i64, LocalFrame>, HashMap<i64, [f64; 3]>), DeckError> {
+    let mut resolved_frames: BTreeMap<i64, LocalFrame> = BTreeMap::new();
+    resolved_frames.insert(0, LocalFrame::global());
+    let mut resolved_grids: HashMap<i64, [f64; 3]> = HashMap::with_capacity(raw_grids.len());
+
+    let mut rem_cord2: BTreeSet<i64> = raw_cord2s.keys().copied().collect();
+    let mut rem_cord1: BTreeSet<i64> = raw_cord1s.keys().copied().collect();
+    let mut rem_grid_indices: Vec<usize> = (0..raw_grids.len()).collect();
+
+    loop {
         let mut progressed = false;
-        let snapshot: Vec<i64> = remaining.iter().copied().collect();
-        for cid in snapshot {
-            let def = &raw[&cid];
-            if let Some(ref_frame) = resolved.get(&def.rid).copied() {
+
+        // 1. Resolve any CORD2* whose reference frame RID is already resolved.
+        let c2_snap: Vec<i64> = rem_cord2.iter().copied().collect();
+        for cid in c2_snap {
+            let def = &raw_cord2s[&cid];
+            if let Some(ref_frame) = resolved_frames.get(&def.rid).copied() {
                 let a_g = transform_point_to_global(&ref_frame, def.a);
                 let b_g = transform_point_to_global(&ref_frame, def.b);
                 let c_g = transform_point_to_global(&ref_frame, def.c);
-
-                let z_vec = sub3(b_g, a_g);
-                let e3 = normalize3(z_vec).ok_or_else(|| {
-                    DeckError::parse_error(
-                        def.file.as_deref(),
-                        def.line,
-                        Some("CORD2"),
-                        format!("CORD2 {cid} has degenerate A==B z-axis"),
-                    )
-                })?;
-                let ac = sub3(c_g, a_g);
-                let y_vec = cross3(e3, ac);
-                let e2 = normalize3(y_vec).ok_or_else(|| {
-                    DeckError::parse_error(
-                        def.file.as_deref(),
-                        def.line,
-                        Some("CORD2"),
-                        format!("CORD2 {cid} has collinear points A, B, C"),
-                    )
-                })?;
-                let e1 = cross3(e2, e3);
-                resolved.insert(
+                let frame = build_local_frame_from_points(
                     cid,
-                    LocalFrame {
-                        id: FrameId(cid as u32),
-                        kind: def.kind,
-                        origin: a_g,
-                        axes: [e1, e2, e3],
-                    },
-                );
-                remaining.remove(&cid);
+                    def.kind,
+                    a_g,
+                    b_g,
+                    c_g,
+                    "CORD2",
+                    def.file.as_deref(),
+                    def.line,
+                )?;
+                resolved_frames.insert(cid, frame);
+                rem_cord2.remove(&cid);
                 progressed = true;
             }
         }
+
+        // 2. Resolve any GRID whose position frame CP is already resolved.
+        let mut next_rem_grids = Vec::with_capacity(rem_grid_indices.len());
+        for idx in rem_grid_indices {
+            let g = &raw_grids[idx];
+            let cp = g.cp.or_else(|| raw_grdset.and_then(|gs| gs.cp)).unwrap_or(0);
+            if let Some(cp_frame) = resolved_frames.get(&cp) {
+                let xyz = transform_point_to_global(cp_frame, g.coords);
+                resolved_grids.insert(g.gid, xyz);
+                progressed = true;
+            } else {
+                next_rem_grids.push(idx);
+            }
+        }
+        rem_grid_indices = next_rem_grids;
+
+        // 3. Resolve any CORD1* whose three defining GRIDs (G1, G2, G3) are resolved.
+        let c1_snap: Vec<i64> = rem_cord1.iter().copied().collect();
+        for cid in c1_snap {
+            let def = &raw_cord1s[&cid];
+            if let (Some(&a_g), Some(&b_g), Some(&c_g)) = (
+                resolved_grids.get(&def.g1),
+                resolved_grids.get(&def.g2),
+                resolved_grids.get(&def.g3),
+            ) {
+                let frame = build_local_frame_from_points(
+                    cid,
+                    def.kind,
+                    a_g,
+                    b_g,
+                    c_g,
+                    "CORD1",
+                    def.file.as_deref(),
+                    def.line,
+                )?;
+                resolved_frames.insert(cid, frame);
+                rem_cord1.remove(&cid);
+                progressed = true;
+            }
+        }
+
+        if rem_cord2.is_empty() && rem_cord1.is_empty() && rem_grid_indices.is_empty() {
+            break;
+        }
         if !progressed {
-            let first_cid = *remaining.iter().next().unwrap();
-            let def = &raw[&first_cid];
-            return Err(DeckError::parse_error(
-                def.file.as_deref(),
-                def.line,
-                Some("CORD2"),
-                format!(
-                    "CORD2 {first_cid} references missing or cyclic RID {}",
-                    def.rid
-                ),
-            ));
+            if let Some(&cid) = rem_cord2.iter().next() {
+                let def = &raw_cord2s[&cid];
+                return Err(DeckError::parse_error(
+                    def.file.as_deref(),
+                    def.line,
+                    Some("CORD2"),
+                    format!("CORD2 {cid} references missing or cyclic RID {}", def.rid),
+                ));
+            }
+            if let Some(&cid) = rem_cord1.iter().next() {
+                let def = &raw_cord1s[&cid];
+                return Err(DeckError::parse_error(
+                    def.file.as_deref(),
+                    def.line,
+                    Some("CORD1"),
+                    format!(
+                        "CORD1 {cid} references missing or cyclic GRID(s) ({}, {}, {})",
+                        def.g1, def.g2, def.g3
+                    ),
+                ));
+            }
+            if let Some(&idx) = rem_grid_indices.first() {
+                let g = &raw_grids[idx];
+                let cp = g.cp.or_else(|| raw_grdset.and_then(|gs| gs.cp)).unwrap_or(0);
+                return Err(DeckError::parse_error(
+                    g.file.as_deref(),
+                    g.line,
+                    Some("GRID"),
+                    format!("GRID {} references missing or cyclic CP frame {}", g.gid, cp),
+                ));
+            }
         }
     }
 
-    resolved.remove(&0);
-    Ok(resolved)
+    resolved_frames.remove(&0);
+    Ok((resolved_frames, resolved_grids))
 }
 
 /// Transforms a point given in `frame`'s native coordinates (Rectangular `[x,y,z]`,

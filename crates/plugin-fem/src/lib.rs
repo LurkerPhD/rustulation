@@ -24,10 +24,11 @@ pub use assembly::{
 };
 pub use beam::{
     beam_body_forces_global, beam_condense_pins, beam_geometry, beam_global_stiffness,
-    beam_local_stiffness, beam_pload1_global, beam_recover, beam_transform_matrix,
-    rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12, rod_recover_6,
-    rod_stiffness_12x12, rod_stiffness_6x6, BeamGeometry, BeamMaterial, BeamProperties,
-    RodGeometry, RodProperties,
+    beam_local_stiffness, beam_pload1_global, beam_recover, beam_recover_with_thermal,
+    beam_thermal_loads_global, beam_transform_matrix, rod_body_forces_12, rod_body_forces_6,
+    rod_geometry, rod_recover_12, rod_recover_12_with_thermal, rod_recover_6,
+    rod_recover_6_with_thermal, rod_stiffness_12x12, rod_stiffness_6x6, rod_thermal_loads_12,
+    rod_thermal_loads_6, BeamGeometry, BeamMaterial, BeamProperties, RodGeometry, RodProperties,
 };
 pub use constraints::{
     assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count, expand_rbe3_rows,
@@ -60,8 +61,8 @@ pub use hex20::{
     quad8_face_3d_traction_uniform, Hex20GeometryAtPoint, Hex20Shape,
 };
 pub use hex8::{
-    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_eas21_ba,
-    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
+    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_condensed_thermal_loads,
+    hex8_eas21_ba, hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
     hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_geometry_at,
     hex8_recover_linear_internal_modes, hex8_shape, hex8_strain_at, quad4_face_3d_pressure,
     quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform, solve_dense_linear_system,
@@ -82,12 +83,15 @@ pub use quad8::{
     QUAD8_GAUSS_WEIGHTS,
 };
 pub use shell::{
-    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness,
-    quad4_shell_surface_traction, quad8_shell_body_forces, quad8_shell_geometry,
-    quad8_shell_recover, quad8_shell_stiffness, quad8_shell_surface_traction,
-    tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover, tri3_shell_stiffness,
-    tri3_shell_surface_traction, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
-    ShellFrame, Tri3ShellGeometry,
+    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover,
+    quad4_shell_recover_with_thermal, quad4_shell_stiffness, quad4_shell_surface_traction,
+    quad4_shell_thermal_loads, quad8_shell_body_forces, quad8_shell_geometry,
+    quad8_shell_recover, quad8_shell_recover_with_thermal, quad8_shell_stiffness,
+    quad8_shell_surface_traction, quad8_shell_thermal_loads, shell_element_theta_rad,
+    tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover,
+    tri3_shell_recover_with_thermal, tri3_shell_stiffness, tri3_shell_surface_traction,
+    tri3_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    ShellElemThermal, ShellFrame, Tri3ShellGeometry,
 };
 pub use smoothing::{
     fem_smooth_average_descriptor, fem_smooth_spr_descriptor, smooth_nodal_stresses,
@@ -635,6 +639,8 @@ mod tests {
                 name: "LC1".to_string(),
                 load_set_id: Some(1),
                 constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -645,6 +651,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         }
     }
 
@@ -659,7 +666,7 @@ mod tests {
             ),
             (SectionSpec::Solid2DPlaneStrain, MatrixStorage::General),
         ] {
-            let case = build_test_case(mesh.clone(), section);
+            let case = build_test_case(mesh.clone(), section.clone());
             let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
 
             let asm_det = FemAssembler::new(FemAssemblyConfig {
@@ -1210,6 +1217,8 @@ mod tests {
                 name: "LC1".to_string(),
                 load_set_id: Some(1),
                 constraint_set_id: None,
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1220,6 +1229,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1369,6 +1379,8 @@ mod tests {
                 name: "LC1".to_string(),
                 load_set_id: Some(1),
                 constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1379,6 +1391,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
 
         let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
@@ -1553,6 +1566,8 @@ mod tests {
                 name: "LC1".to_string(),
                 load_set_id: None,
                 constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1563,6 +1578,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1941,6 +1957,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
@@ -2039,6 +2056,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig::default())

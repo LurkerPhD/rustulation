@@ -13,22 +13,25 @@ use kernel::plugin::{
 };
 use kernel::telemetry::KernelResult;
 use kits::continuum::{
-    AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
-    EngineeringStrain, Stress,
+    rotate_shear_2x2, rotate_stiffness_2d, rotate_stiffness_3d, rotate_strain_3d_global_to_local,
+    rotate_stress_3d_local_to_global, rotate_stress_vec_2d, AnalysisMode, ConstitutiveBatchInput,
+    ConstitutiveBatchOutput, ConstitutiveModel, EngineeringStrain, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM};
 use kits::variational::{
-    compute_support_reactions, AnalysisSequence, CaseIR, CellType, ConstraintSet, DofKind,
-    DofLayout, DofLayoutBuilder, ElemId, ElementBlock, LoadSet, MaterialId, MeshIR, NodeId,
-    PhysicalSystem, PropertyId, SectionSpec, Solid3DFormulation,
+    compute_support_reactions, AnalysisSequence, CaseIR, CellType, CompositePly, ConstraintSet,
+    DofKind, DofLayout, DofLayoutBuilder, ElemId, ElementBlock, FrameId, LoadSet, LocalFrame,
+    MaterialId, MeshIR, NodeId, PhysicalSystem, PropertyId, SectionSpec, Solid3DFormulation,
+    ThermalLoadSet,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::beam::{
     beam_body_forces_global, beam_geometry, beam_global_stiffness, beam_pload1_global,
-    beam_recover, rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12,
-    rod_recover_6, rod_stiffness_12x12, rod_stiffness_6x6, BeamMaterial, BeamProperties,
+    beam_recover_with_thermal, beam_thermal_loads_global, rod_body_forces_12, rod_body_forces_6,
+    rod_geometry, rod_recover_12_with_thermal, rod_recover_6_with_thermal, rod_stiffness_12x12,
+    rod_stiffness_6x6, rod_thermal_loads_12, rod_thermal_loads_6, BeamMaterial, BeamProperties,
     RodProperties,
 };
 use crate::constraints::assemble_constraint_matrices;
@@ -39,46 +42,50 @@ use crate::discrete::{
 };
 use crate::hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
-    hex20_gauss_points, hex20_gauss_rule, hex20_strain_at, quad8_face_3d_pressure,
+    hex20_gauss_points, hex20_gauss_rule, hex20_shape, hex20_strain_at, quad8_face_3d_pressure,
     quad8_face_3d_traction_bilinear, quad8_face_3d_traction_quadratic,
     quad8_face_3d_traction_uniform, Hex20GeometryAtPoint,
 };
 use crate::hex8::{
-    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_eas21_ba,
-    hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
-    hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_strain_at,
-    quad4_face_3d_pressure, quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform,
-    solve_dense_linear_system, Hex8GeometryAtPoint, HEX8_BUBBLE_MODES, HEX8_EAS21_MODES,
-    HEX8_GAUSS_WEIGHTS,
+    hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_condensed_thermal_loads,
+    hex8_eas21_ba, hex8_element_body_forces, hex8_element_internal_forces, hex8_element_stiffness,
+    hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_shape,
+    hex8_strain_at, quad4_face_3d_pressure, quad4_face_3d_traction_bilinear,
+    quad4_face_3d_traction_uniform, solve_dense_linear_system, Hex8GeometryAtPoint,
+    HEX8_BUBBLE_MODES, HEX8_EAS21_MODES, HEX8_GAUSS_POINTS, HEX8_GAUSS_WEIGHTS,
 };
 use crate::pyramid5::{
     pyramid5_element_body_forces, pyramid5_element_internal_forces, pyramid5_element_stiffness,
-    pyramid5_gauss_points, pyramid5_strain_at, Pyramid5GeometryAtPoint, PYRAMID5_GAUSS_WEIGHTS,
+    pyramid5_gauss_points, pyramid5_shape, pyramid5_strain_at, Pyramid5GeometryAtPoint,
+    PYRAMID5_GAUSS_POINTS, PYRAMID5_GAUSS_WEIGHTS,
 };
 use crate::quad4::{
     extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
     quad4_edge_traction_uniform, quad4_element_body_forces, quad4_element_internal_forces,
-    quad4_element_stiffness, quad4_gauss_points, quad4_strain_at, Quad4GeometryAtPoint,
-    QUAD4_GAUSS_WEIGHTS,
+    quad4_element_stiffness, quad4_gauss_points, quad4_shape, quad4_strain_at,
+    Quad4GeometryAtPoint, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS,
 };
 use crate::quad8::{
     quad8_edge_pressure, quad8_edge_traction_quadratic, quad8_edge_traction_uniform,
     quad8_element_body_forces, quad8_element_internal_forces, quad8_element_stiffness,
-    quad8_gauss_points, quad8_strain_at, Quad8GeometryAtPoint, QUAD8_GAUSS_WEIGHTS,
+    quad8_gauss_points, quad8_shape, quad8_strain_at, Quad8GeometryAtPoint, QUAD8_GAUSS_POINTS,
+    QUAD8_GAUSS_WEIGHTS,
 };
 use crate::shell::{
-    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness,
-    quad4_shell_surface_traction, quad8_shell_body_forces, quad8_shell_geometry,
-    quad8_shell_recover, quad8_shell_stiffness, quad8_shell_surface_traction,
-    tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover, tri3_shell_stiffness,
-    tri3_shell_surface_traction, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
-    Tri3ShellGeometry,
+    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover_with_thermal,
+    quad4_shell_stiffness, quad4_shell_surface_traction, quad4_shell_thermal_loads,
+    quad8_shell_body_forces, quad8_shell_geometry, quad8_shell_recover_with_thermal,
+    quad8_shell_stiffness, quad8_shell_surface_traction, quad8_shell_thermal_loads,
+    shell_element_theta_rad, tri3_shell_body_forces, tri3_shell_geometry,
+    tri3_shell_recover_with_thermal, tri3_shell_stiffness, tri3_shell_surface_traction,
+    tri3_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    ShellElemThermal, Tri3ShellGeometry,
 };
 use crate::tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
-    tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_linear,
-    tri6_face_traction_quadratic, tri6_face_traction_uniform, Tet10GeometryAtPoint,
-    TET10_GAUSS_WEIGHTS,
+    tet10_gauss_points, tet10_shape, tet10_strain_at, tri6_face_pressure,
+    tri6_face_traction_linear, tri6_face_traction_quadratic, tri6_face_traction_uniform,
+    Tet10GeometryAtPoint, TET10_GAUSS_POINTS, TET10_GAUSS_WEIGHTS,
 };
 use crate::tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
@@ -91,12 +98,21 @@ use crate::tri3::{
 };
 use crate::wedge15::{
     wedge15_element_body_forces, wedge15_element_internal_forces, wedge15_element_stiffness,
-    wedge15_gauss_points, wedge15_gauss_rule, wedge15_strain_at, Wedge15GeometryAtPoint,
+    wedge15_gauss_points, wedge15_gauss_rule, wedge15_shape, wedge15_strain_at,
+    Wedge15GeometryAtPoint,
 };
 use crate::wedge6::{
     wedge6_element_body_forces, wedge6_element_internal_forces, wedge6_element_stiffness,
-    wedge6_gauss_points, wedge6_strain_at, Wedge6GeometryAtPoint, WEDGE6_GAUSS_WEIGHTS,
+    wedge6_gauss_points, wedge6_shape, wedge6_strain_at, Wedge6GeometryAtPoint,
+    WEDGE6_GAUSS_POINTS, WEDGE6_GAUSS_WEIGHTS,
 };
+
+/// Active thermal load context resolved from `CaseIR.thermal_load_sets`.
+#[derive(Clone, Copy)]
+struct ThermalContext<'a> {
+    load_set: &'a ThermalLoadSet,
+    init_set: Option<&'a ThermalLoadSet>,
+}
 
 /// Returns the canonical number of Gauss integration points per element for `cell_type`.
 pub fn gauss_points_per_cell(cell_type: CellType) -> usize {
@@ -567,8 +583,8 @@ impl FemAssembler {
                     format!("Missing PropertySpec for {:?}", block.property_id),
                 )
             })?;
-            match prop.section {
-                SectionSpec::Shell { .. } => {
+            match &prop.section {
+                SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. } => {
                     const SHELL_6DOFS: [DofKind; 6] = [
                         DofKind::Tx,
                         DofKind::Ty,
@@ -594,7 +610,7 @@ impl FemAssembler {
                 SectionSpec::Rod {
                     torsional_constant, ..
                 } => {
-                    if torsional_constant > 0.0 {
+                    if *torsional_constant > 0.0 {
                         const ROD_6DOFS: [DofKind; 6] = [
                             DofKind::Tx,
                             DofKind::Ty,
@@ -795,7 +811,15 @@ impl FemAssembler {
             hex8_formulation_override: self.hex8_formulation_override,
             materials: self.materials.clone(),
         };
-        sub_assembler.assemble_physical_system(case, lc.load_set_id, lc.constraint_set_id, versions)
+        sub_assembler.assemble_physical_system_with_thermal(
+            case,
+            lc.load_set_id,
+            &ExtraNeumannLoads::default(),
+            lc.constraint_set_id,
+            lc.temp_load_set_id,
+            lc.temp_init_set_id,
+            versions,
+        )
     }
 
     /// Assembles the untransformed physical-space linear system `PhysicalSystem` (`K`, `f_ext`, `C_s`, `C_m`).
@@ -806,11 +830,13 @@ impl FemAssembler {
         constraint_set_id: Option<u32>,
         versions: VersionChain,
     ) -> KernelResult<PhysicalSystem> {
-        self.assemble_physical_system_with_extra_loads(
+        self.assemble_physical_system_with_thermal(
             case,
             load_set_id,
             &ExtraNeumannLoads::default(),
             constraint_set_id,
+            None,
+            None,
             versions,
         )
     }
@@ -828,11 +854,13 @@ impl FemAssembler {
             linear_edge_tractions: extra_linear_tractions.to_vec(),
             surface_pressures: Vec::new(),
         };
-        self.assemble_physical_system_with_extra_loads(
+        self.assemble_physical_system_with_thermal(
             case,
             load_set_id,
             &extra,
             constraint_set_id,
+            None,
+            None,
             versions,
         )
     }
@@ -844,6 +872,32 @@ impl FemAssembler {
         load_set_id: Option<u32>,
         extra_loads: &ExtraNeumannLoads,
         constraint_set_id: Option<u32>,
+        versions: VersionChain,
+    ) -> KernelResult<PhysicalSystem> {
+        self.assemble_physical_system_with_thermal(
+            case,
+            load_set_id,
+            extra_loads,
+            constraint_set_id,
+            None,
+            None,
+            versions,
+        )
+    }
+
+    /// Assembles `PhysicalSystem` including mechanical loads (`load_set_id`, `extra_loads`) AND
+    /// consistent static thermal loads (`temp_load_set_id`, optional `temp_init_set_id`).
+    ///
+    /// Note: `PhysicalSystem.f_ext` stores the total solver RHS `f_mech + f_thermal`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_physical_system_with_thermal(
+        &self,
+        case: &CaseIR,
+        load_set_id: Option<u32>,
+        extra_loads: &ExtraNeumannLoads,
+        constraint_set_id: Option<u32>,
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
         versions: VersionChain,
     ) -> KernelResult<PhysicalSystem> {
         case.validate()?;
@@ -878,6 +932,7 @@ impl FemAssembler {
             })?),
             None => None,
         };
+        let thermal_ctx = resolve_thermal_context(case, temp_load_set_id, temp_init_set_id)?;
 
         let mut elem_lookup: HashMap<ElemId, (usize, usize)> =
             HashMap::with_capacity(case.mesh.num_elements());
@@ -903,6 +958,7 @@ impl FemAssembler {
                 Some(&mut builder),
                 None,
                 load_set,
+                thermal_ctx.as_ref(),
                 Some(&mut f_ext),
                 false,
             )?;
@@ -975,17 +1031,70 @@ impl FemAssembler {
         })
     }
 
+    /// Assembles ONLY the consistent static thermal load vector `f_thermal` (`∫ B^T D ε_th dV`)
+    /// matching `dof_layout`, without assembling stiffness or mechanical loads.
+    pub fn assemble_thermal_load_vector(
+        &self,
+        case: &CaseIR,
+        dof_layout: &DofLayout,
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
+    ) -> KernelResult<Vec<f64>> {
+        let n_dofs = dof_layout.num_dofs();
+        let mut f_th = vec![0.0; n_dofs];
+        let Some(thermal_ctx) = resolve_thermal_context(case, temp_load_set_id, temp_init_set_id)?
+        else {
+            return Ok(f_th);
+        };
+        let zero_u = vec![0.0; n_dofs];
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            if block.num_elems() == 0 {
+                continue;
+            }
+            self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                &zero_u,
+                None,
+                false,
+                None,
+                None,
+                None,
+                Some(&thermal_ctx),
+                Some(&mut f_th),
+                false,
+            )?;
+        }
+        Ok(f_th)
+    }
+
     /// Computes physical-space internal nodal forces `f_int(u)` and Gauss-point strains/stresses
-    /// using the registered `ConstitutiveModel`s (stateless / virgin committed state).
+    /// using the registered `ConstitutiveModel`s (stateless / virgin committed state, zero thermal load).
     pub fn compute_internal_forces(
         &self,
         case: &CaseIR,
         physical: &PhysicalSystem,
         u: &[f64],
     ) -> KernelResult<InternalForceRecovery> {
+        self.compute_internal_forces_with_thermal(case, physical, u, None, None)
+    }
+
+    /// Computes physical-space internal nodal forces `f_int(u) = ∫ B^T D(Bu - ε_th) dV = K u - f_th`
+    /// and thermal-strain-subtracted Gauss-point Cauchy stresses `σ = D(Bu - ε_th)`.
+    pub fn compute_internal_forces_with_thermal(
+        &self,
+        case: &CaseIR,
+        physical: &PhysicalSystem,
+        u: &[f64],
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
+    ) -> KernelResult<InternalForceRecovery> {
         case.validate()?;
         let n_dofs = physical.dof_layout.num_dofs();
         validate_displacement_vec(u, n_dofs)?;
+        let thermal_ctx = resolve_thermal_context(case, temp_load_set_id, temp_init_set_id)?;
 
         let mut f_int = vec![0.0; n_dofs];
         let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
@@ -1002,6 +1111,7 @@ impl FemAssembler {
                 None,
                 Some(&mut f_int),
                 None,
+                thermal_ctx.as_ref(),
                 None,
                 true,
             )?;
@@ -1168,6 +1278,7 @@ impl FemAssembler {
                 Some(&mut f_int),
                 None,
                 None,
+                None,
                 true,
             )?;
             all_symmetric &= res.is_symmetric;
@@ -1227,10 +1338,11 @@ impl FemAssembler {
         builder: Option<&mut SparseMatrixBuilder>,
         f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let section_opt = case.properties.get(&block.property_id).map(|p| p.section);
+        let section_opt = case.properties.get(&block.property_id).map(|p| &p.section);
         if let Some(SectionSpec::Rod { .. }) = section_opt {
             return self.eval_rod_block(
                 case,
@@ -1242,6 +1354,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             );
@@ -1257,6 +1370,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             );
@@ -1275,6 +1389,7 @@ impl FemAssembler {
                     builder,
                     f_int,
                     load_set,
+                    thermal_ctx,
                     f_ext,
                     want_recovery,
                 ),
@@ -1288,6 +1403,7 @@ impl FemAssembler {
                     builder,
                     f_int,
                     load_set,
+                    thermal_ctx,
                     f_ext,
                     want_recovery,
                 ),
@@ -1301,6 +1417,7 @@ impl FemAssembler {
                     builder,
                     f_int,
                     load_set,
+                    thermal_ctx,
                     f_ext,
                     want_recovery,
                 ),
@@ -1329,6 +1446,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1343,6 +1461,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1357,6 +1476,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1371,6 +1491,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1385,6 +1506,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1399,6 +1521,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1413,6 +1536,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1427,6 +1551,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1441,6 +1566,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1455,6 +1581,7 @@ impl FemAssembler {
                 builder,
                 f_int,
                 load_set,
+                thermal_ctx,
                 f_ext,
                 want_recovery,
             ),
@@ -1474,6 +1601,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -1509,13 +1637,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             mode,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -1550,6 +1682,17 @@ impl FemAssembler {
             for (e, fe) in elem_fi.iter().enumerate() {
                 for a in 0..6 {
                     fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let fe = tri3_element_internal_forces(&per_elem[e].1, &stresses[e], thickness);
+                    for a in 0..6 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
                 }
             }
         }
@@ -1602,6 +1745,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -1650,13 +1794,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             mode,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -1723,6 +1871,23 @@ impl FemAssembler {
             }
         }
 
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s4 = [
+                        stresses[4 * e],
+                        stresses[4 * e + 1],
+                        stresses[4 * e + 2],
+                        stresses[4 * e + 3],
+                    ];
+                    let fe = quad4_element_internal_forces(&per_elem[e].1, &s4, thickness);
+                    for a in 0..8 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
         if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
             for bf in &ls.body_forces {
                 if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -1770,6 +1935,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -1812,13 +1978,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             mode,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -1864,6 +2034,19 @@ impl FemAssembler {
             for (e, fe) in elem_fi.iter().enumerate() {
                 for a in 0..16 {
                     fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s9: [Stress; 9] =
+                        stresses[9 * e..9 * e + 9].try_into().expect("9 stresses");
+                    let fe = quad8_element_internal_forces(&per_elem[e].1, &s9, thickness);
+                    for a in 0..16 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
                 }
             }
         }
@@ -1915,6 +2098,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -1952,13 +2136,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -1993,6 +2181,17 @@ impl FemAssembler {
             for (e, fe) in elem_fi.iter().enumerate() {
                 for a in 0..12 {
                     fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let fe = tet4_element_internal_forces(&per_elem[e].1, &stresses[e]);
+                    for a in 0..12 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
                 }
             }
         }
@@ -2043,6 +2242,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -2087,13 +2287,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -2154,6 +2358,23 @@ impl FemAssembler {
             }
         }
 
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s4 = [
+                        stresses[4 * e],
+                        stresses[4 * e + 1],
+                        stresses[4 * e + 2],
+                        stresses[4 * e + 3],
+                    ];
+                    let fe = tet10_element_internal_forces(&per_elem[e].1, &s4);
+                    for a in 0..30 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
         if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
             for bf in &ls.body_forces {
                 if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -2200,6 +2421,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -2228,6 +2450,7 @@ impl FemAssembler {
                     builder,
                     f_int,
                     load_set,
+                    thermal_ctx,
                     f_ext,
                     want_recovery,
                     hex8_bubble_ba,
@@ -2248,6 +2471,7 @@ impl FemAssembler {
                     builder,
                     f_int,
                     load_set,
+                    thermal_ctx,
                     f_ext,
                     want_recovery,
                     hex8_eas21_ba,
@@ -2291,13 +2515,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -2343,6 +2571,19 @@ impl FemAssembler {
             for (e, fe) in elem_fi.iter().enumerate() {
                 for a in 0..24 {
                     fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s8: [Stress; 8] =
+                        stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                    let fe = hex8_element_internal_forces(&per_elem[e].1, &s8);
+                    for a in 0..24 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
                 }
             }
         }
@@ -2396,6 +2637,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
         build_ba: fn(
@@ -2458,15 +2700,25 @@ impl FemAssembler {
                     .collect::<KernelResult<Vec<_>>>()?
             };
 
+            let mut gauss_coords = Vec::with_capacity(num_gp);
+            for (_, g8, _) in &per_elem {
+                for gp in 0..8 {
+                    gauss_coords.push(g8[gp].coords);
+                }
+            }
             let zero_strains = vec![EngineeringStrain::ZERO; num_gp];
-            let (_, tangents, _) = eval_constitutive_block(
+            let (stresses, tangents, _) = eval_constitutive_block(
+                case,
+                mat_id,
                 model,
                 AnalysisMode::Solid3D,
+                &gauss_coords,
                 &zero_strains,
                 None,
                 block_index,
                 block,
                 external_elem_ids,
+                thermal_ctx,
                 true,
             )?;
             let tangents_ref = tangents.as_ref().expect("tangents evaluated");
@@ -2490,6 +2742,32 @@ impl FemAssembler {
                 for (e, (ke, sym)) in kes.iter().enumerate() {
                     block_is_sym &= *sym;
                     b.add_element_matrix(&per_elem[e].0, ke);
+                }
+            }
+
+            if thermal_ctx.is_some() {
+                if let Some(fext) = f_ext.as_deref_mut() {
+                    for e in 0..num_elems {
+                        let gp_t: [[f64; 36]; 8] = tangents_ref[8 * e..8 * e + 8]
+                            .try_into()
+                            .expect("8 tangents");
+                        let mut sigma_th = [Stress::ZERO; 8];
+                        for gp in 0..8 {
+                            let s = stresses[8 * e + gp].0;
+                            sigma_th[gp] = Stress([-s[0], -s[1], -s[2], -s[3], -s[4], -s[5]]);
+                        }
+                        if sigma_th.iter().any(|s| s.0.iter().any(|&v| v != 0.0)) {
+                            let f_th_e = hex8_condensed_thermal_loads::<M>(
+                                &per_elem[e].1,
+                                &per_elem[e].2,
+                                &gp_t,
+                                &sigma_th,
+                            )?;
+                            for a in 0..24 {
+                                fext[per_elem[e].0[a]] += f_th_e[a];
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2560,9 +2838,58 @@ impl FemAssembler {
             let mut converged = false;
             const MAX_LOCAL_ITERS: usize = 20;
 
+            let mat_spec = case.materials.get(&mat_id);
+            let alpha_voigt = mat_spec.map(|m| m.thermal_expansion_voigt()).unwrap_or([0.0; 6]);
+            let mat_tref = mat_spec.map(|m| m.tref()).unwrap_or(0.0);
+            let has_alpha = alpha_voigt.iter().any(|&v| v != 0.0);
+            let cordm_frame = resolve_block_material_frame(case, block)?;
+            let mut gp_dt = [0.0; 8];
+            if let Some(tctx) = thermal_ctx {
+                if has_alpha {
+                    let mut node_dt = [0.0; 8];
+                    for a in 0..8 {
+                        if let Some(t_load) = tctx.load_set.node_temp(nodes[a]) {
+                            let t_ref = tctx
+                                .init_set
+                                .and_then(|is| is.node_temp(nodes[a]))
+                                .unwrap_or(mat_tref);
+                            node_dt[a] = t_load - t_ref;
+                        }
+                    }
+                    for gp in 0..8 {
+                        let [xi, eta, zeta] = HEX8_GAUSS_POINTS[gp];
+                        let sh = hex8_shape(xi, eta, zeta);
+                        let mut dt = 0.0;
+                        for a in 0..8 {
+                            dt += sh.n[a] * node_dt[a];
+                        }
+                        gp_dt[gp] = dt;
+                    }
+                }
+            }
+            let gp_bases: Option<[[[f64; 3]; 3]; 8]> = cordm_frame.map(|frame| {
+                let mut bs = [[[0.0; 3]; 3]; 8];
+                for gp in 0..8 {
+                    bs[gp] = frame.basis_at(gauss[gp].coords);
+                }
+                bs
+            });
+
             for iter in 0..MAX_LOCAL_ITERS {
+                let mut eval_strains_8 = [EngineeringStrain::ZERO; 8];
                 for gp in 0..8 {
                     strains_8[gp] = hex8_enhanced_strain_at(&gauss[gp].b, &ba[gp], &u_e, &alpha);
+                    let mut e_loc = if let Some(ref bs) = gp_bases {
+                        rotate_strain_3d_global_to_local(strains_8[gp], &bs[gp])
+                    } else {
+                        strains_8[gp]
+                    };
+                    if has_alpha && gp_dt[gp] != 0.0 {
+                        for k in 0..6 {
+                            e_loc.0[k] -= alpha_voigt[k] * gp_dt[gp];
+                        }
+                    }
+                    eval_strains_8[gp] = e_loc;
                 }
 
                 if let Some(ref mut tb) = trial_elem_buf {
@@ -2570,7 +2897,7 @@ impl FemAssembler {
                 }
                 let input = ConstitutiveBatchInput {
                     mode: AnalysisMode::Solid3D,
-                    strains: &strains_8,
+                    strains: &eval_strains_8,
                     committed_state: committed_elem.as_deref(),
                 };
                 let mut output = ConstitutiveBatchOutput {
@@ -2589,6 +2916,13 @@ impl FemAssembler {
                     }
                     err
                 })?;
+
+                if let Some(ref bs) = gp_bases {
+                    for gp in 0..8 {
+                        stresses_8[gp] = rotate_stress_3d_local_to_global(stresses_8[gp], &bs[gp]);
+                        tangents_8[gp] = rotate_stiffness_3d(&tangents_8[gp], &bs[gp]);
+                    }
+                }
 
                 if stresses_8
                     .iter()
@@ -2609,15 +2943,35 @@ impl FemAssembler {
                 let g_inf = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                 let f_u_tmp = hex8_element_internal_forces(&gauss, &stresses_8);
                 let f_u_inf = f_u_tmp.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                let mut d_eps_scale = 0.0_f64;
+                for gp in 0..8 {
+                    let mut d_inf = 0.0_f64;
+                    for r in 0..6 {
+                        let mut rs = 0.0_f64;
+                        for c in 0..6 {
+                            rs += tangents_8[gp][r * 6 + c].abs();
+                        }
+                        d_inf = d_inf.max(rs);
+                    }
+                    let mut e_inf = 0.0_f64;
+                    for k in 0..6 {
+                        e_inf = e_inf.max(strains_8[gp].0[k].abs());
+                        if has_alpha && gp_dt[gp] != 0.0 {
+                            e_inf = e_inf.max((alpha_voigt[k] * gp_dt[gp]).abs());
+                        }
+                    }
+                    d_eps_scale = d_eps_scale.max(d_inf * e_inf * gauss[gp].det_j.abs());
+                }
 
                 if iter == 0 {
                     g0_inf = g_inf;
-                    if g_inf == 0.0 || (f_u_inf > 0.0 && g_inf <= 1e-14 * f_u_inf) {
+                    let init_scale = f_u_inf.max(d_eps_scale);
+                    if g_inf == 0.0 || (init_scale > 0.0 && g_inf <= 1e-12 * init_scale) {
                         converged = true;
                         break;
                     }
                 } else {
-                    let scale = g0_inf.max(f_u_inf).max(1e-30);
+                    let scale = g0_inf.max(f_u_inf).max(d_eps_scale).max(1e-30);
                     if g_inf <= 1e-12 * scale {
                         converged = true;
                         break;
@@ -2638,7 +2992,7 @@ impl FemAssembler {
                 }
                 if iter > 0
                     && da_inf <= 1e-13 * alpha_inf.max(1.0)
-                    && g_inf <= 1e-10 * g0_inf.max(f_u_inf).max(1e-30)
+                    && g_inf <= 1e-10 * g0_inf.max(f_u_inf).max(d_eps_scale).max(1e-30)
                 {
                     converged = true;
                     break;
@@ -2787,6 +3141,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -2832,13 +3187,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -2891,6 +3250,20 @@ impl FemAssembler {
             }
         }
 
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let fe = hex20_element_internal_forces(
+                        &per_elem[e].1,
+                        &stresses[27 * e..27 * e + 27],
+                    );
+                    for a in 0..60 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
         if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
             for bf in &ls.body_forces {
                 if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -2937,6 +3310,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -2989,13 +3363,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -3048,6 +3426,19 @@ impl FemAssembler {
             }
         }
 
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s6: [Stress; 6] =
+                        stresses[6 * e..6 * e + 6].try_into().expect("6 stresses");
+                    let fe = wedge6_element_internal_forces(&per_elem[e].1, &s6);
+                    for a in 0..18 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
         if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
             for bf in &ls.body_forces {
                 if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -3094,6 +3485,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -3149,13 +3541,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -3208,6 +3604,19 @@ impl FemAssembler {
             }
         }
 
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s21: [Stress; 21] =
+                        stresses[21 * e..21 * e + 21].try_into().expect("21 stresses");
+                    let fe = wedge15_element_internal_forces(&per_elem[e].1, &s21);
+                    for a in 0..45 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
         if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
             for bf in &ls.body_forces {
                 if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -3254,6 +3663,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -3306,13 +3716,17 @@ impl FemAssembler {
 
         let need_tangent = builder.is_some();
         let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
             model,
             AnalysisMode::Solid3D,
+            &gauss_coords,
             &strains,
             committed_block,
             block_index,
             block,
             &external_elem_ids,
+            thermal_ctx,
             need_tangent,
         )?;
 
@@ -3361,6 +3775,19 @@ impl FemAssembler {
             for (e, fe) in elem_fi.iter().enumerate() {
                 for a in 0..15 {
                     fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s8: [Stress; 8] =
+                        stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                    let fe = pyramid5_element_internal_forces(&per_elem[e].1, &s8);
+                    for a in 0..15 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
                 }
             }
         }
@@ -3421,6 +3848,51 @@ impl FemAssembler {
         Ok(extract_in_plane_tangent_3x3(&tangents[0]))
     }
 
+    fn resolve_transverse_shear_2x2(
+        &self,
+        case: &CaseIR,
+        mat_id: MaterialId,
+        thickness: f64,
+    ) -> KernelResult<[[f64; 2]; 2]> {
+        let Some(spec) = case.materials.get(&mat_id) else {
+            let g = self.resolve_plane_stress_3x3(mat_id, thickness)?[2][2];
+            return Ok([[g, 0.0], [0.0, g]]);
+        };
+        match spec.model_plugin_id.as_str() {
+            "mat.orthotropic2d" => {
+                let g12 = spec.params.get("G12").copied().unwrap_or(0.0);
+                let g1z = spec
+                    .params
+                    .get("G1Z")
+                    .or_else(|| spec.params.get("g1z"))
+                    .copied()
+                    .unwrap_or(g12);
+                let g2z = spec
+                    .params
+                    .get("G2Z")
+                    .or_else(|| spec.params.get("g2z"))
+                    .copied()
+                    .unwrap_or(g12);
+                Ok([[g1z, 0.0], [0.0, g2z]])
+            }
+            "mat.anisotropic2d" => {
+                let g11 = spec.params.get("G11").copied().unwrap_or(0.0);
+                let g12 = spec.params.get("G12").copied().unwrap_or(0.0);
+                let g22 = spec.params.get("G22").copied().unwrap_or(0.0);
+                Ok([[g11, g12], [g12, g22]])
+            }
+            _ => {
+                let g = spec
+                    .params
+                    .get("G")
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(self.resolve_plane_stress_3x3(mat_id, thickness)?[2][2]);
+                Ok([[g, 0.0], [0.0, g]])
+            }
+        }
+    }
+
     fn resolve_shell_constitutive(
         &self,
         case: &CaseIR,
@@ -3433,97 +3905,322 @@ impl FemAssembler {
                 format!("Missing PropertySpec for {:?}", property_id),
             )
         })?;
-        let SectionSpec::Shell {
-            thickness,
-            membrane_material_id,
-            bending_material_id,
-            bending_inertia_ratio,
-            shear_material_id,
-            shear_thickness_ratio,
-            z1,
-            z2,
-            k6rot,
-            z_offset,
-        } = prop.section
-        else {
-            return Err(domain_error(
+        match &prop.section {
+            SectionSpec::Shell {
+                thickness,
+                membrane_material_id,
+                bending_material_id,
+                bending_inertia_ratio,
+                shear_material_id,
+                shear_thickness_ratio,
+                coupling_material_id,
+                z1,
+                z2,
+                k6rot,
+                z_offset,
+            } => {
+                let thickness = *thickness;
+                let bending_inertia_ratio = *bending_inertia_ratio;
+                let shear_thickness_ratio = *shear_thickness_ratio;
+                let k6rot = *k6rot;
+                let z_offset = *z_offset;
+
+                let eff_mem_mid = membrane_material_id.or_else(|| {
+                    if bending_material_id.is_none() {
+                        Some(prop.material_id)
+                    } else {
+                        None
+                    }
+                });
+                let has_membrane = eff_mem_mid.is_some();
+                let has_bending = bending_material_id.is_some() && bending_inertia_ratio > 0.0;
+
+                let c_m = match eff_mem_mid {
+                    Some(mid1) => self.resolve_plane_stress_3x3(mid1, thickness)?,
+                    None => [[0.0; 3]; 3],
+                };
+                let mut d_m = [[0.0; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        d_m[i][j] = thickness * c_m[i][j];
+                    }
+                }
+
+                let c_b = match bending_material_id {
+                    Some(mid2) => self.resolve_plane_stress_3x3(*mid2, thickness)?,
+                    None => [[0.0; 3]; 3],
+                };
+                let bend_scale = bending_inertia_ratio * (thickness * thickness * thickness) / 12.0;
+                let mut d_b = [[0.0; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        d_b[i][j] = bend_scale * c_b[i][j];
+                    }
+                }
+
+                // PSHELL MID4: NASTRAN QRG convention G4 = -B / T^2 => B = -T^2 * G4.
+                let mut d_mb = [[0.0; 3]; 3];
+                let mut has_coupling = false;
+                if let Some(mid4) = coupling_material_id {
+                    let c_4 = self.resolve_plane_stress_3x3(*mid4, thickness)?;
+                    let t2 = thickness * thickness;
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            d_mb[i][j] = -t2 * c_4[i][j];
+                            if d_mb[i][j].abs() > 0.0 {
+                                has_coupling = true;
+                            }
+                        }
+                    }
+                }
+
+                let d_s = match shear_material_id {
+                    Some(mid3) if shear_thickness_ratio > 0.0 => {
+                        let gs = self.resolve_transverse_shear_2x2(case, *mid3, thickness)?;
+                        let s = shear_thickness_ratio * thickness;
+                        let ds = [
+                            [s * gs[0][0], s * gs[0][1]],
+                            [s * gs[1][0], s * gs[1][1]],
+                        ];
+                        let det = ds[0][0] * ds[1][1] - ds[0][1] * ds[1][0];
+                        if det > 1e-30 {
+                            Some(ds)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                let alpha_m = eff_mem_mid
+                    .and_then(|mid| case.materials.get(&mid))
+                    .map(|m| m.thermal_expansion_2d())
+                    .unwrap_or([0.0; 3]);
+                let tref_m = eff_mem_mid
+                    .and_then(|mid| case.materials.get(&mid))
+                    .map(|m| m.tref())
+                    .unwrap_or(0.0);
+                let a_alpha = mat3_vec3(&d_m, alpha_m);
+                let n_th_tref_offset = [
+                    a_alpha[0] * tref_m,
+                    a_alpha[1] * tref_m,
+                    a_alpha[2] * tref_m,
+                ];
+
+                let alpha_b = bending_material_id
+                    .and_then(|mid| case.materials.get(&mid))
+                    .map(|m| m.thermal_expansion_2d())
+                    .unwrap_or([0.0; 3]);
+                let tref_b = bending_material_id
+                    .and_then(|mid| case.materials.get(&mid))
+                    .map(|m| m.tref())
+                    .unwrap_or(0.0);
+                let d_alpha = mat3_vec3(&d_b, alpha_b);
+
+                let (b_alpha, m_th_tref_offset) = if let Some(mid4) = coupling_material_id {
+                    let alpha_4 = case
+                        .materials
+                        .get(mid4)
+                        .map(|m| m.thermal_expansion_2d())
+                        .unwrap_or([0.0; 3]);
+                    let tref_4 = case.materials.get(mid4).map(|m| m.tref()).unwrap_or(0.0);
+                    let ba = mat3_vec3(&d_mb, alpha_4);
+                    (ba, [ba[0] * tref_4, ba[1] * tref_4, ba[2] * tref_4])
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+
+                let g_ref = if has_membrane && c_m[2][2] > 0.0 {
+                    c_m[2][2]
+                } else if has_bending && c_b[2][2] > 0.0 {
+                    c_b[2][2]
+                } else {
+                    let c0 = self.resolve_plane_stress_3x3(prop.material_id, thickness)?;
+                    c0[2][2].max(0.25 * (c0[0][0].abs() + c0[1][1].abs()))
+                };
+
+                let sc = ShellConstitutive {
+                    thickness,
+                    has_membrane,
+                    has_bending,
+                    has_coupling,
+                    is_composite: false,
+                    c_m,
+                    d_m,
+                    c_b,
+                    d_b,
+                    d_mb,
+                    d_s,
+                    a_alpha,
+                    b_alpha,
+                    d_alpha,
+                    n_th_tref_offset,
+                    m_th_tref_offset,
+                    alpha_m,
+                    alpha_b,
+                    tref_m,
+                    tref_b,
+                    g_ref,
+                    k6rot,
+                    z1: z1.unwrap_or(-0.5 * thickness),
+                    z2: z2.unwrap_or(0.5 * thickness),
+                    z_offset,
+                };
+                Ok((sc, prop.material_id))
+            }
+            SectionSpec::CompositeShell {
+                z0,
+                plies,
+                symmetric,
+                tref,
+                k6rot,
+                z_offset,
+                ..
+            } => {
+                let mut full_plies: Vec<CompositePly> = plies.clone();
+                if *symmetric {
+                    for ply in plies.iter().rev() {
+                        full_plies.push(*ply);
+                    }
+                }
+                let total_t: f64 = full_plies.iter().map(|p| p.thickness).sum();
+                if !total_t.is_finite() || total_t <= 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("CompositeShell {:?} has invalid total thickness {}", property_id, total_t),
+                    ));
+                }
+
+                let z0_val = z0.unwrap_or(-0.5 * total_t);
+                let mut z_cur = z0_val;
+                let mut a_mat = [[0.0; 3]; 3];
+                let mut b_mat = [[0.0; 3]; 3];
+                let mut d_mat = [[0.0; 3]; 3];
+                let mut as_mat = [[0.0; 2]; 2];
+                let mut a_alpha = [0.0; 3];
+                let mut b_alpha = [0.0; 3];
+                let mut d_alpha = [0.0; 3];
+                let mut n_th_tref_offset = [0.0; 3];
+                let mut m_th_tref_offset = [0.0; 3];
+                const PCOMP_SHEAR_CORR: f64 = 5.0 / 6.0;
+
+                for ply in &full_plies {
+                    let z_bot = z_cur;
+                    let z_top = z_cur + ply.thickness;
+                    z_cur = z_top;
+
+                    let dz = z_top - z_bot;
+                    let dz2 = 0.5 * (z_top * z_top - z_bot * z_bot);
+                    let dz3 = (z_top * z_top * z_top - z_bot * z_bot * z_bot) / 3.0;
+                    let theta_rad = ply.theta_deg.to_radians();
+
+                    let q_local = self.resolve_plane_stress_3x3(ply.material_id, ply.thickness)?;
+                    let q_bar = rotate_stiffness_2d(&q_local, theta_rad);
+
+                    let gs_local =
+                        self.resolve_transverse_shear_2x2(case, ply.material_id, ply.thickness)?;
+                    let gs_bar = rotate_shear_2x2(&gs_local, theta_rad);
+
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            a_mat[i][j] += dz * q_bar[i][j];
+                            b_mat[i][j] += dz2 * q_bar[i][j];
+                            d_mat[i][j] += dz3 * q_bar[i][j];
+                        }
+                    }
+                    for i in 0..2 {
+                        for j in 0..2 {
+                            as_mat[i][j] += PCOMP_SHEAR_CORR * dz * gs_bar[i][j];
+                        }
+                    }
+
+                    let mat_spec = case.materials.get(&ply.material_id);
+                    let alpha_local = mat_spec
+                        .map(|m| m.thermal_expansion_2d())
+                        .unwrap_or([0.0; 3]);
+                    let ply_tref = tref.unwrap_or_else(|| mat_spec.map(|m| m.tref()).unwrap_or(0.0));
+                    let q_alpha_local = mat3_vec3(&q_local, alpha_local);
+                    let q_alpha_bar = rotate_stress_vec_2d(q_alpha_local, theta_rad);
+
+                    for i in 0..3 {
+                        a_alpha[i] += dz * q_alpha_bar[i];
+                        b_alpha[i] += dz2 * q_alpha_bar[i];
+                        d_alpha[i] += dz3 * q_alpha_bar[i];
+                        n_th_tref_offset[i] += dz * ply_tref * q_alpha_bar[i];
+                        m_th_tref_offset[i] += dz2 * ply_tref * q_alpha_bar[i];
+                    }
+                }
+
+                let a_scale = a_mat
+                    .iter()
+                    .flatten()
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max)
+                    * total_t;
+                let has_coupling = b_mat
+                    .iter()
+                    .flatten()
+                    .any(|v| v.abs() > 1e-13 * a_scale.max(1e-30));
+
+                let mut c_m = [[0.0; 3]; 3];
+                let mut c_b = [[0.0; 3]; 3];
+                let inv_t = 1.0 / total_t;
+                let inv_i = 12.0 / (total_t * total_t * total_t);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        c_m[i][j] = a_mat[i][j] * inv_t;
+                        c_b[i][j] = d_mat[i][j] * inv_i;
+                    }
+                }
+
+                let det_as = as_mat[0][0] * as_mat[1][1] - as_mat[0][1] * as_mat[1][0];
+                let d_s = if det_as > 1e-30 { Some(as_mat) } else { None };
+                let g_ref = if c_m[2][2] > 0.0 {
+                    c_m[2][2]
+                } else {
+                    0.25 * (c_m[0][0].abs() + c_m[1][1].abs())
+                };
+                let primary_mid = full_plies[0].material_id;
+
+                let sc = ShellConstitutive {
+                    thickness: total_t,
+                    has_membrane: true,
+                    has_bending: true,
+                    has_coupling,
+                    is_composite: true,
+                    c_m,
+                    d_m: a_mat,
+                    c_b,
+                    d_b: d_mat,
+                    d_mb: b_mat,
+                    d_s,
+                    a_alpha,
+                    b_alpha,
+                    d_alpha,
+                    n_th_tref_offset,
+                    m_th_tref_offset,
+                    alpha_m: [0.0; 3],
+                    alpha_b: [0.0; 3],
+                    tref_m: tref.unwrap_or(0.0),
+                    tref_b: tref.unwrap_or(0.0),
+                    g_ref,
+                    k6rot: *k6rot,
+                    z1: z0_val,
+                    z2: z0_val + total_t,
+                    z_offset: *z_offset,
+                };
+                Ok((sc, primary_mid))
+            }
+            other => Err(domain_error(
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
-                format!("Expected SectionSpec::Shell for {:?}, got {:?}", property_id, prop.section),
-            ));
-        };
-
-        let eff_mem_mid = membrane_material_id.or_else(|| {
-            if bending_material_id.is_none() {
-                Some(prop.material_id)
-            } else {
-                None
-            }
-        });
-        let has_membrane = eff_mem_mid.is_some();
-        let has_bending = bending_material_id.is_some() && bending_inertia_ratio > 0.0;
-
-        let c_m = match eff_mem_mid {
-            Some(mid1) => self.resolve_plane_stress_3x3(mid1, thickness)?,
-            None => [[0.0; 3]; 3],
-        };
-        let mut d_m = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                d_m[i][j] = thickness * c_m[i][j];
-            }
+                format!(
+                    "Expected SectionSpec::Shell or CompositeShell for {:?}, got {:?}",
+                    property_id, other
+                ),
+            )),
         }
-
-        let c_b = match bending_material_id {
-            Some(mid2) => self.resolve_plane_stress_3x3(mid2, thickness)?,
-            None => [[0.0; 3]; 3],
-        };
-        let bend_scale = bending_inertia_ratio * (thickness * thickness * thickness) / 12.0;
-        let mut d_b = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                d_b[i][j] = bend_scale * c_b[i][j];
-            }
-        }
-
-        let d_s = match shear_material_id {
-            Some(mid3) if shear_thickness_ratio > 0.0 => {
-                let g3 = case
-                    .materials
-                    .get(&mid3)
-                    .and_then(|m| m.params.get("G").copied())
-                    .filter(|g| g.is_finite() && *g > 0.0)
-                    .unwrap_or(self.resolve_plane_stress_3x3(mid3, thickness)?[2][2]);
-                let ks = shear_thickness_ratio * thickness * g3;
-                Some([[ks, 0.0], [0.0, ks]])
-            }
-            _ => None,
-        };
-
-        let g_ref = if has_membrane && c_m[2][2] > 0.0 {
-            c_m[2][2]
-        } else if has_bending && c_b[2][2] > 0.0 {
-            c_b[2][2]
-        } else {
-            self.resolve_plane_stress_3x3(prop.material_id, thickness)?[2][2]
-        };
-
-        let sc = ShellConstitutive {
-            thickness,
-            has_membrane,
-            has_bending,
-            c_m,
-            d_m,
-            c_b,
-            d_b,
-            d_s,
-            g_ref,
-            k6rot,
-            z1: z1.unwrap_or(-0.5 * thickness),
-            z2: z2.unwrap_or(0.5 * thickness),
-            z_offset,
-        };
-        Ok((sc, prop.material_id))
     }
 
     fn resolve_1d_material(
@@ -3597,6 +4294,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -3624,6 +4322,9 @@ impl FemAssembler {
             unreachable!()
         };
         let mat = self.resolve_1d_material(case, prop.material_id)?;
+        let mat_spec = case.materials.get(&prop.material_id);
+        let alpha_axial = mat_spec.map(|m| m.thermal_expansion_axial()).unwrap_or(0.0);
+        let mat_tref = mat_spec.map(|m| m.tref()).unwrap_or(0.0);
         let props = RodProperties {
             area,
             j: torsional_constant,
@@ -3643,6 +4344,7 @@ impl FemAssembler {
             let nodes = block.nodes_of(e);
             let coords = node_coords_3d::<2>(&case.mesh, nodes);
             let geom = rod_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let dt_avg = resolve_line2_delta_t(nodes, mat_tref, thermal_ctx);
 
             if has_torsion {
                 let dofs = shell_elem_dofs::<2, 12>(dof_layout, nodes)?;
@@ -3652,7 +4354,8 @@ impl FemAssembler {
                 }
                 if f_int.is_some() || want_recovery {
                     let u_e = gather_dofs::<12>(u, &dofs);
-                    let (fe, eps, sig) = rod_recover_12(&geom, mat, props, &u_e);
+                    let (fe, eps, sig) =
+                        rod_recover_12_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
                     if let Some(fi) = f_int.as_deref_mut() {
                         for a in 0..12 {
                             fi[dofs[a]] += fe[a];
@@ -3664,20 +4367,29 @@ impl FemAssembler {
                         stresses.push(sig);
                     }
                 }
-                if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-                    for bf in &ls.body_forces {
-                        if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                            continue;
-                        }
-                        validate_body_force(bf.force_per_vol)?;
-                        let f_line = [
-                            bf.force_per_vol[0] * bf_area_scale,
-                            bf.force_per_vol[1] * bf_area_scale,
-                            bf.force_per_vol[2] * bf_area_scale,
-                        ];
-                        let fe = rod_body_forces_12(&geom, f_line);
+                if let Some(fext) = f_ext.as_deref_mut() {
+                    if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
+                        let f_th = rod_thermal_loads_12(&geom, mat, props, alpha_axial, dt_avg);
                         for a in 0..12 {
-                            fext[dofs[a]] += fe[a];
+                            fext[dofs[a]] += f_th[a];
+                        }
+                    }
+                    if let Some(ls) = load_set {
+                        for bf in &ls.body_forces {
+                            if bf.property_id.is_some() && bf.property_id != Some(block.property_id)
+                            {
+                                continue;
+                            }
+                            validate_body_force(bf.force_per_vol)?;
+                            let f_line = [
+                                bf.force_per_vol[0] * bf_area_scale,
+                                bf.force_per_vol[1] * bf_area_scale,
+                                bf.force_per_vol[2] * bf_area_scale,
+                            ];
+                            let fe = rod_body_forces_12(&geom, f_line);
+                            for a in 0..12 {
+                                fext[dofs[a]] += fe[a];
+                            }
                         }
                     }
                 }
@@ -3689,7 +4401,8 @@ impl FemAssembler {
                 }
                 if f_int.is_some() || want_recovery {
                     let u_e = gather_dofs::<6>(u, &dofs);
-                    let (fe, eps, sig) = rod_recover_6(&geom, mat, props, &u_e);
+                    let (fe, eps, sig) =
+                        rod_recover_6_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
                     if let Some(fi) = f_int.as_deref_mut() {
                         for a in 0..6 {
                             fi[dofs[a]] += fe[a];
@@ -3701,20 +4414,29 @@ impl FemAssembler {
                         stresses.push(sig);
                     }
                 }
-                if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-                    for bf in &ls.body_forces {
-                        if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                            continue;
-                        }
-                        validate_body_force(bf.force_per_vol)?;
-                        let f_line = [
-                            bf.force_per_vol[0] * bf_area_scale,
-                            bf.force_per_vol[1] * bf_area_scale,
-                            bf.force_per_vol[2] * bf_area_scale,
-                        ];
-                        let fe = rod_body_forces_6(&geom, f_line);
+                if let Some(fext) = f_ext.as_deref_mut() {
+                    if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
+                        let f_th = rod_thermal_loads_6(&geom, mat, props, alpha_axial, dt_avg);
                         for a in 0..6 {
-                            fext[dofs[a]] += fe[a];
+                            fext[dofs[a]] += f_th[a];
+                        }
+                    }
+                    if let Some(ls) = load_set {
+                        for bf in &ls.body_forces {
+                            if bf.property_id.is_some() && bf.property_id != Some(block.property_id)
+                            {
+                                continue;
+                            }
+                            validate_body_force(bf.force_per_vol)?;
+                            let f_line = [
+                                bf.force_per_vol[0] * bf_area_scale,
+                                bf.force_per_vol[1] * bf_area_scale,
+                                bf.force_per_vol[2] * bf_area_scale,
+                            ];
+                            let fe = rod_body_forces_6(&geom, f_line);
+                            for a in 0..6 {
+                                fext[dofs[a]] += fe[a];
+                            }
                         }
                     }
                 }
@@ -3758,6 +4480,7 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
@@ -3789,6 +4512,9 @@ impl FemAssembler {
             unreachable!()
         };
         let mat = self.resolve_1d_material(case, prop.material_id)?;
+        let mat_spec = case.materials.get(&prop.material_id);
+        let alpha_axial = mat_spec.map(|m| m.thermal_expansion_axial()).unwrap_or(0.0);
+        let mat_tref = mat_spec.map(|m| m.tref()).unwrap_or(0.0);
         let props = BeamProperties {
             area,
             i1: iy,
@@ -3822,6 +4548,7 @@ impl FemAssembler {
                 Some(block.elem_ids[e]),
                 external_elem_ids[e],
             )?;
+            let dt_avg = resolve_line2_delta_t(nodes, mat_tref, thermal_ctx);
 
             if let Some(b) = builder.as_deref_mut() {
                 let ke = beam_global_stiffness(&geom, mat, props);
@@ -3829,7 +4556,8 @@ impl FemAssembler {
             }
             if f_int.is_some() || want_recovery {
                 let u_e = gather_dofs::<12>(u, &dofs);
-                let (fe, eps, sig) = beam_recover(&geom, mat, props, &u_e);
+                let (fe, eps, sig) =
+                    beam_recover_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
                 if let Some(fi) = f_int.as_deref_mut() {
                     for a in 0..12 {
                         fi[dofs[a]] += fe[a];
@@ -3841,20 +4569,28 @@ impl FemAssembler {
                     stresses.push(sig);
                 }
             }
-            if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-                for bf in &ls.body_forces {
-                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                        continue;
-                    }
-                    validate_body_force(bf.force_per_vol)?;
-                    let f_line = [
-                        bf.force_per_vol[0] * bf_area_scale,
-                        bf.force_per_vol[1] * bf_area_scale,
-                        bf.force_per_vol[2] * bf_area_scale,
-                    ];
-                    let fe = beam_body_forces_global(&geom, mat, props, f_line);
+            if let Some(fext) = f_ext.as_deref_mut() {
+                if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
+                    let f_th = beam_thermal_loads_global(&geom, mat, props, alpha_axial, dt_avg);
                     for a in 0..12 {
-                        fext[dofs[a]] += fe[a];
+                        fext[dofs[a]] += f_th[a];
+                    }
+                }
+                if let Some(ls) = load_set {
+                    for bf in &ls.body_forces {
+                        if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                            continue;
+                        }
+                        validate_body_force(bf.force_per_vol)?;
+                        let f_line = [
+                            bf.force_per_vol[0] * bf_area_scale,
+                            bf.force_per_vol[1] * bf_area_scale,
+                            bf.force_per_vol[2] * bf_area_scale,
+                        ];
+                        let fe = beam_body_forces_global(&geom, mat, props, f_line);
+                        for a in 0..12 {
+                            fext[dofs[a]] += fe[a];
+                        }
                     }
                 }
             }
@@ -3897,10 +4633,11 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -3908,12 +4645,23 @@ impl FemAssembler {
             return Ok(empty_block_output(block_index, block, mat_id, 1, external_elem_ids, model));
         }
 
-        let map_geom = |e: usize| -> KernelResult<([usize; 18], Tri3ShellGeometry)> {
+        let map_geom = |e: usize| -> KernelResult<([usize; 18], Tri3ShellGeometry, ShellConstitutive)> {
             let nodes = block.nodes_of(e);
             let dofs = shell_elem_dofs::<3, 18>(dof_layout, nodes)?;
             let coords = node_coords_3d::<3>(&case.mesh, nodes);
             let geom = tri3_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
-            Ok((dofs, geom))
+            let edge01 = [
+                geom.local_xy[1][0] - geom.local_xy[0][0],
+                geom.local_xy[1][1] - geom.local_xy[0][1],
+            ];
+            let theta = shell_element_theta_rad(
+                &geom.frame,
+                edge01,
+                block.shell_orient_of(e),
+                &case.mesh.frames,
+            )?;
+            let emat = base_mat.rotated(theta);
+            Ok((dofs, geom, emat))
         };
         let per_elem = if self.config.deterministic {
             (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
@@ -3922,7 +4670,7 @@ impl FemAssembler {
         };
 
         if let Some(b) = builder.as_deref_mut() {
-            let build_ke = |e: usize| tri3_shell_stiffness(&per_elem[e].1, &mat);
+            let build_ke = |e: usize| tri3_shell_stiffness(&per_elem[e].1, &per_elem[e].2);
             let kes: Vec<[[f64; 18]; 18]> = if self.config.deterministic {
                 (0..num_elems).map(build_ke).collect()
             } else {
@@ -3939,7 +4687,12 @@ impl FemAssembler {
         if f_int.is_some() || want_recovery {
             let eval_rec = |e: usize| {
                 let u_e = gather_dofs::<18>(u, &per_elem[e].0);
-                tri3_shell_recover(&per_elem[e].1, &mat, &u_e)
+                let th = build_shell_elem_thermal::<3>(
+                    block.elem_ids[e],
+                    block.nodes_of(e),
+                    thermal_ctx,
+                );
+                tri3_shell_recover_with_thermal(&per_elem[e].1, &per_elem[e].2, &u_e, th.as_ref())
             };
             let recs: Vec<_> = if self.config.deterministic {
                 (0..num_elems).map(eval_rec).collect()
@@ -3965,16 +4718,32 @@ impl FemAssembler {
             }
         }
 
-        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
+        if let Some(fext) = f_ext.as_deref_mut() {
+            if thermal_ctx.is_some() {
+                for e in 0..num_elems {
+                    if let Some(th) = build_shell_elem_thermal::<3>(
+                        block.elem_ids[e],
+                        block.nodes_of(e),
+                        thermal_ctx,
+                    ) {
+                        let f_th = tri3_shell_thermal_loads(&per_elem[e].1, &per_elem[e].2, &th);
+                        for a in 0..18 {
+                            fext[per_elem[e].0[a]] += f_th[a];
+                        }
+                    }
                 }
-                validate_body_force(bf.force_per_vol)?;
-                for (dofs, geom) in &per_elem {
-                    let fe = tri3_shell_body_forces(geom, &mat, bf.force_per_vol);
-                    for a in 0..18 {
-                        fext[dofs[a]] += fe[a];
+            }
+            if let Some(ls) = load_set {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, geom, emat) in &per_elem {
+                        let fe = tri3_shell_body_forces(geom, emat, bf.force_per_vol);
+                        for a in 0..18 {
+                            fext[dofs[a]] += fe[a];
+                        }
                     }
                 }
             }
@@ -4017,10 +4786,11 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -4028,12 +4798,23 @@ impl FemAssembler {
             return Ok(empty_block_output(block_index, block, mat_id, 4, external_elem_ids, model));
         }
 
-        let map_geom = |e: usize| -> KernelResult<([usize; 24], Quad4ShellGeometry)> {
+        let map_geom = |e: usize| -> KernelResult<([usize; 24], Quad4ShellGeometry, ShellConstitutive)> {
             let nodes = block.nodes_of(e);
             let dofs = shell_elem_dofs::<4, 24>(dof_layout, nodes)?;
             let coords = node_coords_3d::<4>(&case.mesh, nodes);
             let geom = quad4_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
-            Ok((dofs, geom))
+            let edge01 = [
+                geom.local_xy[1][0] - geom.local_xy[0][0],
+                geom.local_xy[1][1] - geom.local_xy[0][1],
+            ];
+            let theta = shell_element_theta_rad(
+                &geom.frame,
+                edge01,
+                block.shell_orient_of(e),
+                &case.mesh.frames,
+            )?;
+            let emat = base_mat.rotated(theta);
+            Ok((dofs, geom, emat))
         };
         let per_elem = if self.config.deterministic {
             (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
@@ -4042,7 +4823,7 @@ impl FemAssembler {
         };
 
         if let Some(b) = builder.as_deref_mut() {
-            let build_ke = |e: usize| quad4_shell_stiffness(&per_elem[e].1, &mat);
+            let build_ke = |e: usize| quad4_shell_stiffness(&per_elem[e].1, &per_elem[e].2);
             let kes: Vec<[[f64; 24]; 24]> = if self.config.deterministic {
                 (0..num_elems).map(build_ke).collect()
             } else {
@@ -4059,7 +4840,12 @@ impl FemAssembler {
         if f_int.is_some() || want_recovery {
             let eval_rec = |e: usize| {
                 let u_e = gather_dofs::<24>(u, &per_elem[e].0);
-                quad4_shell_recover(&per_elem[e].1, &mat, &u_e)
+                let th = build_shell_elem_thermal::<4>(
+                    block.elem_ids[e],
+                    block.nodes_of(e),
+                    thermal_ctx,
+                );
+                quad4_shell_recover_with_thermal(&per_elem[e].1, &per_elem[e].2, &u_e, th.as_ref())
             };
             let recs: Vec<_> = if self.config.deterministic {
                 (0..num_elems).map(eval_rec).collect()
@@ -4085,16 +4871,32 @@ impl FemAssembler {
             }
         }
 
-        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
+        if let Some(fext) = f_ext.as_deref_mut() {
+            if thermal_ctx.is_some() {
+                for e in 0..num_elems {
+                    if let Some(th) = build_shell_elem_thermal::<4>(
+                        block.elem_ids[e],
+                        block.nodes_of(e),
+                        thermal_ctx,
+                    ) {
+                        let f_th = quad4_shell_thermal_loads(&per_elem[e].1, &per_elem[e].2, &th);
+                        for a in 0..24 {
+                            fext[per_elem[e].0[a]] += f_th[a];
+                        }
+                    }
                 }
-                validate_body_force(bf.force_per_vol)?;
-                for (dofs, geom) in &per_elem {
-                    let fe = quad4_shell_body_forces(geom, &mat, bf.force_per_vol);
-                    for a in 0..24 {
-                        fext[dofs[a]] += fe[a];
+            }
+            if let Some(ls) = load_set {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, geom, emat) in &per_elem {
+                        let fe = quad4_shell_body_forces(geom, emat, bf.force_per_vol);
+                        for a in 0..24 {
+                            fext[dofs[a]] += fe[a];
+                        }
                     }
                 }
             }
@@ -4137,10 +4939,11 @@ impl FemAssembler {
         mut builder: Option<&mut SparseMatrixBuilder>,
         mut f_int: Option<&mut [f64]>,
         load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -4148,12 +4951,23 @@ impl FemAssembler {
             return Ok(empty_block_output(block_index, block, mat_id, 9, external_elem_ids, model));
         }
 
-        let map_geom = |e: usize| -> KernelResult<([usize; 48], Quad8ShellGeometry)> {
+        let map_geom = |e: usize| -> KernelResult<([usize; 48], Quad8ShellGeometry, ShellConstitutive)> {
             let nodes = block.nodes_of(e);
             let dofs = shell_elem_dofs::<8, 48>(dof_layout, nodes)?;
             let coords = node_coords_3d::<8>(&case.mesh, nodes);
             let geom = quad8_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
-            Ok((dofs, geom))
+            let edge01 = [
+                geom.local_xy[1][0] - geom.local_xy[0][0],
+                geom.local_xy[1][1] - geom.local_xy[0][1],
+            ];
+            let theta = shell_element_theta_rad(
+                &geom.frame,
+                edge01,
+                block.shell_orient_of(e),
+                &case.mesh.frames,
+            )?;
+            let emat = base_mat.rotated(theta);
+            Ok((dofs, geom, emat))
         };
         let per_elem = if self.config.deterministic {
             (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
@@ -4162,7 +4976,7 @@ impl FemAssembler {
         };
 
         if let Some(b) = builder.as_deref_mut() {
-            let build_ke = |e: usize| quad8_shell_stiffness(&per_elem[e].1, &mat);
+            let build_ke = |e: usize| quad8_shell_stiffness(&per_elem[e].1, &per_elem[e].2);
             let kes: Vec<[[f64; 48]; 48]> = if self.config.deterministic {
                 (0..num_elems).map(build_ke).collect()
             } else {
@@ -4179,7 +4993,12 @@ impl FemAssembler {
         if f_int.is_some() || want_recovery {
             let eval_rec = |e: usize| {
                 let u_e = gather_dofs::<48>(u, &per_elem[e].0);
-                quad8_shell_recover(&per_elem[e].1, &mat, &u_e)
+                let th = build_shell_elem_thermal::<8>(
+                    block.elem_ids[e],
+                    block.nodes_of(e),
+                    thermal_ctx,
+                );
+                quad8_shell_recover_with_thermal(&per_elem[e].1, &per_elem[e].2, &u_e, th.as_ref())
             };
             let recs: Vec<_> = if self.config.deterministic {
                 (0..num_elems).map(eval_rec).collect()
@@ -4205,16 +5024,32 @@ impl FemAssembler {
             }
         }
 
-        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
-            for bf in &ls.body_forces {
-                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
-                    continue;
+        if let Some(fext) = f_ext.as_deref_mut() {
+            if thermal_ctx.is_some() {
+                for e in 0..num_elems {
+                    if let Some(th) = build_shell_elem_thermal::<8>(
+                        block.elem_ids[e],
+                        block.nodes_of(e),
+                        thermal_ctx,
+                    ) {
+                        let f_th = quad8_shell_thermal_loads(&per_elem[e].1, &per_elem[e].2, &th);
+                        for a in 0..48 {
+                            fext[per_elem[e].0[a]] += f_th[a];
+                        }
+                    }
                 }
-                validate_body_force(bf.force_per_vol)?;
-                for (dofs, geom) in &per_elem {
-                    let fe = quad8_shell_body_forces(geom, &mat, bf.force_per_vol);
-                    for a in 0..48 {
-                        fext[dofs[a]] += fe[a];
+            }
+            if let Some(ls) = load_set {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, geom, emat) in &per_elem {
+                        let fe = quad8_shell_body_forces(geom, emat, bf.force_per_vol);
+                        for a in 0..48 {
+                            fext[dofs[a]] += fe[a];
+                        }
                     }
                 }
             }
@@ -4292,14 +5127,288 @@ fn collect_external_ids(case: &CaseIR, block: &ElementBlock) -> Vec<Option<i64>>
         .collect()
 }
 
+#[inline]
+fn mat3_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn resolve_thermal_context<'a>(
+    case: &'a CaseIR,
+    temp_load_set_id: Option<u32>,
+    temp_init_set_id: Option<u32>,
+) -> KernelResult<Option<ThermalContext<'a>>> {
+    let Some(load_id) = temp_load_set_id else {
+        return Ok(None);
+    };
+    let load_set = case.thermal_load_sets.get(&load_id).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!("ThermalLoadSet {load_id} not found in CaseIR"),
+        )
+    })?;
+    let init_set = match temp_init_set_id {
+        Some(init_id) => Some(case.thermal_load_sets.get(&init_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Initial ThermalLoadSet {init_id} not found in CaseIR"),
+            )
+        })?),
+        None => None,
+    };
+    Ok(Some(ThermalContext { load_set, init_set }))
+}
+
+fn resolve_block_material_frame(
+    case: &CaseIR,
+    block: &ElementBlock,
+) -> KernelResult<Option<LocalFrame>> {
+    let Some(fid) = block.material_frame_id else {
+        return Ok(None);
+    };
+    if fid == FrameId(0) {
+        return Ok(None);
+    }
+    let frame = *case.mesh.frames.get(&fid).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!("ElementBlock material_frame_id references missing {:?}", fid),
+        )
+    })?;
+    Ok(Some(frame))
+}
+
+fn resolve_line2_delta_t(
+    nodes: &[NodeId],
+    mat_tref: f64,
+    thermal_ctx: Option<&ThermalContext<'_>>,
+) -> f64 {
+    let Some(tctx) = thermal_ctx else {
+        return 0.0;
+    };
+    let mut sum = 0.0;
+    let mut count = 0;
+    for &nid in nodes.iter().take(2) {
+        if let Some(t_load) = tctx.load_set.node_temp(nid) {
+            let t_ref = tctx
+                .init_set
+                .and_then(|is| is.node_temp(nid))
+                .unwrap_or(mat_tref);
+            sum += t_load - t_ref;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / (count as f64)
+    }
+}
+
+fn build_shell_elem_thermal<const N: usize>(
+    elem_id: ElemId,
+    nodes: &[NodeId],
+    thermal_ctx: Option<&ThermalContext<'_>>,
+) -> Option<ShellElemThermal<N>> {
+    let tctx = thermal_ctx?;
+    let tempp1 = tctx.load_set.shell_temp_gradients.get(&elem_id).copied();
+    let mut t_nodes_arr = [0.0; N];
+    let mut has_any_node_t = false;
+    for a in 0..N {
+        if let Some(tv) = tctx.load_set.node_temp(nodes[a]) {
+            t_nodes_arr[a] = tv;
+            has_any_node_t = true;
+        }
+    }
+    let t_nodes = if has_any_node_t {
+        Some(t_nodes_arr)
+    } else {
+        None
+    };
+    if tempp1.is_none() && t_nodes.is_none() {
+        return None;
+    }
+    let t_init_nodes = tctx.init_set.and_then(|is| {
+        let mut init_arr = [0.0; N];
+        let mut has_any = false;
+        for a in 0..N {
+            if let Some(ti) = is.node_temp(nodes[a]) {
+                init_arr[a] = ti;
+                has_any = true;
+            }
+        }
+        has_any.then_some(init_arr)
+    });
+    Some(ShellElemThermal {
+        t_nodes,
+        t_init_nodes,
+        tempp1,
+    })
+}
+
+fn compute_block_gp_delta_t(
+    block: &ElementBlock,
+    mat_tref: f64,
+    thermal_ctx: &ThermalContext<'_>,
+) -> Vec<f64> {
+    let num_elems = block.num_elems();
+    let gpe = gauss_points_per_cell(block.cell_type);
+    let mut out = vec![0.0; num_elems * gpe];
+
+    let node_dt = |nid: NodeId| -> f64 {
+        match thermal_ctx.load_set.node_temp(nid) {
+            Some(t_load) => {
+                let t_ref = thermal_ctx
+                    .init_set
+                    .and_then(|is| is.node_temp(nid))
+                    .unwrap_or(mat_tref);
+                t_load - t_ref
+            }
+            None => 0.0,
+        }
+    };
+
+    match block.cell_type {
+        CellType::Tri3 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                out[e] = (node_dt(ns[0]) + node_dt(ns[1]) + node_dt(ns[2])) / 3.0;
+            }
+        }
+        CellType::Quad4 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let dts = [node_dt(ns[0]), node_dt(ns[1]), node_dt(ns[2]), node_dt(ns[3])];
+                for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+                    let s = quad4_shape(xi, eta);
+                    out[4 * e + gp] = (0..4).map(|a| s.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Quad8 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 8];
+                for a in 0..8 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+                    let s = quad8_shape(xi, eta);
+                    out[9 * e + gp] = (0..8).map(|a| s.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Tet4 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                out[e] = 0.25 * (node_dt(ns[0]) + node_dt(ns[1]) + node_dt(ns[2]) + node_dt(ns[3]));
+            }
+        }
+        CellType::Tet10 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 10];
+                for a in 0..10 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &[xi, eta, zeta]) in TET10_GAUSS_POINTS.iter().enumerate() {
+                    let s = tet10_shape(xi, eta, zeta);
+                    out[4 * e + gp] = (0..10).map(|a| s.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Hex8 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 8];
+                for a in 0..8 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &[xi, eta, zeta]) in HEX8_GAUSS_POINTS.iter().enumerate() {
+                    let s = hex8_shape(xi, eta, zeta);
+                    out[8 * e + gp] = (0..8).map(|a| s.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Hex20 => {
+            let (gps, _) = hex20_gauss_rule();
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 20];
+                for a in 0..20 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &[xi, eta, zeta]) in gps.iter().enumerate() {
+                    let s = hex20_shape(xi, eta, zeta);
+                    out[27 * e + gp] = (0..20).map(|a| s.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Wedge6 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 6];
+                for a in 0..6 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &[r, s_coord, zeta]) in WEDGE6_GAUSS_POINTS.iter().enumerate() {
+                    let sh = wedge6_shape(r, s_coord, zeta);
+                    out[6 * e + gp] = (0..6).map(|a| sh.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Wedge15 => {
+            let rule = wedge15_gauss_rule();
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 15];
+                for a in 0..15 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &([r, s_coord, zeta], _)) in rule.iter().enumerate() {
+                    let sh = wedge15_shape(r, s_coord, zeta);
+                    out[21 * e + gp] = (0..15).map(|a| sh.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Pyramid5 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 5];
+                for a in 0..5 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &[u, v, zeta]) in PYRAMID5_GAUSS_POINTS.iter().enumerate() {
+                    let sh = pyramid5_shape(u, v, zeta);
+                    out[8 * e + gp] = (0..5).map(|a| sh.n[a] * dts[a]).sum();
+                }
+            }
+        }
+        CellType::Line2 => {}
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_constitutive_block(
+    case: &CaseIR,
+    mat_id: MaterialId,
     model: &dyn ConstitutiveModel,
     mode: AnalysisMode,
+    gauss_coords: &[[f64; 3]],
     strains: &[EngineeringStrain],
     committed_block: Option<&BlockMaterialState>,
     block_index: usize,
     block: &ElementBlock,
     external_elem_ids: &[Option<i64>],
+    thermal_ctx: Option<&ThermalContext<'_>>,
     need_tangent: bool,
 ) -> KernelResult<(Vec<Stress>, Option<Vec<[f64; 36]>>, Option<BlockMaterialState>)> {
     let gp_per_elem = gauss_points_per_cell(block.cell_type);
@@ -4332,13 +5441,98 @@ fn eval_constitutive_block(
         None => None,
     };
 
+    let mat_spec = case.materials.get(&mat_id);
+    let alpha_voigt = mat_spec
+        .map(|m| m.thermal_expansion_voigt())
+        .unwrap_or([0.0; 6]);
+    let mat_tref = mat_spec.map(|m| m.tref()).unwrap_or(0.0);
+    let has_alpha = alpha_voigt.iter().any(|&v| v != 0.0);
+    let gp_dt: Option<Vec<f64>> = if has_alpha {
+        thermal_ctx.map(|tctx| compute_block_gp_delta_t(block, mat_tref, tctx))
+    } else {
+        None
+    };
+
+    let cordm_frame = resolve_block_material_frame(case, block)?;
+    let has_2d_orient = !block.shell_mat_orient.is_empty() && block.cell_type.dimension() == 2;
+
+    // Optional per-GP local basis (from 3D PSOLID.CORDM or 2D element THETA/MCID).
+    let gp_bases: Option<Vec<[[f64; 3]; 3]>> = if let Some(frame) = cordm_frame {
+        Some(gauss_coords.iter().map(|&pt| frame.basis_at(pt)).collect())
+    } else if has_2d_orient {
+        let mut bases = Vec::with_capacity(num_gp);
+        let xy_frame = crate::shell::ShellFrame {
+            origin: [0.0; 3],
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        for e in 0..block.num_elems() {
+            let ns = block.nodes_of(e);
+            let p0 = case.mesh.coords[ns[0].0];
+            let p1 = case.mesh.coords[ns[1].0];
+            let edge01 = [p1[0] - p0[0], p1[1] - p0[1]];
+            let mut f = xy_frame;
+            f.origin = p0;
+            let theta = shell_element_theta_rad(
+                &f,
+                edge01,
+                block.shell_orient_of(e),
+                &case.mesh.frames,
+            )?;
+            let (s, c) = theta.sin_cos();
+            let basis = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
+            for _ in 0..gp_per_elem {
+                bases.push(basis);
+            }
+        }
+        Some(bases)
+    } else {
+        None
+    };
+
+    // For PlaneStrain with out-of-plane thermal expansion (α_zz != 0), evaluate via Solid3D
+    // so ε_zz_el = -α_zz ΔT produces exact σ_xx/σ_yy Poisson restraint and exact σ_zz!
+    let eval_mode = if matches!(mode, AnalysisMode::PlaneStrain)
+        && gp_dt.is_some()
+        && alpha_voigt[2] != 0.0
+        && matches!(model.id(), "mat.elastic" | "mat.anisotropic3d")
+    {
+        AnalysisMode::Solid3D
+    } else {
+        mode
+    };
+
+    let modified_strains: Option<Vec<EngineeringStrain>> =
+        if gp_bases.is_some() || gp_dt.is_some() {
+            let mut buf = Vec::with_capacity(num_gp);
+            for gp in 0..num_gp {
+                let mut e_loc = if let Some(ref bases) = gp_bases {
+                    rotate_strain_3d_global_to_local(strains[gp], &bases[gp])
+                } else {
+                    strains[gp]
+                };
+                if let Some(ref dts) = gp_dt {
+                    let dt = dts[gp];
+                    if dt != 0.0 {
+                        for k in 0..6 {
+                            e_loc.0[k] -= alpha_voigt[k] * dt;
+                        }
+                    }
+                }
+                buf.push(e_loc);
+            }
+            Some(buf)
+        } else {
+            None
+        };
+    let eval_strains: &[EngineeringStrain] = modified_strains.as_deref().unwrap_or(strains);
+
     let mut stresses = vec![Stress::ZERO; num_gp];
     let mut tangents = need_tangent.then(|| vec![[0.0; 36]; num_gp]);
     let mut trial_buf = committed_block.map(|_| vec![0.0; num_vars * num_gp]);
 
     let input = ConstitutiveBatchInput {
-        mode,
-        strains,
+        mode: eval_mode,
+        strains: eval_strains,
         committed_state: committed_slice,
     };
     let mut output = ConstitutiveBatchOutput {
@@ -4366,6 +5560,17 @@ fn eval_constitutive_block(
         }
         err
     })?;
+
+    if let Some(ref bases) = gp_bases {
+        for gp in 0..num_gp {
+            stresses[gp] = rotate_stress_3d_local_to_global(stresses[gp], &bases[gp]);
+        }
+        if let Some(ref mut t_vec) = tangents {
+            for gp in 0..num_gp {
+                t_vec[gp] = rotate_stiffness_3d(&t_vec[gp], &bases[gp]);
+            }
+        }
+    }
 
     if let Some((gp_idx, _)) = stresses
         .iter()
@@ -4429,12 +5634,14 @@ fn estimate_triplet_capacity_for_case(case: &CaseIR, storage: MatrixStorage) -> 
         .blocks
         .iter()
         .map(|b| {
-            let dof_per_node = match case.properties.get(&b.property_id).map(|p| p.section) {
-                Some(SectionSpec::Shell { .. }) | Some(SectionSpec::Beam { .. }) => 6,
+            let dof_per_node = match case.properties.get(&b.property_id).map(|p| &p.section) {
+                Some(SectionSpec::Shell { .. })
+                | Some(SectionSpec::CompositeShell { .. })
+                | Some(SectionSpec::Beam { .. }) => 6,
                 Some(SectionSpec::Rod {
                     torsional_constant, ..
                 }) => {
-                    if torsional_constant > 0.0 {
+                    if *torsional_constant > 0.0 {
                         6
                     } else {
                         3
@@ -4478,8 +5685,9 @@ fn resolve_2d_section(
         )
     })?;
 
-    match prop.section {
+    match &prop.section {
         SectionSpec::Solid2DPlaneStress { thickness } => {
+            let thickness = *thickness;
             if !thickness.is_finite() || thickness <= 0.0 {
                 return Err(domain_error(
                     DOMAIN_FEM,
@@ -4520,7 +5728,7 @@ fn resolve_solid3d_section(
             format!("Missing PropertySpec for {:?}", property_id),
         )
     })?;
-    match prop.section {
+    match &prop.section {
         SectionSpec::Solid3D => Ok(prop.material_id),
         other => Err(domain_error(
             DOMAIN_FEM,
@@ -5577,8 +6785,10 @@ impl FemAssembler {
                     .and_then(|m| m.params.get("rho").copied())
                     .unwrap_or(0.0);
 
-                match prop.section {
+                match &prop.section {
                     SectionSpec::Rod { area, nsm, .. } | SectionSpec::Beam { area, nsm, .. } => {
+                        let area = *area;
+                        let nsm = *nsm;
                         let mass_per_len = case.wtmass * (rho_mat * area + nsm);
                         if mass_per_len == 0.0 {
                             continue;
@@ -5617,12 +6827,34 @@ impl FemAssembler {
                             }
                         }
                     }
-                    SectionSpec::Shell { thickness, .. } => {
-                        let rho_phys = case.wtmass * rho_mat;
-                        if rho_phys == 0.0 {
+                    SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. } => {
+                        let area_density = match &prop.section {
+                            SectionSpec::Shell { thickness, .. } => case.wtmass * rho_mat * (*thickness),
+                            SectionSpec::CompositeShell {
+                                plies,
+                                symmetric,
+                                nsm,
+                                ..
+                            } => {
+                                let ply_mass: f64 = plies
+                                    .iter()
+                                    .map(|p| {
+                                        let r = case
+                                            .materials
+                                            .get(&p.material_id)
+                                            .map(|m| m.density())
+                                            .unwrap_or(0.0);
+                                        r * p.thickness
+                                    })
+                                    .sum();
+                                let mult = if *symmetric { 2.0 } else { 1.0 };
+                                case.wtmass * (mult * ply_mass + *nsm)
+                            }
+                            _ => 0.0,
+                        };
+                        if area_density == 0.0 {
                             continue;
                         }
-                        let area_density = rho_phys * thickness;
                         for e in 0..block.num_elems() {
                             let nodes = block.nodes_of(e);
                             let ext_id = case.mesh.external_ids.external_elem_id(block.elem_ids[e]);
@@ -5700,7 +6932,7 @@ impl FemAssembler {
                         if rho_phys == 0.0 {
                             continue;
                         }
-                        self.assemble_2d_block_rforce(case, block, layout, rho_phys, thickness, rf, f_ext)?;
+                        self.assemble_2d_block_rforce(case, block, layout, rho_phys, *thickness, rf, f_ext)?;
                     }
                     SectionSpec::Solid2DPlaneStrain => {
                         let rho_phys = case.wtmass * rho_mat;

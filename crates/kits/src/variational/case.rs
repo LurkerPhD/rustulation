@@ -13,6 +13,13 @@ use crate::variational::dof::{ConstraintId, DofKind};
 use crate::variational::mesh::{ElemId, MaterialId, MeshIR, NodeId, PropertyId};
 
 /// Declarative material definition referenced by `PropertySpec`.
+///
+/// Thermal expansion coefficients and reference temperature are stored in `params` using
+/// canonical keys:
+/// - Isotropic (`MAT1`): `"alpha"`, `"tref"`
+/// - 2D Orthotropic (`MAT8`): `"a1"`, `"a2"`, `"tref"`
+/// - 2D General Anisotropic (`MAT2`): `"a1"`, `"a2"`, `"a3"`, `"tref"`
+/// - 3D General Anisotropic (`MAT9`): `"a1"`..`"a6"`, `"tref"`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialSpec {
     pub id: MaterialId,
@@ -20,6 +27,134 @@ pub struct MaterialSpec {
     pub model_plugin_id: String,
     pub params: BTreeMap<String, f64>,
     pub aliases: Vec<String>,
+}
+
+impl MaterialSpec {
+    /// Returns the material reference temperature `TREF` (default `0.0`).
+    pub fn tref(&self) -> f64 {
+        self.params.get("tref").copied().unwrap_or(0.0)
+    }
+
+    /// Returns the material mass density `rho` (default `0.0`).
+    pub fn density(&self) -> f64 {
+        self.params.get("rho").copied().unwrap_or(0.0)
+    }
+
+    /// Returns the 3D Voigt thermal expansion vector `[α_11, α_22, α_33, α_12, α_23, α_31]`
+    /// in engineering shear strain convention (in material local coordinates).
+    pub fn thermal_expansion_voigt(&self) -> [f64; 6] {
+        let has_aniso = self.params.contains_key("a1")
+            || self.params.contains_key("a2")
+            || self.params.contains_key("a3")
+            || self.params.contains_key("a4")
+            || self.params.contains_key("a5")
+            || self.params.contains_key("a6");
+        if has_aniso {
+            if self.model_plugin_id == "mat.anisotropic3d" {
+                [
+                    self.params.get("a1").copied().unwrap_or(0.0),
+                    self.params.get("a2").copied().unwrap_or(0.0),
+                    self.params.get("a3").copied().unwrap_or(0.0),
+                    self.params.get("a4").copied().unwrap_or(0.0),
+                    self.params.get("a5").copied().unwrap_or(0.0),
+                    self.params.get("a6").copied().unwrap_or(0.0),
+                ]
+            } else {
+                // 2D MAT8 / MAT2: a1 = α_xx, a2 = α_yy, a3 = α_xy (engineering shear)
+                [
+                    self.params.get("a1").copied().unwrap_or(0.0),
+                    self.params.get("a2").copied().unwrap_or(0.0),
+                    0.0,
+                    self.params.get("a3").copied().unwrap_or(0.0),
+                    0.0,
+                    0.0,
+                ]
+            }
+        } else {
+            let a = self.params.get("alpha").copied().unwrap_or(0.0);
+            [a, a, a, 0.0, 0.0, 0.0]
+        }
+    }
+
+    /// Returns the 2D in-plane thermal expansion vector `[α_11, α_22, α_12]` in material coordinates.
+    pub fn thermal_expansion_2d(&self) -> [f64; 3] {
+        let has_2d = self.params.contains_key("a1")
+            || self.params.contains_key("a2")
+            || self.params.contains_key("a3");
+        if has_2d {
+            if self.model_plugin_id == "mat.anisotropic3d" {
+                [
+                    self.params.get("a1").copied().unwrap_or(0.0),
+                    self.params.get("a2").copied().unwrap_or(0.0),
+                    self.params.get("a4").copied().unwrap_or(0.0),
+                ]
+            } else {
+                [
+                    self.params.get("a1").copied().unwrap_or(0.0),
+                    self.params.get("a2").copied().unwrap_or(0.0),
+                    self.params.get("a3").copied().unwrap_or(0.0),
+                ]
+            }
+        } else {
+            let a = self.params.get("alpha").copied().unwrap_or(0.0);
+            [a, a, 0.0]
+        }
+    }
+
+    /// Returns the axial thermal expansion coefficient for 1D rods/beams.
+    pub fn thermal_expansion_axial(&self) -> f64 {
+        self.params
+            .get("alpha")
+            .or_else(|| self.params.get("a1"))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Sets isotropic thermal expansion coefficient `alpha` and reference temperature `tref`.
+    pub fn with_thermal_isotropic(mut self, alpha: f64, tref: f64) -> Self {
+        self.params.insert("alpha".to_string(), alpha);
+        self.params.insert("tref".to_string(), tref);
+        self
+    }
+
+    /// Sets 2D orthotropic thermal expansion `[a1, a2]` and reference temperature `tref`.
+    pub fn with_thermal_orthotropic_2d(mut self, a1: f64, a2: f64, tref: f64) -> Self {
+        self.params.insert("a1".to_string(), a1);
+        self.params.insert("a2".to_string(), a2);
+        self.params.insert("tref".to_string(), tref);
+        self
+    }
+
+    /// Sets 2D general anisotropic thermal expansion `[a1, a2, a3]` and reference temperature `tref`.
+    pub fn with_thermal_anisotropic_2d(mut self, a1: f64, a2: f64, a3: f64, tref: f64) -> Self {
+        self.params.insert("a1".to_string(), a1);
+        self.params.insert("a2".to_string(), a2);
+        self.params.insert("a3".to_string(), a3);
+        self.params.insert("tref".to_string(), tref);
+        self
+    }
+
+    /// Sets 3D general anisotropic thermal expansion `[a1..a6]` and reference temperature `tref`.
+    pub fn with_thermal_anisotropic_3d(mut self, a: [f64; 6], tref: f64) -> Self {
+        for (i, &val) in a.iter().enumerate() {
+            self.params.insert(format!("a{}", i + 1), val);
+        }
+        self.params.insert("tref".to_string(), tref);
+        self
+    }
+}
+
+/// Single ply in a Classical Lamination Theory composite laminate (`PCOMP` / `PCOMPG`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CompositePly {
+    pub material_id: MaterialId,
+    pub thickness: f64,
+    /// Ply fiber angle in degrees counter-clockwise about `+e3` from element material 1-axis.
+    #[serde(default)]
+    pub theta_deg: f64,
+    /// Stress/strain output flag (`SOUT = YES`).
+    #[serde(default)]
+    pub sout: bool,
 }
 
 fn default_one() -> f64 {
@@ -35,7 +170,7 @@ fn default_k6rot() -> f64 {
 }
 
 /// Section definition carried by `PropertySpec`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SectionSpec {
     Solid2DPlaneStress {
         thickness: f64,
@@ -61,12 +196,41 @@ pub enum SectionSpec {
         /// Transverse shear thickness ratio `TS / T` (default `5.0 / 6.0`).
         #[serde(default = "default_shear_thickness_ratio")]
         shear_thickness_ratio: f64,
+        /// Optional membrane-bending coupling material ID (`PSHELL` `MID4`).
+        /// Follows NASTRAN QRG convention `G4 = -B / T^2` (so `B = -T^2 * G4`).
+        #[serde(default)]
+        coupling_material_id: Option<MaterialId>,
         /// Bottom fiber distance `Z1` for stress recovery (default `-T/2`).
         #[serde(default)]
         z1: Option<f64>,
         /// Top fiber distance `Z2` for stress recovery (default `+T/2`).
         #[serde(default)]
         z2: Option<f64>,
+        /// Drilling stiffness scaling factor (`PARAM,K6ROT`, default `100.0`).
+        #[serde(default = "default_k6rot")]
+        k6rot: f64,
+        /// Mid-surface normal offset `ZOFFS` along element `+e3` (default `0.0`).
+        #[serde(default)]
+        z_offset: f64,
+    },
+    /// Multi-ply composite laminate shell (`PCOMP` / `PCOMPG`) via Classical Lamination Theory.
+    CompositeShell {
+        /// Distance from reference surface to bottom of ply 1 (`Z0`; default `-total_thickness / 2`).
+        #[serde(default)]
+        z0: Option<f64>,
+        /// Ply stack from bottom (ply 1) to top. When `symmetric == true`, represents the bottom
+        /// half of the laminate and is mirrored in reverse order above the mid-plane.
+        #[serde(default)]
+        plies: Vec<CompositePly>,
+        /// `LAM = "SYM"` mirrors `plies` in reverse order to form a symmetric layup.
+        #[serde(default)]
+        symmetric: bool,
+        /// Non-structural mass per unit area (`NSM`).
+        #[serde(default)]
+        nsm: f64,
+        /// Optional reference temperature override from `PCOMP`/`PCOMPG` (`TREF`).
+        #[serde(default)]
+        tref: Option<f64>,
         /// Drilling stiffness scaling factor (`PARAM,K6ROT`, default `100.0`).
         #[serde(default = "default_k6rot")]
         k6rot: f64,
@@ -154,6 +318,7 @@ impl SectionSpec {
             bending_inertia_ratio: 1.0,
             shear_material_id: Some(mat_id),
             shear_thickness_ratio: 5.0 / 6.0,
+            coupling_material_id: None,
             z1: None,
             z2: None,
             k6rot: 100.0,
@@ -170,6 +335,7 @@ impl SectionSpec {
             bending_inertia_ratio: 1.0,
             shear_material_id: None,
             shear_thickness_ratio: 5.0 / 6.0,
+            coupling_material_id: None,
             z1: None,
             z2: None,
             k6rot: 100.0,
@@ -184,13 +350,18 @@ impl SectionSpec {
             Self::Shell {
                 bending_material_id: Some(_),
                 ..
-            }
+            } | Self::CompositeShell { .. }
         )
     }
 
-    /// Returns `true` for any `SectionSpec::Shell` variant (membrane-only or bending).
+    /// Returns `true` for any shell section (`SectionSpec::Shell` or `SectionSpec::CompositeShell`).
     pub fn is_shell(&self) -> bool {
-        matches!(self, Self::Shell { .. })
+        matches!(self, Self::Shell { .. } | Self::CompositeShell { .. })
+    }
+
+    /// Returns `true` for `SectionSpec::CompositeShell`.
+    pub fn is_composite_shell(&self) -> bool {
+        matches!(self, Self::CompositeShell { .. })
     }
 
     /// Returns `true` for `SectionSpec::Beam`.
@@ -208,12 +379,28 @@ impl SectionSpec {
         self.is_beam() || self.is_rod()
     }
 
+    /// Returns the total laminate thickness for `CompositeShell` (including `SYM` mirroring).
+    pub fn composite_total_thickness(&self) -> Option<f64> {
+        match self {
+            Self::CompositeShell {
+                plies, symmetric, ..
+            } => {
+                let half: f64 = plies.iter().map(|p| p.thickness).sum();
+                Some(if *symmetric { 2.0 * half } else { half })
+            }
+            _ => None,
+        }
+    }
+
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
         match *self {
             Self::Solid2DPlaneStress { thickness } => Some(AnalysisMode::PlaneStress { thickness }),
             Self::Solid2DPlaneStrain => Some(AnalysisMode::PlaneStrain),
             Self::Solid3D => Some(AnalysisMode::Solid3D),
-            Self::Shell { .. } | Self::Rod { .. } | Self::Beam { .. } => None,
+            Self::Shell { .. }
+            | Self::CompositeShell { .. }
+            | Self::Rod { .. }
+            | Self::Beam { .. } => None,
         }
     }
 }
@@ -499,6 +686,39 @@ pub struct LoadSet {
     pub rotational_loads: Vec<RotationalBodyForce>,
 }
 
+/// Shell element thermal load (`TEMPP1`): average mid-plane temperature `t_avg`
+/// and linear through-thickness temperature gradient `t_prime = dT/dz` along element `+e3`
+/// (`T(z) = t_avg + t_prime * z`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShellThermalLoad {
+    pub t_avg: f64,
+    #[serde(default)]
+    pub t_prime: f64,
+}
+
+/// Named static thermal load set (`TEMP`, `TEMPD`, `TEMPP1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThermalLoadSet {
+    pub id: u32,
+    pub name: String,
+    /// Default nodal temperature for grid points not explicitly listed (`TEMPD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_temp: Option<f64>,
+    /// Explicit grid point temperatures (`TEMP`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodal_temps: BTreeMap<NodeId, f64>,
+    /// Element-level shell temperature & gradient overrides (`TEMPP1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shell_temp_gradients: BTreeMap<ElemId, ShellThermalLoad>,
+}
+
+impl ThermalLoadSet {
+    /// Resolves the temperature at `node` (`nodal_temps[node]`, else `default_temp`).
+    pub fn node_temp(&self, node: NodeId) -> Option<f64> {
+        self.nodal_temps.get(&node).copied().or(self.default_temp)
+    }
+}
+
 /// Inheritance rule for loads or constraints in a `SequentialStep`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepInheritance {
@@ -516,6 +736,10 @@ pub struct IndependentLoadCase {
     pub name: String,
     pub load_set_id: Option<u32>,
     pub constraint_set_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_load_set_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_init_set_id: Option<u32>,
 }
 
 /// History-dependent sequential analysis step (e.g. Abaqus `*STEP` / `SOL 106`).
@@ -573,6 +797,9 @@ pub struct CaseIR {
     /// Mass-to-weight scaling factor (`PARAM,WTMASS`, default `1.0`).
     #[serde(default = "default_one")]
     pub wtmass: f64,
+    /// Named static thermal load sets (`TEMP`, `TEMPD`, `TEMPP1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thermal_load_sets: BTreeMap<u32, ThermalLoadSet>,
 }
 
 impl CaseIR {
@@ -726,6 +953,7 @@ impl CaseIR {
                 bending_inertia_ratio,
                 shear_material_id,
                 shear_thickness_ratio,
+                coupling_material_id,
                 k6rot,
                 z_offset,
                 ..
@@ -772,9 +1000,14 @@ impl CaseIR {
                         format!("Shell Property {:?} has non-finite z_offset", prop.id),
                     ));
                 }
-                for extra_mid in [membrane_material_id, bending_material_id, shear_material_id]
-                    .into_iter()
-                    .flatten()
+                for extra_mid in [
+                    membrane_material_id,
+                    bending_material_id,
+                    shear_material_id,
+                    coupling_material_id,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     if !self.materials.contains_key(&extra_mid) {
                         return Err(domain_error(
@@ -783,6 +1016,94 @@ impl CaseIR {
                             format!(
                                 "Shell Property {:?} references missing MaterialId {:?}",
                                 prop.id, extra_mid
+                            ),
+                        ));
+                    }
+                }
+            } else if let SectionSpec::CompositeShell {
+                z0,
+                ref plies,
+                nsm,
+                tref,
+                k6rot,
+                z_offset,
+                ..
+            } = prop.section
+            {
+                if plies.is_empty() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("CompositeShell Property {:?} has no plies", prop.id),
+                    ));
+                }
+                if let Some(z0_v) = z0 {
+                    if !z0_v.is_finite() {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!("CompositeShell Property {:?} has non-finite z0", prop.id),
+                        ));
+                    }
+                }
+                if !nsm.is_finite() || nsm < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("CompositeShell Property {:?} has invalid nsm {}", prop.id, nsm),
+                    ));
+                }
+                if let Some(tr) = tref {
+                    if !tr.is_finite() {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!("CompositeShell Property {:?} has non-finite tref", prop.id),
+                        ));
+                    }
+                }
+                if !k6rot.is_finite() || k6rot < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("CompositeShell Property {:?} has invalid k6rot {}", prop.id, k6rot),
+                    ));
+                }
+                if !z_offset.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("CompositeShell Property {:?} has non-finite z_offset", prop.id),
+                    ));
+                }
+                for (p_idx, ply) in plies.iter().enumerate() {
+                    if !ply.thickness.is_finite() || ply.thickness <= 0.0 {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidMaterialParams,
+                            format!(
+                                "CompositeShell Property {:?} ply {} has invalid thickness {}",
+                                prop.id, p_idx, ply.thickness
+                            ),
+                        ));
+                    }
+                    if !ply.theta_deg.is_finite() {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!(
+                                "CompositeShell Property {:?} ply {} has non-finite theta_deg",
+                                prop.id, p_idx
+                            ),
+                        ));
+                    }
+                    if !self.materials.contains_key(&ply.material_id) {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidMaterialParams,
+                            format!(
+                                "CompositeShell Property {:?} ply {} references missing MaterialId {:?}",
+                                prop.id, p_idx, ply.material_id
                             ),
                         ));
                     }
@@ -894,6 +1215,46 @@ impl CaseIR {
             }
         }
 
+        for (&tid, tls) in &self.thermal_load_sets {
+            if let Some(dt) = tls.default_temp {
+                if !dt.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("ThermalLoadSet {tid} has non-finite default_temp"),
+                    ));
+                }
+            }
+            for (&nid, &t) in &tls.nodal_temps {
+                if nid.0 >= n_nodes {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("ThermalLoadSet {tid} references out-of-bounds {:?}", nid),
+                    ));
+                }
+                if !t.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("ThermalLoadSet {tid} has non-finite temp at {:?}", nid),
+                    ));
+                }
+            }
+            for (&eid, st) in &tls.shell_temp_gradients {
+                if !st.t_avg.is_finite() || !st.t_prime.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!(
+                            "ThermalLoadSet {tid} has non-finite ShellThermalLoad on {:?}",
+                            eid
+                        ),
+                    ));
+                }
+            }
+        }
+
         match &self.analysis {
             AnalysisSequence::IndependentCases(cases) => {
                 for lc in cases {
@@ -914,6 +1275,30 @@ impl CaseIR {
                                 format!(
                                     "Load case {} references missing constraint_set_id {}",
                                     lc.id, cid
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(tid) = lc.temp_load_set_id {
+                        if !self.thermal_load_sets.contains_key(&tid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing temp_load_set_id {}",
+                                    lc.id, tid
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(tid) = lc.temp_init_set_id {
+                        if !self.thermal_load_sets.contains_key(&tid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing temp_init_set_id {}",
+                                    lc.id, tid
                                 ),
                             ));
                         }
@@ -1055,6 +1440,7 @@ mod tests {
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            thermal_load_sets: BTreeMap::new(),
         };
         assert!(good_case.validate().is_ok());
 

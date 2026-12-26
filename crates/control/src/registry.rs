@@ -638,7 +638,7 @@ impl ModelCatalog {
                         .map(|r| r.aliases.clone())
                         .unwrap_or_else(|| pspec.aliases.clone()),
                     material_id: pspec.material_id.0,
-                    section: pspec.section,
+                    section: pspec.section.clone(),
                     element_count: prop_elem_counts.get(&pid).copied().unwrap_or(0),
                     bbox,
                 }
@@ -731,7 +731,7 @@ impl ModelCatalog {
                                 &case.mesh,
                                 block.cell_type,
                                 &face_nodes,
-                                case.properties.get(&block.property_id).map(|p| p.section),
+                                case.properties.get(&block.property_id).map(|p| &p.section),
                             );
                             for k in 0..3 {
                                 resultant[k] += tr.traction[k] * measure;
@@ -754,7 +754,7 @@ impl ModelCatalog {
                                 &case.mesh,
                                 block.cell_type,
                                 &face_nodes,
-                                case.properties.get(&block.property_id).map(|p| p.section),
+                                case.properties.get(&block.property_id).map(|p| &p.section),
                             );
                             let n = vtr.corner_tractions.len().max(1) as f64;
                             let mut avg = [0.0; 3];
@@ -775,7 +775,7 @@ impl ModelCatalog {
                         if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
                             continue;
                         }
-                        let section = case.properties.get(&block.property_id).map(|p| p.section);
+                        let section = case.properties.get(&block.property_id).map(|p| &p.section);
                         for e in 0..block.num_elems() {
                             let enodes = block.nodes_of(e);
                             for &nid in enodes {
@@ -890,14 +890,15 @@ fn section_tag(section: &SectionSpec) -> &'static str {
         SectionSpec::Solid2DPlaneStrain => "plane_strain",
         SectionSpec::Solid3D => "solid_3d",
         SectionSpec::Shell { .. } => "shell",
+        SectionSpec::CompositeShell { .. } => "composite_shell",
         SectionSpec::Rod { .. } => "rod",
         SectionSpec::Beam { .. } => "beam",
     }
 }
 
-fn thickness_for_2d(section: Option<SectionSpec>) -> f64 {
+fn thickness_for_2d(section: Option<&SectionSpec>) -> f64 {
     match section {
-        Some(SectionSpec::Solid2DPlaneStress { thickness }) => thickness,
+        Some(SectionSpec::Solid2DPlaneStress { thickness }) => *thickness,
         _ => 1.0,
     }
 }
@@ -906,7 +907,7 @@ fn face_measure(
     mesh: &MeshIR,
     cell_type: CellType,
     face_nodes: &[NodeId],
-    section: Option<SectionSpec>,
+    section: Option<&SectionSpec>,
 ) -> f64 {
     match cell_type.dimension() {
         2 => {
@@ -945,7 +946,7 @@ fn element_measure(
     mesh: &MeshIR,
     cell_type: CellType,
     nodes: &[NodeId],
-    section: Option<SectionSpec>,
+    section: Option<&SectionSpec>,
 ) -> f64 {
     match cell_type {
         CellType::Line2 => {
@@ -957,7 +958,7 @@ fn element_measure(
             let len = (dx * dx + dy * dy + dz * dz).sqrt();
             match section {
                 Some(SectionSpec::Rod { area, .. }) | Some(SectionSpec::Beam { area, .. })
-                    if area > 0.0 =>
+                    if *area > 0.0 =>
                 {
                     len * area
                 }

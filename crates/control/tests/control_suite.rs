@@ -256,6 +256,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         materials,
         properties,
         load_sets: BTreeMap::from([(1, lset1), (2, lset2)]),
+        thermal_load_sets: BTreeMap::new(),
         constraint_sets: BTreeMap::from([(1, cset_left)]),
         analysis: AnalysisSequence::IndependentCases(vec![
             IndependentLoadCase {
@@ -263,12 +264,16 @@ fn build_dual_spring_quad4_case() -> CaseIR {
                 name: "SC1_UNIT".to_string(),
                 load_set_id: Some(1),
                 constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             },
             IndependentLoadCase {
                 id: 2,
                 name: "SC2_TRIPLE".to_string(),
                 load_set_id: Some(2),
                 constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             },
         ]),
         metadata: BTreeMap::new(),
@@ -357,12 +362,15 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
             },
         )]),
         load_sets: BTreeMap::from([(1, lset)]),
+        thermal_load_sets: BTreeMap::new(),
         constraint_sets: BTreeMap::from([(1, cset)]),
         analysis: AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
             id: 1,
             name: "LC1".to_string(),
             load_set_id: Some(1),
             constraint_set_id: Some(1),
+            temp_load_set_id: None,
+            temp_init_set_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -1144,6 +1152,8 @@ fn dual_spring_rhs_factorization_reuse_and_bc_change_matches_cold_start() {
             name: "SC3_RIGHT_FIXED".to_string(),
             load_set_id: Some(1),
             constraint_set_id: Some(2),
+            temp_load_set_id: None,
+            temp_init_set_id: None,
         });
     }
     let mut multi_sess = ControlSession::new(multi_bc_case).unwrap();

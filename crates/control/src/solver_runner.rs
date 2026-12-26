@@ -15,7 +15,7 @@ use kernel::session::CancellationToken;
 use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult, Suggestion,
 };
-use kits::continuum::{ConstitutiveModel, Stress};
+use kits::continuum::Stress;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::variational::{
     compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
@@ -23,9 +23,9 @@ use kits::variational::{
     IndependentLoadCase, MaterialId, NodeId, PropertyId, RecoveryStack, ResultKey, ResultSink,
     SectionSpec, SystemPass, SystemSolution, UndoPayload, UndoToken,
 };
-use plugin_fem::{FemAssembler, FemAssemblyConfig};
+use plugin_fem::{ExtraNeumannLoads, FemAssembler, FemAssemblyConfig};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
-use plugin_materials::Elastic;
+use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
     AutoSpcPass, EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
     FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
@@ -589,6 +589,8 @@ fn resolve_subcases_to_run(
                 name: s.name.clone(),
                 load_set_id: s.load_set_id,
                 constraint_set_id: s.constraint_set_id,
+                temp_load_set_id: None,
+                temp_init_set_id: None,
             })
             .collect(),
     };
@@ -645,9 +647,9 @@ fn solve_single_subcase(
         subcase_id: lc.id,
     });
     for (&mat_id, spec) in &case.materials {
-        match Elastic::from_spec(spec) {
-            Ok(elastic) => {
-                assembler.register_material(mat_id, Arc::new(elastic) as Arc<dyn ConstitutiveModel>);
+        match constitutive_model_from_spec(spec) {
+            Ok(model) => {
+                assembler.register_material(mat_id, model);
             }
             Err(err) => {
                 // Single-constant MAT1 (e.g. E-only for 1D rods/bars) is valid when used
@@ -734,10 +736,13 @@ fn solve_single_subcase(
 
             // Re-assemble physical system RHS/constraints cleanly (or reuse physical_k + new f_ext).
             // Building the physical system guarantees exact f_ext for this subcase's load_set_id.
-            let mut phys_sub = assembler.assemble_physical_system(
+            let mut phys_sub = assembler.assemble_physical_system_with_thermal(
                 case,
                 lc.load_set_id,
+                &ExtraNeumannLoads::default(),
                 lc.constraint_set_id,
+                lc.temp_load_set_id,
+                lc.temp_init_set_id,
                 versions,
             )?;
             // Preserve identical stiffness Arc from cached entry.
@@ -787,10 +792,13 @@ fn solve_single_subcase(
             (phys_sub, recovered.u, None, None, None, berr, true, true, mask)
         } else {
             cancel.check()?;
-            let physical = assembler.assemble_physical_system(
+            let physical = assembler.assemble_physical_system_with_thermal(
                 case,
                 lc.load_set_id,
+                &ExtraNeumannLoads::default(),
                 lc.constraint_set_id,
+                lc.temp_load_set_id,
+                lc.temp_init_set_id,
                 versions,
             )?;
             cancel.check()?;
@@ -1027,13 +1035,40 @@ fn solve_single_subcase(
     //   4. Mask support DOFs in local CD space BEFORE rotating back to global so partial-DOF
     //      rotated SPCs (e.g. local Tz fixed at 45 deg CD) contribute their full global reaction
     //      vector Q_cd * R_local (both forces and moments) to global equilibrium!
-    let recovery = assembler.compute_internal_forces(case, &physical, &u_full_vec)?;
+    let recovery = assembler.compute_internal_forces_with_thermal(
+        case,
+        &physical,
+        &u_full_vec,
+        lc.temp_load_set_id,
+        lc.temp_init_set_id,
+    )?;
+    // `physical.f_ext` holds the full linear RHS `f_mech + f_th`, whereas `recovery.f_int`
+    // holds the physical thermal-subtracted internal force `∫ B^T D(B u - ε_th) dV = K u - f_th`.
+    // Recover pure mechanical external force `f_mech = f_rhs - f_th` so support reactions
+    // `R_s = f_int - f_mech + C_m^T lambda_m` and global equilibrium `Σ(f_mech + R_s) = 0`
+    // are exact (`< 1e-12`) even for pure thermal expansion with zero mechanical loads!
+    let f_mech_glob: Vec<f64> = if lc.temp_load_set_id.is_some() {
+        let f_th = assembler.assemble_thermal_load_vector(
+            case,
+            &physical.dof_layout,
+            lc.temp_load_set_id,
+            lc.temp_init_set_id,
+        )?;
+        physical
+            .f_ext
+            .iter()
+            .zip(f_th.iter())
+            .map(|(&fe, &ft)| fe - ft)
+            .collect()
+    } else {
+        physical.f_ext.clone()
+    };
     let (f_int_loc, f_ext_loc) = match &rot_pass {
         Some(rot) => (
             rot.global_to_local(&recovery.f_int)?,
-            rot.global_to_local(&physical.f_ext)?,
+            rot.global_to_local(&f_mech_glob)?,
         ),
-        None => (recovery.f_int.clone(), physical.f_ext.clone()),
+        None => (recovery.f_int.clone(), f_mech_glob.clone()),
     };
     let lambda_mpc = if let Some((elim_pass, tok)) = elim_mpc_for_mult {
         let (_ls, lm) = elim_pass.recover_multipliers(&f_int_loc, &f_ext_loc, &tok)?;
@@ -1082,7 +1117,7 @@ fn solve_single_subcase(
         &physical.dof_layout,
         &physical.stiffness,
         &u_full_vec,
-        &physical.f_ext,
+        &f_mech_glob,
         &r_s_with_ground_glob,
     )?;
 
@@ -1111,7 +1146,7 @@ fn solve_single_subcase(
             &physical.dof_layout,
             &physical.stiffness,
             &u_full_vec,
-            &physical.f_ext,
+            &f_mech_glob,
             &total_reac_glob,
         )?
     } else {
@@ -1811,19 +1846,28 @@ fn material_used_by_continuum(case: &CaseIR, mat_id: MaterialId) -> bool {
         if prop.material_id == mat_id {
             return true;
         }
-        if let SectionSpec::Shell {
-            membrane_material_id,
-            bending_material_id,
-            shear_material_id,
-            ..
-        } = prop.section
-        {
-            if membrane_material_id == Some(mat_id)
-                || bending_material_id == Some(mat_id)
-                || shear_material_id == Some(mat_id)
-            {
-                return true;
+        match &prop.section {
+            SectionSpec::Shell {
+                membrane_material_id,
+                bending_material_id,
+                shear_material_id,
+                coupling_material_id,
+                ..
+            } => {
+                if *membrane_material_id == Some(mat_id)
+                    || *bending_material_id == Some(mat_id)
+                    || *shear_material_id == Some(mat_id)
+                    || *coupling_material_id == Some(mat_id)
+                {
+                    return true;
+                }
             }
+            SectionSpec::CompositeShell { plies, .. } => {
+                if plies.iter().any(|p| p.material_id == mat_id) {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     false

@@ -1423,6 +1423,7 @@ fn build_abaqus_case_ir(
         materials,
         properties,
         load_sets,
+        thermal_load_sets: BTreeMap::new(),
         constraint_sets,
         analysis: AnalysisSequence::SequentialSteps(seq_steps),
         metadata,

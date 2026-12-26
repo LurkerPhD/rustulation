@@ -598,6 +598,85 @@ pub fn hex8_enhanced_residual_and_kaa<const M: usize>(
     (g, kaa)
 }
 
+/// Integrates and statically condenses the `24`-DOF consistent thermal load vector for an
+/// enhanced `Hex8` element (`IncompatibleBubble` or `Eas21`):
+///
+/// `f_th_eff = f_th_u - K_ua * K_aa^{-1} * f_th_a`
+/// where `f_th_u = Σ B_u^T σ_th dV`, `f_th_a = Σ B_a^T σ_th dV`, and `σ_th = D ε_th`.
+pub fn hex8_condensed_thermal_loads<const M: usize>(
+    gauss: &[Hex8GeometryAtPoint; 8],
+    ba: &[[[f64; M]; 6]; 8],
+    tangents_6x6: &[[f64; 36]; 8],
+    sigma_th: &[Stress; 8],
+) -> KernelResult<[f64; 24]> {
+    let mut f_u = [0.0; 24];
+    let mut f_a = [0.0; M];
+    let mut kua = [[0.0; M]; 24];
+    let mut kaa = [[0.0; M]; M];
+
+    for gp in 0..8 {
+        let dv = HEX8_GAUSS_WEIGHTS[gp] * gauss[gp].det_j;
+        let bu = &gauss[gp].b;
+        let b_a = &ba[gp];
+        let d = &tangents_6x6[gp];
+        let s = &sigma_th[gp].0;
+
+        for i in 0..24 {
+            let mut sum = 0.0;
+            for r in 0..6 {
+                sum += bu[r][i] * s[r];
+            }
+            f_u[i] += sum * dv;
+        }
+        for m in 0..M {
+            let mut sum = 0.0;
+            for r in 0..6 {
+                sum += b_a[r][m] * s[r];
+            }
+            f_a[m] += sum * dv;
+        }
+
+        let mut d_ba = [[0.0; M]; 6];
+        for r in 0..6 {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for k in 0..6 {
+                    sum += d[6 * r + k] * b_a[k][j];
+                }
+                d_ba[r][j] = sum;
+            }
+        }
+        for i in 0..24 {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for r in 0..6 {
+                    sum += bu[r][i] * d_ba[r][j];
+                }
+                kua[i][j] += sum * dv;
+            }
+        }
+        for i in 0..M {
+            for j in 0..M {
+                let mut sum = 0.0;
+                for r in 0..6 {
+                    sum += b_a[r][i] * d_ba[r][j];
+                }
+                kaa[i][j] += sum * dv;
+            }
+        }
+    }
+
+    let alpha_th = solve_dense_linear_system::<M>(&kaa, &f_a)?;
+    for i in 0..24 {
+        let mut corr = 0.0;
+        for m in 0..M {
+            corr += kua[i][m] * alpha_th[m];
+        }
+        f_u[i] -= corr;
+    }
+    Ok(f_u)
+}
+
 /// Integrates and statically condenses the `24 x 24` enhanced `Hex8` stiffness matrix:
 ///
 /// `K_eff = K_uu - K_ua * K_aa^{-1} * K_au`

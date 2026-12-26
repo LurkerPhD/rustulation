@@ -11,7 +11,7 @@ use kits::variational::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind, ConstraintSet, ConstraintTerm,
     DofKind, LinearConstraintRow, MaterialId, NodalLoad, NodeId, PropertyId,
 };
-use plugin_materials::Elastic;
+use plugin_materials::constitutive_model_from_spec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -682,7 +682,7 @@ fn simulate_case_mutation(
             mspec.params.insert(param.clone(), *value);
 
             // Validate physical constitutive bounds (e.g. E > 0, -1 < nu < 0.5).
-            if let Err(err) = Elastic::from_spec(mspec) {
+            if let Err(err) = constitutive_model_from_spec(mspec) {
                 valid = false;
                 warnings.push(MutationWarning {
                     code: err.code.as_str().to_string(),

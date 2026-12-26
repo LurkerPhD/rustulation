@@ -342,6 +342,23 @@ impl Default for Line2ElementAux {
     }
 }
 
+/// Per-element material coordinate orientation for 2D/shell elements (`THETA` / `MCID`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ShellMaterialOrientation {
+    /// Material 1-axis rotated counter-clockwise by `theta_deg` degrees about element `+e3`
+    /// from edge `G1 -> G2` (NASTRAN QRG `THETA` convention).
+    ThetaDeg(f64),
+    /// Material 1-axis obtained by projecting the referenced coordinate frame's local x-axis
+    /// onto the shell element plane (NASTRAN QRG `MCID` convention).
+    Frame(FrameId),
+}
+
+impl Default for ShellMaterialOrientation {
+    fn default() -> Self {
+        Self::ThetaDeg(0.0)
+    }
+}
+
 /// Contiguous element block bucketed by `(CellType, PropertyId)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElementBlock {
@@ -356,6 +373,12 @@ pub struct ElementBlock {
     /// Optional per-element 1D orientation/release/offset metadata for `CellType::Line2` blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line2_aux: Vec<Line2ElementAux>,
+    /// Optional per-element material orientation (`THETA` / `MCID`) for shell/2D element blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_mat_orient: Vec<ShellMaterialOrientation>,
+    /// Optional material coordinate frame (`PSOLID.CORDM`) for 3D solid blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_frame_id: Option<FrameId>,
 }
 
 impl ElementBlock {
@@ -367,11 +390,18 @@ impl ElementBlock {
             connectivity: Vec::new(),
             solid3d_formulation: Solid3DFormulation::Standard,
             line2_aux: Vec::new(),
+            shell_mat_orient: Vec::new(),
+            material_frame_id: None,
         }
     }
 
     pub fn with_solid3d_formulation(mut self, formulation: Solid3DFormulation) -> Self {
         self.solid3d_formulation = formulation;
+        self
+    }
+
+    pub fn with_material_frame(mut self, frame_id: FrameId) -> Self {
+        self.material_frame_id = Some(frame_id);
         self
     }
 
@@ -430,6 +460,33 @@ impl ElementBlock {
         self.line2_aux.get(local_idx)
     }
 
+    /// Appends a shell/2D element with an explicit material orientation (`THETA` or `MCID`).
+    pub fn push_shell_element_with_orient(
+        &mut self,
+        elem_id: ElemId,
+        nodes: &[NodeId],
+        orient: ShellMaterialOrientation,
+    ) -> KernelResult<()> {
+        let prev_len = self.elem_ids.len();
+        self.push_element(elem_id, nodes)?;
+        if self.shell_mat_orient.is_empty() && !matches!(orient, ShellMaterialOrientation::ThetaDeg(t) if t == 0.0) {
+            self.shell_mat_orient
+                .resize(prev_len, ShellMaterialOrientation::ThetaDeg(0.0));
+            self.shell_mat_orient.push(orient);
+        } else if !self.shell_mat_orient.is_empty() {
+            self.shell_mat_orient.push(orient);
+        }
+        Ok(())
+    }
+
+    /// Returns the material orientation for `local_idx` (defaults to `ThetaDeg(0.0)` when omitted).
+    pub fn shell_orient_of(&self, local_idx: usize) -> ShellMaterialOrientation {
+        self.shell_mat_orient
+            .get(local_idx)
+            .copied()
+            .unwrap_or(ShellMaterialOrientation::ThetaDeg(0.0))
+    }
+
     pub fn validate(&self, num_nodes: usize) -> KernelResult<()> {
         let expected = self.elem_ids.len() * self.cell_type.num_nodes();
         if self.connectivity.len() != expected {
@@ -475,6 +532,32 @@ impl ElementBlock {
                         DomainErrorCode::NonFiniteValue,
                         format!("Line2ElementAux at index {idx} contains non-finite value"),
                     ));
+                }
+            }
+        }
+        if !self.shell_mat_orient.is_empty() {
+            if self.shell_mat_orient.len() != self.elem_ids.len() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "ElementBlock shell_mat_orient length {} != num_elems ({})",
+                        self.shell_mat_orient.len(),
+                        self.elem_ids.len()
+                    ),
+                ));
+            }
+            for (idx, orient) in self.shell_mat_orient.iter().enumerate() {
+                if let ShellMaterialOrientation::ThetaDeg(deg) = orient {
+                    if !deg.is_finite() {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!(
+                                "ShellMaterialOrientation::ThetaDeg at index {idx} is non-finite"
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -737,6 +820,26 @@ impl MeshIR {
         let mut seen_elems = HashSet::new();
         for block in &self.blocks {
             block.validate(self.coords.len())?;
+            if let Some(fid) = block.material_frame_id {
+                if fid != FrameId(0) && !self.frames.contains_key(&fid) {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("ElementBlock material_frame_id references missing {:?}", fid),
+                    ));
+                }
+            }
+            for orient in &block.shell_mat_orient {
+                if let ShellMaterialOrientation::Frame(fid) = orient {
+                    if *fid != FrameId(0) && !self.frames.contains_key(fid) {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidTopology,
+                            format!("shell_mat_orient references missing {:?}", fid),
+                        ));
+                    }
+                }
+            }
             for &eid in &block.elem_ids {
                 if !seen_elems.insert(eid) {
                     return Err(domain_error(

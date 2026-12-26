@@ -1,8 +1,19 @@
 //! Solid and geotechnical constitutive models plugin crate.
 
+pub mod anisotropic;
 pub mod drucker_prager;
 pub mod elastic;
 
+pub use anisotropic::{
+    anisotropic2d_plugin_descriptor, anisotropic3d_plugin_descriptor,
+    constitutive_model_from_spec, orthotropic2d_plugin_descriptor, rotate_shear_2x2,
+    rotate_stiffness_2d, rotate_stiffness_3d, rotate_strain_3d_global_to_local,
+    rotate_strain_3d_local_to_global, rotate_strain_vec_2d_mat_to_elem,
+    rotate_stress_3d_local_to_global, rotate_stress_vec_2d, strain_transform_2d,
+    strain_transform_3d_from_matrix, strain_transform_3d_global_to_local,
+    strain_transform_3d_local_to_global, Anisotropic2D, Anisotropic3D, Orthotropic2D,
+    ANISOTROPIC2D_PLUGIN_ID, ANISOTROPIC3D_PLUGIN_ID, MAT9_UPPER_KEYS, ORTHOTROPIC2D_PLUGIN_ID,
+};
 pub use drucker_prager::{
     drucker_prager_plugin_descriptor, DruckerPrager, DruckerPragerPointResult,
     DruckerPragerPointState, ReturnBranch, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
@@ -20,6 +31,9 @@ pub fn crate_version() -> &'static str {
 /// Registers all constitutive model plugins provided by `plugin-materials`.
 pub fn register_plugins(registry: &mut PluginRegistry) -> KernelResult<()> {
     registry.register(elastic_plugin_descriptor())?;
+    registry.register(orthotropic2d_plugin_descriptor())?;
+    registry.register(anisotropic2d_plugin_descriptor())?;
+    registry.register(anisotropic3d_plugin_descriptor())?;
     registry.register(drucker_prager_plugin_descriptor())?;
     Ok(())
 }

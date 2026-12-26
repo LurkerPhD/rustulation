@@ -86,7 +86,7 @@ impl DeckExporter for AbaqusExporter {
             prop_elset_name.insert(block.property_id, elset_name.clone());
 
             let (aba_type, approx_note) =
-                abaqus_elem_type(block.cell_type, pspec.section, block.solid3d_formulation);
+                abaqus_elem_type(block.cell_type, &pspec.section, block.solid3d_formulation);
             writeln!(out, "*ELEMENT, TYPE={aba_type}, ELSET={elset_name}").unwrap();
             let perm = vtk_to_abaqus_perm(block.cell_type);
 
@@ -228,10 +228,15 @@ impl DeckExporter for AbaqusExporter {
             };
             let mname = &mat_names[&pspec.material_id];
             writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
-            match pspec.section {
+            match &pspec.section {
                 SectionSpec::Solid2DPlaneStress { thickness }
                 | SectionSpec::Shell { thickness, .. } => {
                     writeln!(out, "{thickness:.15e},").unwrap();
+                }
+                SectionSpec::CompositeShell { plies, symmetric, .. } => {
+                    let h: f64 = plies.iter().map(|p| p.thickness).sum::<f64>()
+                        * if *symmetric { 2.0 } else { 1.0 };
+                    writeln!(out, "{h:.15e},").unwrap();
                 }
                 SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid3D => {}
                 SectionSpec::Rod { .. } | SectionSpec::Beam { .. } => {
@@ -597,7 +602,7 @@ fn emit_step_loads<FN: Fn(NodeId) -> i64, FE: Fn(ElemId) -> i64>(
 
 fn abaqus_elem_type(
     ct: CellType,
-    sec: SectionSpec,
+    sec: &SectionSpec,
     solid3d_formulation: Solid3DFormulation,
 ) -> (&'static str, Option<&'static str>) {
     match (ct, sec) {
@@ -605,17 +610,17 @@ fn abaqus_elem_type(
         (CellType::Line2, _) => ("B31", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStrain) => ("CPE3", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS3", None),
-        (CellType::Tri3, SectionSpec::Shell { .. }) => {
+        (CellType::Tri3, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS3", Some("Shell Tri3 exported as plane stress CPS3"))
         }
         (CellType::Quad4, SectionSpec::Solid2DPlaneStrain) => ("CPE4", None),
         (CellType::Quad4, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS4", None),
-        (CellType::Quad4, SectionSpec::Shell { .. }) => {
+        (CellType::Quad4, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS4", Some("Shell Quad4 exported as plane stress CPS4"))
         }
         (CellType::Quad8, SectionSpec::Solid2DPlaneStrain) => ("CPE8", None),
         (CellType::Quad8, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS8", None),
-        (CellType::Quad8, SectionSpec::Shell { .. }) => {
+        (CellType::Quad8, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS8", Some("Shell Quad8 exported as plane stress CPS8"))
         }
         (CellType::Tet4, _) => ("C3D4", None),

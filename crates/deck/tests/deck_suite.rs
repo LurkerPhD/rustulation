@@ -1257,6 +1257,7 @@ ENDDATA
             bending_inertia_ratio: 1.2,
             shear_material_id: Some(MaterialId(1)),
             shear_thickness_ratio: 0.8333333333333334,
+            coupling_material_id: None,
             z1: None,
             z2: None,
             k6rot: 100.0,
@@ -1264,22 +1265,44 @@ ENDDATA
         }
     );
 
-    // Membrane-bending coupling PSHELL (MID4 > 0) MUST remain Fail-Closed
+    // Membrane-bending coupling PSHELL (MID4 > 0) now imports losslessly (Wave 6A)
     let bdf_mid4 = bdf_bending.replace(
         "PSHELL,1,1,0.5,1,1.2,1,0.8333333333333334",
         "PSHELL,1,1,0.5,1,1.0,1,0.8333333,0.0,+\n+,-0.25,0.25,1",
     );
-    let err = NastranImporter
+    let (case_mid4, rep_mid4) = NastranImporter
         .import_str(&bdf_mid4, &ImportOptions::default())
-        .unwrap_err();
-    assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
+        .unwrap();
+    assert!(rep_mid4.can_solve());
+    assert_eq!(rep_mid4.unsupported_physics_count, 0);
+    assert_eq!(
+        case_mid4.properties.values().next().unwrap().section,
+        SectionSpec::Shell {
+            thickness: 0.5,
+            membrane_material_id: Some(MaterialId(1)),
+            bending_material_id: Some(MaterialId(1)),
+            bending_inertia_ratio: 1.0,
+            shear_material_id: Some(MaterialId(1)),
+            shear_thickness_ratio: 0.8333333,
+            coupling_material_id: Some(MaterialId(1)),
+            z1: Some(-0.25),
+            z2: Some(0.25),
+            k6rot: 100.0,
+            z_offset: 0.0,
+        }
+    );
 
-    // Inspect mode (fail_on_unsupported_physics: false) reports can_solve == false for MID4
+    // Inspect mode (fail_on_unsupported_physics: false) reports can_solve == false for invalid
+    // PSHELL specifying MID3 without bending MID2.
+    let bdf_mid3_no_mid2 = bdf_bending.replace(
+        "PSHELL,1,1,0.5,1,1.2,1,0.8333333333333334",
+        "PSHELL,1,1,0.5,,,1,0.8333333",
+    );
     let opts = ImportOptions {
         fail_on_unsupported_physics: false,
         ..Default::default()
     };
-    let (_case, report) = NastranImporter.import_str(&bdf_mid4, &opts).unwrap();
+    let (_case, report) = NastranImporter.import_str(&bdf_mid3_no_mid2, &opts).unwrap();
     assert!(!report.can_solve());
     assert!(!report.lossless);
     assert_eq!(report.unsupported_physics_count, 1);

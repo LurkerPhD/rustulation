@@ -22,8 +22,7 @@ use kits::variational::{
 };
 use plugin_fem::{FemAssembler, FemAssemblyConfig, FemMaterialState};
 use plugin_materials::{
-    DruckerPrager, Elastic, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
-    ELASTIC_PLUGIN_ID,
+    DruckerPrager, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
 };
 use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
@@ -248,12 +247,15 @@ pub fn build_builtin_drucker_prager_case(
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, lset)]),
+        thermal_load_sets: BTreeMap::new(),
         constraint_sets: BTreeMap::from([(1, cset)]),
         analysis: AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
             id: 1,
             name: "SOL106_STEP".to_string(),
             load_set_id: Some(1),
             constraint_set_id: Some(1),
+            temp_load_set_id: None,
+            temp_init_set_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -309,15 +311,8 @@ impl FemNonlinearEvaluator {
 
         for (&mat_id, spec) in &case.materials {
             let model: Arc<dyn ConstitutiveModel> = match spec.model_plugin_id.as_str() {
-                ELASTIC_PLUGIN_ID => Arc::new(Elastic::from_spec(spec)?),
                 DRUCKER_PRAGER_PLUGIN_ID => Arc::new(DruckerPrager::from_spec(spec)?),
-                other => {
-                    return Err(domain_error(
-                        DOMAIN_VARIATIONAL,
-                        DomainErrorCode::InvalidMaterialParams,
-                        format!("Unsupported material plugin '{other}' for SOL 106"),
-                    ));
-                }
+                _ => plugin_materials::constitutive_model_from_spec(spec)?,
             };
             assembler.register_material(mat_id, model);
         }
