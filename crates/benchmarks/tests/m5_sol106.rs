@@ -308,6 +308,8 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     CaseIR {
@@ -351,6 +353,12 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     }
 }
 
@@ -687,6 +695,8 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
     let case_ps = CaseIR {
         name: "m5_quad4_plane_strain_dp".to_string(),
@@ -729,6 +739,12 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
 
     let asm_ps = FemAssembler::new(FemAssemblyConfig {
@@ -834,6 +850,8 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
             varying_tractions: vec![],
             body_forces: vec![],
             line_loads: Vec::new(),
+            mass_gravity_accelerations: Vec::new(),
+            rotational_loads: Vec::new(),
         };
         let case = CaseIR {
             name: "m5_dp_quadratic".to_string(),
@@ -876,6 +894,12 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage,

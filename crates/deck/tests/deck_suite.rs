@@ -343,9 +343,9 @@ ENDDATA
     assert!(report.ignored_non_physical_count >= 7);
     assert!(!report.warnings.is_empty());
 
-    // 2. Deck with UnsupportedPhysics (CONM2 + PARAM,LGDISP,1) MUST fail-closed by default!
+    // 2. Deck with UnsupportedPhysics (CGAP + PARAM,LGDISP,1) MUST fail-closed by default!
     let bdf_unsupported = format!(
-        "{}\nCONM2, 500, 2, 0, 12.5\nPARAM, LGDISP, 1\nENDDATA\n",
+        "{}\nCGAP, 500, 1, 1, 2\nPARAM, LGDISP, 1\nENDDATA\n",
         bdf_non_physical.trim_end_matches("ENDDATA\n")
     );
     let err = NastranImporter
@@ -354,7 +354,7 @@ ENDDATA
     match &err {
         DeckError::UnsupportedPhysicsBlocked { count, items, .. } => {
             assert_eq!(*count, 2);
-            assert!(items.iter().any(|i| i.card_name == "CONM2"));
+            assert!(items.iter().any(|i| i.card_name == "CGAP"));
             assert!(items.iter().any(|i| i.card_name == "PARAM,LGDISP"));
         }
         other => panic!("expected UnsupportedPhysicsBlocked, got {other:?}"),
@@ -363,7 +363,7 @@ ENDDATA
     // 3. Explicit per-card LossyDowngradeConfirmation with rationale unlocks degraded model (lossless=false).
     let confirmed_opts = ImportOptions {
         downgrade_confirmations: vec![
-            LossyDowngradeConfirmation::new("CONM2", "Static test ignores lumped mass")
+            LossyDowngradeConfirmation::new("CGAP", "Static test ignores gap contact")
                 .with_confirmed_by("engineer-a"),
             LossyDowngradeConfirmation::new("PARAM,LGDISP", "Small-strain linear check only"),
         ],
@@ -1836,11 +1836,19 @@ ENDDATA
     assert!(autospc_rep.can_solve());
     assert_eq!(autospc_case.auto_spc, Some(true));
 
+    // PARAM,WTMASS is now supported and propagates to CaseIR.wtmass!
+    let wtmass_bdf = bdf.replace("PARAM, BAILOUT, 0", "PARAM, WTMASS, 0.00259");
+    let (wtmass_case, wtmass_rep) = NastranImporter
+        .import_str(&wtmass_bdf, &ImportOptions::default())
+        .expect("PARAM,WTMASS must import cleanly");
+    assert!(wtmass_rep.can_solve());
+    assert!((wtmass_case.wtmass - 0.00259).abs() < 1e-12);
+
     // Every unsupported physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
     for bad_param in [
         "PARAM, BAILOUT, -1",
         "PARAM, AUTOSPC, BOGUS",
-        "PARAM, WTMASS, 0.00259",
+        "PARAM, WTMASS, -1.0",
         "PARAM, QUAD4TYP, BOGUS",
         "PARAM, COUPMASS, 1",
     ] {

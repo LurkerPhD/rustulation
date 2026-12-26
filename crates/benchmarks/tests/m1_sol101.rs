@@ -363,6 +363,12 @@ fn make_single_subcase_case(
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     }
 }
 
@@ -409,6 +415,8 @@ fn build_uniaxial_tension_case(
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     make_single_subcase_case(name, mesh, e, nu, section, Some(load_set), cset)
@@ -1048,6 +1056,8 @@ fn m1_gate3_zero_load_equilibrium_non_finite_guards_and_reaction_consistency() {
             force_per_vol: [5.0, -12.0, 0.0],
         }],
         line_loads: vec![],
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case_comb = make_single_subcase_case(
@@ -1187,6 +1197,8 @@ fn m1_gate4_plugin_registration_capability_validation_and_deterministic_vs_paral
             force_per_vol: [2.5, -4.0, 0.0],
         }],
         line_loads: vec![],
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
     let case = make_single_subcase_case(
         "m1_det_vs_par_8x8",

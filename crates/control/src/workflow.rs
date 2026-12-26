@@ -852,6 +852,8 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 varying_tractions: Vec::new(),
                 body_forces: Vec::new(),
                 line_loads: Vec::new(),
+                mass_gravity_accelerations: Vec::new(),
+                rotational_loads: Vec::new(),
             };
 
             let case = CaseIR {
@@ -890,6 +892,12 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 metadata: BTreeMap::new(),
                 auto_spc: None,
                 auto_spc_eps: None,
+                springs: Vec::new(),
+                bushings: Vec::new(),
+                point_masses: Vec::new(),
+                scalar_masses: Vec::new(),
+                scalar_points: Vec::new(),
+                wtmass: 1.0,
             };
             case.validate()?;
             Ok(case)

@@ -1396,6 +1396,8 @@ fn build_abaqus_case_ir(
                         varying_tractions: Vec::new(),
                         body_forces: active_body_forces.clone(),
                         line_loads: Vec::new(),
+                        mass_gravity_accelerations: Vec::new(),
+                        rotational_loads: Vec::new(),
                     },
                 );
                 Some(lid)
@@ -1426,6 +1428,12 @@ fn build_abaqus_case_ir(
         metadata,
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
 
     case.validate()?;
@@ -1476,6 +1484,9 @@ fn map_abaqus_element_type(ty: &str) -> Option<(CellType, Abaqus2DMode, Solid3DF
         "C3D8R" => Some((CellType::Hex8, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, false)),
         "C3D20" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
         "C3D20R" => Some((CellType::Hex20, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, false)),
+        "C3D6" => Some((CellType::Wedge6, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D15" => Some((CellType::Wedge15, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "C3D5" => Some((CellType::Pyramid5, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
         _ => None,
     }
 }

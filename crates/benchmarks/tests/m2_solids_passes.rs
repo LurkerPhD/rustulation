@@ -101,6 +101,12 @@ fn make_solid3d_case(
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     }
 }
 
@@ -710,6 +716,8 @@ fn m2_gate2_combined_bidirectional_passes_and_physical_recovery() {
             force_per_vol: [4.0, -9.81, 2.0],
         }],
         line_loads: vec![],
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case = make_solid3d_case(
@@ -1052,6 +1060,8 @@ fn m2_gate3_exact_constraint_and_solver_cross_validation() {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case = make_solid3d_case("m2_xval_3d", mesh.clone(), e, nu, Some(load_set), cset);
@@ -1642,6 +1652,8 @@ fn m2_gate3_penalty_convergence_slope_and_condition_warning() {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
     let case = make_solid3d_case("m2_fem_penalty", mesh, 1000.0, 0.3, Some(load_set), mb.build());
     let mat = Arc::new(Elastic::try_new(1000.0, 0.3).unwrap()) as Arc<dyn ConstitutiveModel>;

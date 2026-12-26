@@ -9,12 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
-    AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
-    ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
-    IndependentLoadCase, LineDistributedLoad, LineLoadScale, LineLoadType, Line2ElementAux,
-    LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
-    PhysicalGroup, PropertyId, PropertySpec, SectionSpec, Solid3DFormulation, SurfaceTraction,
-    VaryingSurfaceTraction,
+    AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, ConstraintId, ConstraintRowKind,
+    ConstraintSet, ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId,
+    FrameKind, GroupId, IndependentLoadCase, Line2ElementAux, LineDistributedLoad, LineLoadScale,
+    LineLoadType, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR,
+    NodalLoad, NodeId, PhysicalGroup, PointMassElement, PropertyId, PropertySpec,
+    RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec, Solid3DFormulation,
+    SurfaceTraction, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -22,6 +23,7 @@ use crate::nastran::lexer::{
     lex_nastran, parse_nastran_f64, parse_nastran_i64, ParsedNastranDeck, RawBulkCard,
     RawCaseLine, SemanticName,
 };
+use crate::nastran::rbe3::{expand_rbe3_to_mpc_rows, Rbe3Entry};
 use crate::nastran::sections::{compute_standard_section, required_dim_count};
 use crate::protocol::{DeckFormat, DeckImporter, ImportOptions};
 use crate::quality::inspect_mesh_quality_for_case;
@@ -227,6 +229,123 @@ struct RawRbe2 {
 }
 
 #[derive(Debug, Clone)]
+struct RawRbe3Group {
+    weight: f64,
+    dofs: Vec<DofKind>,
+    grids: Vec<i64>,
+    grid_ranges: Vec<(i64, i64, i64)>,
+}
+
+#[derive(Debug, Clone)]
+struct RawRbe3 {
+    eid: i64,
+    refgrid: i64,
+    refc: Vec<DofKind>,
+    groups: Vec<RawRbe3Group>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawPelas {
+    k: f64,
+    ge: f64,
+    s: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RawCelas {
+    eid: i64,
+    pid: Option<i64>,
+    inline_k: Option<f64>,
+    g1: i64,
+    c1: Option<DofKind>,
+    g2: Option<i64>,
+    c2: Option<DofKind>,
+    ge: f64,
+    s: f64,
+    is_scalar_point: bool,
+    card_name: &'static str,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RawPbush {
+    k: [f64; 6],
+    b: [f64; 6],
+    mass: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RawCbush {
+    eid: i64,
+    pid: i64,
+    ga: i64,
+    gb: Option<i64>,
+    orient: Option<RawBeamOrient>,
+    cid: Option<i64>,
+    s: f64,
+    ocid: i64,
+    s_vec: [f64; 3],
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawConm2 {
+    eid: i64,
+    gid: i64,
+    cid: i64,
+    mass: f64,
+    x: [f64; 3],
+    i11: f64,
+    i21: f64,
+    i22: f64,
+    i31: f64,
+    i32: f64,
+    i33: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawCmass {
+    eid: i64,
+    pid: Option<i64>,
+    inline_m: Option<f64>,
+    g1: i64,
+    c1: Option<DofKind>,
+    g2: Option<i64>,
+    c2: Option<DofKind>,
+    is_scalar_point: bool,
+    card_name: &'static str,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawRforce {
+    sid: i64,
+    gid: i64,
+    cid: i64,
+    a: f64,
+    r: [f64; 3],
+    racc: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawSload {
+    sid: i64,
+    spoint: i64,
+    value: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawForceMoment {
     sid: i64,
     gid: i64,
@@ -396,6 +515,17 @@ fn build_case_ir(
     let mut raw_mpcs: Vec<RawMpcEntry> = Vec::new();
     let mut raw_mpcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     let mut raw_rbe2s: Vec<RawRbe2> = Vec::new();
+    let mut raw_rbe3s: Vec<RawRbe3> = Vec::new();
+    let mut raw_spoints: BTreeSet<i64> = BTreeSet::new();
+    let mut raw_pelas: BTreeMap<i64, RawPelas> = BTreeMap::new();
+    let mut raw_celas: Vec<RawCelas> = Vec::new();
+    let mut raw_pbush: BTreeMap<i64, RawPbush> = BTreeMap::new();
+    let mut raw_cbush: Vec<RawCbush> = Vec::new();
+    let mut raw_conm2s: Vec<RawConm2> = Vec::new();
+    let mut raw_pmass: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut raw_cmass: Vec<RawCmass> = Vec::new();
+    let mut raw_sloads: Vec<RawSload> = Vec::new();
+    let mut raw_rforces: Vec<RawRforce> = Vec::new();
     let mut raw_forces: Vec<RawForceMoment> = Vec::new();
     let mut raw_directed_forces: Vec<RawDirectedForceMoment> = Vec::new();
     let mut raw_pload1s: Vec<RawPload1> = Vec::new();
@@ -502,7 +632,8 @@ fn build_case_ir(
                     }
                 }
             }
-            "CTRIA3" | "CTRIA3K" | "CQUAD4" | "CQUAD4K" | "CQUAD8" | "CTETRA" | "CHEXA" => {
+            "CTRIA3" | "CTRIA3K" | "CQUAD4" | "CQUAD4K" | "CQUAD8" | "CTETRA" | "CHEXA"
+            | "CPENTA" | "CPYRAM" | "CPYRA" => {
                 match parse_element(card)? {
                     ElementParseOutcome::Supported { elem, item } => {
                         report.record(item.with_source(card.file.clone(), Some(card.line)));
@@ -512,6 +643,112 @@ fn build_case_ir(
                         report.record(item.with_source(card.file.clone(), Some(card.line)));
                     }
                 }
+            }
+            "SPOINT" => {
+                let (singles, ranges) = parse_int_list_with_thru(&card.fields, card, false)?;
+                for id in singles {
+                    raw_spoints.insert(id);
+                }
+                for (s, e, step) in ranges {
+                    let mut id = s;
+                    while id <= e {
+                        raw_spoints.insert(id);
+                        id += step;
+                    }
+                }
+                report.record(
+                    ReportItem::exact("SPOINT", None, "Scalar point declaration")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PELAS" => {
+                let entries = parse_pelas(card)?;
+                for (pid, p) in entries {
+                    raw_pelas.insert(pid, p);
+                }
+                report.record(
+                    ReportItem::exact("PELAS", None, "Scalar elastic spring property")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CELAS1" | "CELAS2" | "CELAS3" | "CELAS4" => {
+                let sp = parse_celas(card)?;
+                let eid = sp.eid;
+                raw_celas.push(sp);
+                report.record(
+                    ReportItem::exact(&card.name, Some(format!("Spring({eid})")), "Scalar elastic spring element")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PBUSH" => {
+                match parse_pbush(card)? {
+                    Ok((pid, pb)) => {
+                        raw_pbush.insert(pid, pb);
+                        report.record(
+                            ReportItem::exact("PBUSH", Some(format!("PBUSH({pid})")), "6-DOF generalized bushing property")
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics("PBUSH", msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
+            }
+            "CBUSH" => {
+                let cb = parse_cbush(card)?;
+                let eid = cb.eid;
+                raw_cbush.push(cb);
+                report.record(
+                    ReportItem::exact("CBUSH", Some(format!("CBUSH({eid})")), "6-DOF generalized bushing element")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CONM2" => {
+                let cm = parse_conm2(card)?;
+                let eid = cm.eid;
+                raw_conm2s.push(cm);
+                report.record(
+                    ReportItem::exact("CONM2", Some(format!("CONM2({eid})")), "Concentrated 6-DOF point mass")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PMASS" => {
+                let entries = parse_pmass(card)?;
+                for (pid, m) in entries {
+                    raw_pmass.insert(pid, m);
+                }
+                report.record(
+                    ReportItem::exact("PMASS", None, "Scalar concentrated mass property")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CMASS1" | "CMASS2" | "CMASS3" | "CMASS4" => {
+                let cm = parse_cmass(card)?;
+                let eid = cm.eid;
+                raw_cmass.push(cm);
+                report.record(
+                    ReportItem::exact(&card.name, Some(format!("Mass({eid})")), "Scalar concentrated mass element")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "SLOAD" => {
+                let entries = parse_sload(card)?;
+                raw_sloads.extend(entries);
+                report.record(
+                    ReportItem::exact("SLOAD", None, "Scalar point load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "RFORCE" => {
+                let rf = parse_rforce(card)?;
+                raw_rforces.push(rf);
+                report.record(
+                    ReportItem::exact("RFORCE", None, "Rotational centrifugal and angular acceleration load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
             }
             "MAT1" => {
                 let (mid, mat, incomplete_reason) = parse_mat1(card, &mat_names)?;
@@ -884,6 +1121,27 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
                 raw_rbe2s.push(entry);
+            }
+            "RBE3" => {
+                match parse_rbe3(card)? {
+                    Ok(entry) => {
+                        report.record(
+                            ReportItem::equivalent(
+                                "RBE3",
+                                Some(format!("RBE3({})", entry.eid)),
+                                "Weighted least-squares interpolation element expanded to exact C_m u = 0 rows",
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                        raw_rbe3s.push(entry);
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics("RBE3", msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
             }
             "FORCE" => {
                 let f = parse_force_or_moment(card, false)?;
@@ -1296,6 +1554,18 @@ fn build_case_ir(
         }
         for &dof in ps_slice {
             raw_grid_ps.push((nid, dof));
+        }
+    }
+
+    // Register SPOINT scalar points as synthetic nodes at the origin (1 DOF: DofKind::Tx).
+    let mut scalar_points: Vec<NodeId> = Vec::with_capacity(raw_spoints.len());
+    for &spid in &raw_spoints {
+        if !external_ids.node_ext_to_int.contains_key(&spid) {
+            let nid = NodeId(coords.len());
+            coords.push([0.0, 0.0, 0.0]);
+            external_ids.node_int_to_ext.push(spid);
+            external_ids.node_ext_to_int.insert(spid, nid);
+            scalar_points.push(nid);
         }
     }
 
@@ -1722,6 +1992,349 @@ fn build_case_ir(
         units_tag: None,
     };
 
+    // --- 9b. Resolve Discrete Elements (CELAS1-4, CBUSH, CONM2, CMASS1-4) ---
+    let mut next_discrete_elem_idx = mesh.external_ids.elem_int_to_ext.len();
+    let mut alloc_discrete_eid = || -> ElemId {
+        let id = ElemId(next_discrete_elem_idx);
+        next_discrete_elem_idx += 1;
+        id
+    };
+
+    let mut springs: Vec<ScalarSpringElement> = Vec::with_capacity(raw_celas.len());
+    for sp in &raw_celas {
+        let (stiffness, ge, s_coeff) = if let Some(k) = sp.inline_k {
+            (k, sp.ge, sp.s)
+        } else {
+            let pid = sp.pid.unwrap_or(sp.eid);
+            let p = raw_pelas.get(&pid).ok_or_else(|| {
+                DeckError::parse_error(
+                    sp.file.as_deref(),
+                    sp.line,
+                    Some(sp.card_name),
+                    format!("{} {} references undefined PELAS PID {pid}", sp.card_name, sp.eid),
+                )
+            })?;
+            (p.k, p.ge, p.s)
+        };
+        let n1 = mesh.external_ids.internal_node_id(sp.g1).ok_or_else(|| {
+            DeckError::parse_error(
+                sp.file.as_deref(),
+                sp.line,
+                Some(sp.card_name),
+                format!("{} {} references undefined G1/S1 {}", sp.card_name, sp.eid, sp.g1),
+            )
+        })?;
+        let d1 = if sp.is_scalar_point || raw_spoints.contains(&sp.g1) {
+            DofKind::Tx
+        } else {
+            sp.c1.ok_or_else(|| {
+                DeckError::parse_error(
+                    sp.file.as_deref(),
+                    sp.line,
+                    Some(sp.card_name),
+                    format!("{} {} missing component C1 for GRID {}", sp.card_name, sp.eid, sp.g1),
+                )
+            })?
+        };
+        let node2 = match sp.g2 {
+            Some(g2) if g2 != 0 => {
+                let n2 = mesh.external_ids.internal_node_id(g2).ok_or_else(|| {
+                    DeckError::parse_error(
+                        sp.file.as_deref(),
+                        sp.line,
+                        Some(sp.card_name),
+                        format!("{} {} references undefined G2/S2 {g2}", sp.card_name, sp.eid),
+                    )
+                })?;
+                let d2 = if sp.is_scalar_point || raw_spoints.contains(&g2) {
+                    DofKind::Tx
+                } else {
+                    sp.c2.ok_or_else(|| {
+                        DeckError::parse_error(
+                            sp.file.as_deref(),
+                            sp.line,
+                            Some(sp.card_name),
+                            format!("{} {} missing component C2 for GRID {g2}", sp.card_name, sp.eid),
+                        )
+                    })?
+                };
+                Some((n2, d2))
+            }
+            _ => None,
+        };
+        springs.push(ScalarSpringElement {
+            id: alloc_discrete_eid(),
+            node1: n1,
+            dof1: d1,
+            node2,
+            stiffness,
+            stress_coeff: s_coeff,
+            damping: ge,
+        });
+    }
+
+    let mut bushings: Vec<BushingElement> = Vec::with_capacity(raw_cbush.len());
+    for cb in &raw_cbush {
+        let pb = raw_pbush.get(&cb.pid).ok_or_else(|| {
+            DeckError::parse_error(
+                cb.file.as_deref(),
+                cb.line,
+                Some("CBUSH"),
+                format!("CBUSH {} references undefined PBUSH PID {}", cb.eid, cb.pid),
+            )
+        })?;
+        let na = mesh.external_ids.internal_node_id(cb.ga).ok_or_else(|| {
+            DeckError::parse_error(
+                cb.file.as_deref(),
+                cb.line,
+                Some("CBUSH"),
+                format!("CBUSH {} references undefined GA {}", cb.eid, cb.ga),
+            )
+        })?;
+        let nb_opt = match cb.gb {
+            Some(gb) if gb != 0 => Some(mesh.external_ids.internal_node_id(gb).ok_or_else(|| {
+                DeckError::parse_error(
+                    cb.file.as_deref(),
+                    cb.line,
+                    Some("CBUSH"),
+                    format!("CBUSH {} references undefined GB {gb}", cb.eid),
+                )
+            })?),
+            _ => None,
+        };
+        let xa = mesh.coord(na);
+        let xb_opt = nb_opt.map(|nb| mesh.coord(nb));
+
+        // Spring location x_s per NASTRAN QRG CBUSH:
+        // - OCID == -1 (default): x_s = (1 - S) x_A + S x_B (or x_A if grounded).
+        // - OCID >= 0: x_s = x_A + Q_{OCID}(x_A) * [S1, S2, S3].
+        let xs = if cb.ocid >= 0 {
+            let ofid = *ext_cid_to_frame.get(&cb.ocid).ok_or_else(|| {
+                DeckError::parse_error(
+                    cb.file.as_deref(),
+                    cb.line,
+                    Some("CBUSH"),
+                    format!("CBUSH {} references undefined OCID {}", cb.eid, cb.ocid),
+                )
+            })?;
+            let obasis = mesh.frames[&ofid].basis_at(xa);
+            let off = rotate_vector(&obasis, cb.s_vec);
+            [xa[0] + off[0], xa[1] + off[1], xa[2] + off[2]]
+        } else if let Some(xb) = xb_opt {
+            let s = cb.s;
+            [
+                (1.0 - s) * xa[0] + s * xb[0],
+                (1.0 - s) * xa[1] + s * xb[1],
+                (1.0 - s) * xa[2] + s * xb[2],
+            ]
+        } else {
+            xa
+        };
+
+        // Element coordinate frame Q_e = [e1, e2, e3]:
+        // - Explicit CID >= 0: frame(CID).basis_at(x_s)
+        // - Else: along e1 = normalize(x_B - x_A) with orientation vector G0 / (X1..X3 in GA's CD)
+        let axes = if let Some(cid) = cb.cid {
+            let fid = *ext_cid_to_frame.get(&cid).ok_or_else(|| {
+                DeckError::parse_error(
+                    cb.file.as_deref(),
+                    cb.line,
+                    Some("CBUSH"),
+                    format!("CBUSH {} references undefined CID {cid}", cb.eid),
+                )
+            })?;
+            mesh.frames[&fid].basis_at(xs)
+        } else if let Some(xb) = xb_opt {
+            let d = sub3(xb, xa);
+            if let Some(e1) = normalize3(d) {
+                let basis_a = mesh
+                    .node_frames
+                    .get(&na)
+                    .map(|fid| mesh.frames[fid].basis_at(xa))
+                    .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                let v_orient = match cb.orient {
+                    Some(RawBeamOrient::Node(g0)) => {
+                        let n0 = mesh.external_ids.internal_node_id(g0).ok_or_else(|| {
+                            DeckError::parse_error(
+                                cb.file.as_deref(),
+                                cb.line,
+                                Some("CBUSH"),
+                                format!("CBUSH {} references undefined G0 {g0}", cb.eid),
+                            )
+                        })?;
+                        sub3(mesh.coord(n0), xa)
+                    }
+                    Some(RawBeamOrient::Vec(v_raw)) => rotate_vector(&basis_a, v_raw),
+                    None => {
+                        // Fallback perpendicular vector when neither CID nor orientation vector is given.
+                        if e1[0].abs() < 0.9 {
+                            [1.0, 0.0, 0.0]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        }
+                    }
+                };
+                let e3 = normalize3(cross3(e1, v_orient)).ok_or_else(|| {
+                    DeckError::parse_error(
+                        cb.file.as_deref(),
+                        cb.line,
+                        Some("CBUSH"),
+                        format!("CBUSH {} orientation vector is collinear with GA-GB axis", cb.eid),
+                    )
+                })?;
+                let e2 = cross3(e3, e1);
+                [e1, e2, e3]
+            } else {
+                LocalFrame::global().axes
+            }
+        } else {
+            LocalFrame::global().axes
+        };
+
+        let offset_a = sub3(xs, xa);
+        let offset_b = xb_opt.map(|xb| sub3(xs, xb)).unwrap_or([0.0; 3]);
+        bushings.push(BushingElement {
+            id: alloc_discrete_eid(),
+            node_a: na,
+            node_b: nb_opt,
+            stiffness: pb.k,
+            axes,
+            offset_a,
+            offset_b,
+            damping: pb.b,
+            mass: pb.mass,
+        });
+    }
+
+    let mut point_masses: Vec<PointMassElement> = Vec::with_capacity(raw_conm2s.len());
+    for cm in &raw_conm2s {
+        let nid = mesh.external_ids.internal_node_id(cm.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                cm.file.as_deref(),
+                cm.line,
+                Some("CONM2"),
+                format!("CONM2 {} references undefined GRID {}", cm.eid, cm.gid),
+            )
+        })?;
+        let x_node = mesh.coord(nid);
+        // NASTRAN QRG CONM2:
+        // - CID == -1: (X1, X2, X3) are basic global coordinates of CG directly; inertia in basic frame.
+        // - CID >= 0: (X1, X2, X3) is offset vector from grid G in CID; inertia in CID frame.
+        let (offset_global, q_cid) = if cm.cid == -1 {
+            (sub3(cm.x, x_node), LocalFrame::global().axes)
+        } else {
+            let fid = *ext_cid_to_frame.get(&cm.cid).ok_or_else(|| {
+                DeckError::parse_error(
+                    cm.file.as_deref(),
+                    cm.line,
+                    Some("CONM2"),
+                    format!("CONM2 {} references undefined CID {}", cm.eid, cm.cid),
+                )
+            })?;
+            let basis = mesh.frames[&fid].basis_at(x_node);
+            (rotate_vector(&basis, cm.x), basis)
+        };
+        let j_loc = [
+            [cm.i11, -cm.i21, -cm.i31],
+            [-cm.i21, cm.i22, -cm.i32],
+            [-cm.i31, -cm.i32, cm.i33],
+        ];
+        // J_global = Q * J_loc * Q^T where column c of Q is q_cid[c].
+        let mut qj = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                qj[r][c] = q_cid[0][r] * j_loc[0][c]
+                    + q_cid[1][r] * j_loc[1][c]
+                    + q_cid[2][r] * j_loc[2][c];
+            }
+        }
+        let mut j_glob = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                j_glob[r][c] = qj[r][0] * q_cid[0][c]
+                    + qj[r][1] * q_cid[1][c]
+                    + qj[r][2] * q_cid[2][c];
+            }
+        }
+        point_masses.push(PointMassElement {
+            id: alloc_discrete_eid(),
+            node: nid,
+            mass: cm.mass,
+            offset_global,
+            inertia_cg_global: j_glob,
+        });
+    }
+
+    let mut scalar_masses: Vec<ScalarMassElement> = Vec::with_capacity(raw_cmass.len());
+    for cm in &raw_cmass {
+        let mass = if let Some(m) = cm.inline_m {
+            m
+        } else {
+            let pid = cm.pid.unwrap_or(cm.eid);
+            *raw_pmass.get(&pid).ok_or_else(|| {
+                DeckError::parse_error(
+                    cm.file.as_deref(),
+                    cm.line,
+                    Some(cm.card_name),
+                    format!("{} {} references undefined PMASS PID {pid}", cm.card_name, cm.eid),
+                )
+            })?
+        };
+        let n1 = mesh.external_ids.internal_node_id(cm.g1).ok_or_else(|| {
+            DeckError::parse_error(
+                cm.file.as_deref(),
+                cm.line,
+                Some(cm.card_name),
+                format!("{} {} references undefined G1/S1 {}", cm.card_name, cm.eid, cm.g1),
+            )
+        })?;
+        let d1 = if cm.is_scalar_point || raw_spoints.contains(&cm.g1) {
+            DofKind::Tx
+        } else {
+            cm.c1.ok_or_else(|| {
+                DeckError::parse_error(
+                    cm.file.as_deref(),
+                    cm.line,
+                    Some(cm.card_name),
+                    format!("{} {} missing component C1 for GRID {}", cm.card_name, cm.eid, cm.g1),
+                )
+            })?
+        };
+        let node2 = match cm.g2 {
+            Some(g2) if g2 != 0 => {
+                let n2 = mesh.external_ids.internal_node_id(g2).ok_or_else(|| {
+                    DeckError::parse_error(
+                        cm.file.as_deref(),
+                        cm.line,
+                        Some(cm.card_name),
+                        format!("{} {} references undefined G2/S2 {g2}", cm.card_name, cm.eid),
+                    )
+                })?;
+                let d2 = if cm.is_scalar_point || raw_spoints.contains(&g2) {
+                    DofKind::Tx
+                } else {
+                    cm.c2.ok_or_else(|| {
+                        DeckError::parse_error(
+                            cm.file.as_deref(),
+                            cm.line,
+                            Some(cm.card_name),
+                            format!("{} {} missing component C2 for GRID {g2}", cm.card_name, cm.eid),
+                        )
+                    })?
+                };
+                Some((n2, d2))
+            }
+            _ => None,
+        };
+        scalar_masses.push(ScalarMassElement {
+            id: alloc_discrete_eid(),
+            node1: n1,
+            dof1: d1,
+            node2,
+            mass,
+        });
+    }
+
     // --- 10. Resolve Constraints (SPC, SPC1, SPCADD, MPC, MPCADD, RBE2) ---
     let mut spc_sets: BTreeMap<i64, Vec<LinearConstraintRow>> = BTreeMap::new();
     let mut next_cid = 1u32;
@@ -1735,7 +2348,12 @@ fn build_case_ir(
                 format!("SPC {} references undefined GRID {}", spc.sid, spc.gid),
             )
         })?;
-        for &dof in &spc.dofs {
+        let eff_dofs: Vec<DofKind> = if spc.dofs.is_empty() && raw_spoints.contains(&spc.gid) {
+            vec![DofKind::Tx]
+        } else {
+            spc.dofs.clone()
+        };
+        for dof in eff_dofs {
             spc_sets.entry(spc.sid).or_default().push(LinearConstraintRow {
                 id: ConstraintId(next_cid),
                 kind: ConstraintRowKind::Support,
@@ -1777,7 +2395,12 @@ fn build_case_ir(
                     format!("SPC1 {} references undefined GRID {}", spc1.sid, gid),
                 )
             })?;
-            for &dof in &spc1.dofs {
+            let eff_dofs: Vec<DofKind> = if spc1.dofs.is_empty() && raw_spoints.contains(&gid) {
+                vec![DofKind::Tx]
+            } else {
+                spc1.dofs.clone()
+            };
+            for dof in eff_dofs {
                 spc_sets.entry(spc1.sid).or_default().push(LinearConstraintRow {
                     id: ConstraintId(next_cid),
                     kind: ConstraintRowKind::Support,
@@ -1961,6 +2584,57 @@ fn build_case_ir(
                 next_cid += 1;
             }
         }
+    }
+
+    // Expand model-level RBE3 weighted least-squares interpolation equations into InternalMpc rows.
+    for rbe3 in &raw_rbe3s {
+        let ref_node = mesh.external_ids.internal_node_id(rbe3.refgrid).ok_or_else(|| {
+            DeckError::parse_error(
+                rbe3.file.as_deref(),
+                rbe3.line,
+                Some("RBE3"),
+                format!("RBE3 {} references undefined REFGRID {}", rbe3.eid, rbe3.refgrid),
+            )
+        })?;
+        let mut ind_entries: Vec<Rbe3Entry> = Vec::new();
+        for grp in &rbe3.groups {
+            let mut gids: Vec<i64> = grp.grids.clone();
+            for &(s, e, step) in &grp.grid_ranges {
+                for &gid in &mesh.external_ids.node_int_to_ext {
+                    if gid >= s && gid <= e && (gid - s) % step == 0 {
+                        gids.push(gid);
+                    }
+                }
+            }
+            for gid in gids {
+                let nid = mesh.external_ids.internal_node_id(gid).ok_or_else(|| {
+                    DeckError::parse_error(
+                        rbe3.file.as_deref(),
+                        rbe3.line,
+                        Some("RBE3"),
+                        format!("RBE3 {} references undefined independent GRID {gid}", rbe3.eid),
+                    )
+                })?;
+                for &dof in &grp.dofs {
+                    ind_entries.push(Rbe3Entry {
+                        node: nid,
+                        dof,
+                        weight: grp.weight,
+                    });
+                }
+            }
+        }
+        let rows = expand_rbe3_to_mpc_rows(
+            &mesh,
+            rbe3.eid,
+            ref_node,
+            &rbe3.refc,
+            &ind_entries,
+            &mut next_cid,
+            rbe3.file.as_deref(),
+            rbe3.line,
+        )?;
+        rbe2_rows.extend(rows);
     }
 
     // Permanent single-point constraints from GRID field 8 (`PS`) apply to all subcases.
@@ -2249,6 +2923,13 @@ fn build_case_ir(
             CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => 2,
             CellType::Tet4 | CellType::Tet10 => 3,
             CellType::Hex8 | CellType::Hex20 => 4,
+            CellType::Wedge6 | CellType::Wedge15 | CellType::Pyramid5 => {
+                if face.len() == 3 || face.len() == 6 {
+                    3
+                } else {
+                    4
+                }
+            }
         };
         let corner_pressures = map_pload4_corner_pressures(
             &pl.pressures,
@@ -2383,6 +3064,42 @@ fn build_case_ir(
         });
     }
 
+    let wtmass: f64 = metadata
+        .get("nastran.param.WTMASS")
+        .and_then(|v| parse_nastran_f64(v).ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+
+    for sl in &raw_sloads {
+        let nid = mesh.external_ids.internal_node_id(sl.spoint).ok_or_else(|| {
+            DeckError::parse_error(
+                sl.file.as_deref(),
+                sl.line,
+                Some("SLOAD"),
+                format!("SLOAD {} references undefined SPOINT {}", sl.sid, sl.spoint),
+            )
+        })?;
+        let lset = base_loads.entry(sl.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&sl.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", sl.sid));
+            LoadSet {
+                id: sl.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        if sl.value.abs() > 0.0 {
+            lset.nodal_loads.push(NodalLoad {
+                node: nid,
+                dof: DofKind::Tx,
+                value: sl.value,
+            });
+        }
+    }
+
     for gr in &raw_gravs {
         let fid = *ext_cid_to_frame.get(&gr.cid).ok_or_else(|| {
             DeckError::parse_error(
@@ -2410,10 +3127,15 @@ fn build_case_ir(
                 ..Default::default()
             }
         });
+        lset.mass_gravity_accelerations.push(accel_g);
         if properties.is_empty() {
             lset.body_forces.push(BodyForce {
                 property_id: None,
-                force_per_vol: accel_g,
+                force_per_vol: [
+                    wtmass * accel_g[0],
+                    wtmass * accel_g[1],
+                    wtmass * accel_g[2],
+                ],
             });
         } else {
             for (&pid, pspec) in &properties {
@@ -2438,12 +3160,72 @@ fn build_case_ir(
                         }
                     }
                 }
+                let rho_phys = wtmass * rho;
                 lset.body_forces.push(BodyForce {
                     property_id: Some(pid),
-                    force_per_vol: [rho * accel_g[0], rho * accel_g[1], rho * accel_g[2]],
+                    force_per_vol: [
+                        rho_phys * accel_g[0],
+                        rho_phys * accel_g[1],
+                        rho_phys * accel_g[2],
+                    ],
                 });
             }
         }
+    }
+
+    for rf in &raw_rforces {
+        let fid = *ext_cid_to_frame.get(&rf.cid).ok_or_else(|| {
+            DeckError::parse_error(
+                rf.file.as_deref(),
+                rf.line,
+                Some("RFORCE"),
+                format!("RFORCE {} references undefined CID {}", rf.sid, rf.cid),
+            )
+        })?;
+        let frame = mesh.frames[&fid];
+        let origin = if rf.gid != 0 {
+            let nid = mesh.external_ids.internal_node_id(rf.gid).ok_or_else(|| {
+                DeckError::parse_error(
+                    rf.file.as_deref(),
+                    rf.line,
+                    Some("RFORCE"),
+                    format!("RFORCE {} references undefined origin GRID {}", rf.sid, rf.gid),
+                )
+            })?;
+            mesh.coord(nid)
+        } else {
+            frame.origin
+        };
+        let dir_g = rotate_vector(&frame.axes, rf.r);
+        let two_pi = std::f64::consts::TAU;
+        let omega = [
+            two_pi * rf.a * dir_g[0],
+            two_pi * rf.a * dir_g[1],
+            two_pi * rf.a * dir_g[2],
+        ];
+        let alpha = [
+            two_pi * rf.racc * dir_g[0],
+            two_pi * rf.racc * dir_g[1],
+            two_pi * rf.racc * dir_g[2],
+        ];
+        let lset = base_loads.entry(rf.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&rf.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", rf.sid));
+            LoadSet {
+                id: rf.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        lset.rotational_loads.push(RotationalBodyForce {
+            origin,
+            omega,
+            alpha,
+            scale: 1.0,
+        });
     }
 
     // Resolve LOAD linear combinations (preserving & merging any direct loads sharing the same SID).
@@ -2542,6 +3324,19 @@ fn build_case_ir(
                         p1: factor * ll.p1,
                         x2: ll.x2,
                         p2: factor * ll.p2,
+                    });
+                }
+                for &ag in &src.mass_gravity_accelerations {
+                    combined
+                        .mass_gravity_accelerations
+                        .push([factor * ag[0], factor * ag[1], factor * ag[2]]);
+                }
+                for rf in &src.rotational_loads {
+                    combined.rotational_loads.push(RotationalBodyForce {
+                        origin: rf.origin,
+                        omega: rf.omega,
+                        alpha: rf.alpha,
+                        scale: factor * rf.scale,
                     });
                 }
             } else {
@@ -2685,12 +3480,27 @@ fn build_case_ir(
         });
     }
 
+    let has_discrete_or_1d = !springs.is_empty()
+        || !bushings.is_empty()
+        || !raw_rbe3s.is_empty()
+        || mesh
+            .blocks
+            .iter()
+            .any(|b| b.cell_type == CellType::Line2);
     let auto_spc = metadata
         .get("nastran.param.AUTOSPC")
         .and_then(|v| match v.trim().to_ascii_uppercase().as_str() {
             "YES" | "Y" | "" => Some(true),
             "NO" | "N" => Some(false),
             _ => None,
+        })
+        .or(if has_discrete_or_1d {
+            // NASTRAN SOL 101 defaults AUTOSPC=YES; enabling it when 1D/RBE3/bushing/spring
+            // elements are present removes uncoupled local zero-stiffness nodal DOFs (e.g.
+            // transverse CROD DOFs) while preserving RHS-only factorization reuse on solid models.
+            Some(true)
+        } else {
+            None
         });
     let auto_spc_eps = metadata
         .get("nastran.param.EPZERO")
@@ -2708,6 +3518,12 @@ fn build_case_ir(
         metadata,
         auto_spc,
         auto_spc_eps,
+        springs,
+        bushings,
+        point_masses,
+        scalar_masses,
+        scalar_points,
+        wtmass,
     };
 
     case.validate()?;
@@ -2716,22 +3532,23 @@ fn build_case_ir(
         report.mesh_quality = inspect_mesh_quality_for_case(&case);
     }
 
-    if case.mesh.num_nodes() == 0 || case.mesh.num_elements() == 0 {
+    let total_elems = case.total_structural_elements();
+    if case.mesh.num_nodes() == 0 || total_elems == 0 {
         report.mesh_quality.num_nodes = case.mesh.num_nodes();
-        report.mesh_quality.num_elements = case.mesh.num_elements();
+        report.mesh_quality.num_elements = total_elems;
         report.mesh_quality.valid = false;
         if report.accepted_downgrades.is_empty() && options.fail_on_unsupported_physics {
             return Err(DeckError::InvalidModel(format!(
                 "Deck contains an empty mesh (nodes={}, elements={}); at least 1 node and 1 element are required",
                 case.mesh.num_nodes(),
-                case.mesh.num_elements()
+                total_elems
             )));
         }
         report.blocked_by_unsupported_physics = true;
         report.warnings.push(format!(
             "Empty mesh cannot be solved (nodes={}, elements={})",
             case.mesh.num_nodes(),
-            case.mesh.num_elements()
+            total_elems
         ));
     }
 
@@ -2953,6 +3770,38 @@ fn classify_param_card(
                     ReportItem::unsupported_physics(
                         card_tag,
                         format!("Invalid PARAM,AUTOSPC,{param_val} (expected YES/NO, Fail-Closed)"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
+    if param_name == "WTMASS" {
+        let parsed_val = if param_val.is_empty() {
+            Ok(1.0)
+        } else {
+            parse_nastran_f64(&param_val)
+        };
+        match parsed_val {
+            Ok(v) if v.is_finite() && v > 0.0 => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some(format!("CaseIR.wtmass({v:.6})")),
+                        format!("Weight-to-mass scaling parameter PARAM,WTMASS,{v}"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!(
+                            "Invalid PARAM,WTMASS,{param_val} (expected finite positive float, Fail-Closed)"
+                        ),
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
@@ -3902,6 +4751,8 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
         "CQUAD8" => (4, 8),
         "CTETRA" => (4, 10),
         "CHEXA" => (8, 20),
+        "CPENTA" => (6, 15),
+        "CPYRAM" | "CPYRA" => (5, 13),
         _ => unreachable!(),
     };
     let mut corners = Vec::with_capacity(corner_count);
@@ -3945,6 +4796,17 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 &card.name,
                 format!(
                     "{} (EID {eid}) has {total_nodes} nodes (partially omitted midside nodes require variable-node serendipity element, Fail-Closed)",
+                    card.name
+                ),
+            ),
+        });
+    }
+    if matches!(card.name.as_str(), "CPYRAM" | "CPYRA") && !midsides.is_empty() {
+        return Ok(ElementParseOutcome::UnsupportedPartialMidside {
+            item: ReportItem::unsupported_physics(
+                &card.name,
+                format!(
+                    "{} (EID {eid}) has {total_nodes} nodes (quadratic 13-node pyramid unsupported, Fail-Closed)",
                     card.name
                 ),
             ),
@@ -4039,6 +4901,30 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 "CHEXA",
                 Some("Hex20".to_string()),
                 format!("Element {eid} -> Hex20"),
+            ),
+        ),
+        ("CPENTA", 6) => (
+            CellType::Wedge6,
+            ReportItem::exact(
+                "CPENTA",
+                Some("Wedge6".to_string()),
+                format!("Element {eid} -> Wedge6"),
+            ),
+        ),
+        ("CPENTA", 15) => (
+            CellType::Wedge15,
+            ReportItem::exact(
+                "CPENTA",
+                Some("Wedge15".to_string()),
+                format!("Element {eid} -> Wedge15"),
+            ),
+        ),
+        ("CPYRAM" | "CPYRA", 5) => (
+            CellType::Pyramid5,
+            ReportItem::exact(
+                &card.name,
+                Some("Pyramid5".to_string()),
+                format!("Element {eid} -> Pyramid5"),
             ),
         ),
         (name, n) => {
@@ -4803,6 +5689,94 @@ fn resolve_pload4_face(
                 format!("PLOAD4 {} could not match CHEXA face for EID {}", pl.sid, pl.eid),
             ))
         }
+        (CellType::Wedge6 | CellType::Wedge15, Some(n1), None) => {
+            // NASTRAN CPENTA PLOAD4: G1 with blank G3 selects the triangular face containing G1.
+            for (f_idx, face) in faces.iter().enumerate() {
+                if face.len() == 3 || face.len() == 6 {
+                    let corners = &face[..3];
+                    if corners.iter().any(|&i| vtk_nodes[i] == n1) {
+                        return Ok(f_idx);
+                    }
+                }
+            }
+            Err(DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} could not match CPENTA tri face for EID {}", pl.sid, pl.eid),
+            ))
+        }
+        (CellType::Wedge6 | CellType::Wedge15, Some(n1), Some(n3)) => {
+            // NASTRAN CPENTA PLOAD4: G1 and G3 diagonally opposite select a quad face;
+            // if both lie on the same tri face, select that tri face.
+            for (f_idx, face) in faces.iter().enumerate() {
+                if face.len() == 4 || face.len() == 8 {
+                    let c = [
+                        vtk_nodes[face[0]],
+                        vtk_nodes[face[1]],
+                        vtk_nodes[face[2]],
+                        vtk_nodes[face[3]],
+                    ];
+                    let is_diag = (c[0] == n1 && c[2] == n3)
+                        || (c[2] == n1 && c[0] == n3)
+                        || (c[1] == n1 && c[3] == n3)
+                        || (c[3] == n1 && c[1] == n3);
+                    if is_diag {
+                        return Ok(f_idx);
+                    }
+                }
+            }
+            for (f_idx, face) in faces.iter().enumerate() {
+                let nc = if face.len() == 3 || face.len() == 6 { 3 } else { 4 };
+                let corners: Vec<NodeId> = face[..nc].iter().map(|&i| vtk_nodes[i]).collect();
+                if corners.contains(&n1) && corners.contains(&n3) {
+                    return Ok(f_idx);
+                }
+            }
+            Err(DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} could not match CPENTA face for EID {}", pl.sid, pl.eid),
+            ))
+        }
+        (CellType::Pyramid5, Some(n1), Some(n3)) => {
+            // Quad base face [0, 3, 2, 1]: diagonal corners are (0,2) or (3,1).
+            let base = faces[0];
+            let bc = [
+                vtk_nodes[base[0]],
+                vtk_nodes[base[1]],
+                vtk_nodes[base[2]],
+                vtk_nodes[base[3]],
+            ];
+            let is_base_diag = (bc[0] == n1 && bc[2] == n3)
+                || (bc[2] == n1 && bc[0] == n3)
+                || (bc[1] == n1 && bc[3] == n3)
+                || (bc[3] == n1 && bc[1] == n3);
+            if is_base_diag {
+                return Ok(0);
+            }
+            // Adjacent base corners (or apex+base) match the unique triangular face containing both.
+            for (f_idx, face) in faces.iter().enumerate().skip(1) {
+                let fnodes = [vtk_nodes[face[0]], vtk_nodes[face[1]], vtk_nodes[face[2]]];
+                if fnodes.contains(&n1) && fnodes.contains(&n3) {
+                    return Ok(f_idx);
+                }
+            }
+            // Fallback: G1 on tri face and G3 opposite on base (not on face).
+            for (f_idx, face) in faces.iter().enumerate().skip(1) {
+                let fnodes = [vtk_nodes[face[0]], vtk_nodes[face[1]], vtk_nodes[face[2]]];
+                if fnodes.contains(&n1) && !fnodes.contains(&n3) {
+                    return Ok(f_idx);
+                }
+            }
+            Err(DeckError::parse_error(
+                pl.file.as_deref(),
+                pl.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {} could not match CPYRAM face for EID {}", pl.sid, pl.eid),
+            ))
+        }
         (CellType::Tri3 | CellType::Quad4 | CellType::Quad8, Some(n1), Some(n2)) => {
             for (f_idx, edge) in faces.iter().enumerate() {
                 let edge_nodes: Vec<NodeId> = edge.iter().map(|&i| vtk_nodes[i]).collect();
@@ -4849,7 +5823,8 @@ fn compute_face_corner_outward_normal(
     coords: &[[f64; 3]],
 ) -> [f64; 3] {
     let face = cell_type.canonical_faces()[face_idx];
-    if matches!(cell_type, CellType::Hex8 | CellType::Hex20) {
+    let is_3d_quad_face = cell_type.dimension() == 3 && (face.len() == 4 || face.len() == 8);
+    if is_3d_quad_face {
         let p_cur = coords[vtk_nodes[face[corner_idx]].0];
         let p_next = coords[vtk_nodes[face[(corner_idx + 1) % 4]].0];
         let p_prev = coords[vtk_nodes[face[(corner_idx + 3) % 4]].0];
@@ -4859,6 +5834,637 @@ fn compute_face_corner_outward_normal(
     } else {
         compute_face_outward_normal(cell_type, vtk_nodes, face_idx, coords)
     }
+}
+
+fn looks_like_nastran_float(tok: &str) -> bool {
+    let s = tok.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('-') || s.contains('.') || s.contains('e') || s.contains('E') || s.contains('d') || s.contains('D') {
+        return true;
+    }
+    // NASTRAN shorthand exponent like `1+3` or `1-6` (sign after first digit).
+    s.as_bytes()[1..].iter().any(|&b| b == b'+' || b == b'-')
+}
+
+fn parse_single_dof_opt(raw: &str, card: &RawBulkCard) -> Result<Option<DofKind>, DeckError> {
+    let s = raw.trim();
+    if s.is_empty() || s == "0" {
+        return Ok(None);
+    }
+    let dofs = parse_nastran_dofs(s, card)?;
+    if dofs.len() != 1 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!("expected single DOF component, got `{raw}`"),
+        ));
+    }
+    Ok(Some(dofs[0]))
+}
+
+fn parse_rbe3(card: &RawBulkCard) -> Result<Result<RawRbe3, String>, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    // Field 1 is blank per NASTRAN QRG; Field 2 is REFGRID, Field 3 is REFC.
+    let refgrid = req_i64(card, 2, "REFGRID")?;
+    let refc_raw = card.fields.get(3).map(|s| s.as_str()).unwrap_or("");
+    let refc = parse_nastran_dofs(refc_raw, card)?;
+    if refc.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RBE3"),
+            format!("RBE3 {eid} has empty REFC"),
+        ));
+    }
+
+    // Collect non-empty tokens from field 4 onward (respecting space-separated THRU).
+    let mut tokens: Vec<&str> = Vec::new();
+    for f in card.fields.get(4..).unwrap_or(&[]) {
+        for tok in f.split_whitespace() {
+            if !tok.is_empty() {
+                tokens.push(tok);
+            }
+        }
+    }
+
+    let mut groups: Vec<RawRbe3Group> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("UM") {
+            return Ok(Err(format!(
+                "RBE3 (EID={eid}) specifies UM redistribution set, which is unsupported (Fail-Closed)"
+            )));
+        }
+        if tok.eq_ignore_ascii_case("ALPHA") {
+            let alpha = tokens
+                .get(i + 1)
+                .map(|s| parse_nastran_f64(s))
+                .transpose()
+                .map_err(|e| DeckError::parse_error(card.file.as_deref(), card.line, Some("RBE3"), e))?
+                .unwrap_or(0.0);
+            if alpha.abs() > 0.0 {
+                return Ok(Err(format!(
+                    "RBE3 (EID={eid}) specifies non-zero thermal expansion ALPHA={alpha} (Fail-Closed)"
+                )));
+            }
+            break;
+        }
+
+        // Start of a (WT_k, C_k, G_{k,1}, ...) group.
+        let weight = parse_nastran_f64(tok).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("RBE3"), format!("WT: {e}"))
+        })?;
+        i += 1;
+        let c_tok = tokens.get(i).ok_or_else(|| {
+            DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("RBE3"),
+                format!("RBE3 {eid} missing component field Ci after weight {weight}"),
+            )
+        })?;
+        let dofs = parse_nastran_dofs(c_tok, card)?;
+        i += 1;
+
+        let mut grids = Vec::new();
+        let mut grid_ranges = Vec::new();
+        while i < tokens.len() {
+            let gt = tokens[i];
+            if gt.eq_ignore_ascii_case("UM") || gt.eq_ignore_ascii_case("ALPHA") {
+                break;
+            }
+            // A real number (with '.', exponent, or leading '-') starts the next WT_{k+1} group
+            // once at least one grid has been read for the current group.
+            if !grids.is_empty() || !grid_ranges.is_empty() {
+                if looks_like_nastran_float(gt) {
+                    break;
+                }
+            }
+            let start = parse_nastran_i64(gt).map_err(|e| {
+                DeckError::parse_error(card.file.as_deref(), card.line, Some("RBE3"), format!("Gij: {e}"))
+            })?;
+            if tokens
+                .get(i + 1)
+                .map(|t| t.eq_ignore_ascii_case("THRU"))
+                .unwrap_or(false)
+            {
+                let end_tok = tokens.get(i + 2).ok_or_else(|| {
+                    DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("RBE3"),
+                        "expected grid ID after THRU in RBE3",
+                    )
+                })?;
+                let end = parse_nastran_i64(end_tok).map_err(|e| {
+                    DeckError::parse_error(card.file.as_deref(), card.line, Some("RBE3"), e)
+                })?;
+                let mut step = 1i64;
+                i += 3;
+                if tokens
+                    .get(i)
+                    .map(|t| t.eq_ignore_ascii_case("BY"))
+                    .unwrap_or(false)
+                {
+                    let step_tok = tokens.get(i + 1).ok_or_else(|| {
+                        DeckError::parse_error(
+                            card.file.as_deref(),
+                            card.line,
+                            Some("RBE3"),
+                            "expected step after BY in RBE3",
+                        )
+                    })?;
+                    step = parse_nastran_i64(step_tok).map_err(|e| {
+                        DeckError::parse_error(card.file.as_deref(), card.line, Some("RBE3"), e)
+                    })?;
+                    i += 2;
+                }
+                grid_ranges.push((start.min(end), start.max(end), step.max(1)));
+            } else {
+                grids.push(start);
+                i += 1;
+            }
+        }
+        if grids.is_empty() && grid_ranges.is_empty() {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("RBE3"),
+                format!("RBE3 {eid} weight group has no independent grids"),
+            ));
+        }
+        groups.push(RawRbe3Group {
+            weight,
+            dofs,
+            grids,
+            grid_ranges,
+        });
+    }
+
+    if groups.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("RBE3"),
+            format!("RBE3 {eid} has no independent grid groups"),
+        ));
+    }
+
+    Ok(Ok(RawRbe3 {
+        eid,
+        refgrid,
+        refc,
+        groups,
+        file: card.file.clone(),
+        line: card.line,
+    }))
+}
+
+fn parse_pelas(card: &RawBulkCard) -> Result<Vec<(i64, RawPelas)>, DeckError> {
+    let mut out = Vec::new();
+    for base in [0usize, 4usize] {
+        if let Some(pid) = opt_i64(card, base)? {
+            let k = opt_f64(card, base + 1)?.unwrap_or(0.0);
+            let ge = opt_f64(card, base + 2)?.unwrap_or(0.0);
+            let s = opt_f64(card, base + 3)?.unwrap_or(0.0);
+            out.push((pid, RawPelas { k, ge, s }));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_celas(card: &RawBulkCard) -> Result<RawCelas, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    match card.name.as_str() {
+        "CELAS1" => {
+            let pid = opt_i64(card, 1)?.unwrap_or(eid);
+            let g1_opt = opt_i64(card, 2)?.filter(|&v| v != 0);
+            let c1 = parse_single_dof_opt(card.fields.get(3).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let g2_opt = opt_i64(card, 4)?.filter(|&v| v != 0);
+            let c2 = parse_single_dof_opt(card.fields.get(5).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let (g1, c1_eff, g2, c2_eff) = match (g1_opt, g2_opt) {
+                (Some(a), b) => (a, c1, b, c2),
+                (None, Some(b)) => (b, c2, None, None),
+                (None, None) => {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("CELAS1"),
+                        format!("CELAS1 {eid} has neither G1 nor G2"),
+                    ));
+                }
+            };
+            Ok(RawCelas {
+                eid,
+                pid: Some(pid),
+                inline_k: None,
+                g1,
+                c1: c1_eff,
+                g2,
+                c2: c2_eff,
+                ge: 0.0,
+                s: 0.0,
+                is_scalar_point: false,
+                card_name: "CELAS1",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CELAS2" => {
+            let k = opt_f64(card, 1)?.unwrap_or(0.0);
+            let g1_opt = opt_i64(card, 2)?.filter(|&v| v != 0);
+            let c1 = parse_single_dof_opt(card.fields.get(3).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let g2_opt = opt_i64(card, 4)?.filter(|&v| v != 0);
+            let c2 = parse_single_dof_opt(card.fields.get(5).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let ge = opt_f64(card, 6)?.unwrap_or(0.0);
+            let s = opt_f64(card, 7)?.unwrap_or(0.0);
+            let (g1, c1_eff, g2, c2_eff) = match (g1_opt, g2_opt) {
+                (Some(a), b) => (a, c1, b, c2),
+                (None, Some(b)) => (b, c2, None, None),
+                (None, None) => {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("CELAS2"),
+                        format!("CELAS2 {eid} has neither G1 nor G2"),
+                    ));
+                }
+            };
+            Ok(RawCelas {
+                eid,
+                pid: None,
+                inline_k: Some(k),
+                g1,
+                c1: c1_eff,
+                g2,
+                c2: c2_eff,
+                ge,
+                s,
+                is_scalar_point: false,
+                card_name: "CELAS2",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CELAS3" => {
+            let pid = opt_i64(card, 1)?.unwrap_or(eid);
+            let s1_opt = opt_i64(card, 2)?.filter(|&v| v != 0);
+            let s2_opt = opt_i64(card, 3)?.filter(|&v| v != 0);
+            let (s1, s2) = match (s1_opt, s2_opt) {
+                (Some(a), b) => (a, b),
+                (None, Some(b)) => (b, None),
+                (None, None) => {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("CELAS3"),
+                        format!("CELAS3 {eid} has neither S1 nor S2"),
+                    ));
+                }
+            };
+            Ok(RawCelas {
+                eid,
+                pid: Some(pid),
+                inline_k: None,
+                g1: s1,
+                c1: Some(DofKind::Tx),
+                g2: s2,
+                c2: Some(DofKind::Tx),
+                ge: 0.0,
+                s: 0.0,
+                is_scalar_point: true,
+                card_name: "CELAS3",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CELAS4" => {
+            let k = opt_f64(card, 1)?.unwrap_or(0.0);
+            let s1_opt = opt_i64(card, 2)?.filter(|&v| v != 0);
+            let s2_opt = opt_i64(card, 3)?.filter(|&v| v != 0);
+            let (s1, s2) = match (s1_opt, s2_opt) {
+                (Some(a), b) => (a, b),
+                (None, Some(b)) => (b, None),
+                (None, None) => {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("CELAS4"),
+                        format!("CELAS4 {eid} has neither S1 nor S2"),
+                    ));
+                }
+            };
+            Ok(RawCelas {
+                eid,
+                pid: None,
+                inline_k: Some(k),
+                g1: s1,
+                c1: Some(DofKind::Tx),
+                g2: s2,
+                c2: Some(DofKind::Tx),
+                ge: 0.0,
+                s: 0.0,
+                is_scalar_point: true,
+                card_name: "CELAS4",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_pbush(card: &RawBulkCard) -> Result<Result<(i64, RawPbush), String>, DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mut pb = RawPbush::default();
+
+    // Line 1 has keyword at index 1 and 6 values at indices 2..8.
+    // Continuation lines start at index 8, 16, 24, ... with keyword at chunk[0] and values at chunk[1..7].
+    let mut row_specs: Vec<(&str, &[String])> = Vec::new();
+    if let Some(kw1) = card.fields.get(1).map(|s| s.trim()) {
+        if !kw1.is_empty() {
+            let end = card.fields.len().min(8);
+            row_specs.push((kw1, &card.fields[2..end]));
+        }
+    }
+    let mut pos = 8usize;
+    while pos < card.fields.len() {
+        let end = (pos + 8).min(card.fields.len());
+        let chunk = &card.fields[pos..end];
+        if let Some(kw) = chunk.first().map(|s| s.trim()) {
+            if !kw.is_empty() {
+                let val_end = chunk.len().min(7);
+                row_specs.push((kw, &chunk[1..val_end]));
+            }
+        }
+        pos += 8;
+    }
+
+    for (kw_raw, vals) in row_specs {
+        let kw = kw_raw.to_ascii_uppercase();
+        match kw.as_str() {
+            "K" => {
+                for i in 0..6 {
+                    let s = vals.get(i).map(|v| v.trim()).unwrap_or("");
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if s.eq_ignore_ascii_case("RIGID") {
+                        return Ok(Err(format!(
+                            "PBUSH (PID={pid}) specifies K{}='RIGID' constraint mode (Fail-Closed)",
+                            i + 1
+                        )));
+                    }
+                    pb.k[i] = parse_nastran_f64(s).map_err(|e| {
+                        DeckError::parse_error(card.file.as_deref(), card.line, Some("PBUSH"), e)
+                    })?;
+                }
+            }
+            "B" => {
+                for i in 0..6 {
+                    let s = vals.get(i).map(|v| v.trim()).unwrap_or("");
+                    if !s.is_empty() {
+                        pb.b[i] = parse_nastran_f64(s).map_err(|e| {
+                            DeckError::parse_error(card.file.as_deref(), card.line, Some("PBUSH"), e)
+                        })?;
+                    }
+                }
+            }
+            "GE" | "RCV" => {
+                // Damping GE and stress/strain recovery RCV do not alter static SOL 101 stiffness.
+            }
+            "M" => {
+                let s = vals.first().map(|v| v.trim()).unwrap_or("");
+                if !s.is_empty() {
+                    pb.mass = parse_nastran_f64(s).map_err(|e| {
+                        DeckError::parse_error(card.file.as_deref(), card.line, Some("PBUSH"), e)
+                    })?;
+                }
+            }
+            other => {
+                return Ok(Err(format!(
+                    "PBUSH (PID={pid}) uses unsupported flag `{other}` (Fail-Closed)"
+                )));
+            }
+        }
+    }
+
+    Ok(Ok((pid, pb)))
+}
+
+fn parse_cbush(card: &RawBulkCard) -> Result<RawCbush, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let pid = opt_i64(card, 1)?.unwrap_or(eid);
+    let ga = req_i64(card, 2, "GA")?;
+    let gb = opt_i64(card, 3)?.filter(|&v| v != 0);
+
+    let f4 = card.fields.get(4).map(|s| s.trim()).unwrap_or("");
+    let f5 = card.fields.get(5).map(|s| s.trim()).unwrap_or("");
+    let f6 = card.fields.get(6).map(|s| s.trim()).unwrap_or("");
+    let orient = if f4.is_empty() && f5.is_empty() && f6.is_empty() {
+        None
+    } else if f5.is_empty() && f6.is_empty() && !looks_like_nastran_float(f4) {
+        let g0 = parse_nastran_i64(f4).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("CBUSH"), e)
+        })?;
+        Some(RawBeamOrient::Node(g0))
+    } else {
+        let x1 = opt_f64(card, 4)?.unwrap_or(0.0);
+        let x2 = opt_f64(card, 5)?.unwrap_or(0.0);
+        let x3 = opt_f64(card, 6)?.unwrap_or(0.0);
+        Some(RawBeamOrient::Vec([x1, x2, x3]))
+    };
+
+    let cid = opt_i64(card, 7)?;
+    let s = opt_f64(card, 8)?.unwrap_or(0.5);
+    let ocid = opt_i64(card, 9)?.unwrap_or(-1);
+    let s1 = opt_f64(card, 10)?.unwrap_or(0.0);
+    let s2 = opt_f64(card, 11)?.unwrap_or(0.0);
+    let s3 = opt_f64(card, 12)?.unwrap_or(0.0);
+
+    Ok(RawCbush {
+        eid,
+        pid,
+        ga,
+        gb,
+        orient,
+        cid,
+        s,
+        ocid,
+        s_vec: [s1, s2, s3],
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_conm2(card: &RawBulkCard) -> Result<RawConm2, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let gid = req_i64(card, 1, "G")?;
+    let cid = opt_i64(card, 2)?.unwrap_or(0);
+    let mass = opt_f64(card, 3)?.unwrap_or(0.0);
+    let x1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let x2 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let x3 = opt_f64(card, 6)?.unwrap_or(0.0);
+    // Continuation line (fields 8..14): I11, I21, I22, I31, I32, I33
+    let i11 = opt_f64(card, 8)?.unwrap_or(0.0);
+    let i21 = opt_f64(card, 9)?.unwrap_or(0.0);
+    let i22 = opt_f64(card, 10)?.unwrap_or(0.0);
+    let i31 = opt_f64(card, 11)?.unwrap_or(0.0);
+    let i32 = opt_f64(card, 12)?.unwrap_or(0.0);
+    let i33 = opt_f64(card, 13)?.unwrap_or(0.0);
+    Ok(RawConm2 {
+        eid,
+        gid,
+        cid,
+        mass,
+        x: [x1, x2, x3],
+        i11,
+        i21,
+        i22,
+        i31,
+        i32,
+        i33,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_pmass(card: &RawBulkCard) -> Result<Vec<(i64, f64)>, DeckError> {
+    let mut out = Vec::new();
+    for base in [0usize, 2, 4, 6] {
+        if let Some(pid) = opt_i64(card, base)? {
+            let m = opt_f64(card, base + 1)?.unwrap_or(0.0);
+            out.push((pid, m));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_cmass(card: &RawBulkCard) -> Result<RawCmass, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    match card.name.as_str() {
+        "CMASS1" => {
+            let pid = opt_i64(card, 1)?.unwrap_or(eid);
+            let g1 = req_i64(card, 2, "G1")?;
+            let c1 = parse_single_dof_opt(card.fields.get(3).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let g2 = opt_i64(card, 4)?.filter(|&v| v != 0);
+            let c2 = parse_single_dof_opt(card.fields.get(5).map(|s| s.as_str()).unwrap_or(""), card)?;
+            Ok(RawCmass {
+                eid,
+                pid: Some(pid),
+                inline_m: None,
+                g1,
+                c1,
+                g2,
+                c2,
+                is_scalar_point: false,
+                card_name: "CMASS1",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CMASS2" => {
+            let m = opt_f64(card, 1)?.unwrap_or(0.0);
+            let g1 = req_i64(card, 2, "G1")?;
+            let c1 = parse_single_dof_opt(card.fields.get(3).map(|s| s.as_str()).unwrap_or(""), card)?;
+            let g2 = opt_i64(card, 4)?.filter(|&v| v != 0);
+            let c2 = parse_single_dof_opt(card.fields.get(5).map(|s| s.as_str()).unwrap_or(""), card)?;
+            Ok(RawCmass {
+                eid,
+                pid: None,
+                inline_m: Some(m),
+                g1,
+                c1,
+                g2,
+                c2,
+                is_scalar_point: false,
+                card_name: "CMASS2",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CMASS3" => {
+            let pid = opt_i64(card, 1)?.unwrap_or(eid);
+            let s1 = req_i64(card, 2, "S1")?;
+            let s2 = opt_i64(card, 3)?.filter(|&v| v != 0);
+            Ok(RawCmass {
+                eid,
+                pid: Some(pid),
+                inline_m: None,
+                g1: s1,
+                c1: Some(DofKind::Tx),
+                g2: s2,
+                c2: Some(DofKind::Tx),
+                is_scalar_point: true,
+                card_name: "CMASS3",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        "CMASS4" => {
+            let m = opt_f64(card, 1)?.unwrap_or(0.0);
+            let s1 = req_i64(card, 2, "S1")?;
+            let s2 = opt_i64(card, 3)?.filter(|&v| v != 0);
+            Ok(RawCmass {
+                eid,
+                pid: None,
+                inline_m: Some(m),
+                g1: s1,
+                c1: Some(DofKind::Tx),
+                g2: s2,
+                c2: Some(DofKind::Tx),
+                is_scalar_point: true,
+                card_name: "CMASS4",
+                file: card.file.clone(),
+                line: card.line,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_sload(card: &RawBulkCard) -> Result<Vec<RawSload>, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let mut out = Vec::new();
+    for slot in [1usize, 3, 5] {
+        if let Some(sp) = opt_i64(card, slot)? {
+            let val = opt_f64(card, slot + 1)?.unwrap_or(0.0);
+            out.push(RawSload {
+                sid,
+                spoint: sp,
+                value: val,
+                file: card.file.clone(),
+                line: card.line,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_rforce(card: &RawBulkCard) -> Result<RawRforce, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let gid = opt_i64(card, 1)?.unwrap_or(0);
+    let cid = opt_i64(card, 2)?.unwrap_or(0);
+    let a = opt_f64(card, 3)?.unwrap_or(0.0);
+    let r1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let r2 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let r3 = opt_f64(card, 6)?.unwrap_or(0.0);
+    // Field 7 is METHOD (1 or 2); Field 8 (continuation field 1) is RACC.
+    let racc = opt_f64(card, 8)?.unwrap_or(0.0);
+    Ok(RawRforce {
+        sid,
+        gid,
+        cid,
+        a,
+        r: [r1, r2, r3],
+        racc,
+        file: card.file.clone(),
+        line: card.line,
+    })
 }
 
 fn compute_face_outward_normal(

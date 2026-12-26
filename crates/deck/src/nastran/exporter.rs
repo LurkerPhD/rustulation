@@ -267,6 +267,8 @@ impl DeckExporter for NastranExporter {
                 CellType::Quad8 => "CQUAD8",
                 CellType::Tet4 | CellType::Tet10 => "CTETRA",
                 CellType::Hex8 | CellType::Hex20 => "CHEXA",
+                CellType::Wedge6 | CellType::Wedge15 => "CPENTA",
+                CellType::Pyramid5 => "CPYRAM",
             };
             let pid_ext = ext_prop(block.property_id);
             let perm = vtk_to_nastran_perm(block.cell_type);
@@ -845,6 +847,25 @@ fn pload4_face_nodes<F: Fn(NodeId) -> i64>(
             let g1 = ext_node(vtk_nodes[face[0]]);
             let g3 = ext_node(vtk_nodes[face[2]]);
             (Some(g1), Some(g3))
+        }
+        CellType::Wedge6 | CellType::Wedge15 => {
+            let g1 = ext_node(vtk_nodes[face[0]]);
+            if face.len() == 3 || face.len() == 6 {
+                (Some(g1), None)
+            } else {
+                let g3 = ext_node(vtk_nodes[face[2]]);
+                (Some(g1), Some(g3))
+            }
+        }
+        CellType::Pyramid5 => {
+            let g1 = ext_node(vtk_nodes[face[0]]);
+            if face.len() == 4 {
+                let g3 = ext_node(vtk_nodes[face[2]]);
+                (Some(g1), Some(g3))
+            } else {
+                let g2 = ext_node(vtk_nodes[face[1]]);
+                (Some(g1), Some(g2))
+            }
         }
         CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
             let g1 = ext_node(vtk_nodes[face[0]]);

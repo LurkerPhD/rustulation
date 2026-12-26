@@ -182,6 +182,12 @@ fn m0_end_to_end_protocol_wiring() {
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
     case.validate().unwrap();
 

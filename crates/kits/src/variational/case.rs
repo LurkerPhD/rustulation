@@ -382,6 +382,102 @@ pub struct LineDistributedLoad {
     pub p2: f64,
 }
 
+/// Scalar spring element (`CELAS1` / `CELAS2` / `CELAS3` / `CELAS4` + `PELAS`).
+///
+/// Acts directly on `(node1, dof1)` in `node1`'s local `CD` displacement frame and optionally
+/// `(node2, dof2)` in `node2`'s local `CD` displacement frame (`node2 = None` means grounded):
+/// `U = 0.5 * stiffness * (u_{1,loc}[dof1] - u_{2,loc}[dof2])^2`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScalarSpringElement {
+    pub id: ElemId,
+    pub node1: NodeId,
+    pub dof1: DofKind,
+    #[serde(default)]
+    pub node2: Option<(NodeId, DofKind)>,
+    pub stiffness: f64,
+    #[serde(default)]
+    pub stress_coeff: f64,
+    #[serde(default)]
+    pub damping: f64,
+}
+
+/// 6-DOF generalized bushing / spring-damper element (`CBUSH` + `PBUSH`).
+///
+/// Connects `node_a` to `node_b` (or grounded when `node_b` is `None`) with diagonal stiffness
+/// `diag(K1..K6)` in the element orthonormal frame `axes = [e1, e2, e3]` (columns in global
+/// Cartesian coordinates), located at spring point `x_s = x_A + offset_a = x_B + offset_b`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BushingElement {
+    pub id: ElemId,
+    pub node_a: NodeId,
+    #[serde(default)]
+    pub node_b: Option<NodeId>,
+    /// Diagonal bushing stiffness `[K1, K2, K3, K4, K5, K6]` in element frame `axes`.
+    pub stiffness: [f64; 6],
+    /// Orthonormal element basis `[e1, e2, e3]` expressed in global Cartesian coordinates.
+    pub axes: [[f64; 3]; 3],
+    /// Global rigid offset `x_s - x_A` from `node_a` to the bushing spring location.
+    #[serde(default)]
+    pub offset_a: [f64; 3],
+    /// Global rigid offset `x_s - x_B` from `node_b` to the bushing spring location.
+    #[serde(default)]
+    pub offset_b: [f64; 3],
+    /// Optional diagonal damping `[B1..B6]` from `PBUSH`.
+    #[serde(default)]
+    pub damping: [f64; 6],
+    /// Optional unscaled lumped mass `M` from `PBUSH`.
+    #[serde(default)]
+    pub mass: f64,
+}
+
+/// Concentrated 6-DOF rigid point mass (`CONM2`).
+///
+/// Stores unscaled input mass `mass` and unscaled symmetric 3×3 rotational inertia matrix
+/// `inertia_cg_global` about the center of gravity in global Cartesian coordinates
+/// (`J = [[I11, -I21, -I31], [-I21, I22, -I32], [-I31, -I32, I33]]` rotated into global frame).
+/// Physical mass/inertia is `CaseIR.wtmass * mass` and `CaseIR.wtmass * inertia_cg_global`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PointMassElement {
+    pub id: ElemId,
+    pub node: NodeId,
+    pub mass: f64,
+    /// Center-of-gravity offset `x_cg - x_node` in global Cartesian coordinates.
+    #[serde(default)]
+    pub offset_global: [f64; 3],
+    /// Symmetric 3×3 inertia matrix at CG in global Cartesian coordinates.
+    #[serde(default)]
+    pub inertia_cg_global: [[f64; 3]; 3],
+}
+
+/// Concentrated scalar mass element (`CMASS1` / `CMASS2` / `CMASS3` / `CMASS4` + `PMASS`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScalarMassElement {
+    pub id: ElemId,
+    pub node1: NodeId,
+    pub dof1: DofKind,
+    #[serde(default)]
+    pub node2: Option<(NodeId, DofKind)>,
+    pub mass: f64,
+}
+
+/// Rotational velocity and angular acceleration body force (`RFORCE`).
+///
+/// At any material point `x` with radius `r = x - origin`:
+/// - Centrifugal acceleration: `a_cent = -omega × (omega × r)`
+/// - Euler angular-acceleration body force: `a_euler = alpha × r`
+/// - Total body force per unit mass: `scale * (a_cent + a_euler)`
+/// where `omega = 2π * A * n_vec` and `alpha = 2π * RACC * n_vec` in global Cartesian coordinates,
+/// and `scale` carries linear `LOAD` combination scaling without squaring `omega`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RotationalBodyForce {
+    pub origin: [f64; 3],
+    pub omega: [f64; 3],
+    #[serde(default)]
+    pub alpha: [f64; 3],
+    #[serde(default = "default_one")]
+    pub scale: f64,
+}
+
 /// Named load set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoadSet {
@@ -394,6 +490,13 @@ pub struct LoadSet {
     pub body_forces: Vec<BodyForce>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_loads: Vec<LineDistributedLoad>,
+    /// Global gravity acceleration vectors `[gx, gy, gz]` applied to discrete point/scalar masses
+    /// (`CONM2`, `CMASS*`, `PBUSH` mass) with `CaseIR.wtmass` scaling (continuum gravity uses `body_forces`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mass_gravity_accelerations: Vec<[f64; 3]>,
+    /// Centrifugal & angular-acceleration loads (`RFORCE`) applied to all continuum elements and point masses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotational_loads: Vec<RotationalBodyForce>,
 }
 
 /// Inheritance rule for loads or constraints in a `SequentialStep`.
@@ -452,12 +555,151 @@ pub struct CaseIR {
     /// Optional singularity stiffness ratio threshold (e.g. NASTRAN `PARAM,EPZERO`, default `1e-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_spc_eps: Option<f64>,
+    /// Scalar spring elements (`CELAS1-4` + `PELAS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub springs: Vec<ScalarSpringElement>,
+    /// Generalized 6-DOF bushing elements (`CBUSH` + `PBUSH`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bushings: Vec<BushingElement>,
+    /// Concentrated 6-DOF rigid point masses (`CONM2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_masses: Vec<PointMassElement>,
+    /// Scalar mass elements (`CMASS1-4` + `PMASS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scalar_masses: Vec<ScalarMassElement>,
+    /// Non-spatial 1-DOF scalar points (`SPOINT`), excluded from 3D spatial force/moment balance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scalar_points: Vec<NodeId>,
+    /// Mass-to-weight scaling factor (`PARAM,WTMASS`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub wtmass: f64,
 }
 
 impl CaseIR {
+    /// Total count of structural stiffness-bearing elements (continuum/shell/1D blocks + springs + bushings).
+    pub fn total_structural_elements(&self) -> usize {
+        self.mesh.num_elements() + self.springs.len() + self.bushings.len()
+    }
+
     /// Validates mesh integrity and `Element -> Property -> Material` / case references.
     pub fn validate(&self) -> KernelResult<()> {
         self.mesh.validate()?;
+        if !self.wtmass.is_finite() || self.wtmass <= 0.0 {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("CaseIR wtmass must be finite and positive, got {}", self.wtmass),
+            ));
+        }
+        let n_nodes = self.mesh.num_nodes();
+        for &sp in &self.scalar_points {
+            if sp.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Scalar point {:?} out of bounds (num_nodes = {})", sp, n_nodes),
+                ));
+            }
+        }
+        for sp in &self.springs {
+            if sp.node1.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("ScalarSpring {:?} node1 {:?} out of bounds", sp.id, sp.node1),
+                ));
+            }
+            if let Some((n2, _)) = sp.node2 {
+                if n2.0 >= n_nodes {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("ScalarSpring {:?} node2 {:?} out of bounds", sp.id, n2),
+                    ));
+                }
+            }
+            if !sp.stiffness.is_finite() || !sp.stress_coeff.is_finite() || !sp.damping.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("ScalarSpring {:?} contains non-finite value", sp.id),
+                ));
+            }
+        }
+        for b in &self.bushings {
+            if b.node_a.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Bushing {:?} node_a {:?} out of bounds", b.id, b.node_a),
+                ));
+            }
+            if let Some(nb) = b.node_b {
+                if nb.0 >= n_nodes {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Bushing {:?} node_b {:?} out of bounds", b.id, nb),
+                    ));
+                }
+            }
+            if b.stiffness.iter().any(|v| !v.is_finite())
+                || b.axes.iter().flatten().any(|v| !v.is_finite())
+                || b.offset_a.iter().any(|v| !v.is_finite())
+                || b.offset_b.iter().any(|v| !v.is_finite())
+                || !b.mass.is_finite()
+            {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Bushing {:?} contains non-finite value", b.id),
+                ));
+            }
+        }
+        for pm in &self.point_masses {
+            if pm.node.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("PointMass {:?} node {:?} out of bounds", pm.id, pm.node),
+                ));
+            }
+            if !pm.mass.is_finite()
+                || pm.offset_global.iter().any(|v| !v.is_finite())
+                || pm.inertia_cg_global.iter().flatten().any(|v| !v.is_finite())
+            {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("PointMass {:?} contains non-finite value", pm.id),
+                ));
+            }
+        }
+        for sm in &self.scalar_masses {
+            if sm.node1.0 >= n_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("ScalarMass {:?} node1 {:?} out of bounds", sm.id, sm.node1),
+                ));
+            }
+            if let Some((n2, _)) = sm.node2 {
+                if n2.0 >= n_nodes {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("ScalarMass {:?} node2 {:?} out of bounds", sm.id, n2),
+                    ));
+                }
+            }
+            if !sm.mass.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("ScalarMass {:?} has non-finite mass", sm.id),
+                ));
+            }
+        }
 
         for block in &self.mesh.blocks {
             let prop = self.properties.get(&block.property_id).ok_or_else(|| {
@@ -807,6 +1049,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
         assert!(good_case.validate().is_ok());
 

@@ -37,6 +37,9 @@ pub enum CellType {
     Tet10,
     Hex8,
     Hex20,
+    Wedge6,
+    Wedge15,
+    Pyramid5,
 }
 
 const LINE2_COORDS: [[f64; 3]; 2] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
@@ -107,6 +110,41 @@ const HEX20_COORDS: [[f64; 3]; 20] = [
     [1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
 ];
+const WEDGE6_COORDS: [[f64; 3]; 6] = [
+    [0.0, 0.0, -1.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0],
+    [0.0, 1.0, 1.0],
+];
+const WEDGE15_COORDS: [[f64; 3]; 15] = [
+    [0.0, 0.0, -1.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0],
+    [0.0, 1.0, 1.0],
+    // Bottom triangle midsides (0-1, 1-2, 2-0)
+    [0.5, 0.0, -1.0],
+    [0.5, 0.5, -1.0],
+    [0.0, 0.5, -1.0],
+    // Top triangle midsides (3-4, 4-5, 5-3) -- canonical VTK_QUADRATIC_WEDGE ordering
+    [0.5, 0.0, 1.0],
+    [0.5, 0.5, 1.0],
+    [0.0, 0.5, 1.0],
+    // Vertical edge midsides (0-3, 1-4, 2-5)
+    [0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+];
+const PYRAMID5_COORDS: [[f64; 3]; 5] = [
+    [-1.0, -1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
 
 const LINE2_FACES: [&[usize]; 0] = [];
 const TRI3_FACES: [&[usize]; 3] = [&[0, 1], &[1, 2], &[2, 0]];
@@ -135,6 +173,27 @@ const HEX20_FACES: [&[usize]; 6] = [
     &[2, 3, 7, 6, 10, 19, 14, 18],
     &[3, 0, 4, 7, 11, 16, 15, 19],
 ];
+const WEDGE6_FACES: [&[usize]; 5] = [
+    &[0, 2, 1],
+    &[3, 4, 5],
+    &[0, 1, 4, 3],
+    &[1, 2, 5, 4],
+    &[2, 0, 3, 5],
+];
+const WEDGE15_FACES: [&[usize]; 5] = [
+    &[0, 2, 1, 8, 7, 6],
+    &[3, 4, 5, 9, 10, 11],
+    &[0, 1, 4, 3, 6, 13, 9, 12],
+    &[1, 2, 5, 4, 7, 14, 10, 13],
+    &[2, 0, 3, 5, 8, 12, 11, 14],
+];
+const PYRAMID5_FACES: [&[usize]; 5] = [
+    &[0, 3, 2, 1],
+    &[0, 1, 4],
+    &[1, 2, 4],
+    &[2, 3, 4],
+    &[3, 0, 4],
+];
 
 impl CellType {
     pub fn num_nodes(&self) -> usize {
@@ -147,6 +206,9 @@ impl CellType {
             Self::Tet10 => 10,
             Self::Hex8 => 8,
             Self::Hex20 => 20,
+            Self::Wedge6 => 6,
+            Self::Wedge15 => 15,
+            Self::Pyramid5 => 5,
         }
     }
 
@@ -154,7 +216,13 @@ impl CellType {
         match self {
             Self::Line2 => 1,
             Self::Tri3 | Self::Quad4 | Self::Quad8 => 2,
-            Self::Tet4 | Self::Tet10 | Self::Hex8 | Self::Hex20 => 3,
+            Self::Tet4
+            | Self::Tet10
+            | Self::Hex8
+            | Self::Hex20
+            | Self::Wedge6
+            | Self::Wedge15
+            | Self::Pyramid5 => 3,
         }
     }
 
@@ -169,6 +237,9 @@ impl CellType {
             Self::Tet10 => 24,
             Self::Hex8 => 12,
             Self::Hex20 => 25,
+            Self::Wedge6 => 13,
+            Self::Wedge15 => 26,
+            Self::Pyramid5 => 14,
         }
     }
 
@@ -183,6 +254,9 @@ impl CellType {
             Self::Tet10 => &TET10_COORDS,
             Self::Hex8 => &HEX8_COORDS,
             Self::Hex20 => &HEX20_COORDS,
+            Self::Wedge6 => &WEDGE6_COORDS,
+            Self::Wedge15 => &WEDGE15_COORDS,
+            Self::Pyramid5 => &PYRAMID5_COORDS,
         }
     }
 
@@ -197,6 +271,9 @@ impl CellType {
             Self::Tet10 => &TET10_FACES,
             Self::Hex8 => &HEX8_FACES,
             Self::Hex20 => &HEX20_FACES,
+            Self::Wedge6 => &WEDGE6_FACES,
+            Self::Wedge15 => &WEDGE15_FACES,
+            Self::Pyramid5 => &PYRAMID5_FACES,
         }
     }
 }
@@ -705,6 +782,9 @@ mod tests {
             CellType::Tet10,
             CellType::Hex8,
             CellType::Hex20,
+            CellType::Wedge6,
+            CellType::Wedge15,
+            CellType::Pyramid5,
         ];
         for ct in all_cells {
             let coords = ct.reference_node_coords();

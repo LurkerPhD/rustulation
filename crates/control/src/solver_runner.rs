@@ -1061,6 +1061,21 @@ fn solve_single_subcase(
         None => r_s_support_loc.clone(),
     };
 
+    // Account for elastic support reactions from grounded springs/bushings (G2/GB == 0)
+    // and non-geometric scalar CELAS couples (which in NASTRAN can connect mismatched CD
+    // frames or non-collinear grids without generating frame-invariant 3D couples).
+    let r_discrete_all = assembler.compute_discrete_ground_reactions(
+        case,
+        &physical.dof_layout,
+        &u_full_vec,
+        true,
+    )?;
+    let r_s_with_ground_glob: Vec<f64> = r_s_support_glob
+        .iter()
+        .zip(r_discrete_all.iter())
+        .map(|(&rs, &rg)| rs + rg)
+        .collect();
+
     // Global static equilibrium self-check (§4.3 & §7.2).
     let equilibrium = compute_case_equilibrium(
         case,
@@ -1068,12 +1083,12 @@ fn solve_single_subcase(
         &physical.stiffness,
         &u_full_vec,
         &physical.f_ext,
-        &r_s_support_glob,
+        &r_s_with_ground_glob,
     )?;
 
-    // Also compute constraint-inclusive equilibrium (f_ext + R_s + q_m, where q_m = -C_m^T lambda_m)
-    // so non-rigid general MPCs (which legitimately inject net moment/force into support equilibrium)
-    // still satisfy exact total static equilibrium while broken solves are reliably rejected.
+    // Also compute constraint-inclusive equilibrium (f_ext + R_s + q_m + R_discrete_scalar,
+    // where q_m = -C_m^T lambda_m) so non-rigid general MPCs satisfy exact total static
+    // equilibrium while broken solves are rejected.
     let equilibrium_with_mpc = if let (Some((cm, _)), Some(lm)) =
         (physical.constraints_mpc.as_ref(), lambda_mpc.as_deref())
     {
@@ -1084,10 +1099,13 @@ fn solve_single_subcase(
             .zip(cm_t_lm.iter())
             .map(|(&rs, &cm_l)| rs - cm_l)
             .collect();
-        let total_reac_glob = match &rot_pass {
+        let mut total_reac_glob = match &rot_pass {
             Some(rot) => rot.local_to_global(&total_reac_loc)?,
             None => total_reac_loc,
         };
+        for (dst, &rd) in total_reac_glob.iter_mut().zip(r_discrete_all.iter()) {
+            *dst += rd;
+        }
         compute_case_equilibrium(
             case,
             &physical.dof_layout,
@@ -1577,7 +1595,17 @@ fn compute_case_equilibrium(
     let mut max_f_ext = 0.0_f64;
     let mut max_m_ext = 0.0_f64;
 
+    let mut is_scalar_point = vec![false; case.mesh.num_nodes()];
+    for &sp in &case.scalar_points {
+        if sp.0 < is_scalar_point.len() {
+            is_scalar_point[sp.0] = true;
+        }
+    }
+
     for nid in 0..case.mesh.num_nodes() {
+        if is_scalar_point[nid] {
+            continue;
+        }
         let pos = case.mesh.coords[nid];
         let mut fe = [0.0; 3];
         let mut me = [0.0; 3];

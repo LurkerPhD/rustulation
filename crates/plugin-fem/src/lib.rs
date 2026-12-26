@@ -3,8 +3,10 @@
 pub mod assembly;
 pub mod beam;
 pub mod constraints;
+pub mod discrete;
 pub mod hex20;
 pub mod hex8;
+pub mod pyramid5;
 pub mod quad4;
 pub mod quad8;
 pub mod shell;
@@ -12,6 +14,8 @@ pub mod smoothing;
 pub mod tet10;
 pub mod tet4;
 pub mod tri3;
+pub mod wedge15;
+pub mod wedge6;
 
 pub use assembly::{
     gauss_points_per_cell, BlockGaussRecovery, BlockMaterialState, ExtraNeumannLoads,
@@ -26,8 +30,28 @@ pub use beam::{
     RodGeometry, RodProperties,
 };
 pub use constraints::{
-    assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count,
-    AssembledConstraints, MpcBuilder, Rbe2Spec,
+    assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count, expand_rbe3_rows,
+    AssembledConstraints, MpcBuilder, Rbe2Spec, Rbe3IndependentDof, Rbe3Spec,
+};
+pub use discrete::{
+    bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
+    point_mass_rforce_load, rforce_acceleration_at, scalar_spring_vector,
+    scatter_scalar_mass_gravity, spring_end_projection,
+};
+pub use pyramid5::{
+    pyramid5_element_body_forces, pyramid5_element_internal_forces, pyramid5_element_stiffness,
+    pyramid5_gauss_points, pyramid5_geometry_at, pyramid5_shape, pyramid5_strain_at,
+    Pyramid5GeometryAtPoint, Pyramid5Shape, PYRAMID5_GAUSS_POINTS, PYRAMID5_GAUSS_WEIGHTS,
+};
+pub use wedge15::{
+    wedge15_element_body_forces, wedge15_element_internal_forces, wedge15_element_stiffness,
+    wedge15_gauss_points, wedge15_gauss_rule, wedge15_geometry_at, wedge15_shape,
+    wedge15_strain_at, Wedge15GeometryAtPoint, Wedge15Shape,
+};
+pub use wedge6::{
+    wedge6_element_body_forces, wedge6_element_internal_forces, wedge6_element_stiffness,
+    wedge6_gauss_points, wedge6_geometry_at, wedge6_shape, wedge6_strain_at,
+    Wedge6GeometryAtPoint, Wedge6Shape, WEDGE6_GAUSS_POINTS, WEDGE6_GAUSS_WEIGHTS,
 };
 pub use hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
@@ -125,8 +149,14 @@ pub fn fem_method_descriptor() -> PluginDescriptor {
         "fem.tet10".to_string(),
         "fem.hex8".to_string(),
         "fem.hex20".to_string(),
+        "fem.wedge6".to_string(),
+        "fem.wedge15".to_string(),
+        "fem.pyramid5".to_string(),
         "fem.bbar".to_string(),
         "fem.rbe2".to_string(),
+        "fem.rbe3".to_string(),
+        "fem.spring".to_string(),
+        "fem.bushing".to_string(),
         "fem.mpc".to_string(),
     ];
     desc.requires = vec!["material".to_string()];
@@ -589,6 +619,8 @@ mod tests {
             varying_tractions: vec![],
             body_forces: vec![],
             line_loads: Vec::new(),
+            mass_gravity_accelerations: Vec::new(),
+            rotational_loads: Vec::new(),
         };
 
         CaseIR {
@@ -607,6 +639,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         }
     }
 
@@ -1162,6 +1200,8 @@ mod tests {
                         force_per_vol: [0.0, 0.0, -9.81],
                     }],
                     line_loads: vec![],
+                    mass_gravity_accelerations: vec![],
+                    rotational_loads: vec![],
                 },
             )]),
             constraint_sets: BTreeMap::new(),
@@ -1174,6 +1214,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1327,6 +1373,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
 
         let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
@@ -1505,6 +1557,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1877,6 +1935,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
@@ -1969,6 +2033,12 @@ mod tests {
             metadata: BTreeMap::new(),
             auto_spc: None,
             auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig::default())

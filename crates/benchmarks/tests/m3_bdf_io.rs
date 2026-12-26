@@ -931,7 +931,7 @@ fn m3_gate3_fail_closed_and_alter_hard_error() {
         "ALTER must remain a hard error even with wildcard downgrade confirmation"
     );
 
-    // 2. UnsupportedPhysics (CONM2) Fail-Closed by default -> explicit confirmation unlocks solve.
+    // 2. UnsupportedPhysics (CGAP) Fail-Closed by default -> explicit confirmation unlocks solve.
     let unsup_path = golden_root().join("unsupported_physics/model.bdf");
     let err_blocked = import_deck_path(
         &unsup_path,
@@ -951,8 +951,8 @@ fn m3_gate3_fail_closed_and_alter_hard_error() {
     let confirmed_opts = ImportOptions {
         fail_on_unsupported_physics: true,
         downgrade_confirmations: vec![LossyDowngradeConfirmation::new(
-            "CONM2",
-            "Static SOL 101 without inertia relief ignores lumped mass CONM2",
+            "CGAP",
+            "Static SOL 101 test ignores contact gap element CGAP",
         )
         .with_confirmed_by("m3_benchmark_reviewer")],
         ..Default::default()
@@ -967,7 +967,7 @@ fn m3_gate3_fail_closed_and_alter_hard_error() {
     assert!(report_deg
         .items
         .iter()
-        .any(|i| i.card_name == "CONM2" && matches!(i.fidelity, FidelityLevel::Unsupported(_))));
+        .any(|i| i.card_name == "CGAP" && matches!(i.fidelity, FidelityLevel::Unsupported(_))));
 
     // The explicitly confirmed downgraded model solves cleanly through SOL 101.
     let solved_deg = solve_subcase_elimination_llt(&case_deg, 1);
@@ -1735,6 +1735,8 @@ ENDDATA
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case3 = CaseIR {
@@ -1771,6 +1773,12 @@ ENDDATA
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
     case3.validate().unwrap();
 

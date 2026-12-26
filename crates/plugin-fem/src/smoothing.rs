@@ -279,9 +279,18 @@ fn extrapolate_element_stresses(
             }
             out
         }
-        CellType::Quad8 | CellType::Tet10 | CellType::Hex20 => {
+        CellType::Quad8
+        | CellType::Tet10
+        | CellType::Hex20
+        | CellType::Wedge6
+        | CellType::Wedge15
+        | CellType::Pyramid5 => {
             // Local polynomial least-squares fit from element GPs to element nodes.
             let dim = cell_type.dimension();
+            let try_quad = matches!(
+                cell_type,
+                CellType::Quad8 | CellType::Tet10 | CellType::Hex20 | CellType::Wedge15
+            );
             let samples: Vec<([f64; 3], Stress)> = gp_coords
                 .iter()
                 .copied()
@@ -290,7 +299,7 @@ fn extrapolate_element_stresses(
             let mut out = Vec::with_capacity(npe);
             for &nid in nodes {
                 let x = case.mesh.coords[nid.0];
-                out.push(fit_patch_polynomial(x, &samples, dim, true));
+                out.push(fit_patch_polynomial(x, &samples, dim, try_quad));
             }
             out
         }
@@ -319,7 +328,7 @@ fn smooth_partition_spr(
         }
         if matches!(
             block.cell_type,
-            CellType::Quad8 | CellType::Tet10 | CellType::Hex20
+            CellType::Quad8 | CellType::Tet10 | CellType::Hex20 | CellType::Wedge15
         ) {
             has_quadratic = true;
         }

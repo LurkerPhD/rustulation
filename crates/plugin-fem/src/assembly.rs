@@ -32,10 +32,16 @@ use crate::beam::{
     RodProperties,
 };
 use crate::constraints::assemble_constraint_matrices;
+use crate::discrete::{
+    bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
+    point_mass_rforce_load, rforce_acceleration_at, scalar_spring_vector,
+    scatter_scalar_mass_gravity,
+};
 use crate::hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
-    hex20_gauss_points, hex20_strain_at, quad8_face_3d_pressure, quad8_face_3d_traction_bilinear,
-    quad8_face_3d_traction_quadratic, quad8_face_3d_traction_uniform, Hex20GeometryAtPoint,
+    hex20_gauss_points, hex20_gauss_rule, hex20_strain_at, quad8_face_3d_pressure,
+    quad8_face_3d_traction_bilinear, quad8_face_3d_traction_quadratic,
+    quad8_face_3d_traction_uniform, Hex20GeometryAtPoint,
 };
 use crate::hex8::{
     hex8_apply_bbar, hex8_bubble_ba, hex8_condensed_stiffness, hex8_eas21_ba,
@@ -43,16 +49,22 @@ use crate::hex8::{
     hex8_enhanced_residual_and_kaa, hex8_enhanced_strain_at, hex8_gauss_points, hex8_strain_at,
     quad4_face_3d_pressure, quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform,
     solve_dense_linear_system, Hex8GeometryAtPoint, HEX8_BUBBLE_MODES, HEX8_EAS21_MODES,
+    HEX8_GAUSS_WEIGHTS,
+};
+use crate::pyramid5::{
+    pyramid5_element_body_forces, pyramid5_element_internal_forces, pyramid5_element_stiffness,
+    pyramid5_gauss_points, pyramid5_strain_at, Pyramid5GeometryAtPoint, PYRAMID5_GAUSS_WEIGHTS,
 };
 use crate::quad4::{
     extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
     quad4_edge_traction_uniform, quad4_element_body_forces, quad4_element_internal_forces,
     quad4_element_stiffness, quad4_gauss_points, quad4_strain_at, Quad4GeometryAtPoint,
+    QUAD4_GAUSS_WEIGHTS,
 };
 use crate::quad8::{
     quad8_edge_pressure, quad8_edge_traction_quadratic, quad8_edge_traction_uniform,
     quad8_element_body_forces, quad8_element_internal_forces, quad8_element_stiffness,
-    quad8_gauss_points, quad8_strain_at, Quad8GeometryAtPoint,
+    quad8_gauss_points, quad8_strain_at, Quad8GeometryAtPoint, QUAD8_GAUSS_WEIGHTS,
 };
 use crate::shell::{
     quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness,
@@ -66,15 +78,24 @@ use crate::tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
     tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_linear,
     tri6_face_traction_quadratic, tri6_face_traction_uniform, Tet10GeometryAtPoint,
+    TET10_GAUSS_WEIGHTS,
 };
 use crate::tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
     tet4_gauss_point, tet4_strain_at, tri3_face_pressure, tri3_face_traction_linear,
-    tri3_face_traction_uniform, Tet4GeometryAtPoint,
+    tri3_face_traction_uniform, Tet4GeometryAtPoint, TET4_GAUSS_WEIGHT,
 };
 use crate::tri3::{
     tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
-    tri3_gauss_point, tri3_strain_at, Tri3GeometryAtPoint,
+    tri3_gauss_point, tri3_strain_at, Tri3GeometryAtPoint, TRI3_GAUSS_WEIGHT,
+};
+use crate::wedge15::{
+    wedge15_element_body_forces, wedge15_element_internal_forces, wedge15_element_stiffness,
+    wedge15_gauss_points, wedge15_gauss_rule, wedge15_strain_at, Wedge15GeometryAtPoint,
+};
+use crate::wedge6::{
+    wedge6_element_body_forces, wedge6_element_internal_forces, wedge6_element_stiffness,
+    wedge6_gauss_points, wedge6_strain_at, Wedge6GeometryAtPoint, WEDGE6_GAUSS_WEIGHTS,
 };
 
 /// Returns the canonical number of Gauss integration points per element for `cell_type`.
@@ -88,6 +109,9 @@ pub fn gauss_points_per_cell(cell_type: CellType) -> usize {
         CellType::Tet10 => 4,
         CellType::Hex8 => 8,
         CellType::Hex20 => 27,
+        CellType::Wedge6 => 6,
+        CellType::Wedge15 => 21,
+        CellType::Pyramid5 => 8,
     }
 }
 
@@ -487,7 +511,13 @@ impl FemAssembler {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
                     }
                 }
-                CellType::Tet4 | CellType::Tet10 | CellType::Hex8 | CellType::Hex20 => {
+                CellType::Tet4
+                | CellType::Tet10
+                | CellType::Hex8
+                | CellType::Hex20
+                | CellType::Wedge6
+                | CellType::Wedge15
+                | CellType::Pyramid5 => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
                     }
@@ -601,6 +631,33 @@ impl FemAssembler {
             }
         }
 
+        // Activate DOFs owned by discrete scalar springs (`CELAS1-4`).
+        for sp in &case.springs {
+            builder.activate_node_dofs(sp.node1, &[sp.dof1]);
+            if let Some((n2, d2)) = sp.node2 {
+                builder.activate_node_dofs(n2, &[d2]);
+            }
+        }
+
+        // Activate DOFs owned by generalized 6-DOF bushings (`CBUSH`).
+        for b in &case.bushings {
+            let (has_trans, rot_a, rot_b) = bushing_active_dof_flags(b);
+            if has_trans {
+                builder.activate_node_dofs(b.node_a, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+                if let Some(nb) = b.node_b {
+                    builder.activate_node_dofs(nb, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+                }
+            }
+            if rot_a {
+                builder.activate_node_dofs(b.node_a, &[DofKind::Rx, DofKind::Ry, DofKind::Rz]);
+            }
+            if rot_b {
+                if let Some(nb) = b.node_b {
+                    builder.activate_node_dofs(nb, &[DofKind::Rx, DofKind::Ry, DofKind::Rz]);
+                }
+            }
+        }
+
         if let Some(cset) = constraint_set {
             for row in cset.mpc_rows() {
                 for term in &row.terms {
@@ -617,6 +674,56 @@ impl FemAssembler {
                         ));
                     }
                     builder.activate_node_dofs(term.node, &[term.dof]);
+                }
+            }
+
+            // For nodes with a local CD frame touched by discrete scalar springs (`CELAS`),
+            // if support rows constrain the remaining components of the translational or
+            // rotational triplet, activate the full 3-DOF triplet so `LocalFrameRotationPass`
+            // rotates the node cleanly and `u_full` remains strictly global Cartesian!
+            if !case.mesh.node_frames.is_empty() && !case.springs.is_empty() {
+                let mut sup_dofs: HashMap<NodeId, Vec<DofKind>> = HashMap::new();
+                for row in cset.support_rows() {
+                    if row.terms.len() == 1 {
+                        let t = row.terms[0];
+                        sup_dofs.entry(t.node).or_default().push(t.dof);
+                    }
+                }
+                let mut spring_nodes_trans: Vec<NodeId> = Vec::new();
+                let mut spring_nodes_rot: Vec<NodeId> = Vec::new();
+                for sp in &case.springs {
+                    let mut record = |nid: NodeId, dof: DofKind| {
+                        if !case.mesh.node_frames.contains_key(&nid) {
+                            return;
+                        }
+                        match dof {
+                            DofKind::Tx | DofKind::Ty | DofKind::Tz => spring_nodes_trans.push(nid),
+                            DofKind::Rx | DofKind::Ry | DofKind::Rz => spring_nodes_rot.push(nid),
+                            _ => {}
+                        }
+                    };
+                    record(sp.node1, sp.dof1);
+                    if let Some((n2, d2)) = sp.node2 {
+                        record(n2, d2);
+                    }
+                }
+                for nid in spring_nodes_trans {
+                    if let Some(sd) = sup_dofs.get(&nid) {
+                        for dk in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+                            if sd.contains(&dk) {
+                                builder.activate_node_dofs(nid, &[dk]);
+                            }
+                        }
+                    }
+                }
+                for nid in spring_nodes_rot {
+                    if let Some(sd) = sup_dofs.get(&nid) {
+                        for dk in [DofKind::Rx, DofKind::Ry, DofKind::Rz] {
+                            if sd.contains(&dk) {
+                                builder.activate_node_dofs(nid, &[dk]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -802,6 +909,9 @@ impl FemAssembler {
             all_symmetric &= sym.is_symmetric;
         }
 
+        // Assemble discrete scalar springs (`CELAS1-4`) and 6-DOF bushings (`CBUSH`).
+        self.assemble_discrete_elements(case, &dof_layout, &zero_u, Some(&mut builder), None)?;
+
         if let Some(ls) = load_set {
             self.assemble_nodal_and_surface_loads(case, &dof_layout, &elem_lookup, ls, &mut f_ext)?;
         }
@@ -823,9 +933,17 @@ impl FemAssembler {
         } else {
             Symmetry::Unsymmetric
         };
+        let has_grounded_elastic = case
+            .springs
+            .iter()
+            .any(|s| s.node2.is_none() && s.stiffness > 0.0)
+            || case
+                .bushings
+                .iter()
+                .any(|b| b.node_b.is_none() && b.stiffness.iter().any(|&k| k > 0.0));
         let expected_definiteness = if !all_symmetric {
             ExpectedDefiniteness::Unknown
-        } else if constraints_support.is_some() {
+        } else if constraints_support.is_some() || has_grounded_elastic {
             ExpectedDefiniteness::PositiveDefinite
         } else {
             ExpectedDefiniteness::PositiveSemiDefinite
@@ -890,10 +1008,116 @@ impl FemAssembler {
             recovered_blocks.push(res.recovery.expect("recovery requested"));
         }
 
+        self.assemble_discrete_elements(case, &physical.dof_layout, u, None, Some(&mut f_int))?;
+
         Ok(InternalForceRecovery {
             f_int,
             blocks: recovered_blocks,
         })
+    }
+
+    /// Computes physical-space internal forces contributed by discrete elements that are NOT
+    /// intrinsically rigid-body self-equilibrating in global 3D space:
+    /// - Grounded `CBUSH` bushings (`node_b.is_none()`)
+    /// - Grounded `CELAS` scalar springs (`node2.is_none()`)
+    /// - Optionally 2-node scalar `CELAS` springs (`include_two_node_celas = true`), which in
+    ///   NASTRAN connect arbitrary scalar DOFs without applying counter-moments across non-coincident nodes.
+    pub fn compute_discrete_ground_reactions(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        u: &[f64],
+        include_two_node_celas: bool,
+    ) -> KernelResult<Vec<f64>> {
+        let mut r_ground = vec![0.0_f64; layout.num_dofs()];
+        for sp in &case.springs {
+            if !include_two_node_celas && sp.node2.is_some() {
+                continue;
+            }
+            if sp.stiffness == 0.0 {
+                continue;
+            }
+            let v = scalar_spring_vector(&case.mesh, layout, sp)?;
+            let vu: f64 = v.iter().map(|&(i, vi)| vi * u[i]).sum();
+            let scale = -sp.stiffness * vu;
+            for (i, vi) in v {
+                r_ground[i] += scale * vi;
+            }
+        }
+        for b in &case.bushings {
+            if b.node_b.is_some() {
+                continue;
+            }
+            let rows = bushing_kinematic_rows(layout, b)?;
+            for (axis, row) in rows.iter().enumerate() {
+                let k_i = b.stiffness[axis];
+                if k_i == 0.0 || row.is_empty() {
+                    continue;
+                }
+                let ru: f64 = row.iter().map(|&(i, ri)| ri * u[i]).sum();
+                let scale = -k_i * ru;
+                for &(i, ri) in row {
+                    r_ground[i] += scale * ri;
+                }
+            }
+        }
+        Ok(r_ground)
+    }
+
+    fn assemble_discrete_elements(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        u: &[f64],
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+    ) -> KernelResult<()> {
+        for sp in &case.springs {
+            if sp.stiffness == 0.0 {
+                continue;
+            }
+            let v = scalar_spring_vector(&case.mesh, layout, sp)?;
+            if let Some(b) = builder.as_deref_mut() {
+                for &(r, vr) in &v {
+                    for &(c, vc) in &v {
+                        b.add_entry(r, c, sp.stiffness * vr * vc);
+                    }
+                }
+            }
+            if let Some(fi) = f_int.as_deref_mut() {
+                let vu: f64 = v.iter().map(|&(i, vi)| vi * u[i]).sum();
+                let scale = sp.stiffness * vu;
+                for &(i, vi) in &v {
+                    fi[i] += scale * vi;
+                }
+            }
+        }
+
+        for bsh in &case.bushings {
+            let rows = bushing_kinematic_rows(layout, bsh)?;
+            for (axis, row) in rows.iter().enumerate() {
+                let k_i = bsh.stiffness[axis];
+                if k_i == 0.0 || row.is_empty() {
+                    continue;
+                }
+                if let Some(b) = builder.as_deref_mut() {
+                    for &(r, vr) in row {
+                        for &(c, vc) in row {
+                            b.add_entry(r, c, k_i * vr * vc);
+                        }
+                    }
+                }
+                if let Some(fi) = f_int.as_deref_mut() {
+                    let ru: f64 = row.iter().map(|&(i, ri)| ri * u[i]).sum();
+                    let scale = k_i * ru;
+                    for &(i, ri) in row {
+                        fi[i] += scale * ri;
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Nonlinear incremental assembly (§4.1 M5): evaluates consistent tangent `K_t(u_trial)`,
@@ -950,6 +1174,14 @@ impl FemAssembler {
             recovered_blocks.push(res.recovery.expect("recovery requested"));
             trial_blocks.push(res.trial_state.expect("trial state produced"));
         }
+
+        self.assemble_discrete_elements(
+            case,
+            &physical.dof_layout,
+            u_trial,
+            Some(&mut builder),
+            Some(&mut f_int),
+        )?;
 
         let tangent = builder.freeze()?;
         let symmetry = if all_symmetric {
@@ -1171,6 +1403,48 @@ impl FemAssembler {
                 want_recovery,
             ),
             CellType::Hex20 => self.eval_hex20_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Wedge6 => self.eval_wedge6_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Wedge15 => self.eval_wedge15_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Pyramid5 => self.eval_pyramid5_block(
                 case,
                 block_index,
                 block,
@@ -2650,6 +2924,480 @@ impl FemAssembler {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn eval_wedge6_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Wedge6)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(
+                block_index,
+                block,
+                mat_id,
+                6,
+                external_elem_ids,
+                model,
+            ));
+        }
+
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 18], [Wedge6GeometryAtPoint; 6], [EngineeringStrain; 6])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<6, 18>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                let gauss =
+                    wedge6_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let u_e = gather_dofs::<18>(u, &dofs);
+                let mut strains = [EngineeringStrain::ZERO; 6];
+                for gp in 0..6 {
+                    strains[gp] = wedge6_strain_at(&gauss[gp].b, &u_e);
+                }
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems)
+                .into_par_iter()
+                .map(map_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 6);
+        let mut strains = Vec::with_capacity(num_elems * 6);
+        for (_, g6, e6) in &per_elem {
+            for gp in 0..6 {
+                gauss_coords.push(g6[gp].coords);
+                strains.push(e6[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 18]; 18], bool)> {
+                let gp_t: [[f64; 36]; 6] = tangents_ref[6 * e..6 * e + 6]
+                    .try_into()
+                    .expect("6 tangents");
+                wedge6_element_stiffness(&per_elem[e].1, &gp_t, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(build_ke)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 18]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s6: [Stress; 6] =
+                            stresses[6 * e..6 * e + 6].try_into().expect("6 stresses");
+                        wedge6_element_internal_forces(&per_elem[e].1, &s6)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s6: [Stress; 6] =
+                            stresses[6 * e..6 * e + 6].try_into().expect("6 stresses");
+                        wedge6_element_internal_forces(&per_elem[e].1, &s6)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..18 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g6, _) in &per_elem {
+                    let fe = wedge6_element_body_forces(g6, bf.force_per_vol);
+                    for a in 0..18 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 6,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_wedge15_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Wedge15)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(
+                block_index,
+                block,
+                mat_id,
+                21,
+                external_elem_ids,
+                model,
+            ));
+        }
+
+        let map_elem = |e: usize| -> KernelResult<(
+            [usize; 45],
+            [Wedge15GeometryAtPoint; 21],
+            [EngineeringStrain; 21],
+        )> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid3d_elem_dofs::<15, 45>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<15>(&case.mesh, nodes);
+            let gauss =
+                wedge15_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<45>(u, &dofs);
+            let mut strains = [EngineeringStrain::ZERO; 21];
+            for gp in 0..21 {
+                strains[gp] = wedge15_strain_at(&gauss[gp].b, &u_e);
+            }
+            Ok((dofs, gauss, strains))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems)
+                .into_par_iter()
+                .map(map_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 21);
+        let mut strains = Vec::with_capacity(num_elems * 21);
+        for (_, g21, e21) in &per_elem {
+            for gp in 0..21 {
+                gauss_coords.push(g21[gp].coords);
+                strains.push(e21[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 45]; 45], bool)> {
+                let gp_t: [[f64; 36]; 21] = tangents_ref[21 * e..21 * e + 21]
+                    .try_into()
+                    .expect("21 tangents");
+                wedge15_element_stiffness(&per_elem[e].1, &gp_t, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(build_ke)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 45]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s21: [Stress; 21] =
+                            stresses[21 * e..21 * e + 21].try_into().expect("21 stresses");
+                        wedge15_element_internal_forces(&per_elem[e].1, &s21)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s21: [Stress; 21] =
+                            stresses[21 * e..21 * e + 21].try_into().expect("21 stresses");
+                        wedge15_element_internal_forces(&per_elem[e].1, &s21)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..45 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g21, _) in &per_elem {
+                    let fe = wedge15_element_body_forces(g21, bf.force_per_vol);
+                    for a in 0..45 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 21,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pyramid5_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let mat_id = resolve_solid3d_section(case, block.property_id, CellType::Pyramid5)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(
+                block_index,
+                block,
+                mat_id,
+                8,
+                external_elem_ids,
+                model,
+            ));
+        }
+
+        let map_elem =
+            |e: usize| -> KernelResult<([usize; 15], [Pyramid5GeometryAtPoint; 8], [EngineeringStrain; 8])> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<5, 15>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<5>(&case.mesh, nodes);
+                let gauss =
+                    pyramid5_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let u_e = gather_dofs::<15>(u, &dofs);
+                let mut strains = [EngineeringStrain::ZERO; 8];
+                for gp in 0..8 {
+                    strains[gp] = pyramid5_strain_at(&gauss[gp].b, &u_e);
+                }
+                Ok((dofs, gauss, strains))
+            };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems)
+                .into_par_iter()
+                .map(map_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 8);
+        let mut strains = Vec::with_capacity(num_elems * 8);
+        for (_, g8, e8) in &per_elem {
+            for gp in 0..8 {
+                gauss_coords.push(g8[gp].coords);
+                strains.push(e8[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            model,
+            AnalysisMode::Solid3D,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            need_tangent,
+        )?;
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<([[f64; 15]; 15], bool)> {
+                let gp_t: [[f64; 36]; 8] = tangents_ref[8 * e..8 * e + 8]
+                    .try_into()
+                    .expect("8 tangents");
+                pyramid5_element_stiffness(&per_elem[e].1, &gp_t, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(build_ke)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, (ke, sym)) in kes.iter().enumerate() {
+                block_is_sym &= *sym;
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            let elem_fi: Vec<[f64; 15]> = if self.config.deterministic {
+                (0..num_elems)
+                    .map(|e| {
+                        let s8: [Stress; 8] =
+                            stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                        pyramid5_element_internal_forces(&per_elem[e].1, &s8)
+                    })
+                    .collect()
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let s8: [Stress; 8] =
+                            stresses[8 * e..8 * e + 8].try_into().expect("8 stresses");
+                        pyramid5_element_internal_forces(&per_elem[e].1, &s8)
+                    })
+                    .collect()
+            };
+            for (e, fe) in elem_fi.iter().enumerate() {
+                for a in 0..15 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, g8, _) in &per_elem {
+                    let fe = pyramid5_element_body_forces(g8, bf.force_per_vol);
+                    for a in 0..15 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 8,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
     fn resolve_plane_stress_3x3(
         &self,
         mat_id: MaterialId,
@@ -3703,7 +4451,9 @@ fn estimate_triplet_capacity_for_case(case: &CaseIR, storage: MatrixStorage) -> 
             };
             b.num_elems() * per_elem
         })
-        .sum()
+        .sum::<usize>()
+        + case.springs.len() * 16
+        + case.bushings.len() * 144
 }
 
 #[inline]
@@ -4072,6 +4822,73 @@ impl FemAssembler {
                     let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
                     scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
                 }
+                CellType::Wedge6 | CellType::Pyramid5 => match face.len() {
+                    3 => {
+                        let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                        let fe = tri3_face_traction_uniform(
+                            case.mesh.coords[f_nodes[0].0],
+                            case.mesh.coords[f_nodes[1].0],
+                            case.mesh.coords[f_nodes[2].0],
+                            tr.traction,
+                        )?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    4 => {
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                        ];
+                        let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                        let fe = quad4_face_3d_traction_uniform(&coords, tr.traction)?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Unexpected face node count {other} for {:?}", block.cell_type),
+                        ));
+                    }
+                },
+                CellType::Wedge15 => match face.len() {
+                    6 => {
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                            nodes[face[4]],
+                            nodes[face[5]],
+                        ];
+                        let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                        let fe = tri6_face_traction_uniform(&coords, tr.traction)?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    8 => {
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                            nodes[face[4]],
+                            nodes[face[5]],
+                            nodes[face[6]],
+                            nodes[face[7]],
+                        ];
+                        let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                        let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Unexpected face node count {other} for Wedge15"),
+                        ));
+                    }
+                },
             }
         }
 
@@ -4413,6 +5230,166 @@ impl FemAssembler {
                     };
                     scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
                 }
+                CellType::Wedge6 | CellType::Pyramid5 => match face.len() {
+                    3 => {
+                        if vtr.corner_tractions.len() != 3 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on {:?} tri face expects 3 corner tractions, got {}",
+                                    block.cell_type,
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                        let fe = tri3_face_traction_linear(
+                            case.mesh.coords[f_nodes[0].0],
+                            case.mesh.coords[f_nodes[1].0],
+                            case.mesh.coords[f_nodes[2].0],
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                        )?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    4 => {
+                        if vtr.corner_tractions.len() != 4 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on {:?} quad face expects 4 corner tractions, got {}",
+                                    block.cell_type,
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                        ];
+                        let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                        let fe = quad4_face_3d_traction_bilinear(
+                            &coords,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                                vtr.corner_tractions[3],
+                            ],
+                        )?;
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Unexpected face node count {other} for {:?}", block.cell_type),
+                        ));
+                    }
+                },
+                CellType::Wedge15 => match face.len() {
+                    6 => {
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                            nodes[face[4]],
+                            nodes[face[5]],
+                        ];
+                        let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                        let fe = match vtr.corner_tractions.len() {
+                            3 => tri6_face_traction_linear(
+                                &coords,
+                                &[
+                                    vtr.corner_tractions[0],
+                                    vtr.corner_tractions[1],
+                                    vtr.corner_tractions[2],
+                                ],
+                            )?,
+                            6 => tri6_face_traction_quadratic(
+                                &coords,
+                                &[
+                                    vtr.corner_tractions[0],
+                                    vtr.corner_tractions[1],
+                                    vtr.corner_tractions[2],
+                                    vtr.corner_tractions[3],
+                                    vtr.corner_tractions[4],
+                                    vtr.corner_tractions[5],
+                                ],
+                            )?,
+                            other => {
+                                return Err(domain_error(
+                                    DOMAIN_FEM,
+                                    DomainErrorCode::InvalidTopology,
+                                    format!(
+                                        "VaryingSurfaceTraction on Wedge15 Tri6 face expects 3 or 6 tractions, got {other}"
+                                    ),
+                                ));
+                            }
+                        };
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    8 => {
+                        let f_nodes = [
+                            nodes[face[0]],
+                            nodes[face[1]],
+                            nodes[face[2]],
+                            nodes[face[3]],
+                            nodes[face[4]],
+                            nodes[face[5]],
+                            nodes[face[6]],
+                            nodes[face[7]],
+                        ];
+                        let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                        let fe = match vtr.corner_tractions.len() {
+                            4 => quad8_face_3d_traction_bilinear(
+                                &coords,
+                                &[
+                                    vtr.corner_tractions[0],
+                                    vtr.corner_tractions[1],
+                                    vtr.corner_tractions[2],
+                                    vtr.corner_tractions[3],
+                                ],
+                            )?,
+                            8 => quad8_face_3d_traction_quadratic(
+                                &coords,
+                                &[
+                                    vtr.corner_tractions[0],
+                                    vtr.corner_tractions[1],
+                                    vtr.corner_tractions[2],
+                                    vtr.corner_tractions[3],
+                                    vtr.corner_tractions[4],
+                                    vtr.corner_tractions[5],
+                                    vtr.corner_tractions[6],
+                                    vtr.corner_tractions[7],
+                                ],
+                            )?,
+                            other => {
+                                return Err(domain_error(
+                                    DOMAIN_FEM,
+                                    DomainErrorCode::InvalidTopology,
+                                    format!(
+                                        "VaryingSurfaceTraction on Wedge15 Quad8 face expects 4 or 8 tractions, got {other}"
+                                    ),
+                                ));
+                            }
+                        };
+                        scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                    }
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Unexpected face node count {other} for Wedge15"),
+                        ));
+                    }
+                },
             }
         }
 
@@ -4494,6 +5471,474 @@ impl FemAssembler {
             }
         }
 
+        // Discrete point-mass (`CONM2`), scalar-mass (`CMASS*`), and bushing-mass (`PBUSH M`) gravity loads.
+        const SIX_DOFS: [DofKind; 6] = [
+            DofKind::Tx,
+            DofKind::Ty,
+            DofKind::Tz,
+            DofKind::Rx,
+            DofKind::Ry,
+            DofKind::Rz,
+        ];
+        for &accel_g in &load_set.mass_gravity_accelerations {
+            validate_body_force(accel_g)?;
+            for pm in &case.point_masses {
+                let fm = point_mass_gravity_load(pm, case.wtmass, accel_g);
+                for (k, &dk) in SIX_DOFS.iter().enumerate() {
+                    if fm[k] != 0.0 {
+                        if let Some(idx) = layout.node_dof(pm.node, dk) {
+                            f_ext[idx] += fm[k];
+                        }
+                    }
+                }
+            }
+            for sm in &case.scalar_masses {
+                scatter_scalar_mass_gravity(&case.mesh, layout, sm, case.wtmass, accel_g, f_ext)?;
+            }
+            for b in &case.bushings {
+                if b.mass == 0.0 {
+                    continue;
+                }
+                let m_phys = case.wtmass * b.mass;
+                let frac = if b.node_b.is_some() { 0.5 } else { 1.0 };
+                let f_end = [
+                    frac * m_phys * accel_g[0],
+                    frac * m_phys * accel_g[1],
+                    frac * m_phys * accel_g[2],
+                ];
+                for (k, &dk) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                    if let Some(idx) = layout.node_dof(b.node_a, dk) {
+                        f_ext[idx] += f_end[k];
+                    }
+                    if let Some(nb) = b.node_b {
+                        if let Some(idx) = layout.node_dof(nb, dk) {
+                            f_ext[idx] += f_end[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rotational centrifugal & angular-acceleration loads (`RFORCE`) on continuum blocks & point masses.
+        if !load_set.rotational_loads.is_empty() {
+            self.assemble_rotational_loads(case, layout, &load_set.rotational_loads, f_ext)?;
+        }
+
+        Ok(())
+    }
+
+    fn assemble_rotational_loads(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        rot_loads: &[kits::variational::RotationalBodyForce],
+        f_ext: &mut [f64],
+    ) -> KernelResult<()> {
+        const SIX_DOFS: [DofKind; 6] = [
+            DofKind::Tx,
+            DofKind::Ty,
+            DofKind::Tz,
+            DofKind::Rx,
+            DofKind::Ry,
+            DofKind::Rz,
+        ];
+        const G2: f64 = 0.577_350_269_189_625_7;
+
+        for rf in rot_loads {
+            if rf.origin.iter().any(|v| !v.is_finite())
+                || rf.omega.iter().any(|v| !v.is_finite())
+                || rf.alpha.iter().any(|v| !v.is_finite())
+                || !rf.scale.is_finite()
+            {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite RotationalBodyForce (RFORCE) entry",
+                ));
+            }
+            if rf.scale == 0.0
+                || (rf.omega == [0.0; 3] && rf.alpha == [0.0; 3])
+            {
+                continue;
+            }
+
+            // 1. Continuum, shell, and 1D element blocks.
+            for block in &case.mesh.blocks {
+                let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+                    domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Missing PropertySpec for {:?}", block.property_id),
+                    )
+                })?;
+                let rho_mat = case
+                    .materials
+                    .get(&prop.material_id)
+                    .and_then(|m| m.params.get("rho").copied())
+                    .unwrap_or(0.0);
+
+                match prop.section {
+                    SectionSpec::Rod { area, nsm, .. } | SectionSpec::Beam { area, nsm, .. } => {
+                        let mass_per_len = case.wtmass * (rho_mat * area + nsm);
+                        if mass_per_len == 0.0 {
+                            continue;
+                        }
+                        for e in 0..block.num_elems() {
+                            let nodes = block.nodes_of(e);
+                            let p0 = case.mesh.coords[nodes[0].0];
+                            let p1 = case.mesh.coords[nodes[1].0];
+                            let dx = p1[0] - p0[0];
+                            let dy = p1[1] - p0[1];
+                            let dz = p1[2] - p0[2];
+                            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let half_l = 0.5 * len;
+                            let mut fe = [[0.0; 3]; 2];
+                            for &xi in &[-G2, G2] {
+                                let n0 = 0.5 * (1.0 - xi);
+                                let n1 = 0.5 * (1.0 + xi);
+                                let x_gp = [
+                                    n0 * p0[0] + n1 * p1[0],
+                                    n0 * p0[1] + n1 * p1[1],
+                                    n0 * p0[2] + n1 * p1[2],
+                                ];
+                                let acc = rforce_acceleration_at(rf, x_gp);
+                                for k in 0..3 {
+                                    let f_gp = mass_per_len * acc[k] * half_l;
+                                    fe[0][k] += n0 * f_gp;
+                                    fe[1][k] += n1 * f_gp;
+                                }
+                            }
+                            for (a, &nid) in nodes.iter().enumerate() {
+                                for (k, &dk) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                                    if let Some(idx) = layout.node_dof(nid, dk) {
+                                        f_ext[idx] += fe[a][k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SectionSpec::Shell { thickness, .. } => {
+                        let rho_phys = case.wtmass * rho_mat;
+                        if rho_phys == 0.0 {
+                            continue;
+                        }
+                        let area_density = rho_phys * thickness;
+                        for e in 0..block.num_elems() {
+                            let nodes = block.nodes_of(e);
+                            let ext_id = case.mesh.external_ids.external_elem_id(block.elem_ids[e]);
+                            match block.cell_type {
+                                CellType::Tri3 => {
+                                    let coords = node_coords_3d::<3>(&case.mesh, nodes);
+                                    let geom = tri3_shell_geometry(&coords, Some(block.elem_ids[e]), ext_id)?;
+                                    let xc = [
+                                        (coords[0][0] + coords[1][0] + coords[2][0]) / 3.0,
+                                        (coords[0][1] + coords[1][1] + coords[2][1]) / 3.0,
+                                        (coords[0][2] + coords[1][2] + coords[2][2]) / 3.0,
+                                    ];
+                                    let acc = rforce_acceleration_at(rf, xc);
+                                    let f_node = area_density * geom.area / 3.0;
+                                    for &nid in nodes {
+                                        for (k, &dk) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                                            if let Some(idx) = layout.node_dof(nid, dk) {
+                                                f_ext[idx] += f_node * acc[k];
+                                            }
+                                        }
+                                    }
+                                }
+                                CellType::Quad4 => {
+                                    let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                                    let geom = quad4_shell_geometry(&coords, Some(block.elem_ids[e]), ext_id)?;
+                                    let g4 = quad4_gauss_points(&geom.local_xy, Some(block.elem_ids[e]), ext_id)?;
+                                    let mut fe = [0.0; 12];
+                                    for gp in 0..4 {
+                                        let g = &g4[gp];
+                                        let mut x_gp = [0.0; 3];
+                                        for a in 0..4 {
+                                            for k in 0..3 {
+                                                x_gp[k] += g.n[a] * coords[a][k];
+                                            }
+                                        }
+                                        let acc = rforce_acceleration_at(rf, x_gp);
+                                        let w = area_density * g.det_j * QUAD4_GAUSS_WEIGHTS[gp];
+                                        for a in 0..4 {
+                                            for k in 0..3 {
+                                                fe[3 * a + k] += w * g.n[a] * acc[k];
+                                            }
+                                        }
+                                    }
+                                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                                }
+                                CellType::Quad8 => {
+                                    let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                                    let geom = quad8_shell_geometry(&coords, Some(block.elem_ids[e]), ext_id)?;
+                                    let g9 = quad8_gauss_points(&geom.local_xy, Some(block.elem_ids[e]), ext_id)?;
+                                    let mut fe = [0.0; 24];
+                                    for gp in 0..9 {
+                                        let g = &g9[gp];
+                                        let mut x_gp = [0.0; 3];
+                                        for a in 0..8 {
+                                            for k in 0..3 {
+                                                x_gp[k] += g.n[a] * coords[a][k];
+                                            }
+                                        }
+                                        let acc = rforce_acceleration_at(rf, x_gp);
+                                        let w = area_density * g.det_j * QUAD8_GAUSS_WEIGHTS[gp];
+                                        for a in 0..8 {
+                                            for k in 0..3 {
+                                                fe[3 * a + k] += w * g.n[a] * acc[k];
+                                            }
+                                        }
+                                    }
+                                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    SectionSpec::Solid2DPlaneStress { thickness } => {
+                        let rho_phys = case.wtmass * rho_mat;
+                        if rho_phys == 0.0 {
+                            continue;
+                        }
+                        self.assemble_2d_block_rforce(case, block, layout, rho_phys, thickness, rf, f_ext)?;
+                    }
+                    SectionSpec::Solid2DPlaneStrain => {
+                        let rho_phys = case.wtmass * rho_mat;
+                        if rho_phys == 0.0 {
+                            continue;
+                        }
+                        self.assemble_2d_block_rforce(case, block, layout, rho_phys, 1.0, rf, f_ext)?;
+                    }
+                    SectionSpec::Solid3D => {
+                        let rho_phys = case.wtmass * rho_mat;
+                        if rho_phys == 0.0 {
+                            continue;
+                        }
+                        self.assemble_3d_block_rforce(case, block, layout, rho_phys, rf, f_ext)?;
+                    }
+                }
+            }
+
+            // 2. Concentrated 6-DOF point masses (`CONM2`).
+            for pm in &case.point_masses {
+                let fm = point_mass_rforce_load(pm, case.mesh.coords[pm.node.0], case.wtmass, rf);
+                for (k, &dk) in SIX_DOFS.iter().enumerate() {
+                    if fm[k] != 0.0 {
+                        if let Some(idx) = layout.node_dof(pm.node, dk) {
+                            f_ext[idx] += fm[k];
+                        }
+                    }
+                }
+            }
+
+            // 3. Lumped bushing mass (`PBUSH M`).
+            for b in &case.bushings {
+                if b.mass == 0.0 {
+                    continue;
+                }
+                let m_phys = case.wtmass * b.mass;
+                let pa = case.mesh.coords[b.node_a.0];
+                let xs = [pa[0] + b.offset_a[0], pa[1] + b.offset_a[1], pa[2] + b.offset_a[2]];
+                let acc = rforce_acceleration_at(rf, xs);
+                let frac = if b.node_b.is_some() { 0.5 } else { 1.0 };
+                for (k, &dk) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                    let fv = frac * m_phys * acc[k];
+                    if let Some(idx) = layout.node_dof(b.node_a, dk) {
+                        f_ext[idx] += fv;
+                    }
+                    if let Some(nb) = b.node_b {
+                        if let Some(idx) = layout.node_dof(nb, dk) {
+                            f_ext[idx] += fv;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_2d_block_rforce(
+        &self,
+        case: &CaseIR,
+        block: &ElementBlock,
+        layout: &DofLayout,
+        rho_phys: f64,
+        thickness: f64,
+        rf: &kits::variational::RotationalBodyForce,
+        f_ext: &mut [f64],
+    ) -> KernelResult<()> {
+        for e in 0..block.num_elems() {
+            let nodes = block.nodes_of(e);
+            let ext_id = case.mesh.external_ids.external_elem_id(block.elem_ids[e]);
+            match block.cell_type {
+                CellType::Tri3 => {
+                    let coords = node_coords_2d::<3>(&case.mesh, nodes);
+                    let g = tri3_gauss_point(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let acc = rforce_acceleration_at(rf, [g.coords[0], g.coords[1], 0.0]);
+                    let factor = thickness * rho_phys * g.det_j * TRI3_GAUSS_WEIGHT;
+                    let mut fe = [0.0; 6];
+                    for a in 0..3 {
+                        fe[2 * a] += factor * g.n[a] * acc[0];
+                        fe[2 * a + 1] += factor * g.n[a] * acc[1];
+                    }
+                    scatter_face_forces_2d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Quad4 => {
+                    let coords = node_coords_2d::<4>(&case.mesh, nodes);
+                    let g4 = quad4_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 8];
+                    for gp in 0..4 {
+                        let acc = rforce_acceleration_at(rf, [g4[gp].coords[0], g4[gp].coords[1], 0.0]);
+                        let factor = thickness * rho_phys * g4[gp].det_j * QUAD4_GAUSS_WEIGHTS[gp];
+                        for a in 0..4 {
+                            fe[2 * a] += factor * g4[gp].n[a] * acc[0];
+                            fe[2 * a + 1] += factor * g4[gp].n[a] * acc[1];
+                        }
+                    }
+                    scatter_face_forces_2d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Quad8 => {
+                    let coords = node_coords_2d::<8>(&case.mesh, nodes);
+                    let g9 = quad8_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 16];
+                    for gp in 0..9 {
+                        let acc = rforce_acceleration_at(rf, [g9[gp].coords[0], g9[gp].coords[1], 0.0]);
+                        let factor = thickness * rho_phys * g9[gp].det_j * QUAD8_GAUSS_WEIGHTS[gp];
+                        for a in 0..8 {
+                            fe[2 * a] += factor * g9[gp].n[a] * acc[0];
+                            fe[2 * a + 1] += factor * g9[gp].n[a] * acc[1];
+                        }
+                    }
+                    scatter_face_forces_2d(layout, nodes, &fe, f_ext)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn assemble_3d_block_rforce(
+        &self,
+        case: &CaseIR,
+        block: &ElementBlock,
+        layout: &DofLayout,
+        rho_phys: f64,
+        rf: &kits::variational::RotationalBodyForce,
+        f_ext: &mut [f64],
+    ) -> KernelResult<()> {
+        let hex20_rule = hex20_gauss_rule();
+        let wedge15_rule = wedge15_gauss_rule();
+        for e in 0..block.num_elems() {
+            let nodes = block.nodes_of(e);
+            let ext_id = case.mesh.external_ids.external_elem_id(block.elem_ids[e]);
+            match block.cell_type {
+                CellType::Tet4 => {
+                    let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                    let g = tet4_gauss_point(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let acc = rforce_acceleration_at(rf, g.coords);
+                    let factor = rho_phys * g.det_j * TET4_GAUSS_WEIGHT;
+                    let mut fe = [0.0; 12];
+                    for a in 0..4 {
+                        for k in 0..3 {
+                            fe[3 * a + k] += factor * g.n[a] * acc[k];
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Tet10 => {
+                    let coords = node_coords_3d::<10>(&case.mesh, nodes);
+                    let g4 = tet10_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 30];
+                    for gp in 0..4 {
+                        let acc = rforce_acceleration_at(rf, g4[gp].coords);
+                        let factor = rho_phys * g4[gp].det_j * TET10_GAUSS_WEIGHTS[gp];
+                        for a in 0..10 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g4[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Hex8 => {
+                    let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                    let g8 = hex8_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 24];
+                    for gp in 0..8 {
+                        let acc = rforce_acceleration_at(rf, g8[gp].coords);
+                        let factor = rho_phys * g8[gp].det_j * HEX8_GAUSS_WEIGHTS[gp];
+                        for a in 0..8 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g8[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Hex20 => {
+                    let coords = node_coords_3d::<20>(&case.mesh, nodes);
+                    let g27 = hex20_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 60];
+                    for gp in 0..27 {
+                        let acc = rforce_acceleration_at(rf, g27[gp].coords);
+                        let factor = rho_phys * g27[gp].det_j * hex20_rule.1[gp];
+                        for a in 0..20 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g27[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Wedge6 => {
+                    let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                    let g6 = wedge6_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 18];
+                    for gp in 0..6 {
+                        let acc = rforce_acceleration_at(rf, g6[gp].coords);
+                        let factor = rho_phys * g6[gp].det_j * WEDGE6_GAUSS_WEIGHTS[gp];
+                        for a in 0..6 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g6[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Wedge15 => {
+                    let coords = node_coords_3d::<15>(&case.mesh, nodes);
+                    let g21 = wedge15_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 45];
+                    for gp in 0..21 {
+                        let acc = rforce_acceleration_at(rf, g21[gp].coords);
+                        let factor = rho_phys * g21[gp].det_j * wedge15_rule[gp].1;
+                        for a in 0..15 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g21[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                CellType::Pyramid5 => {
+                    let coords = node_coords_3d::<5>(&case.mesh, nodes);
+                    let g8 = pyramid5_gauss_points(&coords, Some(block.elem_ids[e]), ext_id)?;
+                    let mut fe = [0.0; 15];
+                    for gp in 0..8 {
+                        let acc = rforce_acceleration_at(rf, g8[gp].coords);
+                        let factor = rho_phys * g8[gp].det_j * PYRAMID5_GAUSS_WEIGHTS[gp];
+                        for a in 0..5 {
+                            for k in 0..3 {
+                                fe[3 * a + k] += factor * g8[gp].n[a] * acc[k];
+                            }
+                        }
+                    }
+                    scatter_face_forces_3d(layout, nodes, &fe, f_ext)?;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -4676,6 +6121,69 @@ impl FemAssembler {
                 let fe = quad8_face_3d_pressure(&coords, sp.pressure)?;
                 scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
             }
+            CellType::Wedge6 | CellType::Pyramid5 => match face.len() {
+                3 => {
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let fe = tri3_face_pressure(
+                        case.mesh.coords[f_nodes[0].0],
+                        case.mesh.coords[f_nodes[1].0],
+                        case.mesh.coords[f_nodes[2].0],
+                        sp.pressure,
+                    )?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+                }
+                4 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                    ];
+                    let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                    let fe = quad4_face_3d_pressure(&coords, sp.pressure)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+                }
+                other => Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Unexpected face node count {other} for {:?}", block.cell_type),
+                )),
+            },
+            CellType::Wedge15 => match face.len() {
+                6 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                    ];
+                    let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                    let fe = tri6_face_pressure(&coords, sp.pressure)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+                }
+                8 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                        nodes[face[6]],
+                        nodes[face[7]],
+                    ];
+                    let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                    let fe = quad8_face_3d_pressure(&coords, sp.pressure)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+                }
+                other => Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Unexpected face node count {other} for Wedge15"),
+                )),
+            },
         }
     }
 }

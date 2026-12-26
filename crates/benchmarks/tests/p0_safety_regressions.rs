@@ -223,6 +223,8 @@ fn p0_1_self_equilibrating_load_broken_constraint_caught_by_raw_cu_minus_g_gate(
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
     let case = CaseIR {
         name: "self_equilibrating_quad4".to_string(),
@@ -240,6 +242,12 @@ fn p0_1_self_equilibrating_load_broken_constraint_caught_by_raw_cu_minus_g_gate(
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
 
     let mut session = ControlSession::new(case.clone()).expect("session");
@@ -433,6 +441,8 @@ fn p0_1_non_rigid_mpc_passes_verification_with_exact_cross_validation() {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -451,6 +461,12 @@ fn p0_1_non_rigid_mpc_passes_verification_with_exact_cross_validation() {
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
 
     let mut s_elim = ControlSession::new(case.clone()).expect("session elim");

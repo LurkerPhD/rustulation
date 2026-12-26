@@ -222,6 +222,8 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     // LoadSet 2: 3x unit force (+3.0) at middle x=1 sharing the exact same SPCs as Subcase 1!
@@ -244,6 +246,8 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -270,6 +274,12 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
     case.validate().unwrap();
     case
@@ -307,6 +317,8 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
         varying_tractions: vec![],
         body_forces: vec![],
         line_loads: Vec::new(),
+        mass_gravity_accelerations: Vec::new(),
+        rotational_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -355,6 +367,12 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
         metadata: BTreeMap::new(),
         auto_spc: None,
         auto_spc_eps: None,
+        springs: Vec::new(),
+        bushings: Vec::new(),
+        point_masses: Vec::new(),
+        scalar_masses: Vec::new(),
+        scalar_points: Vec::new(),
+        wtmass: 1.0,
     };
     case.validate().unwrap();
     case
@@ -2343,7 +2361,7 @@ GRID,7,,1.,1.,1.
 GRID,8,,0.,1.,1.
 CHEXA,1,1,1,2,3,4,5,6,
 ,7,8
-CONM2,99,5,0,1.0
+CGAP,99,1,5,6
 SPC1,1,123456,1,2,3,4
 FORCE,1,5,0,25.0,0.,0.,1.
 FORCE,1,6,0,25.0,0.,0.,1.
@@ -2365,37 +2383,37 @@ ENDDATA
         "Expected Fail-Closed without --allow-downgrade"
     );
 
-    // With `--allow-downgrade CONM2` (optional rationale omitted): must succeed!
+    // With `--allow-downgrade CGAP` (optional rationale omitted): must succeed!
     let out_short = Command::new(bin)
         .args([
             "run",
             bdf_path.to_str().unwrap(),
             "--allow-downgrade",
-            "CONM2",
+            "CGAP",
             "--json",
         ])
         .output()
-        .expect("run rustulation run --allow-downgrade CONM2");
+        .expect("run rustulation run --allow-downgrade CGAP");
     assert!(
         out_short.status.success(),
-        "rustulation run --allow-downgrade CONM2 failed: {}",
+        "rustulation run --allow-downgrade CGAP failed: {}",
         String::from_utf8_lossy(&out_short.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out_short.stdout).unwrap();
     let max_u = parsed["subcases"][0]["max_displacement"].as_f64().unwrap();
     assert!((max_u - 1.0e-4).abs() < 1e-12);
 
-    // With `--allow-downgrade CONM2:static_no_inertia` (explicit rationale): must also succeed!
+    // With `--allow-downgrade CGAP:static_no_gap` (explicit rationale): must also succeed!
     let out_full = Command::new(bin)
         .args([
             "run",
             bdf_path.to_str().unwrap(),
             "--allow-downgrade",
-            "CONM2:static_no_inertia",
+            "CGAP:static_no_gap",
             "--json",
         ])
         .output()
-        .expect("run rustulation run --allow-downgrade CONM2:static_no_inertia");
+        .expect("run rustulation run --allow-downgrade CGAP:static_no_gap");
     assert!(
         out_full.status.success(),
         "rustulation run --allow-downgrade with rationale failed: {}",

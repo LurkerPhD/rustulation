@@ -998,6 +998,18 @@ fn element_measure(
                 + tet_volume(c[3], c[4], c[6], c[7])
                 + tet_volume(c[1], c[3], c[4], c[6])
         }
+        CellType::Wedge6 | CellType::Wedge15 => {
+            let c: Vec<[f64; 3]> = nodes[..6].iter().map(|&n| mesh.coord(n)).collect();
+            // Decompose triangular prism into 3 tetrahedra.
+            tet_volume(c[0], c[1], c[2], c[3])
+                + tet_volume(c[1], c[2], c[3], c[4])
+                + tet_volume(c[2], c[3], c[4], c[5])
+        }
+        CellType::Pyramid5 => {
+            let c: Vec<[f64; 3]> = nodes[..5].iter().map(|&n| mesh.coord(n)).collect();
+            // Decompose quad-base pyramid into 2 tetrahedra.
+            tet_volume(c[0], c[1], c[2], c[4]) + tet_volume(c[0], c[2], c[3], c[4])
+        }
     }
 }
 

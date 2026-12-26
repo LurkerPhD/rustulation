@@ -3,7 +3,7 @@
 //! Strictly separates external support rows (`ConstraintRowKind::Support` -> `C_s`) from
 //! internal kinematic coupling rows (`ConstraintRowKind::InternalMpc` -> `C_m`) per §4.2–4.3.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::telemetry::KernelResult;
@@ -96,6 +96,465 @@ impl Rbe2Spec {
         self.couple_master_rotation = false;
         self
     }
+}
+
+/// Single weighted independent DOF entry `(node, dof, weight)` for an `RBE3` interpolation element.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rbe3IndependentDof {
+    pub node: NodeId,
+    pub dof: DofKind,
+    pub weight: f64,
+}
+
+/// Weighted least-squares rigid-body interpolation element (`RBE3`).
+///
+/// Expresses the dependent DOFs `ref_dofs` of `ref_node` (in `ref_node`'s local `CD` frame)
+/// as the weighted least-squares rigid-body motion of the independent DOF cloud `independent`
+/// (each in its node's local `CD` frame), matching MSC NASTRAN's exact `RBE3` formulation:
+/// - Characteristic length `L_c = (1 / N) Σ ||x_i - x_ref||` (or `1.0` if coincident),
+/// - Nondimensionalized 6×6 symmetric normal system `A_hat = S_hat^T W S_hat` solved via
+///   symmetric Jacobi pseudoinverse (handles signed weights, collinear/2D clouds, and
+///   independent rotational DOFs cleanly),
+/// - Strictly self-equilibrating `ConstraintRowKind::InternalMpc` equations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rbe3Spec {
+    pub ref_node: NodeId,
+    pub ref_dofs: Vec<DofKind>,
+    pub independent: Vec<Rbe3IndependentDof>,
+    pub label: Option<String>,
+}
+
+impl Rbe3Spec {
+    pub fn new(
+        ref_node: NodeId,
+        ref_dofs: Vec<DofKind>,
+        independent: Vec<Rbe3IndependentDof>,
+    ) -> Self {
+        Self {
+            ref_node,
+            ref_dofs,
+            independent,
+            label: None,
+        }
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+}
+
+/// Expands an `Rbe3Spec` into `ConstraintRowKind::InternalMpc` rows (starting IDs at `*next_id`).
+pub fn expand_rbe3_rows(
+    mesh: &MeshIR,
+    spec: &Rbe3Spec,
+    next_id: &mut u32,
+) -> KernelResult<Vec<LinearConstraintRow>> {
+    if spec.ref_node.0 >= mesh.num_nodes() {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!(
+                "RBE3 ref_node {:?} out of bounds (num_nodes = {})",
+                spec.ref_node,
+                mesh.num_nodes()
+            ),
+        ));
+    }
+    if spec.ref_dofs.is_empty() {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            "RBE3 requires at least one dependent reference DOF (REFC)",
+        ));
+    }
+    if spec.independent.is_empty() {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            "RBE3 requires at least one independent DOF entry",
+        ));
+    }
+
+    let x_ref = mesh.coords[spec.ref_node.0];
+    if x_ref.iter().any(|v| !v.is_finite()) {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NonFiniteValue,
+            format!("RBE3 ref_node {:?} has non-finite coordinates", spec.ref_node),
+        ));
+    }
+
+    let mut seen_ref_dofs = HashSet::with_capacity(spec.ref_dofs.len());
+    for &dof in &spec.ref_dofs {
+        if !seen_ref_dofs.insert(dof) {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::SingularConstraint,
+                format!("Duplicate DOF {:?} in RBE3 ref_dofs", dof),
+            ));
+        }
+        if !matches!(
+            dof,
+            DofKind::Tx | DofKind::Ty | DofKind::Tz | DofKind::Rx | DofKind::Ry | DofKind::Rz
+        ) {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("RBE3 does not support reference DOF {:?}", dof),
+            ));
+        }
+    }
+
+    // Validate independent entries and collect active (non-zero weight) entries.
+    let mut active_ind: Vec<Rbe3IndependentDof> = Vec::with_capacity(spec.independent.len());
+    let mut uniq_nodes: Vec<NodeId> = Vec::new();
+    let mut uniq_set: HashSet<NodeId> = HashSet::new();
+    for &entry in &spec.independent {
+        if entry.node.0 >= mesh.num_nodes() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "RBE3 independent node {:?} out of bounds (num_nodes = {})",
+                    entry.node,
+                    mesh.num_nodes()
+                ),
+            ));
+        }
+        if !entry.weight.is_finite() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::NonFiniteValue,
+                "RBE3 independent weight must be finite",
+            ));
+        }
+        if !matches!(
+            entry.dof,
+            DofKind::Tx | DofKind::Ty | DofKind::Tz | DofKind::Rx | DofKind::Ry | DofKind::Rz
+        ) {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("RBE3 does not support independent DOF {:?}", entry.dof),
+            ));
+        }
+        if entry.node == spec.ref_node && seen_ref_dofs.contains(&entry.dof) {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::SingularConstraint,
+                format!(
+                    "RBE3 ref_node {:?} DOF {:?} cannot be both dependent and independent",
+                    spec.ref_node, entry.dof
+                ),
+            ));
+        }
+        let xi = mesh.coords[entry.node.0];
+        if xi.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::NonFiniteValue,
+                format!("RBE3 independent node {:?} has non-finite coordinates", entry.node),
+            ));
+        }
+        if entry.weight != 0.0 {
+            active_ind.push(entry);
+            if uniq_set.insert(entry.node) {
+                uniq_nodes.push(entry.node);
+            }
+        }
+    }
+
+    if active_ind.is_empty() {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::SingularConstraint,
+            "RBE3 has no independent DOFs with non-zero weight",
+        ));
+    }
+
+    // MSC NASTRAN exact characteristic length L_c = average distance from REFGRID to unique
+    // independent grids (1.0 when all independent grids coincide with REFGRID).
+    let avg_dist_ref: f64 = uniq_nodes
+        .iter()
+        .map(|&nid| {
+            let p = mesh.coords[nid.0];
+            let dx = p[0] - x_ref[0];
+            let dy = p[1] - x_ref[1];
+            let dz = p[2] - x_ref[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum::<f64>()
+        / (uniq_nodes.len() as f64);
+    let l_c = if avg_dist_ref > 1e-12 {
+        avg_dist_ref
+    } else {
+        1.0
+    };
+
+    // Centering origin x_c for optimal conditioning and canonical rank-deficient minimum-norm fit.
+    let mut w_signed_sum = 0.0_f64;
+    let mut w_abs_sum = 0.0_f64;
+    let mut wx_sum = [0.0_f64; 3];
+    let has_trans = active_ind
+        .iter()
+        .any(|e| matches!(e.dof, DofKind::Tx | DofKind::Ty | DofKind::Tz));
+    for e in &active_ind {
+        if has_trans && !matches!(e.dof, DofKind::Tx | DofKind::Ty | DofKind::Tz) {
+            continue;
+        }
+        let p = mesh.coords[e.node.0];
+        w_signed_sum += e.weight;
+        w_abs_sum += e.weight.abs();
+        for k in 0..3 {
+            wx_sum[k] += e.weight * p[k];
+        }
+    }
+    let x_c = if w_signed_sum.abs() > 1e-12 * w_abs_sum.max(1.0) {
+        [
+            wx_sum[0] / w_signed_sum,
+            wx_sum[1] / w_signed_sum,
+            wx_sum[2] / w_signed_sum,
+        ]
+    } else {
+        let mut mean = [0.0_f64; 3];
+        let inv_n = 1.0 / (uniq_nodes.len() as f64);
+        for &nid in &uniq_nodes {
+            let p = mesh.coords[nid.0];
+            for k in 0..3 {
+                mean[k] += p[k] * inv_n;
+            }
+        }
+        mean
+    };
+
+    // Precompute nondimensionalized rigid-body kinematics rows s_hat_k for state a_hat = [u_c; L_c * theta].
+    let mut s_rows: Vec<[f64; 6]> = Vec::with_capacity(active_ind.len());
+    let mut a_hat = [[0.0_f64; 6]; 6];
+    for entry in &active_ind {
+        let basis = mesh.node_basis(entry.node)?;
+        let p = mesh.coords[entry.node.0];
+        let r_hat = [
+            (p[0] - x_c[0]) / l_c,
+            (p[1] - x_c[1]) / l_c,
+            (p[2] - x_c[2]) / l_c,
+        ];
+        let row = match entry.dof {
+            DofKind::Tx | DofKind::Ty | DofKind::Tz => {
+                let axis = match entry.dof {
+                    DofKind::Tx => 0,
+                    DofKind::Ty => 1,
+                    DofKind::Tz => 2,
+                    _ => unreachable!(),
+                };
+                let e = basis[axis];
+                let m = cross3(r_hat, e);
+                [e[0], e[1], e[2], m[0], m[1], m[2]]
+            }
+            DofKind::Rx | DofKind::Ry | DofKind::Rz => {
+                let axis = match entry.dof {
+                    DofKind::Rx => 0,
+                    DofKind::Ry => 1,
+                    DofKind::Rz => 2,
+                    _ => unreachable!(),
+                };
+                let e = basis[axis];
+                [0.0, 0.0, 0.0, e[0], e[1], e[2]]
+            }
+            _ => unreachable!(),
+        };
+        for i in 0..6 {
+            for j in 0..6 {
+                a_hat[i][j] += entry.weight * row[i] * row[j];
+            }
+        }
+        s_rows.push(row);
+    }
+
+    // Symmetrize and compute Moore-Penrose pseudoinverse A_hat^+ via 6x6 symmetric Jacobi.
+    for i in 0..6 {
+        for j in (i + 1)..6 {
+            let avg = 0.5 * (a_hat[i][j] + a_hat[j][i]);
+            a_hat[i][j] = avg;
+            a_hat[j][i] = avg;
+        }
+    }
+    let (eigvals, eigvecs) = symmetric_jacobi_6x6(a_hat);
+    let max_abs_eig = eigvals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if max_abs_eig <= 1e-30 {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::SingularConstraint,
+            "RBE3 normal matrix S^T W S is identically zero",
+        ));
+    }
+    let eig_tol = 1e-12 * max_abs_eig;
+    let mut a_pinv = [[0.0_f64; 6]; 6];
+    for m in 0..6 {
+        let lam = eigvals[m];
+        if lam.abs() > eig_tol {
+            let inv_lam = 1.0 / lam;
+            for i in 0..6 {
+                for j in 0..6 {
+                    a_pinv[i][j] += inv_lam * eigvecs[i][m] * eigvecs[j][m];
+                }
+            }
+        }
+    }
+
+    let basis_ref = mesh.node_basis(spec.ref_node)?;
+    let r_ref_hat = [
+        (x_ref[0] - x_c[0]) / l_c,
+        (x_ref[1] - x_c[1]) / l_c,
+        (x_ref[2] - x_c[2]) / l_c,
+    ];
+    let base_label = spec.label.as_deref().unwrap_or("rbe3");
+    const COEFF_EPS: f64 = 1e-15;
+
+    let mut rows = Vec::with_capacity(spec.ref_dofs.len());
+    for &ref_dof in &spec.ref_dofs {
+        let h = match ref_dof {
+            DofKind::Tx | DofKind::Ty | DofKind::Tz => {
+                let axis = match ref_dof {
+                    DofKind::Tx => 0,
+                    DofKind::Ty => 1,
+                    DofKind::Tz => 2,
+                    _ => unreachable!(),
+                };
+                let e = basis_ref[axis];
+                let m = cross3(r_ref_hat, e);
+                [e[0], e[1], e[2], m[0], m[1], m[2]]
+            }
+            DofKind::Rx | DofKind::Ry | DofKind::Rz => {
+                let axis = match ref_dof {
+                    DofKind::Rx => 0,
+                    DofKind::Ry => 1,
+                    DofKind::Rz => 2,
+                    _ => unreachable!(),
+                };
+                let e = basis_ref[axis];
+                [0.0, 0.0, 0.0, e[0] / l_c, e[1] / l_c, e[2] / l_c]
+            }
+            _ => unreachable!(),
+        };
+
+        let mut p = [0.0_f64; 6];
+        for i in 0..6 {
+            let mut sum = 0.0;
+            for j in 0..6 {
+                sum += a_pinv[i][j] * h[j];
+            }
+            p[i] = sum;
+        }
+
+        // Accumulate independent DOF coefficients cleanly in deterministic order.
+        let mut ind_coeffs: BTreeMap<(NodeId, DofKind), f64> = BTreeMap::new();
+        for (entry, s_k) in active_ind.iter().zip(s_rows.iter()) {
+            let dot_ps: f64 = (0..6).map(|k| p[k] * s_k[k]).sum();
+            let scale_k = match entry.dof {
+                DofKind::Rx | DofKind::Ry | DofKind::Rz => l_c,
+                _ => 1.0,
+            };
+            let c_k = -entry.weight * scale_k * dot_ps;
+            *ind_coeffs.entry((entry.node, entry.dof)).or_insert(0.0) += c_k;
+        }
+
+        let mut terms = Vec::with_capacity(1 + ind_coeffs.len());
+        terms.push(ConstraintTerm {
+            node: spec.ref_node,
+            dof: ref_dof,
+            coeff: 1.0,
+        });
+        for ((nid, dof), coeff) in ind_coeffs {
+            if coeff.abs() > COEFF_EPS {
+                terms.push(ConstraintTerm {
+                    node: nid,
+                    dof,
+                    coeff,
+                });
+            }
+        }
+
+        let cid = ConstraintId(*next_id);
+        *next_id += 1;
+        rows.push(LinearConstraintRow {
+            id: cid,
+            kind: ConstraintRowKind::InternalMpc,
+            terms,
+            rhs: 0.0,
+            label: Some(format!("{base_label}_n{}_{:?}", spec.ref_node.0, ref_dof)),
+        });
+    }
+
+    Ok(rows)
+}
+
+/// Cyclic Jacobi eigendecomposition of a real symmetric 6×6 matrix `A = V diag(vals) V^T`.
+/// Returns `(eigenvalues, V)` where column `m` of `V` (`vecs[row][m]`) is the eigenvector for `vals[m]`.
+fn symmetric_jacobi_6x6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+    let mut v = [[0.0_f64; 6]; 6];
+    for i in 0..6 {
+        v[i][i] = 1.0;
+    }
+    for _sweep in 0..100 {
+        let mut max_off = 0.0_f64;
+        let mut max_diag = 1.0_f64;
+        for i in 0..6 {
+            max_diag = max_diag.max(a[i][i].abs());
+            for j in (i + 1)..6 {
+                max_off = max_off.max(a[i][j].abs());
+            }
+        }
+        if max_off <= 1e-15 * max_diag {
+            break;
+        }
+        for p in 0..6 {
+            for q in (p + 1)..6 {
+                let apq = a[p][q];
+                if apq.abs() <= 1e-30 {
+                    continue;
+                }
+                let app = a[p][p];
+                let aqq = a[q][q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                for r in 0..6 {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = a[r][p];
+                    let arq = a[r][q];
+                    a[r][p] = c * arp - s * arq;
+                    a[p][r] = a[r][p];
+                    a[r][q] = s * arp + c * arq;
+                    a[q][r] = a[r][q];
+                }
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+
+                for r in 0..6 {
+                    let vrp = v[r][p];
+                    let vrq = v[r][q];
+                    v[r][p] = c * vrp - s * vrq;
+                    v[r][q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let mut vals = [0.0; 6];
+    for i in 0..6 {
+        vals[i] = a[i][i];
+    }
+    (vals, v)
 }
 
 /// Fluent builder for constructing validated `ConstraintSet`s mixing SPC (`C_s`),
@@ -395,6 +854,13 @@ impl MpcBuilder {
             }
         }
 
+        Ok(self)
+    }
+
+    /// Generates and appends `RBE3` internal MPC rows (`C_m`) from `mesh` coordinates and `spec`.
+    pub fn add_rbe3(&mut self, mesh: &MeshIR, spec: &Rbe3Spec) -> KernelResult<&mut Self> {
+        let rows = expand_rbe3_rows(mesh, spec, &mut self.next_id)?;
+        self.set.rows.extend(rows);
         Ok(self)
     }
 

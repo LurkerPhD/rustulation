@@ -22,12 +22,23 @@ pub fn inspect_mesh_quality_for_case(case: &CaseIR) -> MeshQualitySummary {
 }
 
 fn inspect_mesh_quality_impl(mesh: &MeshIR, case: Option<&CaseIR>) -> MeshQualitySummary {
+    let total_elems = case
+        .map(CaseIR::total_structural_elements)
+        .unwrap_or_else(|| mesh.num_elements());
     let mut summary = MeshQualitySummary {
         num_nodes: mesh.num_nodes(),
-        num_elements: mesh.num_elements(),
-        valid: mesh.num_nodes() > 0 && mesh.num_elements() > 0,
+        num_elements: total_elems,
+        valid: mesh.num_nodes() > 0 && total_elems > 0,
         ..Default::default()
     };
+    if let Some(c) = case {
+        if !c.springs.is_empty() {
+            *summary.elements_by_type.entry("ScalarSpring".to_string()).or_insert(0) += c.springs.len();
+        }
+        if !c.bushings.is_empty() {
+            *summary.elements_by_type.entry("Bushing".to_string()).or_insert(0) += c.bushings.len();
+        }
+    }
 
     if let Some(&first) = mesh.coords.first() {
         let mut bmin = first;
@@ -220,6 +231,60 @@ fn element_jacobian_bounds_impl(
                 for &eta in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
                     for &zeta in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
                         let j = hex20_jacobian(&pts, xi, eta, zeta);
+                        min_j = min_j.min(j);
+                        max_j = max_j.max(j);
+                    }
+                }
+            }
+            (min_j, max_j)
+        }
+        CellType::Wedge6 => {
+            let mut pts = [[0.0; 3]; 6];
+            for i in 0..6 {
+                pts[i] = coords[nodes[i].0];
+            }
+            let tri_pts = [(0.5, 0.0), (0.5, 0.5), (0.0, 0.5)];
+            let mut min_j = f64::INFINITY;
+            let mut max_j = f64::NEG_INFINITY;
+            for &zeta in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
+                for &(r, s) in &tri_pts {
+                    let j = wedge6_jacobian(&pts, r, s, zeta);
+                    min_j = min_j.min(j);
+                    max_j = max_j.max(j);
+                }
+            }
+            (min_j, max_j)
+        }
+        CellType::Wedge15 => {
+            let mut pts = [[0.0; 3]; 15];
+            for i in 0..15 {
+                pts[i] = coords[nodes[i].0];
+            }
+            let tri_pts = [(0.5, 0.0), (0.5, 0.5), (0.0, 0.5)];
+            let z3 = [-(0.6_f64).sqrt(), 0.0, (0.6_f64).sqrt()];
+            let mut min_j = f64::INFINITY;
+            let mut max_j = f64::NEG_INFINITY;
+            for &zeta in &z3 {
+                for &(r, s) in &tri_pts {
+                    let j = wedge15_jacobian(&pts, r, s, zeta);
+                    min_j = min_j.min(j);
+                    max_j = max_j.max(j);
+                }
+            }
+            (min_j, max_j)
+        }
+        CellType::Pyramid5 => {
+            let mut pts = [[0.0; 3]; 5];
+            for i in 0..5 {
+                pts[i] = coords[nodes[i].0];
+            }
+            let z_pts = [0.5 * (1.0 - GAUSS_1D_2PT), 0.5 * (1.0 + GAUSS_1D_2PT)];
+            let mut min_j = f64::INFINITY;
+            let mut max_j = f64::NEG_INFINITY;
+            for &zeta in &z_pts {
+                for &u in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
+                    for &v in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
+                        let j = pyramid5_jacobian(&pts, u, v, zeta);
                         min_j = min_j.min(j);
                         max_j = max_j.max(j);
                     }
@@ -483,6 +548,104 @@ fn hex20_jacobian(pts: &[[f64; 3]; 20], xi: f64, eta: f64, zeta: f64) -> f64 {
             c0[k] += dn_dr[a] * pts[a][k];
             c1[k] += dn_ds[a] * pts[a][k];
             c2[k] += dn_dt[a] * pts[a][k];
+        }
+    }
+    det3(c0, c1, c2)
+}
+
+fn wedge6_jacobian(pts: &[[f64; 3]; 6], r: f64, s: f64, zeta: f64) -> f64 {
+    let t = 1.0 - r - s;
+    let zm = 0.5 * (1.0 - zeta);
+    let zp = 0.5 * (1.0 + zeta);
+    let dn_dr = [-zm, zm, 0.0, -zp, zp, 0.0];
+    let dn_ds = [-zm, 0.0, zm, -zp, 0.0, zp];
+    let dn_dz = [-0.5 * t, -0.5 * r, -0.5 * s, 0.5 * t, 0.5 * r, 0.5 * s];
+    let mut c0 = [0.0; 3];
+    let mut c1 = [0.0; 3];
+    let mut c2 = [0.0; 3];
+    for a in 0..6 {
+        for k in 0..3 {
+            c0[k] += dn_dr[a] * pts[a][k];
+            c1[k] += dn_ds[a] * pts[a][k];
+            c2[k] += dn_dz[a] * pts[a][k];
+        }
+    }
+    det3(c0, c1, c2)
+}
+
+fn wedge15_jacobian(pts: &[[f64; 3]; 15], r: f64, s: f64, zeta: f64) -> f64 {
+    let t = 1.0 - r - s;
+    let l = [t, r, s];
+    const DL_DR: [f64; 3] = [-1.0, 1.0, 0.0];
+    const DL_DS: [f64; 3] = [-1.0, 0.0, 1.0];
+    let mut dn_dr = [0.0; 15];
+    let mut dn_ds = [0.0; 15];
+    let mut dn_dz = [0.0; 15];
+    let zm = 1.0 - zeta;
+    let zp = 1.0 + zeta;
+    let z2 = 1.0 - zeta * zeta;
+
+    for i in 0..3 {
+        let li = l[i];
+        let d_dl_b = 0.5 * zm * (4.0 * li - 2.0 - zeta);
+        dn_dr[i] = d_dl_b * DL_DR[i];
+        dn_ds[i] = d_dl_b * DL_DS[i];
+        dn_dz[i] = 0.5 * li * (1.0 - 2.0 * li + 2.0 * zeta);
+
+        let d_dl_t = 0.5 * zp * (4.0 * li - 2.0 + zeta);
+        dn_dr[3 + i] = d_dl_t * DL_DR[i];
+        dn_ds[3 + i] = d_dl_t * DL_DS[i];
+        dn_dz[3 + i] = 0.5 * li * (2.0 * li - 1.0 + 2.0 * zeta);
+    }
+    const TRI_EDGES: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
+    for (k, &(a, b)) in TRI_EDGES.iter().enumerate() {
+        let la = l[a];
+        let lb = l[b];
+        let dprod_dr = DL_DR[a] * lb + la * DL_DR[b];
+        let dprod_ds = DL_DS[a] * lb + la * DL_DS[b];
+        dn_dr[6 + k] = 2.0 * dprod_dr * zm;
+        dn_ds[6 + k] = 2.0 * dprod_ds * zm;
+        dn_dz[6 + k] = -2.0 * la * lb;
+        dn_dr[9 + k] = 2.0 * dprod_dr * zp;
+        dn_ds[9 + k] = 2.0 * dprod_ds * zp;
+        dn_dz[9 + k] = 2.0 * la * lb;
+    }
+    for i in 0..3 {
+        dn_dr[12 + i] = DL_DR[i] * z2;
+        dn_ds[12 + i] = DL_DS[i] * z2;
+        dn_dz[12 + i] = -2.0 * zeta * l[i];
+    }
+
+    let mut c0 = [0.0; 3];
+    let mut c1 = [0.0; 3];
+    let mut c2 = [0.0; 3];
+    for a in 0..15 {
+        for k in 0..3 {
+            c0[k] += dn_dr[a] * pts[a][k];
+            c1[k] += dn_ds[a] * pts[a][k];
+            c2[k] += dn_dz[a] * pts[a][k];
+        }
+    }
+    det3(c0, c1, c2)
+}
+
+fn pyramid5_jacobian(pts: &[[f64; 3]; 5], u: f64, v: f64, zeta: f64) -> f64 {
+    let omz = 1.0 - zeta;
+    let um = 1.0 - u;
+    let up = 1.0 + u;
+    let vm = 1.0 - v;
+    let vp = 1.0 + v;
+    let dn_du = [-0.25 * vm * omz, 0.25 * vm * omz, 0.25 * vp * omz, -0.25 * vp * omz, 0.0];
+    let dn_dv = [-0.25 * um * omz, -0.25 * up * omz, 0.25 * up * omz, 0.25 * um * omz, 0.0];
+    let dn_dz = [-0.25 * um * vm, -0.25 * up * vm, -0.25 * up * vp, -0.25 * um * vp, 1.0];
+    let mut c0 = [0.0; 3];
+    let mut c1 = [0.0; 3];
+    let mut c2 = [0.0; 3];
+    for a in 0..5 {
+        for k in 0..3 {
+            c0[k] += dn_du[a] * pts[a][k];
+            c1[k] += dn_dv[a] * pts[a][k];
+            c2[k] += dn_dz[a] * pts[a][k];
         }
     }
     det3(c0, c1, c2)
