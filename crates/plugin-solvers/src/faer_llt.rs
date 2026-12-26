@@ -58,7 +58,7 @@ pub enum SupernodalMode {
 }
 
 impl SupernodalMode {
-    fn threshold(self) -> SupernodalThreshold {
+    pub(crate) fn threshold(self) -> SupernodalThreshold {
         match self {
             Self::Auto => SupernodalThreshold::AUTO,
             Self::ForceSimplicial => SupernodalThreshold::FORCE_SIMPLICIAL,

@@ -11,6 +11,7 @@
 //! `r = K_orig * u - f_orig` (or `f_int(u) - f_ext`) are never corrupted (§4.3).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use kernel::data_plane::{CscMatrix, DeviceKind, MatrixStorage};
 use kernel::pass::{VersionChain, VersionLayer};
@@ -840,6 +841,728 @@ impl SystemPass for SpcEliminationPass {
                 DomainErrorCode::UndoTokenMismatch,
                 "Incomplete DofElimination token: not all physical DOFs were restored",
             ));
+        }
+
+        Ok(SystemSolution {
+            versions: token.before_versions,
+            subcase_id: sol.subcase_id,
+            u: u_full,
+            lambda_support: sol.lambda_support,
+            lambda_mpc: sol.lambda_mpc,
+        })
+    }
+}
+
+/// Canonical plugin identifier for general SPC + MPC/RBE2 master-slave elimination.
+pub const CONSTRAINT_ELIMINATION_MPC_ID: &str = "constraint.elimination_mpc";
+
+/// Returns the static `PluginDescriptor` for `constraint.elimination_mpc` per §3.1.
+pub fn elimination_mpc_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        CONSTRAINT_ELIMINATION_MPC_ID,
+        CONSTRAINT_PASS_SLOT,
+        env!("CARGO_PKG_VERSION"),
+        "General linear constraint elimination pass (SPC + MPC/RBE2 master-slave static condensation preserving symmetry and SPD)",
+    );
+    desc.protocol_version = KERNEL_PROTOCOL_VERSION;
+    desc.param_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "pivot_tol": { "type": "number", "minimum": 0.0, "default": 1e-12 }
+        },
+        "additionalProperties": false
+    });
+    desc.provides = vec![
+        CONSTRAINT_PASS_SLOT.to_string(),
+        CONSTRAINT_ELIMINATION_MPC_ID.to_string(),
+    ];
+    desc.deterministic = true;
+    desc.read_slots = BTreeSet::from(["reduced_system".to_string(), "constraints".to_string()]);
+    desc.write_slots = BTreeSet::from([
+        "reduced_system".to_string(),
+        "recovery_stack".to_string(),
+    ]);
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Invocation;
+    desc
+}
+
+#[derive(Debug, Clone)]
+struct EliminationMpcUndo {
+    full_dim: usize,
+    master_dim: usize,
+    support_rows: usize,
+    mpc_rows: usize,
+    /// Full-space map `u_i = sum_{(m, coeff) in p_rows[i]} coeff * u_master[m] + u0[i]`.
+    p_rows: Vec<Vec<(usize, f64)>>,
+    u0: Vec<f64>,
+    /// Pivot (slave) DOF columns in full space (length `m = support_rows + mpc_rows`).
+    slave_cols: Vec<usize>,
+    /// Row-major `m x m` inverse `W = C_S^{-1}` for exact multiplier recovery `lambda = -W^T r_S`.
+    c_s_inv: Vec<f64>,
+}
+
+/// General linear constraint elimination pass handling arbitrary SPC + MPC / RBE2 equations
+/// `C u = g` via master-slave static condensation (`u = P_full u_M + u_0`).
+///
+/// Produces `K_red = P_full^T K P_full` and `f_red = P_full^T (f - K u_0)`, preserving
+/// symmetry, SPD structure, and `MatrixStorage`, while leaving `PhysicalSystem` untouched.
+/// Rejects duplicate or linearly dependent constraint rows with `DomainErrorCode::SingularConstraint`
+/// and supports exact multiplier recovery (`lambda_support`, `lambda_mpc`) for `R_s = r - q_m`.
+#[derive(Debug, Clone)]
+pub struct EliminationConstraintPass {
+    support: Option<(CscMatrix, Vec<f64>)>,
+    mpc: Option<(CscMatrix, Vec<f64>)>,
+    pivot_tol: f64,
+}
+
+impl EliminationConstraintPass {
+    /// Constructs a validated general elimination pass from optional support (`C_s u = g_s`)
+    /// and internal MPC (`C_m u = g_m`) blocks.
+    pub fn try_new(
+        support: Option<(CscMatrix, Vec<f64>)>,
+        mpc: Option<(CscMatrix, Vec<f64>)>,
+    ) -> KernelResult<Self> {
+        Self::with_pivot_tol(support, mpc, 1e-12)
+    }
+
+    /// Constructs a validated general elimination pass with an explicit rank-deficiency tolerance.
+    pub fn with_pivot_tol(
+        support: Option<(CscMatrix, Vec<f64>)>,
+        mpc: Option<(CscMatrix, Vec<f64>)>,
+        pivot_tol: f64,
+    ) -> KernelResult<Self> {
+        if !pivot_tol.is_finite() || pivot_tol < 0.0 {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::INVALID_ARGUMENT,
+                format!("pivot_tol must be finite and non-negative, got {}", pivot_tol),
+            ));
+        }
+        for block in [&support, &mpc].into_iter().flatten() {
+            let (c, g) = block;
+            if c.device() != DeviceKind::Cpu {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::DATA_PLANE,
+                    ErrorCode::UNSUPPORTED_DEVICE,
+                    format!("Constraint matrix supports CPU only, got {:?}", c.device()),
+                ));
+            }
+            if c.storage() != MatrixStorage::General {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::DATA_PLANE,
+                    ErrorCode::INVALID_SPARSE_MATRIX,
+                    format!(
+                        "Constraint matrix C must use General storage, got {:?}",
+                        c.storage()
+                    ),
+                ));
+            }
+            if c.nrows() != g.len() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Constraint RHS length {} != C.nrows() {}", g.len(), c.nrows()),
+                ));
+            }
+            if c.values().iter().any(|v| !v.is_finite()) || g.iter().any(|v| !v.is_finite()) {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite entry in constraint matrix C or RHS g",
+                ));
+            }
+        }
+        if let (Some((cs, _)), Some((cm, _))) = (&support, &mpc) {
+            if cs.ncols() != cm.ncols() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Support constraint ncols {} != MPC constraint ncols {}",
+                        cs.ncols(),
+                        cm.ncols()
+                    ),
+                ));
+            }
+        }
+        Ok(Self {
+            support,
+            mpc,
+            pivot_tol,
+        })
+    }
+
+    /// Builds an `EliminationConstraintPass` directly from a `ConstraintSet` and `DofLayout`,
+    /// separating `Support` (`C_s`) and `InternalMpc` (`C_m`) rows automatically.
+    pub fn from_constraint_set(cset: &ConstraintSet, layout: &DofLayout) -> KernelResult<Self> {
+        let n = layout.num_dofs();
+        let mut s_triplets = Vec::new();
+        let mut g_s = Vec::new();
+        let mut m_triplets = Vec::new();
+        let mut g_m = Vec::new();
+
+        for row in &cset.rows {
+            if !row.rhs.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite RHS in constraint row {:?}", row.id),
+                ));
+            }
+            let (triplets, g_vec) = match row.kind {
+                ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
+                ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),
+            };
+            let r_idx = g_vec.len();
+            if row.terms.is_empty() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::SingularConstraint,
+                    format!("Empty constraint row {:?}", row.id),
+                ));
+            }
+            for term in &row.terms {
+                if !term.coeff.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Non-finite coefficient in constraint row {:?}", row.id),
+                    ));
+                }
+                let dof_idx = layout.node_dof(term.node, term.dof).ok_or_else(|| {
+                    domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Constraint row {:?} references inactive DOF ({:?}, {:?})",
+                            row.id, term.node, term.dof
+                        ),
+                    )
+                })?;
+                triplets.push((r_idx, dof_idx, term.coeff));
+            }
+            g_vec.push(row.rhs);
+        }
+
+        let support = if g_s.is_empty() {
+            None
+        } else {
+            let c_s = CscMatrix::from_triplets(g_s.len(), n, MatrixStorage::General, &s_triplets)?;
+            Some((c_s, g_s))
+        };
+        let mpc = if g_m.is_empty() {
+            None
+        } else {
+            let c_m = CscMatrix::from_triplets(g_m.len(), n, MatrixStorage::General, &m_triplets)?;
+            Some((c_m, g_m))
+        };
+        Self::try_new(support, mpc)
+    }
+
+    /// Returns the plugin descriptor for `constraint.elimination_mpc`.
+    pub fn descriptor(&self) -> PluginDescriptor {
+        elimination_mpc_descriptor()
+    }
+
+    /// Returns the support constraint block `(C_s, g_s)`, if any.
+    pub fn support_constraints(&self) -> Option<&(CscMatrix, Vec<f64>)> {
+        self.support.as_ref()
+    }
+
+    /// Returns the internal MPC constraint block `(C_m, g_m)`, if any.
+    pub fn mpc_constraints(&self) -> Option<&(CscMatrix, Vec<f64>)> {
+        self.mpc.as_ref()
+    }
+
+    /// Recovers exact Lagrange multipliers `(lambda_support, lambda_mpc)` from the physical-space
+    /// residual `r = f_int(u) - f_ext` using the §4.3 convention `f_int - f_ext + C^T lambda = 0`.
+    ///
+    /// Uses `lambda = -C_S^{-T} r_S` on the slave pivot DOFs `S`, allowing callers to compute
+    /// exact support reactions `R_s = r - q_m = r + C_m^T lambda_m` via `compute_support_reactions`.
+    pub fn recover_multipliers(
+        &self,
+        f_int: &[f64],
+        f_ext: &[f64],
+        token: &UndoToken,
+    ) -> KernelResult<(Option<Vec<f64>>, Option<Vec<f64>>)> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        let undo = extract_mpc_undo(token)?;
+        if f_int.len() != undo.full_dim || f_ext.len() != undo.full_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "f_int ({}) / f_ext ({}) length does not match full_dim {}",
+                    f_int.len(),
+                    f_ext.len(),
+                    undo.full_dim
+                ),
+            ));
+        }
+        if f_int.iter().any(|v| !v.is_finite()) || f_ext.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite f_int or f_ext in recover_multipliers",
+            ));
+        }
+
+        let m = undo.support_rows + undo.mpc_rows;
+        if m == 0 {
+            return Ok((None, None));
+        }
+        let r_slave: Vec<f64> = undo
+            .slave_cols
+            .iter()
+            .map(|&s| f_int[s] - f_ext[s])
+            .collect();
+
+        // lambda = -W^T * r_slave, where W = C_S^{-1} (stored row-major m x m).
+        let mut lambda = vec![0.0; m];
+        for i in 0..m {
+            let mut acc = 0.0;
+            for k in 0..m {
+                acc += undo.c_s_inv[k * m + i] * r_slave[k];
+            }
+            lambda[i] = -acc;
+        }
+
+        let lambda_support = if undo.support_rows > 0 {
+            Some(lambda[..undo.support_rows].to_vec())
+        } else {
+            None
+        };
+        let lambda_mpc = if undo.mpc_rows > 0 {
+            Some(lambda[undo.support_rows..].to_vec())
+        } else {
+            None
+        };
+        Ok((lambda_support, lambda_mpc))
+    }
+}
+
+fn extract_mpc_undo(token: &UndoToken) -> KernelResult<&EliminationMpcUndo> {
+    match &token.payload {
+        UndoPayload::Custom(any) => any.downcast_ref::<EliminationMpcUndo>().ok_or_else(|| {
+            domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                "UndoToken Custom payload does not match EliminationConstraintPass",
+            )
+        }),
+        _ => Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::UndoTokenMismatch,
+            "UndoToken does not carry EliminationConstraintPass payload",
+        )),
+    }
+}
+
+impl SystemPass for EliminationConstraintPass {
+    fn id(&self) -> &str {
+        CONSTRAINT_ELIMINATION_MPC_ID
+    }
+
+    fn forward(&self, sys: ReducedSystem) -> KernelResult<(ReducedSystem, UndoToken)> {
+        if sys.matrix.device() != DeviceKind::Cpu {
+            return Err(DiagnosticError::new(
+                ErrorDomain::DATA_PLANE,
+                ErrorCode::UNSUPPORTED_DEVICE,
+                format!(
+                    "EliminationConstraintPass supports CPU only, got {:?}",
+                    sys.matrix.device()
+                ),
+            ));
+        }
+        if sys.properties.device != sys.matrix.device() {
+            return Err(DiagnosticError::new(
+                ErrorDomain::DATA_PLANE,
+                ErrorCode::DEVICE_MISMATCH,
+                format!(
+                    "ReducedSystem properties device {:?} != matrix device {:?}",
+                    sys.properties.device,
+                    sys.matrix.device()
+                ),
+            ));
+        }
+        let n = sys.matrix.nrows();
+        if sys.matrix.ncols() != n || sys.rhs.len() != n || sys.active_dof_count != n {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "Inconsistent ReducedSystem dimensions: {}x{}, rhs {}, active {}",
+                    n,
+                    sys.matrix.ncols(),
+                    sys.rhs.len(),
+                    sys.active_dof_count
+                ),
+            ));
+        }
+        validate_finite_matrix_and_rhs(&sys.matrix, &sys.rhs)?;
+
+        let support_rows = self.support.as_ref().map(|(_, g)| g.len()).unwrap_or(0);
+        let mpc_rows = self.mpc.as_ref().map(|(_, g)| g.len()).unwrap_or(0);
+        let m = support_rows + mpc_rows;
+
+        if m == 0 {
+            let p_rows: Vec<Vec<(usize, f64)>> = (0..n).map(|i| vec![(i, 1.0)]).collect();
+            let undo = EliminationMpcUndo {
+                full_dim: n,
+                master_dim: n,
+                support_rows: 0,
+                mpc_rows: 0,
+                p_rows,
+                u0: vec![0.0; n],
+                slave_cols: Vec::new(),
+                c_s_inv: Vec::new(),
+            };
+            let token = UndoToken {
+                pass_id: self.id().to_string(),
+                before_versions: sys.versions,
+                after_versions: sys.versions,
+                subcase_id: sys.subcase_id,
+                payload: UndoPayload::Custom(Arc::new(undo)),
+            };
+            return Ok((sys, token));
+        }
+
+        if m > n {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::SingularConstraint,
+                format!(
+                    "Overconstrained system: {} constraint rows exceed {} DOFs",
+                    m, n
+                ),
+            ));
+        }
+
+        // Build dense augmented matrix [C | g | I_m] (m rows x (n + 1 + m) cols) for exact RREF
+        // with full row-wise column pivoting (guarantees optimal numerical stability and detects
+        // any duplicate or linearly dependent constraint equations).
+        let stride = n + 1 + m;
+        let mut aug = vec![0.0_f64; m * stride];
+        let mut row_norms = vec![0.0_f64; m];
+
+        let mut copy_block = |c: &CscMatrix, g: &[f64], row_offset: usize| -> KernelResult<()> {
+            if c.ncols() != n {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Constraint matrix ncols {} != system dim {}", c.ncols(), n),
+                ));
+            }
+            for col in 0..c.ncols() {
+                for idx in c.col_ptrs()[col]..c.col_ptrs()[col + 1] {
+                    let r = row_offset + c.row_indices()[idx];
+                    let v = c.values()[idx];
+                    aug[r * stride + col] += v;
+                }
+            }
+            for (local_r, &rhs_val) in g.iter().enumerate() {
+                let r = row_offset + local_r;
+                aug[r * stride + n] = rhs_val;
+            }
+            Ok(())
+        };
+
+        if let Some((cs, gs)) = &self.support {
+            copy_block(cs, gs, 0)?;
+        }
+        if let Some((cm, gm)) = &self.mpc {
+            copy_block(cm, gm, support_rows)?;
+        }
+        for r in 0..m {
+            aug[r * stride + n + 1 + r] = 1.0;
+            let norm_sq: f64 = (0..n).map(|c| aug[r * stride + c].powi(2)).sum();
+            let norm = norm_sq.sqrt();
+            if norm <= self.pivot_tol {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::SingularConstraint,
+                    format!("Zero or near-zero constraint row {} (norm = {})", r, norm),
+                )
+                .with_context_usize("row", r));
+            }
+            row_norms[r] = norm;
+        }
+
+        // Gauss-Jordan elimination with complete pivoting within the C block.
+        let mut slave_cols = vec![0usize; m];
+        let mut is_slave = vec![false; n];
+        for step in 0..m {
+            // Pick largest remaining pivot among rows step..m and unchosen columns.
+            let mut best_r = step;
+            let mut best_c = 0usize;
+            let mut best_abs = 0.0_f64;
+            for r in step..m {
+                for c in 0..n {
+                    if !is_slave[c] {
+                        let a = aug[r * stride + c].abs();
+                        if a > best_abs {
+                            best_abs = a;
+                            best_r = r;
+                            best_c = c;
+                        }
+                    }
+                }
+            }
+
+            let scale = row_norms[best_r].max(1.0);
+            if best_abs <= self.pivot_tol * scale {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::SingularConstraint,
+                    format!(
+                        "Duplicate or linearly dependent constraint equation detected at elimination step {} (max pivot = {})",
+                        step, best_abs
+                    ),
+                )
+                .with_context_usize("step", step)
+                .with_context_f64("pivot", best_abs));
+            }
+
+            if best_r != step {
+                for col in 0..stride {
+                    aug.swap(step * stride + col, best_r * stride + col);
+                }
+                row_norms.swap(step, best_r);
+            }
+
+            slave_cols[step] = best_c;
+            is_slave[best_c] = true;
+
+            let pivot = aug[step * stride + best_c];
+            for col in 0..stride {
+                aug[step * stride + col] /= pivot;
+            }
+
+            for r in 0..m {
+                if r == step {
+                    continue;
+                }
+                let factor = aug[r * stride + best_c];
+                if factor != 0.0 {
+                    for col in 0..stride {
+                        let v = aug[step * stride + col];
+                        aug[r * stride + col] -= factor * v;
+                    }
+                }
+            }
+        }
+
+        // Partition master DOFs in ascending order.
+        let mut master_cols = Vec::with_capacity(n - m);
+        for c in 0..n {
+            if !is_slave[c] {
+                master_cols.push(c);
+            }
+        }
+        let n_master = master_cols.len();
+
+        // Build sparse P_full rows (`u = P_full u_M + u_0`) and extract W = C_S^{-1}.
+        let mut p_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        let mut u0 = vec![0.0_f64; n];
+        for (m_idx, &col) in master_cols.iter().enumerate() {
+            p_rows[col].push((m_idx, 1.0));
+        }
+
+        let mut c_s_inv = vec![0.0_f64; m * m];
+        for s_row in 0..m {
+            let s_col = slave_cols[s_row];
+            u0[s_col] = aug[s_row * stride + n];
+            for (m_idx, &m_col) in master_cols.iter().enumerate() {
+                let t_val = -aug[s_row * stride + m_col];
+                if t_val.abs() > 1e-15 {
+                    p_rows[s_col].push((m_idx, t_val));
+                }
+            }
+            for orig_r in 0..m {
+                c_s_inv[s_row * m + orig_r] = aug[s_row * stride + n + 1 + orig_r];
+            }
+        }
+
+        // Compute f_red = P_full^T (f - K u_0).
+        let mut k_u0 = vec![0.0_f64; n];
+        sys.matrix.spmv(&u0, &mut k_u0)?;
+        let mut rhs_red = vec![0.0_f64; n_master];
+        for i in 0..n {
+            let diff = sys.rhs[i] - k_u0[i];
+            if diff != 0.0 {
+                for &(m_idx, coeff) in &p_rows[i] {
+                    rhs_red[m_idx] += coeff * diff;
+                }
+            }
+        }
+        if rhs_red.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite reduced RHS after master-slave static condensation",
+            ));
+        }
+
+        // Compute K_red = P_full^T K P_full preserving MatrixStorage.
+        let storage = sys.matrix.storage();
+        let mut triplets = Vec::new();
+        for col in 0..n {
+            for idx in sys.matrix.col_ptrs()[col]..sys.matrix.col_ptrs()[col + 1] {
+                let row = sys.matrix.row_indices()[idx];
+                let val = sys.matrix.values()[idx];
+                if val == 0.0 {
+                    continue;
+                }
+                let mut emit = |r: usize, c: usize, v: f64| {
+                    for &(a, pa) in &p_rows[r] {
+                        for &(b, pb) in &p_rows[c] {
+                            let prod = pa * v * pb;
+                            if prod == 0.0 {
+                                continue;
+                            }
+                            match storage {
+                                MatrixStorage::General => triplets.push((a, b, prod)),
+                                MatrixStorage::SymmetricLower => {
+                                    if a >= b {
+                                        triplets.push((a, b, prod));
+                                    }
+                                }
+                                MatrixStorage::SymmetricUpper => {
+                                    if a <= b {
+                                        triplets.push((a, b, prod));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                emit(row, col, val);
+                if storage != MatrixStorage::General && row != col {
+                    emit(col, row, val);
+                }
+            }
+        }
+
+        let k_red = CscMatrix::from_triplets(n_master, n_master, storage, &triplets)?;
+        let before_versions = sys.versions;
+        let after_versions = before_versions.bump_dof_layout().bump_rhs_only();
+
+        let mut properties = sys.properties;
+        properties.dim = Some((n_master, n_master));
+        properties.storage = storage;
+
+        let undo = EliminationMpcUndo {
+            full_dim: n,
+            master_dim: n_master,
+            support_rows,
+            mpc_rows,
+            p_rows,
+            u0,
+            slave_cols,
+            c_s_inv,
+        };
+
+        let reduced = ReducedSystem {
+            versions: after_versions,
+            subcase_id: sys.subcase_id,
+            matrix: k_red,
+            rhs: rhs_red,
+            properties,
+            active_dof_count: n_master,
+        };
+
+        let token = UndoToken {
+            pass_id: self.id().to_string(),
+            before_versions,
+            after_versions,
+            subcase_id: sys.subcase_id,
+            payload: UndoPayload::Custom(Arc::new(undo)),
+        };
+
+        Ok((reduced, token))
+    }
+
+    fn backward(&self, sol: SystemSolution, token: &UndoToken) -> KernelResult<SystemSolution> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        if sol.subcase_id != token.subcase_id {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken belongs to subcase {}, cannot recover subcase {}",
+                    token.subcase_id, sol.subcase_id
+                ),
+            ));
+        }
+        if sol.versions.topology != token.after_versions.topology
+            || sol.versions.dof_layout != token.after_versions.dof_layout
+            || sol.versions.pattern != token.after_versions.pattern
+            || sol.versions.numeric != token.after_versions.numeric
+            || sol.versions.rhs != token.after_versions.rhs
+        {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!("UndoToken version mismatch in '{}'", self.id()),
+            ));
+        }
+
+        let undo = extract_mpc_undo(token)?;
+        if sol.u.len() != undo.master_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "Reduced solution length {} != master_dim {}",
+                    sol.u.len(),
+                    undo.master_dim
+                ),
+            ));
+        }
+        if sol.u.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite value in reduced solution during EliminationConstraintPass::backward",
+            ));
+        }
+
+        let mut u_full = vec![0.0_f64; undo.full_dim];
+        for i in 0..undo.full_dim {
+            let mut val = undo.u0[i];
+            for &(m_idx, coeff) in &undo.p_rows[i] {
+                val += coeff * sol.u[m_idx];
+            }
+            if !val.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite recovered displacement at DOF {}", i),
+                ));
+            }
+            u_full[i] = val;
         }
 
         Ok(SystemSolution {
