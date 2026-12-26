@@ -221,6 +221,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     // LoadSet 2: 3x unit force (+3.0) at middle x=1 sharing the exact same SPCs as Subcase 1!
@@ -242,6 +243,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -266,6 +268,8 @@ fn build_dual_spring_quad4_case() -> CaseIR {
             },
         ]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case.validate().unwrap();
     case
@@ -302,6 +306,7 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
         ],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -348,6 +353,8 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case.validate().unwrap();
     case

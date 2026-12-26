@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use kits::variational::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
     ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
-    IndependentLoadCase, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec,
-    MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
-    Solid3DFormulation, SurfaceTraction, VaryingSurfaceTraction,
+    IndependentLoadCase, LineDistributedLoad, LineLoadScale, LineLoadType, Line2ElementAux,
+    LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
+    PhysicalGroup, PropertyId, PropertySpec, SectionSpec, Solid3DFormulation, SurfaceTraction,
+    VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -21,6 +22,7 @@ use crate::nastran::lexer::{
     lex_nastran, parse_nastran_f64, parse_nastran_i64, ParsedNastranDeck, RawBulkCard,
     RawCaseLine, SemanticName,
 };
+use crate::nastran::sections::{compute_standard_section, required_dim_count};
 use crate::protocol::{DeckFormat, DeckImporter, ImportOptions};
 use crate::quality::inspect_mesh_quality_for_case;
 use crate::report::{ImportReport, ReportItem};
@@ -74,15 +76,46 @@ struct RawCord2 {
     line: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RawGrdset {
+    cp: Option<i64>,
+    cd: Option<i64>,
+    ps: Option<Vec<DofKind>>,
+}
+
 #[derive(Debug, Clone)]
 struct RawGrid {
     gid: i64,
-    cp: i64,
+    cp: Option<i64>,
     coords: [f64; 3],
-    cd: i64,
-    ps: Vec<DofKind>,
+    cd: Option<i64>,
+    ps: Option<Vec<DofKind>>,
     file: Option<String>,
     line: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RawBeamOrient {
+    Node(i64),
+    Vec([f64; 3]),
+}
+
+#[derive(Debug, Clone, Default)]
+struct RawBaror {
+    pid: Option<i64>,
+    orient: Option<RawBeamOrient>,
+    offt: Option<[char; 3]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawBeamAux {
+    pid_explicit: bool,
+    orient: Option<RawBeamOrient>,
+    offt: Option<[char; 3]>,
+    pa: u8,
+    pb: u8,
+    wa: [f64; 3],
+    wb: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +126,24 @@ struct RawElement {
     nodes_ext: Vec<i64>,
     z_offset: f64,
     is_kirchhoff: bool,
+    beam_aux: Option<RawBeamAux>,
+    /// Inline property for `CONROD` `(mid_ext, SectionSpec::Rod { .. })`.
+    conrod_prop: Option<(i64, SectionSpec)>,
     card_name: String,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawPload1 {
+    sid: i64,
+    eid: i64,
+    load_type: LineLoadType,
+    scale: LineLoadScale,
+    x1: f64,
+    p1: f64,
+    x2: Option<f64>,
+    p2: f64,
     file: Option<String>,
     line: usize,
 }
@@ -330,6 +380,9 @@ fn build_case_ir(
 
     // --- 4. Parse Bulk Data cards into intermediate tables (order-independent) ---
     let mut raw_cords: BTreeMap<i64, RawCord2> = BTreeMap::new();
+    let mut raw_grdset: Option<RawGrdset> = None;
+    let mut raw_baror: Option<RawBaror> = None;
+    let mut raw_beamor: Option<RawBaror> = None;
     let mut raw_grids: Vec<RawGrid> = Vec::new();
     let mut raw_elems: Vec<RawElement> = Vec::new();
     let mut raw_materials: BTreeMap<i64, MaterialSpec> = BTreeMap::new();
@@ -345,6 +398,7 @@ fn build_case_ir(
     let mut raw_rbe2s: Vec<RawRbe2> = Vec::new();
     let mut raw_forces: Vec<RawForceMoment> = Vec::new();
     let mut raw_directed_forces: Vec<RawDirectedForceMoment> = Vec::new();
+    let mut raw_pload1s: Vec<RawPload1> = Vec::new();
     let mut raw_pload2s: Vec<RawPload2> = Vec::new();
     let mut raw_pload4s: Vec<RawPload4> = Vec::new();
     let mut raw_gravs: Vec<RawGrav> = Vec::new();
@@ -364,6 +418,53 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "BAROR" | "BEAMOR" => {
+                match parse_baror_or_beamor(card)? {
+                    Ok(spec) => {
+                        if card.name == "BAROR" {
+                            raw_baror = Some(spec);
+                        } else {
+                            raw_beamor = Some(spec);
+                        }
+                        report.record(
+                            ReportItem::exact(&card.name, None, format!("Default {} PID/orientation/OFFT settings", if card.name == "BAROR" { "CBAR" } else { "CBEAM" }))
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics(&card.name, msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
+            }
+            "GRDSET" => {
+                let seid = opt_i64(card, 7)?.unwrap_or(0);
+                if seid != 0 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "GRDSET",
+                            format!("GRDSET specifies non-zero superelement SEID={seid} (Fail-Closed)"),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else {
+                    let cp = opt_i64(card, 1)?;
+                    let cd = opt_i64(card, 5)?;
+                    let ps_raw = card.fields.get(6).map(|s| s.trim()).unwrap_or("");
+                    let ps = if ps_raw.is_empty() {
+                        None
+                    } else {
+                        Some(parse_nastran_dofs(ps_raw, card)?)
+                    };
+                    raw_grdset = Some(RawGrdset { cp, cd, ps });
+                    report.record(
+                        ReportItem::exact("GRDSET", None, "Default GRID CP/CD/PS settings")
+                            .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
+            }
             "GRID" => {
                 let g = parse_grid(card)?;
                 raw_grids.push(g);
@@ -371,6 +472,35 @@ fn build_case_ir(
                     ReportItem::exact("GRID", None, "Grid point")
                         .with_source(card.file.clone(), Some(card.line)),
                 );
+            }
+            "CROD" => {
+                let elem = parse_crod(card)?;
+                let eid = elem.eid;
+                raw_elems.push(elem);
+                report.record(
+                    ReportItem::exact("CROD", Some("Line2(Rod)".to_string()), format!("Element {eid} -> Line2 Rod"))
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CONROD" => {
+                let elem = parse_conrod(card)?;
+                let eid = elem.eid;
+                raw_elems.push(elem);
+                report.record(
+                    ReportItem::exact("CONROD", Some("Line2(Rod)".to_string()), format!("Element {eid} -> Line2 Rod (inline property)"))
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CBAR" | "CBEAM" => {
+                match parse_cbar_or_cbeam(card)? {
+                    ElementParseOutcome::Supported { elem, item } => {
+                        report.record(item.with_source(card.file.clone(), Some(card.line)));
+                        raw_elems.push(elem);
+                    }
+                    ElementParseOutcome::UnsupportedPartialMidside { item } => {
+                        report.record(item.with_source(card.file.clone(), Some(card.line)));
+                    }
+                }
             }
             "CTRIA3" | "CTRIA3K" | "CQUAD4" | "CQUAD4K" | "CQUAD8" | "CTETRA" | "CHEXA" => {
                 match parse_element(card)? {
@@ -397,6 +527,85 @@ fn build_case_ir(
                         )
                         .with_source(card.file.clone(), Some(card.line)),
                     );
+                }
+            }
+            "PROD" => {
+                let (pid, mid, section) = parse_prod(card)?;
+                raw_properties.insert(pid, (mid, section, None));
+                report.record(
+                    ReportItem::exact("PROD", Some(format!("Property({pid})")), "1D rod property")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PBAR" => {
+                let (pid, mid, section) = parse_pbar(card)?;
+                raw_properties.insert(pid, (mid, section, None));
+                report.record(
+                    ReportItem::exact("PBAR", Some(format!("Property({pid})")), "1D bar/beam property")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PBARL" => {
+                match parse_pbarl(card)? {
+                    Ok((pid, mid, section, shape)) => {
+                        raw_properties.insert(pid, (mid, section, None));
+                        report.record(
+                            ReportItem::exact(
+                                "PBARL",
+                                Some(format!("Property({pid})")),
+                                format!("1D bar standard cross-section PBARL ({shape})"),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics("PBARL", msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
+            }
+            "PBEAM" => {
+                match parse_pbeam(card)? {
+                    Ok((pid, mid, section)) => {
+                        raw_properties.insert(pid, (mid, section, None));
+                        report.record(
+                            ReportItem::exact(
+                                "PBEAM",
+                                Some(format!("Property({pid})")),
+                                "Uniform 1D beam property (PBEAM)",
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics("PBEAM", msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
+            }
+            "PBEAML" => {
+                match parse_pbeaml(card)? {
+                    Ok((pid, mid, section, shape)) => {
+                        raw_properties.insert(pid, (mid, section, None));
+                        report.record(
+                            ReportItem::exact(
+                                "PBEAML",
+                                Some(format!("Property({pid})")),
+                                format!("Uniform 1D beam standard cross-section PBEAML ({shape})"),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(msg) => {
+                        report.record(
+                            ReportItem::unsupported_physics("PBEAML", msg)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
                 }
             }
             "PSOLID" => {
@@ -724,6 +933,14 @@ fn build_case_ir(
                         .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "PLOAD1" => {
+                let p = parse_pload1(card)?;
+                raw_pload1s.push(p);
+                report.record(
+                    ReportItem::exact("PLOAD1", None, "1D distributed/concentrated beam line load")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
             "PLOAD2" => {
                 let p = parse_pload2(card)?;
                 raw_pload2s.push(p);
@@ -815,26 +1032,48 @@ fn build_case_ir(
     }
 
     // Classify single-constant MAT1 cards (E-only or G-only) now that all properties are known.
-    // Per NASTRAN QRG, single-constant MAT1 is valid for 1D rods/bars or shear panels,
-    // but 2D/3D continuum properties (PSOLID/PSHELL) require both (E, nu) — Fail-Closed!
+    // Per NASTRAN QRG, E-only MAT1 is valid for 1D rods/bars without torsion or shear flexibility;
+    // 2D/3D continuum properties (PSOLID/PSHELL) and 1D members requiring G (J>0 or K1/K2) Fail-Closed!
     for (mid, (reason, file, line)) in incomplete_mat1s {
-        let mut continuum_pids: Vec<i64> = raw_properties
-            .iter()
-            .filter_map(|(&pid, (prop_mid, _, _))| if *prop_mid == mid { Some(pid) } else { None })
-            .collect();
-        for (&pid, ps) in &raw_pshells {
-            if (ps.mid1 == Some(mid) || ps.mid2 == Some(mid) || ps.mid3 == Some(mid))
-                && !continuum_pids.contains(&pid)
-            {
-                continuum_pids.push(pid);
+        let is_e_only = reason.starts_with("E-only");
+        let mut bad_pids: Vec<i64> = Vec::new();
+        for (&pid, (prop_mid, section, _)) in &raw_properties {
+            if *prop_mid != mid {
+                continue;
+            }
+            let ok_for_single_const = match *section {
+                SectionSpec::Rod {
+                    torsional_constant, ..
+                } => is_e_only && torsional_constant == 0.0,
+                SectionSpec::Beam { j, k1, k2, .. } => {
+                    is_e_only && j == 0.0 && k1.is_none() && k2.is_none()
+                }
+                _ => false,
+            };
+            if !ok_for_single_const {
+                bad_pids.push(pid);
             }
         }
-        if !continuum_pids.is_empty() {
+        for el in &raw_elems {
+            if let Some((cmid, SectionSpec::Rod { torsional_constant, .. })) = el.conrod_prop {
+                if cmid == mid && !(is_e_only && torsional_constant == 0.0) {
+                    bad_pids.push(el.eid);
+                }
+            }
+        }
+        for (&pid, ps) in &raw_pshells {
+            if (ps.mid1 == Some(mid) || ps.mid2 == Some(mid) || ps.mid3 == Some(mid))
+                && !bad_pids.contains(&pid)
+            {
+                bad_pids.push(pid);
+            }
+        }
+        if !bad_pids.is_empty() {
             report.record(
                 ReportItem::unsupported_physics(
                     "MAT1",
                     format!(
-                        "MAT1 {mid} defines only {reason}, which is insufficient for 2D/3D continuum property PID(s) {continuum_pids:?} requiring both (E, nu) (Fail-Closed)"
+                        "MAT1 {mid} defines only {reason}, which is insufficient for property/element ID(s) {bad_pids:?} requiring both (E, G/nu) (Fail-Closed)"
                     ),
                 )
                 .with_source(file, Some(line)),
@@ -844,7 +1083,7 @@ fn build_case_ir(
                 ReportItem::equivalent(
                     "MAT1",
                     Some(format!("Material({mid})")),
-                    format!("Single-constant MAT1 ({reason}); syntactically valid for 1D/shear elements only"),
+                    format!("Single-constant MAT1 ({reason}); valid for 1D axial/Euler-Bernoulli members without torsion/shear"),
                 )
                 .with_source(file, Some(line)),
             );
@@ -1014,12 +1253,26 @@ fn build_case_ir(
                 format!("duplicate GRID ID {}", g.gid),
             ));
         }
-        let cp_fid = *ext_cid_to_frame.get(&g.cp).ok_or_else(|| {
+        let cp = g
+            .cp
+            .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.cp))
+            .unwrap_or(0);
+        let cd = g
+            .cd
+            .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.cd))
+            .unwrap_or(0);
+        let ps_slice: &[DofKind] = g
+            .ps
+            .as_deref()
+            .or_else(|| raw_grdset.as_ref().and_then(|gs| gs.ps.as_deref()))
+            .unwrap_or(&[]);
+
+        let cp_fid = *ext_cid_to_frame.get(&cp).ok_or_else(|| {
             DeckError::parse_error(
                 g.file.as_deref(),
                 g.line,
                 Some("GRID"),
-                format!("GRID {} references undefined CP frame {}", g.gid, g.cp),
+                format!("GRID {} references undefined CP frame {}", g.gid, cp),
             )
         })?;
         let cp_frame = frames[&cp_fid];
@@ -1030,18 +1283,18 @@ fn build_case_ir(
         external_ids.node_int_to_ext.push(g.gid);
         external_ids.node_ext_to_int.insert(g.gid, nid);
 
-        if g.cd != 0 {
-            let cd_fid = *ext_cid_to_frame.get(&g.cd).ok_or_else(|| {
+        if cd != 0 {
+            let cd_fid = *ext_cid_to_frame.get(&cd).ok_or_else(|| {
                 DeckError::parse_error(
                     g.file.as_deref(),
                     g.line,
                     Some("GRID"),
-                    format!("GRID {} references undefined CD frame {}", g.gid, g.cd),
+                    format!("GRID {} references undefined CD frame {}", g.gid, cd),
                 )
             })?;
             node_frames.insert(nid, cd_fid);
         }
-        for &dof in &g.ps {
+        for &dof in ps_slice {
             raw_grid_ps.push((nid, dof));
         }
     }
@@ -1155,17 +1408,56 @@ fn build_case_ir(
                 format!("duplicate element ID {}", el.eid),
             ));
         }
-        let base_pid = *external_ids.prop_ext_to_int.get(&el.pid).ok_or_else(|| {
-            DeckError::parse_error(
-                el.file.as_deref(),
-                el.line,
-                Some(&el.card_name),
-                format!(
-                    "Element {} references undefined property PID {}",
-                    el.eid, el.pid
-                ),
-            )
-        })?;
+        let resolved_ext_pid = if let Some(baux) = el.beam_aux {
+            if baux.pid_explicit {
+                el.pid
+            } else {
+                let default_or = if el.card_name == "CBEAM" {
+                    raw_beamor.as_ref()
+                } else {
+                    raw_baror.as_ref()
+                };
+                default_or.and_then(|b| b.pid).unwrap_or(el.eid)
+            }
+        } else {
+            el.pid
+        };
+
+        let base_pid = if let Some((mid_ext, section)) = el.conrod_prop {
+            let mid = *external_ids.mat_ext_to_int.get(&mid_ext).ok_or_else(|| {
+                DeckError::parse_error(
+                    el.file.as_deref(),
+                    el.line,
+                    Some("CONROD"),
+                    format!("CONROD {} references undefined MAT1 MID {mid_ext}", el.eid),
+                )
+            })?;
+            let spid = PropertyId(next_synth_pid);
+            next_synth_pid += 1;
+            properties.insert(
+                spid,
+                PropertySpec {
+                    id: spid,
+                    name: format!("CONROD_{}", el.eid),
+                    material_id: mid,
+                    section,
+                    aliases: Vec::new(),
+                },
+            );
+            spid
+        } else {
+            *external_ids.prop_ext_to_int.get(&resolved_ext_pid).ok_or_else(|| {
+                DeckError::parse_error(
+                    el.file.as_deref(),
+                    el.line,
+                    Some(&el.card_name),
+                    format!(
+                        "Element {} references undefined property PID {}",
+                        el.eid, resolved_ext_pid
+                    ),
+                )
+            })?
+        };
 
         let pid = if properties[&base_pid].section.is_shell()
             && (el.z_offset != 0.0 || el.is_kirchhoff)
@@ -1290,7 +1582,97 @@ fn build_case_ir(
             }
             blk
         });
-        block.push_element(elem_id, &vtk_nodes)?;
+        if let Some(baux) = el.beam_aux {
+            let default_or = if el.card_name == "CBEAM" {
+                raw_beamor.as_ref()
+            } else {
+                raw_baror.as_ref()
+            };
+            let orient = baux
+                .orient
+                .or_else(|| default_or.and_then(|b| b.orient))
+                .ok_or_else(|| {
+                    DeckError::parse_error(
+                        el.file.as_deref(),
+                        el.line,
+                        Some(&el.card_name),
+                        format!(
+                            "{} {} missing orientation vector (X1,X2,X3) or G0 (and no BAROR/BEAMOR default)",
+                            el.card_name, el.eid
+                        ),
+                    )
+                })?;
+            let offt = baux
+                .offt
+                .or_else(|| default_or.and_then(|b| b.offt))
+                .unwrap_or(['G', 'G', 'G']);
+
+            let na = vtk_nodes[0];
+            let nb = vtk_nodes[1];
+            let basis_a = node_frames
+                .get(&na)
+                .map(|fid| frames[fid].basis_at(coords[na.0]))
+                .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            let basis_b = node_frames
+                .get(&nb)
+                .map(|fid| frames[fid].basis_at(coords[nb.0]))
+                .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+
+            let v_orient = match orient {
+                RawBeamOrient::Node(g0) => {
+                    let n0 = external_ids.internal_node_id(g0).ok_or_else(|| {
+                        DeckError::parse_error(
+                            el.file.as_deref(),
+                            el.line,
+                            Some(&el.card_name),
+                            format!(
+                                "{} {} references undefined orientation GRID G0={}",
+                                el.card_name, el.eid, g0
+                            ),
+                        )
+                    })?;
+                    sub3(coords[n0.0], coords[na.0])
+                }
+                RawBeamOrient::Vec(v_raw) => match offt[0] {
+                    'B' => v_raw,
+                    'G' => rotate_vector(&basis_a, v_raw),
+                    _ => v_raw,
+                },
+            };
+
+            let elem_basis_init = || -> [[f64; 3]; 3] {
+                let e1 = normalize3(sub3(coords[nb.0], coords[na.0])).unwrap_or([1.0, 0.0, 0.0]);
+                let e3 = normalize3(cross3(e1, v_orient)).unwrap_or([0.0, 0.0, 1.0]);
+                let e2 = cross3(e3, e1);
+                [e1, e2, e3]
+            };
+
+            let wa = match offt[1] {
+                'B' => baux.wa,
+                'G' => rotate_vector(&basis_a, baux.wa),
+                'O' => rotate_vector(&elem_basis_init(), baux.wa),
+                _ => baux.wa,
+            };
+            let wb = match offt[2] {
+                'B' => baux.wb,
+                'G' => rotate_vector(&basis_b, baux.wb),
+                'O' => rotate_vector(&elem_basis_init(), baux.wb),
+                _ => baux.wb,
+            };
+            block.push_line2_element(
+                elem_id,
+                [na, nb],
+                Line2ElementAux {
+                    v_orient,
+                    pa: baux.pa,
+                    pb: baux.pb,
+                    wa,
+                    wb,
+                },
+            )?;
+        } else {
+            block.push_element(elem_id, &vtk_nodes)?;
+        }
 
         prop_elems.entry(pid).or_default().push(elem_id);
         elem_lookup.insert(el.eid, (elem_id, el.cell_type, pid, vtk_nodes));
@@ -1863,6 +2245,7 @@ fn build_case_ir(
         let face_idx = resolve_pload4_face(*cell_type, vtk_nodes, g1_nid, g34_nid, pl)?;
         let face = cell_type.canonical_faces()[face_idx];
         let n_corners = match *cell_type {
+            CellType::Line2 => 2,
             CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => 2,
             CellType::Tet4 | CellType::Tet10 => 3,
             CellType::Hex8 | CellType::Hex20 => 4,
@@ -1952,6 +2335,54 @@ fn build_case_ir(
         }
     }
 
+    for pl1 in &raw_pload1s {
+        let (elem_id, cell_type, pid, _) = elem_lookup.get(&pl1.eid).ok_or_else(|| {
+            DeckError::parse_error(
+                pl1.file.as_deref(),
+                pl1.line,
+                Some("PLOAD1"),
+                format!("PLOAD1 {} references undefined element {}", pl1.sid, pl1.eid),
+            )
+        })?;
+        if *cell_type != CellType::Line2
+            || !properties
+                .get(pid)
+                .map(|p| p.section.is_beam())
+                .unwrap_or(false)
+        {
+            return Err(DeckError::parse_error(
+                pl1.file.as_deref(),
+                pl1.line,
+                Some("PLOAD1"),
+                format!(
+                    "PLOAD1 {} targets non-beam element {} ({:?})",
+                    pl1.sid, pl1.eid, cell_type
+                ),
+            ));
+        }
+        let lset = base_loads.entry(pl1.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&pl1.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", pl1.sid));
+            LoadSet {
+                id: pl1.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        lset.line_loads.push(LineDistributedLoad {
+            elem: *elem_id,
+            load_type: pl1.load_type,
+            scale: pl1.scale,
+            x1: pl1.x1,
+            p1: pl1.p1,
+            x2: pl1.x2,
+            p2: pl1.p2,
+        });
+    }
+
     for gr in &raw_gravs {
         let fid = *ext_cid_to_frame.get(&gr.cid).ok_or_else(|| {
             DeckError::parse_error(
@@ -1994,6 +2425,16 @@ fn build_case_ir(
                     if let Some(&nsm) = prop_nsm.get(&pid) {
                         if thickness > 0.0 {
                             rho += nsm / thickness;
+                        }
+                    }
+                } else if let SectionSpec::Rod { area, nsm, .. }
+                | SectionSpec::Beam { area, nsm, .. } = pspec.section
+                {
+                    if nsm > 0.0 {
+                        if area > 0.0 {
+                            rho += nsm / area;
+                        } else {
+                            rho = nsm;
                         }
                     }
                 }
@@ -2090,6 +2531,17 @@ fn build_case_ir(
                             factor * bf.force_per_vol[1],
                             factor * bf.force_per_vol[2],
                         ],
+                    });
+                }
+                for ll in &src.line_loads {
+                    combined.line_loads.push(LineDistributedLoad {
+                        elem: ll.elem,
+                        load_type: ll.load_type,
+                        scale: ll.scale,
+                        x1: ll.x1,
+                        p1: factor * ll.p1,
+                        x2: ll.x2,
+                        p2: factor * ll.p2,
                     });
                 }
             } else {
@@ -2233,6 +2685,18 @@ fn build_case_ir(
         });
     }
 
+    let auto_spc = metadata
+        .get("nastran.param.AUTOSPC")
+        .and_then(|v| match v.trim().to_ascii_uppercase().as_str() {
+            "YES" | "Y" | "" => Some(true),
+            "NO" | "N" => Some(false),
+            _ => None,
+        });
+    let auto_spc_eps = metadata
+        .get("nastran.param.EPZERO")
+        .and_then(|v| parse_nastran_f64(v).ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+
     let case = CaseIR {
         name: model_name,
         mesh,
@@ -2242,6 +2706,8 @@ fn build_case_ir(
         constraint_sets,
         analysis: AnalysisSequence::IndependentCases(independent_cases),
         metadata,
+        auto_spc,
+        auto_spc_eps,
     };
 
     case.validate()?;
@@ -2458,6 +2924,67 @@ fn classify_param_card(
         .unwrap_or_default();
     let card_tag = format!("PARAM,{param_name}");
     metadata.insert(format!("nastran.param.{param_name}"), param_val.clone());
+
+    if param_name == "AUTOSPC" {
+        let val_upper = param_val.to_ascii_uppercase();
+        match val_upper.as_str() {
+            "YES" | "Y" | "" => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some("CaseIR.auto_spc(true)".to_string()),
+                        "Automatic single-point constraint enabled (PARAM,AUTOSPC,YES)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "NO" | "N" => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some("CaseIR.auto_spc(false)".to_string()),
+                        "Automatic single-point constraint disabled (PARAM,AUTOSPC,NO)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!("Invalid PARAM,AUTOSPC,{param_val} (expected YES/NO, Fail-Closed)"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
+    if param_name == "EPZERO" {
+        match parse_nastran_f64(&param_val) {
+            Ok(v) if v.is_finite() && v >= 0.0 => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some(format!("CaseIR.auto_spc_eps({v:.3e})")),
+                        format!("AUTOSPC singularity threshold PARAM,EPZERO,{v}"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!("Invalid PARAM,EPZERO,{param_val} (expected finite non-negative float, Fail-Closed)"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
 
     if param_name == "K6ROT" {
         let parsed_val = if param_val.is_empty() {
@@ -2748,19 +3275,618 @@ fn parse_cord2(card: &RawBulkCard) -> Result<RawCord2, DeckError> {
 
 fn parse_grid(card: &RawBulkCard) -> Result<RawGrid, DeckError> {
     let gid = req_i64(card, 0, "ID")?;
-    let cp = opt_i64(card, 1)?.unwrap_or(0);
+    let cp = opt_i64(card, 1)?;
     let x1 = opt_f64(card, 2)?.unwrap_or(0.0);
     let x2 = opt_f64(card, 3)?.unwrap_or(0.0);
     let x3 = opt_f64(card, 4)?.unwrap_or(0.0);
-    let cd = opt_i64(card, 5)?.unwrap_or(0);
-    let ps_raw = card.fields.get(6).map(|s| s.as_str()).unwrap_or("");
-    let ps = parse_nastran_dofs(ps_raw, card)?;
+    let cd = opt_i64(card, 5)?;
+    let ps_raw = card.fields.get(6).map(|s| s.trim()).unwrap_or("");
+    let ps = if ps_raw.is_empty() {
+        None
+    } else {
+        Some(parse_nastran_dofs(ps_raw, card)?)
+    };
     Ok(RawGrid {
         gid,
         cp,
         coords: [x1, x2, x3],
         cd,
         ps,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn dofs_to_pin_mask(dofs: &[DofKind]) -> u8 {
+    let mut mask = 0u8;
+    for &d in dofs {
+        match d {
+            DofKind::Tx => mask |= 1 << 0,
+            DofKind::Ty => mask |= 1 << 1,
+            DofKind::Tz => mask |= 1 << 2,
+            DofKind::Rx => mask |= 1 << 3,
+            DofKind::Ry => mask |= 1 << 4,
+            DofKind::Rz => mask |= 1 << 5,
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn parse_crod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let pid = opt_i64(card, 1)?.unwrap_or(eid);
+    let g1 = req_i64(card, 2, "G1")?;
+    let g2 = req_i64(card, 3, "G2")?;
+    Ok(RawElement {
+        eid,
+        pid,
+        cell_type: CellType::Line2,
+        nodes_ext: vec![g1, g2],
+        z_offset: 0.0,
+        is_kirchhoff: false,
+        beam_aux: None,
+        conrod_prop: None,
+        card_name: card.name.clone(),
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_conrod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let g1 = req_i64(card, 1, "G1")?;
+    let g2 = req_i64(card, 2, "G2")?;
+    let mid = req_i64(card, 3, "MID")?;
+    let area = opt_f64(card, 4)?.unwrap_or(0.0);
+    let j = opt_f64(card, 5)?.unwrap_or(0.0);
+    let c = opt_f64(card, 6)?.unwrap_or(0.0);
+    let nsm = opt_f64(card, 7)?.unwrap_or(0.0);
+    Ok(RawElement {
+        eid,
+        pid: eid,
+        cell_type: CellType::Line2,
+        nodes_ext: vec![g1, g2],
+        z_offset: 0.0,
+        is_kirchhoff: false,
+        beam_aux: None,
+        conrod_prop: Some((
+            mid,
+            SectionSpec::Rod {
+                area,
+                torsional_constant: j,
+                stress_coeff_c: c,
+                nsm,
+            },
+        )),
+        card_name: card.name.clone(),
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_orient_fields(card: &RawBulkCard) -> Result<Option<RawBeamOrient>, DeckError> {
+    let f4 = card.fields.get(4).map(|s| s.trim()).unwrap_or("");
+    let f5 = card.fields.get(5).map(|s| s.trim()).unwrap_or("");
+    let f6 = card.fields.get(6).map(|s| s.trim()).unwrap_or("");
+    if f4.is_empty() && f5.is_empty() && f6.is_empty() {
+        return Ok(None);
+    }
+    if f5.is_empty() && f6.is_empty() {
+        if let Ok(g0) = parse_nastran_i64(f4) {
+            return Ok(Some(RawBeamOrient::Node(g0)));
+        }
+        let x1 = parse_nastran_f64(f4).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        return Ok(Some(RawBeamOrient::Vec([x1, 0.0, 0.0])));
+    }
+    let x1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let x2 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let x3 = opt_f64(card, 6)?.unwrap_or(0.0);
+    Ok(Some(RawBeamOrient::Vec([x1, x2, x3])))
+}
+
+fn parse_offt_field(card: &RawBulkCard) -> Result<Option<[char; 3]>, String> {
+    let offt_raw = card
+        .fields
+        .get(7)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if offt_raw.is_empty() {
+        return Ok(None);
+    }
+    if offt_raw == "0" {
+        return Ok(Some(['G', 'G', 'G']));
+    }
+    if offt_raw.len() == 3 {
+        let chars: Vec<char> = offt_raw.chars().collect();
+        let valid0 = matches!(chars[0], 'G' | 'B');
+        let valid1 = matches!(chars[1], 'G' | 'B' | 'O');
+        let valid2 = matches!(chars[2], 'G' | 'B' | 'O');
+        if valid0 && valid1 && valid2 {
+            return Ok(Some([chars[0], chars[1], chars[2]]));
+        }
+    }
+    Err(format!(
+        "{} specifies unsupported OFFT/BIT='{offt_raw}' (Fail-Closed)",
+        card.name
+    ))
+}
+
+fn parse_baror_or_beamor(card: &RawBulkCard) -> Result<Result<RawBaror, String>, DeckError> {
+    let pid = opt_i64(card, 1)?;
+    let orient = parse_orient_fields(card)?;
+    let offt = match parse_offt_field(card) {
+        Ok(o) => o,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    Ok(Ok(RawBaror { pid, orient, offt }))
+}
+
+fn parse_cbar_or_cbeam(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
+    let eid = req_i64(card, 0, "EID")?;
+    let pid_opt = opt_i64(card, 1)?;
+    let pid = pid_opt.unwrap_or(eid);
+    let ga = req_i64(card, 2, "GA")?;
+    let gb = req_i64(card, 3, "GB")?;
+
+    let orient = parse_orient_fields(card)?;
+    let offt = match parse_offt_field(card) {
+        Ok(o) => o,
+        Err(msg) => {
+            return Ok(ElementParseOutcome::UnsupportedPartialMidside {
+                item: ReportItem::unsupported_physics(&card.name, format!("{msg} (EID {eid})")),
+            });
+        }
+    };
+
+    let pa_raw = card.fields.get(8).map(|s| s.as_str()).unwrap_or("");
+    let pb_raw = card.fields.get(9).map(|s| s.as_str()).unwrap_or("");
+    let pa = dofs_to_pin_mask(&parse_nastran_dofs(pa_raw, card)?);
+    let pb = dofs_to_pin_mask(&parse_nastran_dofs(pb_raw, card)?);
+
+    let wa = [
+        opt_f64(card, 10)?.unwrap_or(0.0),
+        opt_f64(card, 11)?.unwrap_or(0.0),
+        opt_f64(card, 12)?.unwrap_or(0.0),
+    ];
+    let wb = [
+        opt_f64(card, 13)?.unwrap_or(0.0),
+        opt_f64(card, 14)?.unwrap_or(0.0),
+        opt_f64(card, 15)?.unwrap_or(0.0),
+    ];
+
+    // CBEAM warping scalar points SA/SB (fields 16, 17): Fail-Closed if non-zero!
+    if card.name == "CBEAM" {
+        let sa = opt_i64(card, 16)?.unwrap_or(0);
+        let sb = opt_i64(card, 17)?.unwrap_or(0);
+        if sa != 0 || sb != 0 {
+            return Ok(ElementParseOutcome::UnsupportedPartialMidside {
+                item: ReportItem::unsupported_physics(
+                    "CBEAM",
+                    format!("CBEAM {eid} specifies non-zero warping scalar points SA={sa}, SB={sb} (Fail-Closed)"),
+                ),
+            });
+        }
+    }
+
+    Ok(ElementParseOutcome::Supported {
+        elem: RawElement {
+            eid,
+            pid,
+            cell_type: CellType::Line2,
+            nodes_ext: vec![ga, gb],
+            z_offset: 0.0,
+            is_kirchhoff: false,
+            beam_aux: Some(RawBeamAux {
+                pid_explicit: pid_opt.is_some(),
+                orient,
+                offt,
+                pa,
+                pb,
+                wa,
+                wb,
+            }),
+            conrod_prop: None,
+            card_name: card.name.clone(),
+            file: card.file.clone(),
+            line: card.line,
+        },
+        item: ReportItem::exact(
+            &card.name,
+            Some("Line2(Beam)".to_string()),
+            format!("Element {eid} -> Line2 3D Beam"),
+        ),
+    })
+}
+
+fn parse_prod(card: &RawBulkCard) -> Result<(i64, i64, SectionSpec), DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mid = req_i64(card, 1, "MID")?;
+    let area = opt_f64(card, 2)?.unwrap_or(0.0);
+    let j = opt_f64(card, 3)?.unwrap_or(0.0);
+    let c = opt_f64(card, 4)?.unwrap_or(0.0);
+    let nsm = opt_f64(card, 5)?.unwrap_or(0.0);
+    Ok((
+        pid,
+        mid,
+        SectionSpec::Rod {
+            area,
+            torsional_constant: j,
+            stress_coeff_c: c,
+            nsm,
+        },
+    ))
+}
+
+fn parse_pbar(card: &RawBulkCard) -> Result<(i64, i64, SectionSpec), DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mid = req_i64(card, 1, "MID")?;
+    let area = opt_f64(card, 2)?.unwrap_or(0.0);
+    let i1 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let i2 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let j = opt_f64(card, 5)?.unwrap_or(0.0);
+    let nsm = opt_f64(card, 6)?.unwrap_or(0.0);
+    // Line 3 (fields 16, 17, 18): K1, K2, I12. Blank or 0.0 -> None (rigid shear per NASTRAN QRG).
+    let k1 = opt_f64(card, 16)?.filter(|&v| v > 0.0);
+    let k2 = opt_f64(card, 17)?.filter(|&v| v > 0.0);
+    let i12 = opt_f64(card, 18)?.unwrap_or(0.0);
+    Ok((
+        pid,
+        mid,
+        SectionSpec::Beam {
+            area,
+            iy: i1,
+            iz: i2,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+        },
+    ))
+}
+
+fn parse_pbarl(
+    card: &RawBulkCard,
+) -> Result<Result<(i64, i64, SectionSpec, String), String>, DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mid = req_i64(card, 1, "MID")?;
+    let shape = card
+        .fields
+        .get(3)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let Some(n_dims) = required_dim_count(&shape) else {
+        return Ok(Err(format!(
+            "PBARL (PID={pid}) uses unsupported cross-section TYPE='{shape}' (Fail-Closed)"
+        )));
+    };
+    let mut dims = Vec::with_capacity(n_dims);
+    for k in 0..n_dims {
+        let Some(val) = opt_f64(card, 8 + k)? else {
+            return Ok(Err(format!(
+                "PBARL (PID={pid}, TYPE={shape}) missing required dimension DIM{}",
+                k + 1
+            )));
+        };
+        dims.push(val);
+    }
+    let nsm = opt_f64(card, 8 + n_dims)?.unwrap_or(0.0);
+    match compute_standard_section(&shape, &dims) {
+        Ok(p) => Ok(Ok((
+            pid,
+            mid,
+            SectionSpec::Beam {
+                area: p.area,
+                iy: p.i1,
+                iz: p.i2,
+                j: p.j,
+                i12: p.i12,
+                k1: p.k1,
+                k2: p.k2,
+                nsm,
+            },
+            shape,
+        ))),
+        Err(reason) => Ok(Err(format!("PBARL (PID={pid}): {reason} (Fail-Closed)"))),
+    }
+}
+
+fn parse_pbeam(
+    card: &RawBulkCard,
+) -> Result<Result<(i64, i64, SectionSpec), String>, DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mid = req_i64(card, 1, "MID")?;
+    let area = opt_f64(card, 2)?.unwrap_or(0.0);
+    let i1 = opt_f64(card, 3)?.unwrap_or(0.0);
+    let i2 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let i12 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let j = opt_f64(card, 6)?.unwrap_or(0.0);
+    let nsm = opt_f64(card, 7)?.unwrap_or(0.0);
+
+    // Split continuation lines into 8-field logical rows starting at index 8.
+    let mut lines: Vec<&[String]> = Vec::new();
+    let mut pos = 8usize;
+    while pos < card.fields.len() {
+        let end = (pos + 8).min(card.fields.len());
+        lines.push(&card.fields[pos..end]);
+        pos += 8;
+    }
+
+    fn field_str(row: &[String], idx: usize) -> &str {
+        row.get(idx).map(|s| s.trim()).unwrap_or("")
+    }
+    let field_f64 = |row: &[String], idx: usize| -> Result<Option<f64>, DeckError> {
+        let s = field_str(row, idx);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        parse_nastran_f64(s).map(Some).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some("PBEAM"), e)
+        })
+    };
+
+    let is_station_so = |s: &str| -> bool {
+        let u = s.to_ascii_uppercase();
+        matches!(u.as_str(), "YES" | "YESA" | "NO")
+    };
+
+    // Per NASTRAN QRG PBEAM:
+    // - Optional Line 2: End-A stress recovery C1..F2 (only if first field is not YES/NO/YESA)
+    // - 0+ station blocks: [SO, X/XB, A, I1, I2, I12, J, NSM] (+ optional C1..F2 if SO == "YES")
+    // - Optional final 2 lines: K1, K2, S1, S2, NSI(A), NSI(B), CW(A), CW(B)
+    //                           M1(A), M2(A), M1(B), M2(B), N1(A), N2(A), N1(B), N2(B)
+    let mut idx: usize;
+    let mut k1 = Some(1.0); // NASTRAN QRG PBEAM default K1 = K2 = 1.0
+    let mut k2 = Some(1.0);
+
+    // Check if there is an End-A stress recovery line before stations or final K/M lines:
+    // If any line starts with YES/NO/YESA, everything before the first such line is End-A C1..F2.
+    let first_station = lines
+        .iter()
+        .position(|r| is_station_so(field_str(r, 0)));
+
+    if let Some(st_pos) = first_station {
+        idx = st_pos;
+        // Parse all station blocks
+        while idx < lines.len() && is_station_so(field_str(lines[idx], 0)) {
+            let so = field_str(lines[idx], 0).to_ascii_uppercase();
+            let a_s = field_f64(lines[idx], 2)?.unwrap_or(area);
+            let i1_s = field_f64(lines[idx], 3)?.unwrap_or(i1);
+            let i2_s = field_f64(lines[idx], 4)?.unwrap_or(i2);
+            let i12_s = field_f64(lines[idx], 5)?.unwrap_or(i12);
+            let j_s = field_f64(lines[idx], 6)?.unwrap_or(j);
+            let close = |v1: f64, v2: f64| -> bool {
+                (v1 - v2).abs() <= 1e-3 * v1.abs().max(v2.abs()).max(1e-12)
+            };
+            if !close(a_s, area)
+                || !close(i1_s, i1)
+                || !close(i2_s, i2)
+                || !close(i12_s, i12)
+                || !close(j_s, j)
+            {
+                return Ok(Err(format!(
+                    "PBEAM (PID={pid}) defines tapered/non-uniform cross-section along beam length (Fail-Closed)"
+                )));
+            }
+            idx += 1;
+            if so == "YES" && idx < lines.len() && !is_station_so(field_str(lines[idx], 0)) {
+                // Skip station stress recovery line C1..F2
+                idx += 1;
+            }
+        }
+    } else if lines.len() >= 2 {
+        // No station lines; first continuation line is C1..F2, remaining 1-2 lines are K1/K2 and M/N!
+        idx = 1;
+    } else {
+        // Only 0 or 1 continuation line with no station marker -> End-A stress recovery only.
+        idx = lines.len();
+    }
+
+    // Parse optional K1/K2/CW line
+    if idx < lines.len() {
+        let krow = lines[idx];
+        k1 = match field_f64(krow, 0)? {
+            Some(v) if v > 0.0 => Some(v),
+            Some(_) => None, // explicit 0.0 -> rigid shear
+            None => Some(1.0),
+        };
+        k2 = match field_f64(krow, 1)? {
+            Some(v) if v > 0.0 => Some(v),
+            Some(_) => None,
+            None => Some(1.0),
+        };
+        let cw_a = field_f64(krow, 6)?.unwrap_or(0.0);
+        let cw_b = field_f64(krow, 7)?.unwrap_or(0.0);
+        if cw_a.abs() > 0.0 || cw_b.abs() > 0.0 {
+            return Ok(Err(format!(
+                "PBEAM (PID={pid}) specifies non-zero warping coefficient CW(A)={cw_a}, CW(B)={cw_b} (Fail-Closed)"
+            )));
+        }
+        idx += 1;
+    }
+
+    // Parse optional M1/M2/N1/N2 line
+    if idx < lines.len() {
+        let mrow = lines[idx];
+        for (col, label) in [
+            (0, "M1(A)"),
+            (1, "M2(A)"),
+            (2, "M1(B)"),
+            (3, "M2(B)"),
+            (4, "N1(A)"),
+            (5, "N2(A)"),
+            (6, "N1(B)"),
+            (7, "N2(B)"),
+        ] {
+            let val = field_f64(mrow, col)?.unwrap_or(0.0);
+            if val.abs() > 1e-12 {
+                return Ok(Err(format!(
+                    "PBEAM (PID={pid}) specifies non-zero CG/neutral-axis offset {label}={val} (Fail-Closed)"
+                )));
+            }
+        }
+    }
+
+    Ok(Ok((
+        pid,
+        mid,
+        SectionSpec::Beam {
+            area,
+            iy: i1,
+            iz: i2,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+        },
+    )))
+}
+
+fn parse_pbeaml(
+    card: &RawBulkCard,
+) -> Result<Result<(i64, i64, SectionSpec, String), String>, DeckError> {
+    let pid = req_i64(card, 0, "PID")?;
+    let mid = req_i64(card, 1, "MID")?;
+    let shape = card
+        .fields
+        .get(3)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let Some(n_dims) = required_dim_count(&shape) else {
+        return Ok(Err(format!(
+            "PBEAML (PID={pid}) uses unsupported cross-section TYPE='{shape}' (Fail-Closed)"
+        )));
+    };
+
+    // PBEAML continuation stream starting at field 8:
+    // DIM1(A)..DIMn(A), NSM(A), [SO, X/XB, DIM1..DIMn, NSM]*
+    let mut dims_a = Vec::with_capacity(n_dims);
+    for k in 0..n_dims {
+        let Some(val) = opt_f64(card, 8 + k)? else {
+            return Ok(Err(format!(
+                "PBEAML (PID={pid}, TYPE={shape}) missing required dimension DIM{}",
+                k + 1
+            )));
+        };
+        dims_a.push(val);
+    }
+    let nsm = opt_f64(card, 8 + n_dims)?.unwrap_or(0.0);
+
+    // Check any subsequent stations for taper (Fail-Closed if non-uniform)
+    let mut pos = 8 + n_dims + 1;
+    while pos < card.fields.len() {
+        let tok = card.fields[pos].trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            pos += 1;
+            continue;
+        }
+        if matches!(tok.as_str(), "YES" | "YESA" | "NO") {
+            // Next token is X/XB, followed by n_dims dimensions and optional NSM
+            let dim_start = pos + 2;
+            for k in 0..n_dims {
+                if let Some(d_b) = opt_f64(card, dim_start + k)? {
+                    if (d_b - dims_a[k]).abs() > 1e-4 * dims_a[k].abs().max(1e-12) {
+                        return Ok(Err(format!(
+                            "PBEAML (PID={pid}, TYPE={shape}) defines tapered beam dimensions (DIM{} varies {} -> {}, Fail-Closed)",
+                            k + 1,
+                            dims_a[k],
+                            d_b
+                        )));
+                    }
+                }
+            }
+            pos = dim_start + n_dims + 1;
+        } else {
+            break;
+        }
+    }
+
+    match compute_standard_section(&shape, &dims_a) {
+        Ok(p) => Ok(Ok((
+            pid,
+            mid,
+            SectionSpec::Beam {
+                area: p.area,
+                iy: p.i1,
+                iz: p.i2,
+                j: p.j,
+                i12: p.i12,
+                k1: p.k1,
+                k2: p.k2,
+                nsm,
+            },
+            shape,
+        ))),
+        Err(reason) => Ok(Err(format!("PBEAML (PID={pid}): {reason} (Fail-Closed)"))),
+    }
+}
+
+fn parse_pload1(card: &RawBulkCard) -> Result<RawPload1, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let eid = req_i64(card, 1, "EID")?;
+    let type_str = card
+        .fields
+        .get(2)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let load_type = match type_str.as_str() {
+        "FX" => LineLoadType::Fx,
+        "FY" => LineLoadType::Fy,
+        "FZ" => LineLoadType::Fz,
+        "FXE" => LineLoadType::Fxe,
+        "FYE" => LineLoadType::Fye,
+        "FZE" => LineLoadType::Fze,
+        "MX" => LineLoadType::Mx,
+        "MY" => LineLoadType::My,
+        "MZ" => LineLoadType::Mz,
+        "MXE" => LineLoadType::Mxe,
+        "MYE" => LineLoadType::Mye,
+        "MZE" => LineLoadType::Mze,
+        other => {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PLOAD1"),
+                format!("unsupported PLOAD1 TYPE `{other}`"),
+            ));
+        }
+    };
+    let scale_str = card
+        .fields
+        .get(3)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let scale = match scale_str.as_str() {
+        "LE" => LineLoadScale::Le,
+        "FR" => LineLoadScale::Fr,
+        "LEPR" => LineLoadScale::Lepr,
+        "FRPR" => LineLoadScale::Frpr,
+        other => {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PLOAD1"),
+                format!("unsupported PLOAD1 SCALE `{other}`"),
+            ));
+        }
+    };
+    let x1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let p1 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let x2 = opt_f64(card, 6)?;
+    let p2 = opt_f64(card, 7)?.unwrap_or(0.0);
+    Ok(RawPload1 {
+        sid,
+        eid,
+        load_type,
+        scale,
+        x1,
+        p1,
+        x2,
+        p2,
         file: card.file.clone(),
         line: card.line,
     })
@@ -2932,6 +4058,8 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
             nodes_ext: nodes,
             z_offset,
             is_kirchhoff,
+            beam_aux: None,
+            conrod_prop: None,
             card_name: card.name.clone(),
             file: card.file.clone(),
             line: card.line,

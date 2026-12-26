@@ -736,6 +736,11 @@ impl ControlSession {
     /// Creates a new `ControlSession` initialized with a pinned root snapshot of `base_case`.
     pub fn new(base_case: CaseIR) -> KernelResult<Self> {
         base_case.validate()?;
+        let mut default_solve_config = SubcaseSolveConfig::default();
+        if base_case.auto_spc == Some(true) {
+            default_solve_config.enable_auto_spc = true;
+            default_solve_config.auto_spc_tol = base_case.auto_spc_eps.unwrap_or(1e-8);
+        }
         let registry = EntityRegistry::from_case(&base_case);
         let tree = SnapshotTree::new(base_case, "initial base model", RetentionPolicy::KeepAll);
         let seq = SESSION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -745,7 +750,7 @@ impl ControlSession {
             tree,
             registry,
             solver_cache: Arc::new(SolverCache::new()),
-            default_solve_config: SubcaseSolveConfig::default(),
+            default_solve_config,
             budget: Budget::default(),
             event_sink: None,
             sqlite_store: None,

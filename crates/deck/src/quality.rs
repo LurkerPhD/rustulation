@@ -61,8 +61,20 @@ fn inspect_mesh_quality_impl(mesh: &MeshIR, case: Option<&CaseIR>) -> MeshQualit
                 .external_elem_id(elem_id)
                 .unwrap_or((elem_id.0 + 1) as i64);
             let nodes = block.nodes_of(local_idx);
-            let (emin, emax) =
-                element_jacobian_bounds_impl(block.cell_type, nodes, &mesh.coords, is_shell);
+            let (emin, emax) = if block.cell_type == CellType::Line2 {
+                let p0 = mesh.coords[nodes[0].0];
+                let p1 = mesh.coords[nodes[1].0];
+                let len = if let Some(aux) = block.line2_aux_of(local_idx) {
+                    let pa = [p0[0] + aux.wa[0], p0[1] + aux.wa[1], p0[2] + aux.wa[2]];
+                    let pb = [p1[0] + aux.wb[0], p1[1] + aux.wb[1], p1[2] + aux.wb[2]];
+                    norm3([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]])
+                } else {
+                    norm3([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]])
+                };
+                (len, len)
+            } else {
+                element_jacobian_bounds_impl(block.cell_type, nodes, &mesh.coords, is_shell)
+            };
 
             summary.min_jacobian = Some(match summary.min_jacobian {
                 Some(cur) => cur.min(emin),
@@ -102,6 +114,12 @@ fn element_jacobian_bounds_impl(
     is_shell: bool,
 ) -> (f64, f64) {
     match cell_type {
+        CellType::Line2 => {
+            let p0 = coords[nodes[0].0];
+            let p1 = coords[nodes[1].0];
+            let len = norm3([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]);
+            (len, len)
+        }
         CellType::Tri3 => {
             let j = tri3_jacobian(
                 coords[nodes[0].0],

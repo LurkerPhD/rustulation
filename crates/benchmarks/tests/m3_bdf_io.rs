@@ -1734,6 +1734,7 @@ ENDDATA
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case3 = CaseIR {
@@ -1768,6 +1769,8 @@ ENDDATA
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case3.validate().unwrap();
 

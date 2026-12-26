@@ -7,6 +7,7 @@
 
 use kits::variational::{CellType, NodeId};
 
+const IDENTITY_2: [usize; 2] = [0, 1];
 const IDENTITY_3: [usize; 3] = [0, 1, 2];
 const IDENTITY_4: [usize; 4] = [0, 1, 2, 3];
 const IDENTITY_8: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -32,6 +33,7 @@ pub const VTK_TO_NASTRAN_HEX20: [usize; 20] = NASTRAN_TO_VTK_HEX20;
 /// Returns permutation `perm` such that `vtk_nodes[i] = nastran_nodes[perm[i]]`.
 pub fn nastran_to_vtk_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
+        CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,
@@ -43,6 +45,7 @@ pub fn nastran_to_vtk_perm(cell_type: CellType) -> &'static [usize] {
 /// Returns permutation `perm` such that `nastran_nodes[i] = vtk_nodes[perm[i]]`.
 pub fn vtk_to_nastran_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
+        CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,
@@ -53,10 +56,10 @@ pub fn vtk_to_nastran_perm(cell_type: CellType) -> &'static [usize] {
 
 /// Returns permutation `perm` such that `vtk_nodes[i] = abaqus_nodes[perm[i]]`.
 ///
-/// For all 7 supported v0.1 solid element types (`CPS3/CPE3`, `CPS4/CPE4`, `CPS8/CPE8`,
-/// `C3D4`, `C3D10`, `C3D8`, `C3D20`), Abaqus node ordering matches VTK directly.
+/// For all supported element types, Abaqus node ordering matches VTK directly.
 pub fn abaqus_to_vtk_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
+        CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,

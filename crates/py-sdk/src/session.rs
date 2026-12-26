@@ -622,9 +622,20 @@ impl PySession {
         enable_reordering: bool,
         smooth_stress: bool,
     ) -> PyResult<PySol101Result> {
+        let current_case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let case_wants_auto_spc = current_case.auto_spc == Some(true);
+        let is_lagrange = constraint
+            .map(|c| c.trim().eq_ignore_ascii_case("lagrange"))
+            .unwrap_or(false);
+        let eff_auto_spc = enable_auto_spc || (case_wants_auto_spc && !is_lagrange);
+        let eff_auto_spc_tol = if !enable_auto_spc && case_wants_auto_spc && !is_lagrange {
+            current_case.auto_spc_eps.unwrap_or(1e-8)
+        } else {
+            auto_spc_tol
+        };
         let override_configs = if constraint.is_some()
             || solver.is_some()
-            || enable_auto_spc
+            || eff_auto_spc
             || enable_scaling
             || enable_reordering
             || !enable_local_rotation
@@ -641,14 +652,14 @@ impl PySession {
                 restart,
                 deterministic,
                 enable_local_rotation,
-                enable_auto_spc,
-                auto_spc_tol,
+                eff_auto_spc,
+                eff_auto_spc_tol,
                 enable_scaling,
                 enable_reordering,
             )?;
             let target_ids = match &subcases {
                 Some(ids) => ids.clone(),
-                None => all_subcase_ids(self.inner.current_case().map_err(diag_to_pyerr)?),
+                None => all_subcase_ids(current_case),
             };
             let mut overrides = BTreeMap::new();
             for id in target_ids {

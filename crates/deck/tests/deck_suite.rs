@@ -1828,10 +1828,18 @@ ENDDATA
     assert_eq!(report.unsupported_physics_count, 0);
     assert!(report.ignored_non_physical_count >= 40);
 
+    // PARAM,AUTOSPC,YES is now supported and propagates to CaseIR.auto_spc!
+    let autospc_bdf = bdf.replace("PARAM, BAILOUT, 0", "PARAM, AUTOSPC, YES");
+    let (autospc_case, autospc_rep) = NastranImporter
+        .import_str(&autospc_bdf, &ImportOptions::default())
+        .expect("PARAM,AUTOSPC,YES must import cleanly");
+    assert!(autospc_rep.can_solve());
+    assert_eq!(autospc_case.auto_spc, Some(true));
+
     // Every unsupported physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
     for bad_param in [
         "PARAM, BAILOUT, -1",
-        "PARAM, AUTOSPC, YES",
+        "PARAM, AUTOSPC, BOGUS",
         "PARAM, WTMASS, 0.00259",
         "PARAM, QUAD4TYP, BOGUS",
         "PARAM, COUPMASS, 1",

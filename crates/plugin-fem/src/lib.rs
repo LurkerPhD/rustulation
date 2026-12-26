@@ -1,6 +1,7 @@
 //! Finite Element Method numerical plugin crate (`method.fem`, `fem.assemble_linear`).
 
 pub mod assembly;
+pub mod beam;
 pub mod constraints;
 pub mod hex20;
 pub mod hex8;
@@ -16,6 +17,13 @@ pub use assembly::{
     gauss_points_per_cell, BlockGaussRecovery, BlockMaterialState, ExtraNeumannLoads,
     FemAssembler, FemAssemblyConfig, FemMaterialState, InternalForceRecovery, LinearEdgeTraction,
     NonlinearAssemblyResult, SparseMatrixBuilder, SurfacePressure,
+};
+pub use beam::{
+    beam_body_forces_global, beam_condense_pins, beam_geometry, beam_global_stiffness,
+    beam_local_stiffness, beam_pload1_global, beam_recover, beam_transform_matrix,
+    rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12, rod_recover_6,
+    rod_stiffness_12x12, rod_stiffness_6x6, BeamGeometry, BeamMaterial, BeamProperties,
+    RodGeometry, RodProperties,
 };
 pub use constraints::{
     assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count,
@@ -109,6 +117,7 @@ pub fn fem_method_descriptor() -> PluginDescriptor {
     );
     desc.provides = vec![
         "numerical_method".to_string(),
+        "fem.line2".to_string(),
         "fem.tri3".to_string(),
         "fem.quad4".to_string(),
         "fem.quad8".to_string(),
@@ -579,6 +588,7 @@ mod tests {
             }],
             varying_tractions: vec![],
             body_forces: vec![],
+            line_loads: Vec::new(),
         };
 
         CaseIR {
@@ -595,6 +605,8 @@ mod tests {
                 constraint_set_id: Some(1),
             }]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         }
     }
 
@@ -1149,6 +1161,7 @@ mod tests {
                         property_id: None,
                         force_per_vol: [0.0, 0.0, -9.81],
                     }],
+                    line_loads: vec![],
                 },
             )]),
             constraint_sets: BTreeMap::new(),
@@ -1159,6 +1172,8 @@ mod tests {
                 constraint_set_id: None,
             }]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1310,6 +1325,8 @@ mod tests {
                 constraint_set_id: Some(1),
             }]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
 
         let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
@@ -1486,6 +1503,8 @@ mod tests {
                 constraint_set_id: Some(1),
             }]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1856,6 +1875,8 @@ mod tests {
             constraint_sets: BTreeMap::new(),
             analysis: AnalysisSequence::IndependentCases(vec![]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
@@ -1946,6 +1967,8 @@ mod tests {
             constraint_sets: BTreeMap::new(),
             analysis: AnalysisSequence::IndependentCases(vec![]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig::default())

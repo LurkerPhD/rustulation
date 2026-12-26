@@ -890,6 +890,7 @@ fn section_tag(section: &SectionSpec) -> &'static str {
         SectionSpec::Solid2DPlaneStrain => "plane_strain",
         SectionSpec::Solid3D => "solid_3d",
         SectionSpec::Shell { .. } => "shell",
+        SectionSpec::Rod { .. } => "rod",
         SectionSpec::Beam { .. } => "beam",
     }
 }
@@ -947,6 +948,22 @@ fn element_measure(
     section: Option<SectionSpec>,
 ) -> f64 {
     match cell_type {
+        CellType::Line2 => {
+            let p0 = mesh.coord(nodes[0]);
+            let p1 = mesh.coord(nodes[1]);
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let dz = p1[2] - p0[2];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            match section {
+                Some(SectionSpec::Rod { area, .. }) | Some(SectionSpec::Beam { area, .. })
+                    if area > 0.0 =>
+                {
+                    len * area
+                }
+                _ => len,
+            }
+        }
         CellType::Tri3 => {
             let p0 = mesh.coord(nodes[0]);
             let p1 = mesh.coord(nodes[1]);

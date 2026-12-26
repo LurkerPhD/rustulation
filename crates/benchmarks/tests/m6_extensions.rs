@@ -96,6 +96,8 @@ fn make_case(
             constraint_set_id: Some(cid),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     }
 }
 
@@ -739,6 +741,7 @@ fn m6_gate1_higher_order_patch_tests_and_bbar_near_incompressible() {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
     let case_q4 = make_case("bbar_q4", m_q4.clone(), e_inc, nu_inc, SectionSpec::Solid2DPlaneStrain, Some(ls_q4), cs_q4);
     let (p_std4, u_std4, _, _, _, _) = solve_spc_llt(&case_q4, false, None);
@@ -780,6 +783,7 @@ fn m6_gate1_higher_order_patch_tests_and_bbar_near_incompressible() {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
     let case_h8 = make_case("bbar_h8", m_h8.clone(), e_inc, nu_inc, SectionSpec::Solid3D, Some(ls_h8), cs_h8);
     let (p_std8, u_std8, _, _, _, _) = solve_spc_llt(&case_h8, false, None);
@@ -1485,6 +1489,8 @@ fn m6_gate3_per_property_nodal_smoothing_preserves_bimaterial_jump() {
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
 
     let (_, _, rec, _, _, berr) = solve_spc_llt(&case, false, None);
@@ -1778,6 +1784,7 @@ fn m6_gate5_dag_comm_serialization_and_mock_multirank_halo_allreduce() {
             .collect(),
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
     let case = make_case(
         "m6_dist_sol101",

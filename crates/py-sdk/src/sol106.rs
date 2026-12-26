@@ -237,6 +237,7 @@ pub fn build_builtin_drucker_prager_case(
         tractions,
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -253,6 +254,8 @@ pub fn build_builtin_drucker_prager_case(
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case.validate()?;
     Ok(case)

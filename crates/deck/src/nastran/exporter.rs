@@ -249,7 +249,19 @@ impl DeckExporter for NastranExporter {
         // --- 5. Elements (with VTK -> NASTRAN permutation) ---
         let mut elem_meta: HashMap<ElemId, (CellType, Vec<NodeId>)> = HashMap::new();
         for block in &case.mesh.blocks {
+            let is_rod = case
+                .properties
+                .get(&block.property_id)
+                .map(|p| p.section.is_rod())
+                .unwrap_or(false);
             let card_name = match block.cell_type {
+                CellType::Line2 => {
+                    if is_rod {
+                        "CROD"
+                    } else {
+                        "CBAR"
+                    }
+                }
                 CellType::Tri3 => "CTRIA3",
                 CellType::Quad4 => "CQUAD4",
                 CellType::Quad8 => "CQUAD8",
@@ -457,10 +469,57 @@ impl DeckExporter for NastranExporter {
                         "Out-of-plane σ_zz differs from plane strain unless CPLSTN/PPLANE is used",
                     ));
                 }
-                SectionSpec::Beam { .. } => {
-                    report.record(ReportItem::unsupported_physics(
-                        "PBEAM",
-                        "Beam sections are not exported in Tier 1 NASTRAN exporter",
+                SectionSpec::Rod {
+                    area,
+                    torsional_constant,
+                    stress_coeff_c,
+                    nsm,
+                } => {
+                    write_card(
+                        &mut out,
+                        "PROD",
+                        &[
+                            pid_ext.to_string(),
+                            mid_ext.to_string(),
+                            fmt_f64(area, options.nastran_field_format),
+                            fmt_f64(torsional_constant, options.nastran_field_format),
+                            fmt_f64(stress_coeff_c, options.nastran_field_format),
+                            fmt_f64(nsm, options.nastran_field_format),
+                        ],
+                        options.nastran_field_format,
+                    );
+                    report.record(ReportItem::exact(
+                        "PROD",
+                        Some(format!("Property({pid_ext})")),
+                        "1D rod property",
+                    ));
+                }
+                SectionSpec::Beam {
+                    area,
+                    iy,
+                    iz,
+                    j,
+                    nsm,
+                    ..
+                } => {
+                    write_card(
+                        &mut out,
+                        "PBAR",
+                        &[
+                            pid_ext.to_string(),
+                            mid_ext.to_string(),
+                            fmt_f64(area, options.nastran_field_format),
+                            fmt_f64(iy, options.nastran_field_format),
+                            fmt_f64(iz, options.nastran_field_format),
+                            fmt_f64(j, options.nastran_field_format),
+                            fmt_f64(nsm, options.nastran_field_format),
+                        ],
+                        options.nastran_field_format,
+                    );
+                    report.record(ReportItem::exact(
+                        "PBAR",
+                        Some(format!("Property({pid_ext})")),
+                        "1D bar/beam property",
                     ));
                 }
             }
@@ -774,6 +833,7 @@ fn pload4_face_nodes<F: Fn(NodeId) -> i64>(
         return (None, None);
     };
     match cell_type {
+        CellType::Line2 => (None, None),
         CellType::Tet4 | CellType::Tet10 => {
             let g1 = ext_node(vtk_nodes[face[0]]);
             let opp = (0..4)

@@ -26,9 +26,10 @@ pub struct FrameId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GroupId(pub u32);
 
-/// Supported v0.1 solid element topologies following canonical VTK/CGNS node ordering.
+/// Supported solid, shell, and 1D structural element topologies following canonical VTK/CGNS ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CellType {
+    Line2,
     Tri3,
     Quad4,
     Quad8,
@@ -38,6 +39,7 @@ pub enum CellType {
     Hex20,
 }
 
+const LINE2_COORDS: [[f64; 3]; 2] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
 const TRI3_COORDS: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
 const QUAD4_COORDS: [[f64; 3]; 4] = [
     [-1.0, -1.0, 0.0],
@@ -106,6 +108,7 @@ const HEX20_COORDS: [[f64; 3]; 20] = [
     [-1.0, 1.0, 0.0],
 ];
 
+const LINE2_FACES: [&[usize]; 0] = [];
 const TRI3_FACES: [&[usize]; 3] = [&[0, 1], &[1, 2], &[2, 0]];
 const QUAD4_FACES: [&[usize]; 4] = [&[0, 1], &[1, 2], &[2, 3], &[3, 0]];
 const QUAD8_FACES: [&[usize]; 4] = [&[0, 1, 4], &[1, 2, 5], &[2, 3, 6], &[3, 0, 7]];
@@ -136,6 +139,7 @@ const HEX20_FACES: [&[usize]; 6] = [
 impl CellType {
     pub fn num_nodes(&self) -> usize {
         match self {
+            Self::Line2 => 2,
             Self::Tri3 => 3,
             Self::Quad4 => 4,
             Self::Quad8 => 8,
@@ -148,6 +152,7 @@ impl CellType {
 
     pub fn dimension(&self) -> usize {
         match self {
+            Self::Line2 => 1,
             Self::Tri3 | Self::Quad4 | Self::Quad8 => 2,
             Self::Tet4 | Self::Tet10 | Self::Hex8 | Self::Hex20 => 3,
         }
@@ -156,6 +161,7 @@ impl CellType {
     /// Standard VTK cell type ID for Binary VTU export.
     pub fn vtk_cell_type_id(&self) -> u8 {
         match self {
+            Self::Line2 => 3,
             Self::Tri3 => 5,
             Self::Quad4 => 9,
             Self::Quad8 => 23,
@@ -169,6 +175,7 @@ impl CellType {
     /// Canonical VTK reference-element node coordinates.
     pub fn reference_node_coords(&self) -> &'static [[f64; 3]] {
         match self {
+            Self::Line2 => &LINE2_COORDS,
             Self::Tri3 => &TRI3_COORDS,
             Self::Quad4 => &QUAD4_COORDS,
             Self::Quad8 => &QUAD8_COORDS,
@@ -182,6 +189,7 @@ impl CellType {
     /// Canonical outward-oriented boundary edges (2D) or faces (3D).
     pub fn canonical_faces(&self) -> &'static [&'static [usize]] {
         match self {
+            Self::Line2 => &LINE2_FACES,
             Self::Tri3 => &TRI3_FACES,
             Self::Quad4 => &QUAD4_FACES,
             Self::Quad8 => &QUAD8_FACES,
@@ -225,8 +233,40 @@ impl Solid3DFormulation {
     }
 }
 
+/// Per-element 1D structural member orientation, end pin releases, and rigid end offsets
+/// (for `CellType::Line2` `CBAR` / `CBEAM` elements).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Line2ElementAux {
+    /// Orientation vector `v` in global Cartesian coordinates lying in Plane 1 (`e1-e2`).
+    pub v_orient: [f64; 3],
+    /// End-A local DOF release bitmask (bits 0..5 = local DOFs 1..6: `u1, v2, v3, th1, th2, th3`).
+    #[serde(default)]
+    pub pa: u8,
+    /// End-B local DOF release bitmask (bits 0..5 = local DOFs 1..6: `u1, v2, v3, th1, th2, th3`).
+    #[serde(default)]
+    pub pb: u8,
+    /// End-A rigid end offset vector `w_A` in global Cartesian coordinates (`x_A' = x_A + wa`).
+    #[serde(default)]
+    pub wa: [f64; 3],
+    /// End-B rigid end offset vector `w_B` in global Cartesian coordinates (`x_B' = x_B + wb`).
+    #[serde(default)]
+    pub wb: [f64; 3],
+}
+
+impl Default for Line2ElementAux {
+    fn default() -> Self {
+        Self {
+            v_orient: [0.0, 1.0, 0.0],
+            pa: 0,
+            pb: 0,
+            wa: [0.0; 3],
+            wb: [0.0; 3],
+        }
+    }
+}
+
 /// Contiguous element block bucketed by `(CellType, PropertyId)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElementBlock {
     pub cell_type: CellType,
     pub property_id: PropertyId,
@@ -236,6 +276,9 @@ pub struct ElementBlock {
     /// 3D solid element formulation (used for `Hex8` blocks; defaults to `Standard`).
     #[serde(default, skip_serializing_if = "Solid3DFormulation::is_default")]
     pub solid3d_formulation: Solid3DFormulation,
+    /// Optional per-element 1D orientation/release/offset metadata for `CellType::Line2` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line2_aux: Vec<Line2ElementAux>,
 }
 
 impl ElementBlock {
@@ -246,6 +289,7 @@ impl ElementBlock {
             elem_ids: Vec::new(),
             connectivity: Vec::new(),
             solid3d_formulation: Solid3DFormulation::Standard,
+            line2_aux: Vec::new(),
         }
     }
 
@@ -272,6 +316,29 @@ impl ElementBlock {
         Ok(())
     }
 
+    /// Appends a 2-node 1D structural element together with its per-element orientation/release/offset metadata.
+    pub fn push_line2_element(
+        &mut self,
+        elem_id: ElemId,
+        nodes: [NodeId; 2],
+        aux: Line2ElementAux,
+    ) -> KernelResult<()> {
+        if self.cell_type != CellType::Line2 {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "push_line2_element requires CellType::Line2, got {:?}",
+                    self.cell_type
+                ),
+            ));
+        }
+        self.elem_ids.push(elem_id);
+        self.connectivity.extend_from_slice(&nodes);
+        self.line2_aux.push(aux);
+        Ok(())
+    }
+
     pub fn num_elems(&self) -> usize {
         self.elem_ids.len()
     }
@@ -280,6 +347,10 @@ impl ElementBlock {
         let npe = self.cell_type.num_nodes();
         let start = local_idx * npe;
         &self.connectivity[start..start + npe]
+    }
+
+    pub fn line2_aux_of(&self, local_idx: usize) -> Option<&Line2ElementAux> {
+        self.line2_aux.get(local_idx)
     }
 
     pub fn validate(&self, num_nodes: usize) -> KernelResult<()> {
@@ -294,6 +365,41 @@ impl ElementBlock {
                     expected
                 ),
             ));
+        }
+        if !self.line2_aux.is_empty() {
+            if self.cell_type != CellType::Line2 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "line2_aux is only valid on CellType::Line2 blocks, got {:?}",
+                        self.cell_type
+                    ),
+                ));
+            }
+            if self.line2_aux.len() != self.elem_ids.len() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "ElementBlock line2_aux length {} != num_elems ({})",
+                        self.line2_aux.len(),
+                        self.elem_ids.len()
+                    ),
+                ));
+            }
+            for (idx, aux) in self.line2_aux.iter().enumerate() {
+                if aux.v_orient.iter().any(|v| !v.is_finite())
+                    || aux.wa.iter().any(|v| !v.is_finite())
+                    || aux.wb.iter().any(|v| !v.is_finite())
+                {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Line2ElementAux at index {idx} contains non-finite value"),
+                    ));
+                }
+            }
         }
         for &nid in &self.connectivity {
             if nid.0 >= num_nodes {
@@ -591,6 +697,7 @@ mod tests {
     #[test]
     fn vtk_canonical_cells_have_consistent_coords_and_outward_faces() {
         let all_cells = [
+            CellType::Line2,
             CellType::Tri3,
             CellType::Quad4,
             CellType::Quad8,

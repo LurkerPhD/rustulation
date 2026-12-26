@@ -180,6 +180,8 @@ fn m0_end_to_end_protocol_wiring() {
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case.validate().unwrap();
 

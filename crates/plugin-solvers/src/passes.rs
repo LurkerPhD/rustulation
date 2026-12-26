@@ -314,6 +314,95 @@ fn extract_diagonal(matrix: &CscMatrix) -> Vec<f64> {
     diag
 }
 
+fn lookup_csc_entry(matrix: &CscMatrix, row: usize, col: usize) -> f64 {
+    let start = matrix.col_ptrs()[col];
+    let end = matrix.col_ptrs()[col + 1];
+    let rows = &matrix.row_indices()[start..end];
+    match rows.binary_search(&row) {
+        Ok(offset) => matrix.values()[start + offset],
+        Err(_) => 0.0,
+    }
+}
+
+fn lookup_symmetric_entry(matrix: &CscMatrix, i: usize, j: usize) -> f64 {
+    match matrix.storage() {
+        MatrixStorage::General => lookup_csc_entry(matrix, i, j),
+        MatrixStorage::SymmetricLower => {
+            let (r, c) = if i >= j { (i, j) } else { (j, i) };
+            lookup_csc_entry(matrix, r, c)
+        }
+        MatrixStorage::SymmetricUpper => {
+            let (r, c) = if i <= j { (i, j) } else { (j, i) };
+            lookup_csc_entry(matrix, r, c)
+        }
+    }
+}
+
+/// Cyclic Jacobi eigendecomposition for an `m x m` (`m <= 3`) symmetric matrix.
+/// Returns `(eigenvalues, eigenvectors_columns)` where `vecs[row][mode]`.
+fn symmetric_eigen_small(a_in: &[[f64; 3]; 3], m: usize) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut a = *a_in;
+    let mut v = [[0.0; 3]; 3];
+    for i in 0..m {
+        v[i][i] = 1.0;
+    }
+    for _sweep in 0..60 {
+        let mut max_off = 0.0_f64;
+        for p in 0..m {
+            for q in (p + 1)..m {
+                max_off = max_off.max(a[p][q].abs());
+            }
+        }
+        if max_off <= 1e-15 * (0..m).map(|i| a[i][i].abs()).fold(1.0_f64, f64::max) {
+            break;
+        }
+        for p in 0..m {
+            for q in (p + 1)..m {
+                let apq = a[p][q];
+                if apq.abs() < 1e-30 {
+                    continue;
+                }
+                let app = a[p][p];
+                let aqq = a[q][q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                for r in 0..m {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = a[r][p];
+                    let arq = a[r][q];
+                    a[r][p] = c * arp - s * arq;
+                    a[p][r] = a[r][p];
+                    a[r][q] = s * arp + c * arq;
+                    a[q][r] = a[r][q];
+                }
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for r in 0..m {
+                    let vrp = v[r][p];
+                    let vrq = v[r][q];
+                    v[r][p] = c * vrp - s * vrq;
+                    v[r][q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let mut eigs = [0.0; 3];
+    for i in 0..m {
+        eigs[i] = a[i][i];
+    }
+    (eigs, v)
+}
+
 fn build_constraint_blocks_from_set(
     cset: &ConstraintSet,
     layout: &DofLayout,
@@ -939,9 +1028,13 @@ pub struct AutoSpcReport {
 }
 
 /// Automatically detects and constrains zero/near-zero diagonal DOFs (`|K_ii| <= diag_tol`)
-/// to `0.0` via elimination, emitting structured metadata/events and restoring `0.0` in `backward`.
+/// and (when nodal 2×2/3×3 translational/rotational blocks are supplied) rank-deficient
+/// nodal stiffness blocks (NASTRAN GPST `|λ_k| <= ratio_tol * λ_max`) to `0.0` via elimination,
+/// emitting structured metadata/events and restoring `0.0` in `backward`.
 pub struct AutoSpcPass {
     diag_tol: f64,
+    nodal_blocks: Vec<Vec<usize>>,
+    block_ratio_tol: f64,
     event_sink: Option<Arc<dyn EventSink>>,
     last_report: Mutex<Option<AutoSpcReport>>,
 }
@@ -957,9 +1050,21 @@ impl AutoSpcPass {
         }
         Ok(Self {
             diag_tol,
+            nodal_blocks: Vec::new(),
+            block_ratio_tol: 1e-8,
             event_sink: None,
             last_report: Mutex::new(None),
         })
+    }
+
+    /// Attaches nodal 2×2/3×3 translational and rotational DOF blocks (in reduced-system indexing)
+    /// for NASTRAN GPST-style grid-point singularity detection (`|λ_k| <= ratio_tol * λ_max`).
+    pub fn with_nodal_blocks(mut self, blocks: Vec<Vec<usize>>, ratio_tol: f64) -> Self {
+        self.nodal_blocks = blocks;
+        if ratio_tol.is_finite() && ratio_tol >= 0.0 {
+            self.block_ratio_tol = ratio_tol;
+        }
+        self
     }
 
     pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
@@ -1021,12 +1126,76 @@ impl SystemPass for AutoSpcPass {
         }
         let diag = extract_diagonal(&sys.matrix);
 
-        let mut constrained_dofs = Vec::new();
         let mut is_fixed = vec![false; n];
         for (dof, &d_val) in diag.iter().enumerate() {
             if d_val.abs() <= self.diag_tol {
-                constrained_dofs.push((dof, d_val));
                 is_fixed[dof] = true;
+            }
+        }
+
+        // Optional NASTRAN GPST 2×2 / 3×3 nodal block singularity test (only on PSD blocks):
+        // Because K is symmetric PSD, any zero eigenvalue of a nodal principal submatrix K_bb
+        // mathematically guarantees a global nullspace vector of K (zero false positives!).
+        if !self.nodal_blocks.is_empty() && self.block_ratio_tol > 0.0 {
+            for block in &self.nodal_blocks {
+                let active: Vec<usize> = block
+                    .iter()
+                    .copied()
+                    .filter(|&d| d < n && !is_fixed[d])
+                    .collect();
+                let m = active.len();
+                if m < 2 || m > 3 {
+                    continue;
+                }
+                let mut sub = [[0.0_f64; 3]; 3];
+                for a in 0..m {
+                    let da = active[a];
+                    for b in a..m {
+                        let db = active[b];
+                        let val = lookup_symmetric_entry(&sys.matrix, da, db);
+                        sub[a][b] = val;
+                        sub[b][a] = val;
+                    }
+                }
+                let (eigs, vecs) = symmetric_eigen_small(&sub, m);
+                let lmax = eigs[..m].iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                if lmax <= self.diag_tol {
+                    for &d in &active {
+                        is_fixed[d] = true;
+                    }
+                    continue;
+                }
+                let thresh = self.block_ratio_tol * lmax;
+                let mut local_fixed = [false; 3];
+                for mode_idx in 0..m {
+                    if eigs[mode_idx].abs() <= thresh {
+                        // Pick the unfixed DOF in this nodal block with largest |v[a]|
+                        // (tie-breaking toward highest component index, matching NASTRAN/MYSTRAN).
+                        let mut best_a = None;
+                        let mut best_mag = -1.0_f64;
+                        for a in 0..m {
+                            if local_fixed[a] {
+                                continue;
+                            }
+                            let mag = vecs[a][mode_idx].abs();
+                            if mag >= best_mag - 1e-12 {
+                                best_mag = mag;
+                                best_a = Some(a);
+                            }
+                        }
+                        if let Some(a) = best_a {
+                            local_fixed[a] = true;
+                            is_fixed[active[a]] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut constrained_dofs = Vec::new();
+        for dof in 0..n {
+            if is_fixed[dof] {
+                constrained_dofs.push((dof, diag[dof]));
             }
         }
 

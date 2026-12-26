@@ -25,6 +25,12 @@ use kits::variational::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::beam::{
+    beam_body_forces_global, beam_geometry, beam_global_stiffness, beam_pload1_global,
+    beam_recover, rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12,
+    rod_recover_6, rod_stiffness_12x12, rod_stiffness_6x6, BeamMaterial, BeamProperties,
+    RodProperties,
+};
 use crate::constraints::assemble_constraint_matrices;
 use crate::hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
@@ -74,6 +80,7 @@ use crate::tri3::{
 /// Returns the canonical number of Gauss integration points per element for `cell_type`.
 pub fn gauss_points_per_cell(cell_type: CellType) -> usize {
     match cell_type {
+        CellType::Line2 => 1,
         CellType::Tri3 => 1,
         CellType::Quad4 => 4,
         CellType::Quad8 => 9,
@@ -470,6 +477,11 @@ impl FemAssembler {
         let mut builder = DofLayoutBuilder::new();
         for block in &mesh.blocks {
             match block.cell_type {
+                CellType::Line2 => {
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+                    }
+                }
                 CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
@@ -549,6 +561,30 @@ impl FemAssembler {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
                     }
                 }
+                SectionSpec::Rod {
+                    torsional_constant, ..
+                } => {
+                    if torsional_constant > 0.0 {
+                        const ROD_6DOFS: [DofKind; 6] = [
+                            DofKind::Tx,
+                            DofKind::Ty,
+                            DofKind::Tz,
+                            DofKind::Rx,
+                            DofKind::Ry,
+                            DofKind::Rz,
+                        ];
+                        for &nid in &block.connectivity {
+                            builder.activate_node_dofs(nid, &ROD_6DOFS);
+                        }
+                    } else {
+                        for &nid in &block.connectivity {
+                            builder.activate_node_dofs(
+                                nid,
+                                &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+                            );
+                        }
+                    }
+                }
                 SectionSpec::Beam { .. } => {
                     const BEAM_6DOFS: [DofKind; 6] = [
                         DofKind::Tx,
@@ -600,9 +636,14 @@ impl FemAssembler {
                     format!("Missing PropertySpec for {:?}", block.property_id),
                 )
             })?;
-            let model = self.resolve_material(prop.material_id)?;
             let num_gp = block.num_elems() * gauss_points_per_cell(block.cell_type);
-            let num_vars = model.state_layout().num_vars();
+            let num_vars = if prop.section.is_1d() {
+                0
+            } else {
+                self.resolve_material(prop.material_id)?
+                    .state_layout()
+                    .num_vars()
+            };
             blocks.push(BlockMaterialState {
                 block_index,
                 num_gp,
@@ -957,11 +998,39 @@ impl FemAssembler {
         f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let is_shell = case
-            .properties
-            .get(&block.property_id)
-            .map(|p| p.section.is_shell())
-            .unwrap_or(false);
+        let section_opt = case.properties.get(&block.property_id).map(|p| p.section);
+        if let Some(SectionSpec::Rod { .. }) = section_opt {
+            return self.eval_rod_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            );
+        }
+        if let Some(SectionSpec::Beam { .. }) = section_opt {
+            return self.eval_beam_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                builder,
+                f_int,
+                load_set,
+                f_ext,
+                want_recovery,
+            );
+        }
+
+        let is_shell = section_opt.map(|s| s.is_shell()).unwrap_or(false);
         if is_shell {
             return match block.cell_type {
                 CellType::Tri3 => self.eval_shell_tri3_block(
@@ -1012,6 +1081,11 @@ impl FemAssembler {
         }
 
         match block.cell_type {
+            CellType::Line2 => Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::UnsupportedElement,
+                "CellType::Line2 requires SectionSpec::Rod or SectionSpec::Beam",
+            )),
             CellType::Tri3 => self.eval_tri3_block(
                 case,
                 block_index,
@@ -2704,6 +2778,365 @@ impl FemAssembler {
         Ok((sc, prop.material_id))
     }
 
+    fn resolve_1d_material(
+        &self,
+        case: &CaseIR,
+        mat_id: MaterialId,
+    ) -> KernelResult<BeamMaterial> {
+        let spec = case.materials.get(&mat_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("Missing MaterialSpec for {:?}", mat_id),
+            )
+        })?;
+        let e_param = spec
+            .params
+            .get("E")
+            .or_else(|| spec.params.get("e"))
+            .or_else(|| spec.params.get("youngs_modulus"))
+            .copied();
+        let g_param = spec
+            .params
+            .get("G")
+            .or_else(|| spec.params.get("g"))
+            .or_else(|| spec.params.get("shear_modulus"))
+            .copied();
+        let nu_param = spec
+            .params
+            .get("nu")
+            .or_else(|| spec.params.get("poissons_ratio"))
+            .copied();
+
+        let (e, g) = match (e_param, g_param, nu_param) {
+            (Some(e), Some(g), _) => (e, g),
+            (Some(e), None, Some(nu)) => (e, e / (2.0 * (1.0 + nu))),
+            (Some(e), None, None) => (e, 0.0),
+            (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), g),
+            (None, Some(g), None) => (0.0, g),
+            (None, None, _) => {
+                // Fallback to registered ConstitutiveModel (e.g. unit test models with empty params)
+                let c = self.resolve_plane_stress_3x3(mat_id, 1.0)?;
+                let g_val = c[2][2];
+                let nu_val = if c[0][0].abs() > 1e-30 {
+                    c[0][1] / c[0][0]
+                } else {
+                    0.0
+                };
+                let e_val = c[0][0] * (1.0 - nu_val * nu_val);
+                (e_val, g_val)
+            }
+        };
+        if !e.is_finite() || !g.is_finite() || e < 0.0 || g < 0.0 {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("Invalid 1D material moduli E={e}, G={g} for {:?}", mat_id),
+            ));
+        }
+        Ok(BeamMaterial { e, g })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_rod_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        if block.cell_type != CellType::Line2 {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::UnsupportedElement,
+                format!("SectionSpec::Rod requires CellType::Line2, got {:?}", block.cell_type),
+            ));
+        }
+        let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing PropertySpec for {:?}", block.property_id),
+            )
+        })?;
+        let SectionSpec::Rod {
+            area,
+            torsional_constant,
+            stress_coeff_c,
+            nsm,
+        } = prop.section
+        else {
+            unreachable!()
+        };
+        let mat = self.resolve_1d_material(case, prop.material_id)?;
+        let props = RodProperties {
+            area,
+            j: torsional_constant,
+            stress_coeff_c,
+            nsm,
+        };
+        let has_torsion = torsional_constant > 0.0;
+        let bf_area_scale = if area > 0.0 { area } else { 1.0 };
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+
+        let mut gauss_coords = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+        let mut strains = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+        let mut stresses = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+
+        for e in 0..num_elems {
+            let nodes = block.nodes_of(e);
+            let coords = node_coords_3d::<2>(&case.mesh, nodes);
+            let geom = rod_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+
+            if has_torsion {
+                let dofs = shell_elem_dofs::<2, 12>(dof_layout, nodes)?;
+                if let Some(b) = builder.as_deref_mut() {
+                    let ke = rod_stiffness_12x12(&geom, mat, props);
+                    b.add_element_matrix(&dofs, &ke);
+                }
+                if f_int.is_some() || want_recovery {
+                    let u_e = gather_dofs::<12>(u, &dofs);
+                    let (fe, eps, sig) = rod_recover_12(&geom, mat, props, &u_e);
+                    if let Some(fi) = f_int.as_deref_mut() {
+                        for a in 0..12 {
+                            fi[dofs[a]] += fe[a];
+                        }
+                    }
+                    if want_recovery {
+                        gauss_coords.push(geom.midpoint);
+                        strains.push(eps);
+                        stresses.push(sig);
+                    }
+                }
+                if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+                    for bf in &ls.body_forces {
+                        if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                            continue;
+                        }
+                        validate_body_force(bf.force_per_vol)?;
+                        let f_line = [
+                            bf.force_per_vol[0] * bf_area_scale,
+                            bf.force_per_vol[1] * bf_area_scale,
+                            bf.force_per_vol[2] * bf_area_scale,
+                        ];
+                        let fe = rod_body_forces_12(&geom, f_line);
+                        for a in 0..12 {
+                            fext[dofs[a]] += fe[a];
+                        }
+                    }
+                }
+            } else {
+                let dofs = solid3d_elem_dofs::<2, 6>(dof_layout, nodes)?;
+                if let Some(b) = builder.as_deref_mut() {
+                    let ke = rod_stiffness_6x6(&geom, mat, props);
+                    b.add_element_matrix(&dofs, &ke);
+                }
+                if f_int.is_some() || want_recovery {
+                    let u_e = gather_dofs::<6>(u, &dofs);
+                    let (fe, eps, sig) = rod_recover_6(&geom, mat, props, &u_e);
+                    if let Some(fi) = f_int.as_deref_mut() {
+                        for a in 0..6 {
+                            fi[dofs[a]] += fe[a];
+                        }
+                    }
+                    if want_recovery {
+                        gauss_coords.push(geom.midpoint);
+                        strains.push(eps);
+                        stresses.push(sig);
+                    }
+                }
+                if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+                    for bf in &ls.body_forces {
+                        if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                            continue;
+                        }
+                        validate_body_force(bf.force_per_vol)?;
+                        let f_line = [
+                            bf.force_per_vol[0] * bf_area_scale,
+                            bf.force_per_vol[1] * bf_area_scale,
+                            bf.force_per_vol[2] * bf_area_scale,
+                        ];
+                        let fe = rod_body_forces_6(&geom, f_line);
+                        for a in 0..6 {
+                            fext[dofs[a]] += fe[a];
+                        }
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|_| BlockMaterialState {
+            block_index,
+            num_gp: num_elems,
+            num_vars: 0,
+            data: Vec::new(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: prop.material_id,
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_beam_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        if block.cell_type != CellType::Line2 {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::UnsupportedElement,
+                format!("SectionSpec::Beam requires CellType::Line2, got {:?}", block.cell_type),
+            ));
+        }
+        let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing PropertySpec for {:?}", block.property_id),
+            )
+        })?;
+        let SectionSpec::Beam {
+            area,
+            iy,
+            iz,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+        } = prop.section
+        else {
+            unreachable!()
+        };
+        let mat = self.resolve_1d_material(case, prop.material_id)?;
+        let props = BeamProperties {
+            area,
+            i1: iy,
+            i2: iz,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+        };
+        let bf_area_scale = if area > 0.0 { area } else { 1.0 };
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+
+        let mut gauss_coords = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+        let mut strains = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+        let mut stresses = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
+
+        for e in 0..num_elems {
+            let nodes = block.nodes_of(e);
+            let dofs = shell_elem_dofs::<2, 12>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<2>(&case.mesh, nodes);
+            let aux = block.line2_aux_of(e).copied().unwrap_or_default();
+            let geom = beam_geometry(
+                &coords,
+                aux.v_orient,
+                aux.wa,
+                aux.wb,
+                aux.pa,
+                aux.pb,
+                Some(block.elem_ids[e]),
+                external_elem_ids[e],
+            )?;
+
+            if let Some(b) = builder.as_deref_mut() {
+                let ke = beam_global_stiffness(&geom, mat, props);
+                b.add_element_matrix(&dofs, &ke);
+            }
+            if f_int.is_some() || want_recovery {
+                let u_e = gather_dofs::<12>(u, &dofs);
+                let (fe, eps, sig) = beam_recover(&geom, mat, props, &u_e);
+                if let Some(fi) = f_int.as_deref_mut() {
+                    for a in 0..12 {
+                        fi[dofs[a]] += fe[a];
+                    }
+                }
+                if want_recovery {
+                    gauss_coords.push(geom.midpoint);
+                    strains.push(eps);
+                    stresses.push(sig);
+                }
+            }
+            if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    let f_line = [
+                        bf.force_per_vol[0] * bf_area_scale,
+                        bf.force_per_vol[1] * bf_area_scale,
+                        bf.force_per_vol[2] * bf_area_scale,
+                    ];
+                    let fe = beam_body_forces_global(&geom, mat, props, f_line);
+                    for a in 0..12 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|_| BlockMaterialState {
+            block_index,
+            num_gp: num_elems,
+            num_vars: 0,
+            data: Vec::new(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: prop.material_id,
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_shell_tri3_block(
         &self,
@@ -3248,12 +3681,19 @@ fn estimate_triplet_capacity_for_case(case: &CaseIR, storage: MatrixStorage) -> 
         .blocks
         .iter()
         .map(|b| {
-            let is_shell = case
-                .properties
-                .get(&b.property_id)
-                .map(|p| p.section.is_shell())
-                .unwrap_or(false);
-            let dof_per_node = if is_shell { 6 } else { b.cell_type.dimension() };
+            let dof_per_node = match case.properties.get(&b.property_id).map(|p| p.section) {
+                Some(SectionSpec::Shell { .. }) | Some(SectionSpec::Beam { .. }) => 6,
+                Some(SectionSpec::Rod {
+                    torsional_constant, ..
+                }) => {
+                    if torsional_constant > 0.0 {
+                        6
+                    } else {
+                        3
+                    }
+                }
+                _ => b.cell_type.dimension(),
+            };
             let edofs = b.cell_type.num_nodes() * dof_per_node;
             let per_elem = match storage {
                 MatrixStorage::General => edofs * edofs,
@@ -3546,6 +3986,13 @@ impl FemAssembler {
             })?;
 
             match block.cell_type {
+                CellType::Line2 => {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::UnsupportedElement,
+                        "SurfaceTraction is not supported on 1D CellType::Line2 elements (use line_loads)",
+                    ));
+                }
                 CellType::Tri3 | CellType::Quad4 => {
                     let (_, thickness, _) =
                         resolve_2d_section(case, block.property_id, block.cell_type)?;
@@ -3763,6 +4210,13 @@ impl FemAssembler {
             })?;
 
             match block.cell_type {
+                CellType::Line2 => {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::UnsupportedElement,
+                        "VaryingSurfaceTraction is not supported on 1D CellType::Line2 elements (use line_loads)",
+                    ));
+                }
                 CellType::Tri3 | CellType::Quad4 => {
                     if vtr.corner_tractions.len() != 2 {
                         return Err(domain_error(
@@ -3962,6 +4416,84 @@ impl FemAssembler {
             }
         }
 
+        for ll in &load_set.line_loads {
+            let &(b_idx, local_idx) = elem_lookup.get(&ll.elem).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("LineDistributedLoad (PLOAD1) references unknown {:?}", ll.elem),
+                )
+            })?;
+            let block = &case.mesh.blocks[b_idx];
+            if block.cell_type != CellType::Line2 {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::UnsupportedElement,
+                    format!(
+                        "LineDistributedLoad (PLOAD1) requires CellType::Line2 beam, got {:?}",
+                        block.cell_type
+                    ),
+                ));
+            }
+            let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing PropertySpec for {:?}", block.property_id),
+                )
+            })?;
+            let SectionSpec::Beam {
+                area,
+                iy,
+                iz,
+                j,
+                i12,
+                k1,
+                k2,
+                nsm,
+            } = prop.section
+            else {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::UnsupportedElement,
+                    format!(
+                        "LineDistributedLoad (PLOAD1) requires SectionSpec::Beam, got {:?}",
+                        prop.section
+                    ),
+                ));
+            };
+            let mat = self.resolve_1d_material(case, prop.material_id)?;
+            let props = BeamProperties {
+                area,
+                i1: iy,
+                i2: iz,
+                j,
+                i12,
+                k1,
+                k2,
+                nsm,
+            };
+            let nodes = block.nodes_of(local_idx);
+            let dofs = shell_elem_dofs::<2, 12>(layout, nodes)?;
+            let coords = node_coords_3d::<2>(&case.mesh, nodes);
+            let aux = block.line2_aux_of(local_idx).copied().unwrap_or_default();
+            let ext_id = case.mesh.external_ids.external_elem_id(ll.elem);
+            let geom = beam_geometry(
+                &coords,
+                aux.v_orient,
+                aux.wa,
+                aux.wb,
+                aux.pa,
+                aux.pb,
+                Some(ll.elem),
+                ext_id,
+            )?;
+            let fe = beam_pload1_global(&geom, mat, props, ll)?;
+            for a in 0..12 {
+                f_ext[dofs[a]] += fe[a];
+            }
+        }
+
         Ok(())
     }
 
@@ -4058,6 +4590,11 @@ impl FemAssembler {
         })?;
 
         match block.cell_type {
+            CellType::Line2 => Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::UnsupportedElement,
+                "SurfacePressure is not supported on 1D CellType::Line2 elements",
+            )),
             CellType::Tri3 | CellType::Quad4 => {
                 let (_, thickness, _) =
                     resolve_2d_section(case, block.property_id, block.cell_type)?;

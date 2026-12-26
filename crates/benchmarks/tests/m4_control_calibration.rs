@@ -143,6 +143,7 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
         ],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -177,6 +178,8 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     case.validate().expect("valid uniaxial plate CaseIR");
     case

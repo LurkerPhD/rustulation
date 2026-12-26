@@ -74,14 +74,76 @@ pub enum SectionSpec {
         #[serde(default)]
         z_offset: f64,
     },
+    /// 2-node 3D axial + torsional rod (`CROD` / `CONROD` + `PROD`).
+    Rod {
+        area: f64,
+        #[serde(default)]
+        torsional_constant: f64,
+        #[serde(default)]
+        stress_coeff_c: f64,
+        #[serde(default)]
+        nsm: f64,
+    },
+    /// 2-node 3D Euler-Bernoulli / Timoshenko beam (`CBAR` / `CBEAM` + `PBAR`/`PBARL`/`PBEAM`/`PBEAML`).
+    ///
+    /// NASTRAN QRG Plane 1/2 convention:
+    /// - `iy` = `I1`: area moment of inertia for bending in Plane 1 (`e1-e2` plane, about `e3`).
+    /// - `iz` = `I2`: area moment of inertia for bending in Plane 2 (`e1-e3` plane, about `e2`).
+    /// - `j` = `J`: torsional constant.
+    /// - `i12` = `I12`: product of inertia (`∫ y z dA`, default `0.0`).
+    /// - `k1`, `k2`: Timoshenko shear area factors `K1`, `K2` (`None` = Euler-Bernoulli rigid shear).
+    /// - `nsm`: non-structural mass per unit length.
     Beam {
         area: f64,
         iy: f64,
         iz: f64,
+        #[serde(default)]
+        j: f64,
+        #[serde(default)]
+        i12: f64,
+        #[serde(default)]
+        k1: Option<f64>,
+        #[serde(default)]
+        k2: Option<f64>,
+        #[serde(default)]
+        nsm: f64,
     },
 }
 
 impl SectionSpec {
+    /// Convenience constructor for a uniform Euler-Bernoulli / Timoshenko 3D beam.
+    pub fn beam(
+        area: f64,
+        i1: f64,
+        i2: f64,
+        j: f64,
+        i12: f64,
+        k1: Option<f64>,
+        k2: Option<f64>,
+        nsm: f64,
+    ) -> Self {
+        Self::Beam {
+            area,
+            iy: i1,
+            iz: i2,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+        }
+    }
+
+    /// Convenience constructor for a 3D axial + torsional rod.
+    pub fn rod(area: f64, torsional_constant: f64, stress_coeff_c: f64, nsm: f64) -> Self {
+        Self::Rod {
+            area,
+            torsional_constant,
+            stress_coeff_c,
+            nsm,
+        }
+    }
+
     /// Convenience constructor for a standard isotropic Mindlin-Reissner bending shell
     /// (`MID1 = MID2 = MID3 = mat_id`, `12I/T^3 = 1.0`, `TS/T = 5/6`, `K6ROT = 100.0`).
     pub fn shell_mindlin(thickness: f64, mat_id: MaterialId) -> Self {
@@ -131,12 +193,27 @@ impl SectionSpec {
         matches!(self, Self::Shell { .. })
     }
 
+    /// Returns `true` for `SectionSpec::Beam`.
+    pub fn is_beam(&self) -> bool {
+        matches!(self, Self::Beam { .. })
+    }
+
+    /// Returns `true` for `SectionSpec::Rod`.
+    pub fn is_rod(&self) -> bool {
+        matches!(self, Self::Rod { .. })
+    }
+
+    /// Returns `true` for 1D structural sections (`SectionSpec::Rod` or `SectionSpec::Beam`).
+    pub fn is_1d(&self) -> bool {
+        self.is_beam() || self.is_rod()
+    }
+
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
         match *self {
             Self::Solid2DPlaneStress { thickness } => Some(AnalysisMode::PlaneStress { thickness }),
             Self::Solid2DPlaneStrain => Some(AnalysisMode::PlaneStrain),
             Self::Solid3D => Some(AnalysisMode::Solid3D),
-            Self::Shell { .. } | Self::Beam { .. } => None,
+            Self::Shell { .. } | Self::Rod { .. } | Self::Beam { .. } => None,
         }
     }
 }
@@ -262,6 +339,49 @@ pub struct BodyForce {
     pub force_per_vol: [f64; 3],
 }
 
+/// Direction and reference frame of a 1D `PLOAD1` distributed/concentrated beam load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LineLoadType {
+    Fx,
+    Fy,
+    Fz,
+    Fxe,
+    Fye,
+    Fze,
+    Mx,
+    My,
+    Mz,
+    Mxe,
+    Mye,
+    Mze,
+}
+
+/// Position and intensity scaling convention of a 1D `PLOAD1` load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LineLoadScale {
+    /// Actual distance along element axis (`0 <= x <= L`), intensity per unit element length.
+    Le,
+    /// Fractional distance along element axis (`0 <= x <= 1`), intensity per unit element length.
+    Fr,
+    /// Actual distance along projected length, intensity per unit projected length.
+    Lepr,
+    /// Fractional distance along element axis (`0 <= x <= 1`), intensity per unit projected length.
+    Frpr,
+}
+
+/// Distributed (trapezoidal) or concentrated line load on a 1D `CBAR`/`CBEAM` element (`PLOAD1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LineDistributedLoad {
+    pub elem: ElemId,
+    pub load_type: LineLoadType,
+    pub scale: LineLoadScale,
+    pub x1: f64,
+    pub p1: f64,
+    /// When `None`, represents a concentrated force/moment `p1` at position `x1`.
+    pub x2: Option<f64>,
+    pub p2: f64,
+}
+
 /// Named load set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoadSet {
@@ -272,6 +392,8 @@ pub struct LoadSet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub varying_tractions: Vec<VaryingSurfaceTraction>,
     pub body_forces: Vec<BodyForce>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_loads: Vec<LineDistributedLoad>,
 }
 
 /// Inheritance rule for loads or constraints in a `SequentialStep`.
@@ -324,6 +446,12 @@ pub struct CaseIR {
     pub analysis: AnalysisSequence,
     /// Optional format-specific audit/comment metadata ignored by numerical solvers.
     pub metadata: BTreeMap<String, String>,
+    /// Case-level automatic single-point constraint flag (e.g. NASTRAN `PARAM,AUTOSPC,YES|NO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spc: Option<bool>,
+    /// Optional singularity stiffness ratio threshold (e.g. NASTRAN `PARAM,EPZERO`, default `1e-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spc_eps: Option<f64>,
 }
 
 impl CaseIR {
@@ -417,6 +545,110 @@ impl CaseIR {
                         ));
                     }
                 }
+            } else if let SectionSpec::Rod {
+                area,
+                torsional_constant,
+                stress_coeff_c,
+                nsm,
+            } = prop.section
+            {
+                if !area.is_finite() || area < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Rod Property {:?} has invalid area {}", prop.id, area),
+                    ));
+                }
+                if !torsional_constant.is_finite() || torsional_constant < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "Rod Property {:?} has invalid torsional_constant {}",
+                            prop.id, torsional_constant
+                        ),
+                    ));
+                }
+                if !stress_coeff_c.is_finite() || !nsm.is_finite() || nsm < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "Rod Property {:?} has invalid stress_coeff_c ({}) or nsm ({})",
+                            prop.id, stress_coeff_c, nsm
+                        ),
+                    ));
+                }
+            } else if let SectionSpec::Beam {
+                area,
+                iy,
+                iz,
+                j,
+                i12,
+                k1,
+                k2,
+                nsm,
+            } = prop.section
+            {
+                if !area.is_finite() || area < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Beam Property {:?} has invalid area {}", prop.id, area),
+                    ));
+                }
+                if !iy.is_finite() || iy < 0.0 || !iz.is_finite() || iz < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Beam Property {:?} has invalid I1={} / I2={}", prop.id, iy, iz),
+                    ));
+                }
+                if !j.is_finite() || j < 0.0 || !i12.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Beam Property {:?} has invalid J={} / I12={}", prop.id, j, i12),
+                    ));
+                }
+                if i12 * i12 > iy * iz + 1e-10 * (iy * iz).max(1.0) {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "Beam Property {:?} violates positive semidefiniteness I1*I2 >= I12^2 (I1={}, I2={}, I12={})",
+                            prop.id, iy, iz, i12
+                        ),
+                    ));
+                }
+                for (label, k_opt) in [("K1", k1), ("K2", k2)] {
+                    if let Some(k) = k_opt {
+                        if !k.is_finite() || k < 0.0 {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidMaterialParams,
+                                format!("Beam Property {:?} has invalid {}={}", prop.id, label, k),
+                            ));
+                        }
+                    }
+                }
+                if !nsm.is_finite() || nsm < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Beam Property {:?} has invalid nsm {}", prop.id, nsm),
+                    ));
+                }
+            }
+        }
+
+        if let Some(eps) = self.auto_spc_eps {
+            if !eps.is_finite() || eps < 0.0 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!("CaseIR auto_spc_eps must be finite and non-negative, got {eps}"),
+                ));
             }
         }
 
@@ -573,6 +805,8 @@ mod tests {
                 },
             ]),
             metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
         };
         assert!(good_case.validate().is_ok());
 

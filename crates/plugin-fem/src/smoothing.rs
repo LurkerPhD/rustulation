@@ -240,7 +240,7 @@ fn extrapolate_element_stresses(
 ) -> Vec<Stress> {
     let npe = cell_type.num_nodes();
     match cell_type {
-        CellType::Tri3 | CellType::Tet4 => vec![gp_stresses[0]; npe],
+        CellType::Line2 | CellType::Tri3 | CellType::Tet4 => vec![gp_stresses[0]; npe],
         CellType::Quad4 => {
             // Exact bilinear extrapolation from 2x2 Gauss points (±1/sqrt(3)) to corners (±1).
             let ref_coords = CellType::Quad4.reference_node_coords();

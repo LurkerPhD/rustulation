@@ -422,8 +422,13 @@ pub fn lex_nastran(
                             )
                         })?;
 
+                        // In NASTRAN fixed-field syntax, a Large-field continuation starts with `*`,
+                        // whereas a blank field 1 starts a Small-field (8-char) continuation unless
+                        // completing the second half of an unfinished 4-field Large-field pair.
                         let line_is_large = field1.starts_with('*')
-                            || (field1.is_empty() && active_fmt == ActiveFormat::Large);
+                            || (field1.is_empty()
+                                && active_fmt == ActiveFormat::Large
+                                && deck.bulk_cards[card_idx].fields.len() % 8 != 0);
                         let line_fmt = if line_is_large {
                             ActiveFormat::Large
                         } else {

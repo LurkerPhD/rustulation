@@ -851,6 +851,7 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 tractions,
                 varying_tractions: Vec::new(),
                 body_forces: Vec::new(),
+                line_loads: Vec::new(),
             };
 
             let case = CaseIR {
@@ -887,6 +888,8 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                     constraint_set_id: Some(1),
                 }]),
                 metadata: BTreeMap::new(),
+                auto_spc: None,
+                auto_spc_eps: None,
             };
             case.validate()?;
             Ok(case)

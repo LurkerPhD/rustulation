@@ -448,6 +448,8 @@ fn build_patch_shell_case(
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     (case, xy_2d, interior_nodes)
 }
@@ -720,6 +722,7 @@ fn build_ss_square_plate_case(
         tractions,
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
     let case = CaseIR {
         name: format!("navier_{cell_type:?}"),
@@ -735,6 +738,8 @@ fn build_ss_square_plate_case(
             constraint_set_id: Some(1),
         }]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
     (case, center_node)
 }
@@ -899,6 +904,7 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
     let ls_moment = LoadSet {
         id: 2,
@@ -910,6 +916,7 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
         tractions: vec![],
         varying_tractions: vec![],
         body_forces: vec![],
+        line_loads: Vec::new(),
     };
 
     let case = CaseIR {
@@ -960,6 +967,8 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
             },
         ]),
         metadata: BTreeMap::new(),
+        auto_spc: None,
+        auto_spc_eps: None,
     };
 
     let run = solve_case_default(&case);

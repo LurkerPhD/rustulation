@@ -234,10 +234,10 @@ impl DeckExporter for AbaqusExporter {
                     writeln!(out, "{thickness:.15e},").unwrap();
                 }
                 SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid3D => {}
-                SectionSpec::Beam { .. } => {
+                SectionSpec::Rod { .. } | SectionSpec::Beam { .. } => {
                     report.record(ReportItem::unsupported_physics(
                         "*BEAM SECTION",
-                        "Beam sections are not exported in Tier 1 Abaqus exporter",
+                        "1D rod/beam sections are not exported in Tier 1 Abaqus exporter",
                     ));
                 }
             }
@@ -601,6 +601,8 @@ fn abaqus_elem_type(
     solid3d_formulation: Solid3DFormulation,
 ) -> (&'static str, Option<&'static str>) {
     match (ct, sec) {
+        (CellType::Line2, SectionSpec::Rod { .. }) => ("T3D2", None),
+        (CellType::Line2, _) => ("B31", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStrain) => ("CPE3", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS3", None),
         (CellType::Tri3, SectionSpec::Shell { .. }) => {

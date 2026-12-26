@@ -1184,6 +1184,23 @@ impl EliminationConstraintPass {
         };
         Ok((lambda_support, lambda_mpc))
     }
+    /// Returns the ascending full-space DOF index for each surviving master DOF in `token`.
+    pub fn master_to_full_dofs(token: &UndoToken) -> Option<Vec<usize>> {
+        let undo = extract_mpc_undo(token).ok()?;
+        let mut is_slave = vec![false; undo.full_dim];
+        for &s in &undo.slave_cols {
+            if s < undo.full_dim {
+                is_slave[s] = true;
+            }
+        }
+        let mut out = Vec::with_capacity(undo.master_dim);
+        for d in 0..undo.full_dim {
+            if !is_slave[d] {
+                out.push(d);
+            }
+        }
+        Some(out)
+    }
 }
 
 fn extract_mpc_undo(token: &UndoToken) -> KernelResult<&EliminationMpcUndo> {

@@ -20,8 +20,8 @@ use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARI
 use kits::variational::{
     compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
     ConstraintRowKind, ConstraintSet, DofKind, DofLayout, EquilibriumMetrics, ExternalIdMap,
-    IndependentLoadCase, NodeId, PropertyId, RecoveryStack, ResultKey, ResultSink, SystemPass,
-    SystemSolution, UndoToken,
+    IndependentLoadCase, MaterialId, NodeId, PropertyId, RecoveryStack, ResultKey, ResultSink,
+    SectionSpec, SystemPass, SystemSolution, UndoPayload, UndoToken,
 };
 use plugin_fem::{FemAssembler, FemAssemblyConfig};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
@@ -523,10 +523,24 @@ pub fn run_sol101(
     let mut resolved_configs = Vec::with_capacity(load_cases.len());
     let mut effective_configs = BTreeMap::new();
     for lc in &load_cases {
-        let cfg = subcase_configs
+        let mut cfg = subcase_configs
             .get(&lc.id)
             .cloned()
             .unwrap_or_else(|| default_config.clone());
+        // Inherit case-level PARAM,AUTOSPC,YES cleanly in Elimination mode when not explicitly overridden,
+        // NEVER overriding P0-1's refusal on ConstraintMethod::Lagrange!
+        if subcase_configs.get(&lc.id).is_none()
+            && case.auto_spc == Some(true)
+            && !cfg.enable_auto_spc
+            && matches!(cfg.constraint_method, ConstraintMethod::Elimination)
+        {
+            cfg.enable_auto_spc = true;
+            if let Some(eps) = case.auto_spc_eps {
+                cfg.auto_spc_tol = eps;
+            } else if (cfg.auto_spc_tol - 1e-12).abs() <= 1e-24 {
+                cfg.auto_spc_tol = 1e-8;
+            }
+        }
         validate_subcase_solve_config(&cfg)?;
         effective_configs.insert(lc.id, cfg.clone());
         resolved_configs.push(cfg);
@@ -631,8 +645,18 @@ fn solve_single_subcase(
         subcase_id: lc.id,
     });
     for (&mat_id, spec) in &case.materials {
-        let elastic = Arc::new(Elastic::from_spec(spec)?);
-        assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+        match Elastic::from_spec(spec) {
+            Ok(elastic) => {
+                assembler.register_material(mat_id, Arc::new(elastic) as Arc<dyn ConstitutiveModel>);
+            }
+            Err(err) => {
+                // Single-constant MAT1 (e.g. E-only for 1D rods/bars) is valid when used
+                // strictly by 1D structural sections, which read (E, G) directly from MaterialSpec.
+                if material_used_by_continuum(case, mat_id) {
+                    return Err(err);
+                }
+            }
+        }
     }
 
     let cset = match lc.constraint_set_id {
@@ -859,8 +883,42 @@ fn solve_single_subcase(
 
             // 3. Optional AutoSPC, scaling, reordering passes.
             if cfg.enable_auto_spc {
-                let pass = Arc::new(AutoSpcPass::try_new(cfg.auto_spc_tol)?);
+                let reduced_to_full: Option<Vec<usize>> = if let Some((_, ref tok)) = spc_pass_for_cache
+                {
+                    match &tok.payload {
+                        UndoPayload::DofElimination { free_to_full, .. } => {
+                            Some(free_to_full.clone())
+                        }
+                        _ => None,
+                    }
+                } else if let Some((_, ref tok)) = elim_mpc_for_mult {
+                    EliminationConstraintPass::master_to_full_dofs(tok)
+                } else {
+                    None
+                };
+
+                let nodal_blocks = reduced_to_full
+                    .as_deref()
+                    .map(|r2f| build_reduced_nodal_blocks(&physical.dof_layout, r2f))
+                    .unwrap_or_default();
+
+                let ratio_tol = case.auto_spc_eps.unwrap_or(cfg.auto_spc_tol.max(1e-8));
+                let mut pass_obj = AutoSpcPass::try_new(cfg.auto_spc_tol)?;
+                if !nodal_blocks.is_empty() {
+                    pass_obj = pass_obj.with_nodal_blocks(nodal_blocks, ratio_tol);
+                }
+                let pass = Arc::new(pass_obj);
                 let (next, tok) = pass.forward(reduced)?;
+                if let (Some(report), Some(r2f)) = (pass.last_report(), reduced_to_full.as_deref())
+                {
+                    for &(red_dof, _) in &report.constrained_dofs {
+                        if let Some(&phys_dof) = r2f.get(red_dof) {
+                            if phys_dof < support_dof_mask.len() {
+                                support_dof_mask[phys_dof] = true;
+                            }
+                        }
+                    }
+                }
                 reduced = next;
                 stack.push(pass, tok);
             }
@@ -1715,4 +1773,72 @@ fn build_stress_and_strain_fields(
         max_vm.max(0.0),
         max_vm_ext_elem,
     ))
+}
+
+fn material_used_by_continuum(case: &CaseIR, mat_id: MaterialId) -> bool {
+    for prop in case.properties.values() {
+        if prop.section.is_1d() {
+            continue;
+        }
+        if prop.material_id == mat_id {
+            return true;
+        }
+        if let SectionSpec::Shell {
+            membrane_material_id,
+            bending_material_id,
+            shear_material_id,
+            ..
+        } = prop.section
+        {
+            if membrane_material_id == Some(mat_id)
+                || bending_material_id == Some(mat_id)
+                || shear_material_id == Some(mat_id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Groups surviving free DOFs (indexed in the reduced system) into per-node translational
+/// `[Tx, Ty, Tz]` and rotational `[Rx, Ry, Rz]` blocks for NASTRAN GPST singularity checks.
+fn build_reduced_nodal_blocks(
+    layout: &DofLayout,
+    reduced_to_full: &[usize],
+) -> Vec<Vec<usize>> {
+    use kits::variational::DofOwner;
+    let mut node_trans: BTreeMap<NodeId, Vec<(u8, usize)>> = BTreeMap::new();
+    let mut node_rot: BTreeMap<NodeId, Vec<(u8, usize)>> = BTreeMap::new();
+    for (red_idx, &full_idx) in reduced_to_full.iter().enumerate() {
+        let Some(key) = layout.key(full_idx) else {
+            continue;
+        };
+        let DofOwner::Node(nid) = key.owner else {
+            continue;
+        };
+        match key.kind {
+            DofKind::Tx => node_trans.entry(nid).or_default().push((0, red_idx)),
+            DofKind::Ty => node_trans.entry(nid).or_default().push((1, red_idx)),
+            DofKind::Tz => node_trans.entry(nid).or_default().push((2, red_idx)),
+            DofKind::Rx => node_rot.entry(nid).or_default().push((0, red_idx)),
+            DofKind::Ry => node_rot.entry(nid).or_default().push((1, red_idx)),
+            DofKind::Rz => node_rot.entry(nid).or_default().push((2, red_idx)),
+            _ => {}
+        }
+    }
+    let mut blocks = Vec::with_capacity(node_trans.len() + node_rot.len());
+    for mut entries in node_trans.into_values() {
+        if entries.len() >= 2 {
+            entries.sort_by_key(|&(c, _)| c);
+            blocks.push(entries.into_iter().map(|(_, idx)| idx).collect());
+        }
+    }
+    for mut entries in node_rot.into_values() {
+        if entries.len() >= 2 {
+            entries.sort_by_key(|&(c, _)| c);
+            blocks.push(entries.into_iter().map(|(_, idx)| idx).collect());
+        }
+    }
+    blocks
 }

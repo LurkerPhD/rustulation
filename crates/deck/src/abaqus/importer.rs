@@ -1395,6 +1395,7 @@ fn build_abaqus_case_ir(
                         tractions: active_tractions.clone(),
                         varying_tractions: Vec::new(),
                         body_forces: active_body_forces.clone(),
+                        line_loads: Vec::new(),
                     },
                 );
                 Some(lid)
@@ -1423,6 +1424,8 @@ fn build_abaqus_case_ir(
         constraint_sets,
         analysis: AnalysisSequence::SequentialSteps(seq_steps),
         metadata,
+        auto_spc: None,
+        auto_spc_eps: None,
     };
 
     case.validate()?;
