@@ -10,6 +10,7 @@
 //! - M6 `ExecutionTier` (`Eager`/`Traceable`/`Portable`), `WorkflowSpec`, `WorkflowValidator`,
 //!   and pure-Rust `PortableExecutor` for Python-free replay.
 
+pub mod domain_adapter;
 pub mod error;
 pub mod evaluation;
 pub mod mutation;
@@ -20,6 +21,11 @@ pub mod solver_runner;
 pub mod state_bag;
 pub mod workflow;
 
+pub use domain_adapter::{
+    DomainAdapter, DomainAdapterRegistry, DomainCatalog, DomainEntityEntry, DomainMutationPreview,
+    DomainSnapshotNode, DomainTransactionSession, FemCaseArtifact, FemDomainAdapter,
+    GenericMutation, MutationDiff, StateDiff, SLOT_FEM_CASE,
+};
 pub use error::{control_error, control_error_code, DOMAIN_CONTROL};
 pub use evaluation::{
     evaluate_target, evaluate_target_for_step, BatchCandidate, BatchTrialRow, DeviationDirection,

@@ -81,6 +81,17 @@ Sol105Result = _ext.Sol105Result
 Sol106Result = _ext.Sol106Result
 Sol106Stepper = _ext.Sol106Stepper
 Sol106Anchor = _ext.Sol106Anchor
+Expr = _ext.Expr
+ExplicitStepper = _ext.ExplicitStepper
+
+# Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
+X = Expr.X
+Y = Expr.Y
+Z = Expr.Z
+T = Expr.T
+Ux = Expr.Ux
+Uy = Expr.Uy
+Uz = Expr.Uz
 
 # Native functions
 version = _ext.version
@@ -94,6 +105,7 @@ validate_workflow = _ext.validate_workflow
 freeze_portable_workflow = _ext.freeze_portable_workflow
 replay_portable_workflow = _ext.replay_portable_workflow
 eval_constitutive_batch_with_python = _ext.eval_constitutive_batch_with_python
+run_explicit_chunk_demo = _ext.run_explicit_chunk_demo
 
 # Native exceptions
 RustulationError = _ext.RustulationError
@@ -149,6 +161,15 @@ __all__ = [
     "Sol106Result",
     "Sol106Stepper",
     "Sol106Anchor",
+    "Expr",
+    "ExplicitStepper",
+    "X",
+    "Y",
+    "Z",
+    "T",
+    "Ux",
+    "Uy",
+    "Uz",
     "Sol101Output",
     "Sol103Output",
     "Sol105Output",
@@ -164,6 +185,7 @@ __all__ = [
     "freeze_portable_workflow",
     "replay_portable_workflow",
     "eval_constitutive_batch_with_python",
+    "run_explicit_chunk_demo",
     "RustulationError",
     "UnsupportedAlterCardError",
     "UnsupportedPhysicsError",

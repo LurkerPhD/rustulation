@@ -19,11 +19,13 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_CONTINUUM};
 
 /// Symmetric 3D Cauchy stress tensor in Voigt order `[xx, yy, zz, xy, yz, zx]` (tension-positive).
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Stress(pub [f64; 6]);
 
 /// Symmetric 3D engineering strain tensor in Voigt order `[xx, yy, zz, γ_xy, γ_yz, γ_zx]`
 /// where `γ_ij = 2 * ε_ij` (tension-positive).
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct EngineeringStrain(pub [f64; 6]);
 

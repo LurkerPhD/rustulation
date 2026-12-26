@@ -1,6 +1,7 @@
 //! Solid and geotechnical constitutive models plugin crate.
 
 pub mod anisotropic;
+pub mod c_abi;
 pub mod drucker_prager;
 pub mod elastic;
 
@@ -14,6 +15,7 @@ pub use anisotropic::{
     strain_transform_3d_local_to_global, Anisotropic2D, Anisotropic3D, Orthotropic2D,
     ANISOTROPIC2D_PLUGIN_ID, ANISOTROPIC3D_PLUGIN_ID, MAT9_UPPER_KEYS, ORTHOTROPIC2D_PLUGIN_ID,
 };
+pub use c_abi::CAbiConstitutiveAdapter;
 pub use drucker_prager::{
     drucker_prager_plugin_descriptor, DruckerPrager, DruckerPragerPointResult,
     DruckerPragerPointState, ReturnBranch, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,

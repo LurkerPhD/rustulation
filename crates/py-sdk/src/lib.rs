@@ -6,6 +6,7 @@ mod deck_io;
 mod eigen_py;
 mod errors;
 mod field_buffer;
+mod p2_ext;
 mod session;
 mod sol106;
 mod whitebox;
@@ -21,6 +22,7 @@ use crate::eigen_py::{
 };
 use crate::errors::register_exceptions;
 use crate::field_buffer::PyFieldBuffer;
+use crate::p2_ext::{run_explicit_chunk_demo, PyExplicitStepper, PyExpr};
 use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
     PySol101Result, PySubcaseResult,
@@ -54,6 +56,7 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(freeze_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(replay_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(eval_constitutive_batch_with_python, m)?)?;
+    m.add_function(wrap_pyfunction!(run_explicit_chunk_demo, m)?)?;
 
     m.add_class::<PyFieldBuffer>()?;
     m.add_class::<PyCscMatrix>()?;
@@ -79,6 +82,8 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol106Result>()?;
     m.add_class::<PySol106Stepper>()?;
     m.add_class::<PySol106Anchor>()?;
+    m.add_class::<PyExpr>()?;
+    m.add_class::<PyExplicitStepper>()?;
 
     Ok(())
 }

@@ -1875,6 +1875,101 @@ def test_p1_zero_copy_mesh_sharing_across_mutations():
     assert mem_after["snapshot_mesh_bytes"] == mem_initial["snapshot_mesh_bytes"]
 
 
+# ---------------------------------------------------------------------------
+# Wave 9 (P2): Symbolic `rs.Expr` + Zero-GIL `eval_batch` & `ExplicitStepper.step_chunk`
+# ---------------------------------------------------------------------------
+
+
+def test_p2_expr_symbolic_builder_eval_batch_json_and_error_rejection():
+    """Verify `rs.Expr` symbolic operators, JSON round-trip, deterministic hash, and
+    10,000-point GIL-released `eval_batch` matching NumPy to < 1e-14."""
+    expr = (
+        (rsl.Expr.X * 1.5).sin() * (rsl.Expr.Y * 2.0).cos()
+        + (-0.3 * rsl.Expr.T).exp() * (abs(rsl.Expr.Z) + 1.0).sqrt()
+        + (rsl.Expr.X - 0.5).step() * (rsl.Expr.var("amp") * (rsl.Expr.X ** 2).min(1.5))
+    ).max(-3.0).clamp(-2.5, 2.5)
+
+    # JSON serialization round-trip & canonical content hash stability
+    raw_json = expr.to_json()
+    parsed = json.loads(raw_json)
+    assert parsed["kind"] == "clamp"
+    reloaded = rsl.Expr.from_json(raw_json)
+    assert reloaded.content_hash() == expr.content_hash()
+    assert (expr + 1.0).content_hash() != expr.content_hash()
+
+    # 10,000-point vectorized SoA evaluation (GIL released inside Rust)
+    n = 10_000
+    f = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    coords = np.column_stack([2.0 * f, -1.0 + 3.0 * f, (f - 0.5) * 4.0])
+    t = 0.65
+    amp = 0.8
+
+    out = reloaded.eval_batch(coords, t=t, named={"amp": amp})
+    assert isinstance(out, np.ndarray)
+    assert out.shape == (n,)
+    assert out.dtype == np.float64
+
+    step_np = np.where(coords[:, 0] - 0.5 >= 0.0, 1.0, 0.0)
+    expected = np.clip(
+        np.maximum(
+            np.sin(coords[:, 0] * 1.5) * np.cos(coords[:, 1] * 2.0)
+            + np.exp(-0.3 * t) * np.sqrt(np.abs(coords[:, 2]) + 1.0)
+            + step_np * (amp * np.minimum(coords[:, 0] ** 2, 1.5)),
+            -3.0,
+        ),
+        -2.5,
+        2.5,
+    )
+    assert np.max(np.abs(out - expected)) < 1e-14
+
+    # Division-by-zero & NaN rejection raise NumericalFailureError
+    div0 = 1.0 / rsl.X
+    with pytest.raises(rsl.NumericalFailureError):
+        div0.eval_batch(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64))
+
+
+def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
+    """Verify `ExplicitStepper.step_chunk(10000)` and `run_explicit_chunk_demo` execute
+    10,000 explicit central-difference steps in 1 Python FFI call with GIL released."""
+    # (a) 4-DOF coupled spring-mass chain via `ExplicitStepper.chain`
+    stepper = rsl.ExplicitStepper.chain(
+        masses=[1.0, 1.2, 0.9, 1.1],
+        spring_k=[100.0, 80.0, 90.0, 70.0],
+        u0=[0.1, -0.05, 0.08, -0.04],
+        v0=[0.0, 0.2, -0.1, 0.05],
+    )
+    dt = stepper.critical_dt * 0.05
+    outcome = stepper.step_chunk(max_steps=10_000, dt=dt)
+    assert outcome["steps_executed"] == 10_000
+    assert outcome["stop_reason"]["reason"] == "max_steps_reached"
+    assert stepper.step_count == 10_000
+    assert abs(outcome["final_energy"] - outcome["initial_energy"]) / outcome["initial_energy"] < 5e-3
+    assert outcome["wall_ms"] < 200.0
+
+    # (b) Exact `until_time` stopping and `StopCondition` guard trigger
+    osc = rsl.ExplicitStepper(masses=[1.0], stiffnesses=[16.0], u0=[1.0], v0=[0.0])
+    guard_out = osc.step_chunk(
+        max_steps=5_000,
+        dt=1e-3,
+        guards=[{"type": "max_value_exceeds", "field": "velocity", "threshold": 2.0}],
+    )
+    assert guard_out["stop_reason"]["reason"] == "guard_triggered"
+    assert guard_out["stop_reason"]["name"] == "max_value_exceeds:velocity"
+    assert guard_out["stop_reason"]["value"] > 2.0
+
+    # (c) Unstable dt >= critical_dt rejected fail-closed
+    with pytest.raises(rsl.NumericalFailureError):
+        osc.step_chunk(max_steps=5, dt=osc.critical_dt)
+
+    # (d) Convenience `run_explicit_chunk_demo` 10,000 steps in 1 call
+    demo = rsl.run_explicit_chunk_demo(max_steps=10_000, dt=1e-3)
+    assert demo["steps_executed"] == 10_000
+    assert demo["stop_reason"]["reason"] == "max_steps_reached"
+    assert abs(demo["end_time"] - 10.0) < 1e-10
+    assert demo["energy_rel_drift"] < 1e-4
+
+
+
 
 
 

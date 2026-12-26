@@ -3,6 +3,7 @@
 //! Strictly domain-agnostic: zero physics/mechanics concepts and zero solver, mesh,
 //! IO, UI, or Python dependencies.
 
+pub mod abi;
 pub mod comm;
 pub mod dag;
 pub mod data_plane;
