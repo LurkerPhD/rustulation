@@ -1,0 +1,26 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# OS & Editors
+.DS_Store
+.vim/
+.vimspector.json
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Run & Export Artifacts
+/out/
+/runs/
+*.vtu
+*.pvd
+*.h5
+*.xdmf
