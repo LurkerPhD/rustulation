@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use control::{
-    crate_version, ControlSession, EntityRegistry, ExecutionTier, ModelCatalog, PortableExecutor,
-    WorkflowSpec, WorkflowValidator,
+    builtin_sol_workflow_with_subcases, crate_version, ControlSession, EntityRegistry,
+    ExecutionTier, ModelCatalog, PortableExecutor, WorkflowSpec, WorkflowValidator,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, LossyDowngradeConfirmation};
 use kernel::session::Budget;
@@ -50,6 +50,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<PathBuf> = None;
+    let mut workflow_override: Option<PathBuf> = None;
     let mut format_override: Option<DeckFormat> = None;
     let mut threads: usize = 1;
     let mut json_out = false;
@@ -61,9 +62,16 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]"
+                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--workflow <custom.workflow.json>] [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]"
                 );
                 return Ok(ExitCode::SUCCESS);
+            }
+            "--workflow" | "-w" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--workflow requires a path to a frozen .workflow.json file")?;
+                workflow_override = Some(PathBuf::from(v));
             }
             "--format" | "-f" => {
                 i += 1;
@@ -126,7 +134,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             .unwrap_or(false),
     };
 
-    if is_json {
+    if is_json && workflow_override.is_none() {
         // Attempt WorkflowSpec replay first; if not a WorkflowSpec, fall back to CaseIR JSON.
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
@@ -138,72 +146,14 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             let report = executor
                 .execute(&spec, path.parent(), None)
                 .map_err(|e| e.to_string())?;
-            if json_out {
-                let mut sc_summaries = Vec::new();
-                if let Some(solve) = &report.last_solve {
-                    for sc in solve.subcases.values() {
-                        sc_summaries.push(serde_json::json!({
-                            "subcase_id": sc.subcase_id,
-                            "max_displacement": sc.max_displacement,
-                            "max_displacement_ext_node": sc.max_displacement_ext_node,
-                            "max_von_mises": sc.max_von_mises,
-                            "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
-                            "equilibrium_force_error": sc.equilibrium.force_error,
-                            "equilibrium_moment_error": sc.equilibrium.moment_error,
-                            "backward_error": sc.backward_error,
-                        }));
-                    }
-                }
-                let payload = serde_json::json!({
-                    "workflow": report.workflow_name,
-                    "executed_nodes": report.executed_nodes,
-                    "final_snapshot": report.final_snapshot.0,
-                    "subcases": sc_summaries,
-                    "target_evaluations": report.target_evaluations,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "Workflow '{}' replayed ({} nodes, final snapshot #{})",
-                    report.workflow_name,
-                    report.executed_nodes.len(),
-                    report.final_snapshot.0
-                );
-                if let Some(solve) = &report.last_solve {
-                    for sc in solve.subcases.values() {
-                        println!(
-                            "  Subcase {}: max|u|={:.6e} (node {:?}), max_vm={:.6e} (elem {:?}), eq_F={:.3e}, berr={:.3e}",
-                            sc.subcase_id,
-                            sc.max_displacement,
-                            sc.max_displacement_ext_node,
-                            sc.max_von_mises,
-                            sc.max_von_mises_ext_elem,
-                            sc.equilibrium.force_error,
-                            sc.backward_error
-                        );
-                    }
-                }
-                for eval in &report.target_evaluations {
-                    println!(
-                        "  Target '{}': {}",
-                        eval.target_name,
-                        if eval.passed { "PASS" } else { "FAIL" }
-                    );
-                }
-            }
-            let all_targets_passed = report.target_evaluations.iter().all(|t| t.passed);
-            return Ok(if all_targets_passed {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            });
+            return print_workflow_report(&report, json_out);
         }
     }
 
-    // Deck execution path (.bdf / .inp / CaseIR .json)
+    // Deck execution path (.bdf / .inp / CaseIR .json):
+    // Always routes through `PortableExecutor::execute_on_session` using either:
+    // - `--workflow <custom.workflow.json>` (user-frozen Python SOL workflow), or
+    // - the embedded canonical `sol_{101,103,105,106}.workflow.json` (§8.5)!
     let (case, _import_report) =
         import_deck_path(&path, format_override, &import_opts).map_err(|e| e.to_string())?;
     let sol_type = case.sol_type;
@@ -214,11 +164,30 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             ..Default::default()
         });
 
+    let executor = PortableExecutor::new();
+
+    if let Some(wf_path) = workflow_override {
+        let mut spec = WorkflowSpec::load_path(&wf_path).map_err(|e| e.to_string())?;
+        if threads > 1 {
+            spec.budget.max_threads = threads;
+        }
+        let report = executor
+            .execute_on_session(&mut session, &spec, wf_path.parent().or_else(|| path.parent()), None)
+            .map_err(|e| e.to_string())?;
+        return print_workflow_report(&report, json_out);
+    }
+
+    let mut spec = builtin_sol_workflow_with_subcases(sol_type, subcase_filter);
+    spec.budget.max_threads = threads;
+    let report = executor
+        .execute_on_session(&mut session, &spec, path.parent(), None)
+        .map_err(|e| e.to_string())?;
+
     match sol_type {
         SolutionType::Static101 => {
-            let result = session
-                .solve_sol101(subcase_filter.as_deref(), None)
-                .map_err(|e| e.to_string())?;
+            let result = report
+                .last_solve
+                .ok_or_else(|| "SOL 101 workflow produced no Sol101RunResult".to_string())?;
 
             if json_out {
                 let sc_summaries: Vec<_> = result
@@ -271,9 +240,9 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             }
         }
         SolutionType::NormalModes103 => {
-            let result = session
-                .solve_sol103(subcase_filter.as_deref(), None, None)
-                .map_err(|e| e.to_string())?;
+            let result = report
+                .last_sol103
+                .ok_or_else(|| "SOL 103 workflow produced no Sol103RunResult".to_string())?;
 
             if json_out {
                 let sc_summaries: Vec<_> = result
@@ -327,9 +296,9 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             }
         }
         SolutionType::LinearBuckling105 => {
-            let result = session
-                .solve_sol105(subcase_filter.as_deref(), None, None)
-                .map_err(|e| e.to_string())?;
+            let result = report
+                .last_sol105
+                .ok_or_else(|| "SOL 105 workflow produced no Sol105RunResult".to_string())?;
 
             if json_out {
                 let sc_summaries: Vec<_> = result
@@ -383,13 +352,190 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             }
         }
         SolutionType::NonlinearStatic106 => {
-            return Err(
-                "SOL 106 (Nonlinear Static) is not supported by linear CLI `rustulation run`; use Python `rustulation.sol_106` (Fail-Closed)"
-                    .to_string(),
-            );
+            let result = report
+                .last_sol106
+                .ok_or_else(|| "SOL 106 workflow produced no Sol106RunResult".to_string())?;
+            if json_out {
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 106",
+                    "elapsed_ms": result.total_duration_ms,
+                    "final_load_factor": result.final_load_factor,
+                    "increments": result.increments.len(),
+                    "total_iterations": result.total_iterations,
+                    "total_cutbacks": result.total_cutbacks,
+                    "max_displacement": result.fields.max_displacement,
+                    "max_kappa": result.fields.max_kappa,
+                    "equilibrium_force_error": result.fields.equilibrium.force_error,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 106 '{}' in {:.2} ms (lambda={:.4}, {} increment(s), {} iter(s), {} cutback(s), max|u|={:.6e}, max_kappa={:.6e})",
+                    path.display(),
+                    result.total_duration_ms,
+                    result.final_load_factor,
+                    result.increments.len(),
+                    result.total_iterations,
+                    result.total_cutbacks,
+                    result.fields.max_displacement,
+                    result.fields.max_kappa
+                );
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_workflow_report(
+    report: &control::WorkflowRunReport,
+    json_out: bool,
+) -> Result<ExitCode, String> {
+    if json_out {
+        let mut sc_summaries = Vec::new();
+        if let Some(solve) = &report.last_solve {
+            for sc in solve.subcases.values() {
+                sc_summaries.push(serde_json::json!({
+                    "subcase_id": sc.subcase_id,
+                    "max_displacement": sc.max_displacement,
+                    "max_displacement_ext_node": sc.max_displacement_ext_node,
+                    "max_von_mises": sc.max_von_mises,
+                    "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
+                    "equilibrium_force_error": sc.equilibrium.force_error,
+                    "equilibrium_moment_error": sc.equilibrium.moment_error,
+                    "backward_error": sc.backward_error,
+                    "symbolic_reused": sc.symbolic_reused,
+                    "factorization_reused": sc.factorization_reused,
+                }));
+            }
+        }
+        let sol103_summaries: Vec<_> = report
+            .last_sol103
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "num_modes": sc.modes.len(),
+                            "frequencies_hz": sc.frequencies_hz(),
+                            "max_eigen_residual": sc.max_eigen_residual,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sol105_summaries: Vec<_> = report
+            .last_sol105
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "preload_subcase_id": sc.preload_subcase_id,
+                            "num_modes": sc.modes.len(),
+                            "buckling_factors": sc.buckling_factors(),
+                            "max_eigen_residual": sc.max_eigen_residual,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sol106_summary = report.last_sol106.as_ref().map(|r| {
+            serde_json::json!({
+                "final_load_factor": r.final_load_factor,
+                "increments": r.increments.len(),
+                "total_iterations": r.total_iterations,
+                "total_cutbacks": r.total_cutbacks,
+                "max_displacement": r.fields.max_displacement,
+                "max_kappa": r.fields.max_kappa,
+            })
+        });
+        let payload = serde_json::json!({
+            "workflow": report.workflow_name,
+            "executed_nodes": report.executed_nodes,
+            "final_snapshot": report.final_snapshot.0,
+            "subcases": sc_summaries,
+            "sol103": sol103_summaries,
+            "sol105": sol105_summaries,
+            "sol106": sol106_summary,
+            "target_evaluations": report.target_evaluations,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Workflow '{}' replayed ({} nodes, final snapshot #{})",
+            report.workflow_name,
+            report.executed_nodes.len(),
+            report.final_snapshot.0
+        );
+        if let Some(solve) = &report.last_solve {
+            for sc in solve.subcases.values() {
+                println!(
+                    "  Subcase {}: max|u|={:.6e} (node {:?}), max_vm={:.6e} (elem {:?}), eq_F={:.3e}, berr={:.3e}",
+                    sc.subcase_id,
+                    sc.max_displacement,
+                    sc.max_displacement_ext_node,
+                    sc.max_von_mises,
+                    sc.max_von_mises_ext_elem,
+                    sc.equilibrium.force_error,
+                    sc.backward_error
+                );
+            }
+        }
+        if let Some(sol103) = &report.last_sol103 {
+            for sc in sol103.subcases.values() {
+                println!(
+                    "  SOL 103 Subcase {}: {} mode(s), max_res={:.3e}",
+                    sc.subcase_id,
+                    sc.modes.len(),
+                    sc.max_eigen_residual
+                );
+            }
+        }
+        if let Some(sol105) = &report.last_sol105 {
+            for sc in sol105.subcases.values() {
+                println!(
+                    "  SOL 105 Subcase {} (preload {}): {} mode(s), max_res={:.3e}",
+                    sc.subcase_id,
+                    sc.preload_subcase_id,
+                    sc.modes.len(),
+                    sc.max_eigen_residual
+                );
+            }
+        }
+        if let Some(sol106) = &report.last_sol106 {
+            println!(
+                "  SOL 106: lambda={:.4}, {} increment(s), max|u|={:.6e}, max_kappa={:.6e}",
+                sol106.final_load_factor,
+                sol106.increments.len(),
+                sol106.fields.max_displacement,
+                sol106.fields.max_kappa
+            );
+        }
+        for eval in &report.target_evaluations {
+            println!(
+                "  Target '{}': {}",
+                eval.target_name,
+                if eval.passed { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    let all_targets_passed = report.target_evaluations.iter().all(|t| t.passed);
+    Ok(if all_targets_passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn cmd_catalog(args: &[String]) -> Result<ExitCode, String> {
@@ -743,7 +889,7 @@ fn print_usage() {
     println!("rustulation {} — Rustulation control-plane & portable replay CLI", crate_version());
     println!();
     println!("USAGE:");
-    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]");
+    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--workflow <custom.workflow.json>] [--format <auto|bdf|inp|json>] [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]");
     println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <auto|bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]");
     println!("  rustulation validate <workflow.json> [--portable]");
     println!("  rustulation history <db_path> [--session <id>] [--search <query>] [--json]");

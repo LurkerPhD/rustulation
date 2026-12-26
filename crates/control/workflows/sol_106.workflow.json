@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "name": "sol_106",
+  "tier": "portable",
+  "budget": {
+    "max_wall_ms": null,
+    "max_memory_mb": null,
+    "max_iters": null,
+    "max_cutbacks": null,
+    "divergence_streak_limit": null,
+    "max_threads": 1
+  },
+  "nodes": [
+    {
+      "id": "nonlinear_loop",
+      "op_id": "solver.nonlinear_loop",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "op_invocation",
+        "op_id": "solver.nonlinear_loop",
+        "inputs": {},
+        "params": {
+          "abs_tol": 1e-12,
+          "cutback_factor": 0.5,
+          "deterministic": false,
+          "growth_factor": 1.5,
+          "growth_iter_threshold": 5,
+          "initial_step_size": 0.25,
+          "line_search": true,
+          "load_targets": [
+            1.0
+          ],
+          "max_anchors": 3,
+          "max_cutbacks": 12,
+          "max_iters": 25,
+          "max_step_size": 1.0,
+          "method": "full_newton",
+          "min_step_size": 0.0001,
+          "rel_tol": 1e-8,
+          "solver": "faer_lu",
+          "subcase_id": null,
+          "use_bbar": false
+        },
+        "outputs": {
+          "result": "sol106.result"
+        }
+      },
+      "depends_on": [],
+      "source_location": null
+    },
+    {
+      "id": "commit_attempt",
+      "op_id": "control.commit_attempt",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "op_invocation",
+        "op_id": "control.commit_attempt",
+        "inputs": {
+          "result": "sol106.result"
+        },
+        "params": {
+          "sol_type": "sol_106"
+        },
+        "outputs": {
+          "result": "sol106.result"
+        }
+      },
+      "depends_on": [
+        "nonlinear_loop"
+      ],
+      "source_location": null
+    }
+  ],
+  "metadata": {
+    "expects_external_session": "true",
+    "frozen_by": "rustulation-control 0.1.0",
+    "sol_type": "sol_106"
+  }
+}

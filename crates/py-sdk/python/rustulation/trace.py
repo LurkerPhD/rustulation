@@ -1,8 +1,9 @@
-"""M6 ExecutionTier (`Eager` / `Traceable` / `Portable`) workflow tracer (§6.1).
+"""M6 ExecutionTier (`Eager` / `Traceable` / `Portable`) workflow tracer (§6.1, §8.5).
 
-Records static acyclic DAGs of registered pure-Rust operators + composite SOL 101/106 ops,
-and immediately rejects data-dependent Python control flow (`if traced_val:`) or non-portable
-Python callbacks on Portable freeze with exact `node_id` and `file:line` source locations.
+Records static acyclic DAGs of registered pure-Rust fine-grained operators (`OpInvocation`
+and `ForEachSubcase`), and immediately rejects data-dependent Python control flow
+(`if traced_val:`) or non-portable Python callbacks on Portable freeze with exact `node_id`
+and `file:line` source locations.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import json
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import (
     NonPortableWorkflowError,
@@ -53,6 +54,8 @@ _INTERNAL_TRACE_FILES = {
     "trace.py",
     "ops.py",
     "sol_101.py",
+    "sol_103.py",
+    "sol_105.py",
     "sol_106.py",
 }
 
@@ -110,28 +113,29 @@ class TracedCondition:
 
     def __bool__(self) -> bool:
         loc = capture_source_location()
+        deps = [self._source_node_id] if self._source_node_id else []
         node_id = self._tracer.record_dynamic_control_flow(
             construct=f"if/while ({self._expr})",
-            depends_on=[self._source_node_id],
+            depends_on=deps,
             source_location=loc,
         )
         raise NonPortableWorkflowError(
             f"[control:NON_TRACEABLE_WORKFLOW] Data-dependent Python control flow "
             f"`{self._expr}` is forbidden in {self._tracer.tier.value} tier at node "
             f"'{node_id}' ({loc.file}:{loc.line} in {loc.symbol}); use Eager mode or a "
-            f"registered composite Rust operator."
+            f"registered pure-Rust operator."
         )
 
 
 class TracedValue:
-    """Symbolic handle representing the output of a traced `WorkflowNode`."""
+    """Symbolic handle representing the output of a traced `WorkflowNode` (or external session)."""
 
     def __init__(
         self,
         tracer: WorkflowTracer,
         node_id: str,
         value_kind: str,
-        source: SourceLocation,
+        source: SourceLocation | None,
     ) -> None:
         self.tracer = tracer
         self.node_id = node_id
@@ -140,9 +144,10 @@ class TracedValue:
 
     def __bool__(self) -> bool:
         loc = capture_source_location()
+        deps = [self.node_id] if self.node_id else []
         node_id = self.tracer.record_dynamic_control_flow(
             construct=f"bool({self.node_id})",
-            depends_on=[self.node_id],
+            depends_on=deps,
             source_location=loc,
         )
         raise NonPortableWorkflowError(
@@ -179,11 +184,13 @@ class WorkflowTracer:
         *,
         max_threads: int = 1,
         metadata: dict[str, str] | None = None,
+        canonical: bool = False,
     ) -> None:
         self.name = name
         self.tier = ExecutionTier(tier)
         self.max_threads = max(1, int(max_threads))
         self.metadata: dict[str, str] = dict(metadata or {})
+        self.canonical = bool(canonical)
         self.nodes: list[dict[str, Any]] = []
         self._counter = 0
         self._last_node_id: str | None = None
@@ -200,6 +207,12 @@ class WorkflowTracer:
         self._counter += 1
         return f"{prefix}_{self._counter}"
 
+    def external_session(self) -> TracedValue:
+        """Marks this workflow as accepting an external pre-loaded `ControlSession` and returns
+        a symbolic session handle (`node_id=""`) suitable for tracing canonical SOL templates."""
+        self.metadata["expects_external_session"] = "true"
+        return TracedValue(self, "", "session", None)
+
     def add_node(
         self,
         *,
@@ -211,13 +224,17 @@ class WorkflowTracer:
         device: str = "Cpu",
         plugin_version: str | None = None,
         value_kind: str = "state",
+        force_source_location: bool = False,
     ) -> TracedValue:
         nid = node_id or self._next_id(op_id.replace(".", "_"))
-        loc = source_location or capture_source_location()
+        if self.canonical and not force_source_location:
+            loc: SourceLocation | None = None
+        else:
+            loc = source_location or capture_source_location()
 
         deps: list[str]
         if depends_on is not None:
-            deps = list(dict.fromkeys(depends_on))
+            deps = [d for d in dict.fromkeys(depends_on) if d]
         elif self._last_node_id is not None:
             deps = [self._last_node_id]
         else:
@@ -230,11 +247,73 @@ class WorkflowTracer:
             "device": device,
             "kind": kind,
             "depends_on": deps,
-            "source_location": loc.to_dict(),
+            "source_location": loc.to_dict() if loc is not None else None,
         }
         self.nodes.append(node)
         self._last_node_id = nid
         return TracedValue(self, nid, value_kind, loc)
+
+    def record_op(
+        self,
+        op_id: str,
+        *,
+        inputs: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        outputs: dict[str, str] | None = None,
+        node_id: str | None = None,
+        depends_on: list[str] | None = None,
+        source_location: SourceLocation | None = None,
+        value_kind: str = "op_result",
+    ) -> TracedValue:
+        """Records a dynamic `WorkflowNodeKind::OpInvocation` node."""
+        return self.add_node(
+            op_id=op_id,
+            kind={
+                "kind": "op_invocation",
+                "op_id": op_id,
+                "inputs": dict(sorted((inputs or {}).items())),
+                "params": dict(sorted((params or {}).items())),
+                "outputs": dict(sorted((outputs or {}).items())),
+            },
+            node_id=node_id,
+            depends_on=depends_on,
+            source_location=source_location,
+            value_kind=value_kind,
+        )
+
+    def record_for_each_subcase(
+        self,
+        body_fn: Callable[[WorkflowTracer], Any],
+        *,
+        subcases: list[int] | None = None,
+        selection: str = "all",
+        node_id: str | None = None,
+        depends_on: list[str] | None = None,
+        source_location: SourceLocation | None = None,
+    ) -> TracedValue:
+        """Traces `body_fn` inside an isolated sub-tracer and emits a `ForEachSubcase` node."""
+        sub_tracer = WorkflowTracer(
+            name=f"{self.name}::subcase_body",
+            tier=self.tier,
+            max_threads=self.max_threads,
+            canonical=self.canonical,
+        )
+        with sub_tracer:
+            body_fn(sub_tracer)
+
+        return self.add_node(
+            op_id="control.for_each_subcase",
+            kind={
+                "kind": "for_each_subcase",
+                "subcases": [int(x) for x in subcases] if subcases is not None else None,
+                "selection": selection,
+                "body": list(sub_tracer.nodes),
+            },
+            node_id=node_id,
+            depends_on=depends_on,
+            source_location=source_location,
+            value_kind="subcase_loop",
+        )
 
     def record_python_callback(
         self,
@@ -257,6 +336,7 @@ class WorkflowTracer:
             depends_on=depends_on,
             source_location=loc,
             value_kind="python_callback",
+            force_source_location=True,
         )
 
     def record_dynamic_control_flow(
@@ -276,6 +356,7 @@ class WorkflowTracer:
             depends_on=depends_on,
             source_location=loc,
             value_kind="dynamic_control_flow",
+            force_source_location=True,
         )
         return val.node_id
 
@@ -293,7 +374,7 @@ class WorkflowTracer:
                 "max_threads": self.max_threads,
             },
             "nodes": list(self.nodes),
-            "metadata": dict(self.metadata),
+            "metadata": dict(sorted(self.metadata.items())),
         }
 
     def to_json(self) -> str:
@@ -329,6 +410,13 @@ def trace_workflow(
     *,
     max_threads: int = 1,
     metadata: dict[str, str] | None = None,
+    canonical: bool = False,
 ) -> WorkflowTracer:
     """Creates a `WorkflowTracer` context manager for recording static acyclic DAGs."""
-    return WorkflowTracer(name, tier=tier, max_threads=max_threads, metadata=metadata)
+    return WorkflowTracer(
+        name,
+        tier=tier,
+        max_threads=max_threads,
+        metadata=metadata,
+        canonical=canonical,
+    )

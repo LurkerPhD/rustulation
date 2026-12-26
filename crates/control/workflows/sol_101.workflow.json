@@ -1,0 +1,349 @@
+{
+  "schema_version": "1.0",
+  "name": "sol_101",
+  "tier": "portable",
+  "budget": {
+    "max_wall_ms": null,
+    "max_memory_mb": null,
+    "max_iters": null,
+    "max_cutbacks": null,
+    "divergence_streak_limit": null,
+    "max_threads": 1
+  },
+  "nodes": [
+    {
+      "id": "for_each_subcase",
+      "op_id": "control.for_each_subcase",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "for_each_subcase",
+        "subcases": null,
+        "selection": "all",
+        "body": [
+          {
+            "id": "assemble_linear",
+            "op_id": "fem.assemble_linear",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "fem.assemble_linear",
+              "inputs": {},
+              "params": {
+                "auto_spc_tol": 1e-12,
+                "constraint": "elimination",
+                "deterministic": false,
+                "enable_auto_spc": false,
+                "enable_local_rotation": true,
+                "enable_reordering": false,
+                "enable_scaling": false,
+                "include_loads": true,
+                "inherit_case_autospc": true,
+                "max_iters": 1000,
+                "penalty_alpha": 100000000.0,
+                "penalty_cond_warn": 10000000000.0,
+                "precond": "identity",
+                "respect_session_configs": false,
+                "restart": 50,
+                "solver": "faer_llt",
+                "storage": "SymmetricLower",
+                "tol": 1e-10
+              },
+              "outputs": {
+                "physical": "sol101.physical"
+              }
+            },
+            "depends_on": [],
+            "source_location": null
+          },
+          {
+            "id": "pass_local_rotation",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "enabled": true,
+                "pass": "local_rotation"
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "assemble_linear"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_constraint",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "alpha": 100000000.0,
+                "cond_warn_threshold": 10000000000.0,
+                "pass": "elimination"
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_local_rotation"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_auto_spc",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "enabled": false,
+                "pass": "auto_spc",
+                "tol": 1e-12
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_constraint"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_scaling",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "enabled": false,
+                "pass": "scaling"
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_auto_spc"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_reordering",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "enabled": false,
+                "pass": "reordering"
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_scaling"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_expand_symmetry",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "enabled": null,
+                "pass": "expand_symmetry",
+                "solver": "faer_llt"
+              },
+              "outputs": {
+                "algebraic": "sol101.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_reordering"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "solve_linear",
+            "op_id": "solver.linear",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "solver.linear",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical"
+              },
+              "params": {
+                "deterministic": false,
+                "max_iters": 1000,
+                "precond": "identity",
+                "restart": 50,
+                "solver": "faer_llt",
+                "tol": 1e-10
+              },
+              "outputs": {
+                "solution": "sol101.solution"
+              }
+            },
+            "depends_on": [
+              "pass_expand_symmetry"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "recover_passes",
+            "op_id": "pass.recover",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.recover",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "solution": "sol101.solution"
+              },
+              "params": {
+                "mode": "displacement"
+              },
+              "outputs": {
+                "u_phys": "sol101.u_phys"
+              }
+            },
+            "depends_on": [
+              "solve_linear"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "recover_fields",
+            "op_id": "fem.recover_fields",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "fem.recover_fields",
+              "inputs": {
+                "algebraic": "sol101.algebraic",
+                "physical": "sol101.physical",
+                "u_phys": "sol101.u_phys"
+              },
+              "params": {
+                "smooth_stress": true,
+                "store_as_preload": false
+              },
+              "outputs": {
+                "subcase_result": "sol101.subcase_result"
+              }
+            },
+            "depends_on": [
+              "recover_passes"
+            ],
+            "source_location": null
+          }
+        ]
+      },
+      "depends_on": [],
+      "source_location": null
+    },
+    {
+      "id": "commit_attempt",
+      "op_id": "control.commit_attempt",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "op_invocation",
+        "op_id": "control.commit_attempt",
+        "inputs": {
+          "accumulator": "sol101.accumulator"
+        },
+        "params": {
+          "sol_type": "sol_101"
+        },
+        "outputs": {
+          "result": "sol101.result"
+        }
+      },
+      "depends_on": [
+        "for_each_subcase"
+      ],
+      "source_location": null
+    },
+    {
+      "id": "smooth_stresses",
+      "op_id": "io.smooth_stresses",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "op_invocation",
+        "op_id": "io.smooth_stresses",
+        "inputs": {
+          "result": "sol101.result"
+        },
+        "params": {
+          "method": "element_property",
+          "per_property_group": true
+        },
+        "outputs": {
+          "smoothed": "sol101.smoothed"
+        }
+      },
+      "depends_on": [
+        "commit_attempt"
+      ],
+      "source_location": null
+    }
+  ],
+  "metadata": {
+    "expects_external_session": "true",
+    "frozen_by": "rustulation-control 0.1.0",
+    "sol_type": "sol_101"
+  }
+}

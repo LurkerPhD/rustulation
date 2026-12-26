@@ -36,11 +36,18 @@ use crate::mutation::{
 };
 use crate::preflight::{preflight_analyze, PreflightReport};
 use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
+use crate::sol106::{Sol106Config, Sol106RunResult};
+use crate::sol_ops::{
+    AttemptIdArtifact, Sol101OverrideConfigsArtifact, Sol103ConfigArtifact, Sol105ConfigArtifact,
+    Sol106ConfigArtifact, SLOT_SOL101_ATTEMPT_ID, SLOT_SOL101_OVERRIDE_CONFIGS,
+    SLOT_SOL103_CONFIG_OVERRIDE, SLOT_SOL105_CONFIG_OVERRIDE, SLOT_SOL106_CONFIG_OVERRIDE,
+};
 use crate::solver_runner::{
-    run_sol101, run_sol103, run_sol105, Sol101RunResult, Sol103Config, Sol103RunResult,
+    run_sol101, validate_subcase_solve_config, Sol101RunResult, Sol103Config, Sol103RunResult,
     Sol105Config, Sol105RunResult, SolverCache, SubcaseSolveConfig,
 };
 use crate::state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
+use crate::workflow::{builtin_sol_workflow_with_subcases, PortableExecutor};
 
 /// Residency state of a snapshot node in `SnapshotTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -868,6 +875,97 @@ impl ControlSession {
         self.last_failed_attempt.as_ref()
     }
 
+    /// Allocates a new monotonic solve attempt identifier for transactional commit tracking.
+    pub fn allocate_attempt_id(&self) -> u64 {
+        self.next_attempt_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Returns the default `SubcaseSolveConfig` configured on this session.
+    pub fn default_solve_config(&self) -> &SubcaseSolveConfig {
+        &self.default_solve_config
+    }
+
+    /// Returns the attached `EventSink`, if any.
+    pub fn event_sink(&self) -> Option<&dyn EventSink> {
+        self.event_sink.as_deref()
+    }
+
+    /// Records a failed or rejected SOL 101 solve attempt WITHOUT mutating active snapshot
+    /// `solve_configs` or accepted `last_result` (P0-2 transactional isolation).
+    pub fn record_failed_attempt(
+        &mut self,
+        attempt_id: u64,
+        subcases: Vec<u32>,
+        attempted_configs: BTreeMap<u32, SubcaseSolveConfig>,
+        err: &DiagnosticError,
+    ) {
+        self.last_failed_attempt = Some(FailedAttemptSummary {
+            attempt_id,
+            snapshot_id: self.tree.current_id(),
+            subcases,
+            attempted_configs,
+            error_code: err.code.as_str().to_string(),
+            error_message: err.message.clone(),
+        });
+    }
+
+    /// Atomically commits a verified `Sol101RunResult` onto the active snapshot with monotonic
+    /// `attempt_id`, `effective_configs`, `field_buffers`, memory governance, telemetry, and SQLite.
+    pub fn commit_sol101_attempt(
+        &mut self,
+        attempt_id: u64,
+        mut result: Sol101RunResult,
+    ) -> KernelResult<Arc<Sol101RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+
+        result.attempt_id = attempt_id;
+        for sc in result.subcases.values_mut() {
+            sc.attempt_id = attempt_id;
+        }
+
+        let mut all_bufs = Vec::new();
+        for sc in result.subcases.values() {
+            all_bufs.extend(sc.field_buffers());
+        }
+        let res_arc = Arc::new(result);
+        if let Some(n) = self.tree.get_mut(cur_id) {
+            for (&sc_id, cfg) in &res_arc.effective_configs {
+                n.solve_configs.insert(sc_id, cfg.clone());
+            }
+            n.field_buffers = all_bufs;
+            n.last_result = Some(Arc::clone(&res_arc));
+        }
+
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        let metrics = summarize_sol101_metrics(&res_arc);
+        self.record_snapshot_in_sqlite(cur_id, metrics.clone())?;
+        self.emit_control_event(
+            "solve_sol101",
+            json!({
+                "node_id": format!("snap_{}", cur_id.0),
+                "snapshot_id": cur_id.0,
+                "attempt_id": attempt_id,
+                "metrics": metrics,
+            }),
+        );
+        self.record_interaction(
+            "solver",
+            "solve_sol101",
+            &format!(
+                "Solved SOL 101 on snapshot #{} attempt #{} ({} subcase(s), {:.2} ms)",
+                cur_id.0,
+                attempt_id,
+                res_arc.subcases.len(),
+                res_arc.elapsed_ms
+            ),
+            metrics,
+        )?;
+        Ok(res_arc)
+    }
+
     /// Returns the accepted SOL 101 result on the active snapshot, if any.
     pub fn last_result(&self) -> Option<&Arc<Sol101RunResult>> {
         self.tree.current().last_result.as_ref()
@@ -1380,7 +1478,8 @@ impl ControlSession {
         self.solve_sol101_with_configs(subcase_ids, None, cancel)
     }
 
-    /// Executes `SOL 103` (Real Normal Modes) on the active snapshot.
+    /// Executes `SOL 103` (Real Normal Modes) on the active snapshot via the canonical
+    /// embedded `sol_103.workflow.json` executed on `PortableExecutor` (§8.5).
     pub fn solve_sol103(
         &mut self,
         subcase_ids: Option<&[u32]>,
@@ -1389,25 +1488,32 @@ impl ControlSession {
     ) -> KernelResult<Arc<Sol103RunResult>> {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
-        let node = self.tree.get(cur_id).expect("resident").clone();
-        let case = node.case.as_deref().expect("resident CaseIR");
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::NormalModes103,
+            subcase_ids.map(|s| s.to_vec()),
+        );
+        let mut state_bag = StateBag::new();
+        if let Some(cfg) = config {
+            state_bag.insert(
+                SLOT_SOL103_CONFIG_OVERRIDE,
+                Arc::new(Sol103ConfigArtifact(cfg.clone())),
+            );
+        }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let default_cfg = Sol103Config::default();
-        let cfg = config.unwrap_or(&default_cfg);
-        let res = run_sol103(
-            case,
-            node.versions,
-            subcase_ids,
-            cfg,
-            self.budget.max_threads.max(1),
-            cancel_ref,
-            self.event_sink.as_deref(),
-        )?;
-        Ok(Arc::new(res))
+        let executor = PortableExecutor::new();
+        let report =
+            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        report.last_sol103.ok_or_else(|| {
+            control_error(
+                control_error_code::UNSOLVED_SNAPSHOT,
+                "SOL 103 workflow did not produce a Sol103RunResult",
+            )
+        })
     }
 
-    /// Executes `SOL 105` (Linear Buckling) on the active snapshot.
+    /// Executes `SOL 105` (Linear Buckling) on the active snapshot via the canonical
+    /// embedded `sol_105.workflow.json` executed on `PortableExecutor` (§8.5).
     pub fn solve_sol105(
         &mut self,
         subcase_ids: Option<&[u32]>,
@@ -1416,30 +1522,70 @@ impl ControlSession {
     ) -> KernelResult<Arc<Sol105RunResult>> {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
-        let node = self.tree.get(cur_id).expect("resident").clone();
-        let case = node.case.as_deref().expect("resident CaseIR");
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::LinearBuckling105,
+            subcase_ids.map(|s| s.to_vec()),
+        );
+        let mut state_bag = StateBag::new();
+        if let Some(cfg) = config {
+            state_bag.insert(
+                SLOT_SOL105_CONFIG_OVERRIDE,
+                Arc::new(Sol105ConfigArtifact(cfg.clone())),
+            );
+        }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let default_cfg = Sol105Config::default();
-        let cfg = config.unwrap_or(&default_cfg);
-        let res = run_sol105(
-            case,
-            node.versions,
-            subcase_ids,
-            cfg,
-            &self.solver_cache,
-            self.budget.max_threads.max(1),
-            cancel_ref,
-            self.event_sink.as_deref(),
-        )?;
-        Ok(Arc::new(res))
+        let executor = PortableExecutor::new();
+        let report =
+            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        report.last_sol105.ok_or_else(|| {
+            control_error(
+                control_error_code::UNSOLVED_SNAPSHOT,
+                "SOL 105 workflow did not produce a Sol105RunResult",
+            )
+        })
     }
 
-    /// Transactionally solves SOL 101 on the active snapshot with optional per-subcase candidate
-    /// config overrides (`override_configs`).
+    /// Executes `SOL 106` (Material Nonlinear Static) on the active snapshot via the canonical
+    /// embedded `sol_106.workflow.json` executed on `PortableExecutor` (§8.5).
+    pub fn solve_sol106(
+        &mut self,
+        config: Option<&Sol106Config>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol106RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::NonlinearStatic106,
+            None,
+        );
+        let mut state_bag = StateBag::new();
+        if let Some(cfg) = config {
+            state_bag.insert(
+                SLOT_SOL106_CONFIG_OVERRIDE,
+                Arc::new(Sol106ConfigArtifact(cfg.clone())),
+            );
+        }
+        let owned_token = CancellationToken::with_budget(&self.budget);
+        let cancel_ref = cancel.unwrap_or(&owned_token);
+        let executor = PortableExecutor::new();
+        let report =
+            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        report.last_sol106.ok_or_else(|| {
+            control_error(
+                control_error_code::UNSOLVED_SNAPSHOT,
+                "SOL 106 workflow did not produce a Sol106RunResult",
+            )
+        })
+    }
+
+    /// Transactionally solves SOL 101 on the active snapshot via the canonical embedded
+    /// `sol_101.workflow.json` executed on `PortableExecutor` with optional per-subcase candidate
+    /// config overrides (`override_configs`) (§8.5).
     ///
     /// - Resolves effective configs WITHOUT mutating `node.solve_configs` beforehand.
-    /// - Validates configuration, runs the solver, and enforces post-solve physical verification.
+    /// - Validates configuration, runs the fine-grained operator DAG, and enforces post-solve
+    ///   physical verification.
     /// - ONLY on full success & verification pass: commits `node.solve_configs` (for solved
     ///   subcases), `node.field_buffers`, and `node.last_result` carrying monotonic `attempt_id`
     ///   and `effective_configs`.
@@ -1451,11 +1597,11 @@ impl ControlSession {
         override_configs: Option<&BTreeMap<u32, SubcaseSolveConfig>>,
         cancel: Option<&CancellationToken>,
     ) -> KernelResult<Arc<Sol101RunResult>> {
-        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::AcqRel);
+        let attempt_id = self.allocate_attempt_id();
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let node = self.tree.get(cur_id).expect("resident").clone();
-        let case = node.case.as_deref().expect("resident CaseIR");
+        let case = node.case.as_deref().expect("resident CaseIR").clone();
 
         let mut candidate_configs = node.solve_configs.clone();
         if let Some(overrides) = override_configs {
@@ -1464,98 +1610,79 @@ impl ControlSession {
             }
         }
 
+        let attempted_subcases: Vec<u32> = match subcase_ids {
+            Some(ids) => ids.to_vec(),
+            None => match &case.analysis {
+                kits::variational::AnalysisSequence::IndependentCases(lcs) => {
+                    lcs.iter().map(|c| c.id).collect()
+                }
+                kits::variational::AnalysisSequence::SequentialSteps(st) => {
+                    st.iter().map(|s| s.id).collect()
+                }
+            },
+        };
+        let mut attempted_configs = BTreeMap::new();
+        for &sc_id in &attempted_subcases {
+            let mut cfg = candidate_configs
+                .get(&sc_id)
+                .cloned()
+                .unwrap_or_else(|| self.default_solve_config.clone());
+            if candidate_configs.get(&sc_id).is_none()
+                && case.auto_spc == Some(true)
+                && !cfg.enable_auto_spc
+                && matches!(cfg.constraint_method, crate::solver_runner::ConstraintMethod::Elimination)
+            {
+                cfg.enable_auto_spc = true;
+                if let Some(eps) = case.auto_spc_eps {
+                    cfg.auto_spc_tol = eps;
+                } else if (cfg.auto_spc_tol - 1e-12).abs() <= 1e-24 {
+                    cfg.auto_spc_tol = 1e-8;
+                }
+            }
+            if let Err(err) = validate_subcase_solve_config(&cfg) {
+                attempted_configs.insert(sc_id, cfg);
+                self.record_failed_attempt(attempt_id, attempted_subcases, attempted_configs, &err);
+                return Err(err);
+            }
+            attempted_configs.insert(sc_id, cfg);
+        }
+
+        let spec = builtin_sol_workflow_with_subcases(
+            kits::variational::SolutionType::Static101,
+            subcase_ids.map(|s| s.to_vec()),
+        );
+        let mut state_bag = StateBag::new();
+        state_bag.insert(
+            SLOT_SOL101_ATTEMPT_ID,
+            Arc::new(AttemptIdArtifact {
+                attempt_id,
+                start_instant: Instant::now(),
+            }),
+        );
+        state_bag.insert(
+            SLOT_SOL101_OVERRIDE_CONFIGS,
+            Arc::new(Sol101OverrideConfigsArtifact {
+                configs: attempted_configs.clone(),
+                strict_override: true,
+            }),
+        );
+
         let owned_token = CancellationToken::with_budget(&self.budget);
         let tok = cancel.unwrap_or(&owned_token);
 
-        let mut result = match run_sol101(
-            case,
-            node.versions,
-            subcase_ids,
-            &candidate_configs,
-            &self.default_solve_config,
-            &self.solver_cache,
-            self.budget.max_threads.max(1),
-            tok,
-            self.event_sink.as_deref(),
-        ) {
-            Ok(res) => res,
-            Err(err) => {
-                let attempted_subcases: Vec<u32> = match subcase_ids {
-                    Some(ids) => ids.to_vec(),
-                    None => match &case.analysis {
-                        kits::variational::AnalysisSequence::IndependentCases(lcs) => {
-                            lcs.iter().map(|c| c.id).collect()
-                        }
-                        kits::variational::AnalysisSequence::SequentialSteps(st) => {
-                            st.iter().map(|s| s.id).collect()
-                        }
-                    },
-                };
-                let mut attempted_configs = BTreeMap::new();
-                for &sc_id in &attempted_subcases {
-                    let cfg = candidate_configs
-                        .get(&sc_id)
-                        .cloned()
-                        .unwrap_or_else(|| self.default_solve_config.clone());
-                    attempted_configs.insert(sc_id, cfg);
-                }
-                self.last_failed_attempt = Some(FailedAttemptSummary {
-                    attempt_id,
-                    snapshot_id: cur_id,
-                    subcases: attempted_subcases,
-                    attempted_configs,
-                    error_code: err.code.as_str().to_string(),
-                    error_message: err.message.clone(),
-                });
-                return Err(err);
-            }
-        };
-
-        result.attempt_id = attempt_id;
-        for sc in result.subcases.values_mut() {
-            sc.attempt_id = attempt_id;
-        }
-
-        let mut all_bufs = Vec::new();
-        for sc in result.subcases.values() {
-            all_bufs.extend(sc.field_buffers());
-        }
-        let res_arc = Arc::new(result);
-        if let Some(n) = self.tree.get_mut(cur_id) {
-            for (&sc_id, cfg) in &res_arc.effective_configs {
-                n.solve_configs.insert(sc_id, cfg.clone());
-            }
-            n.field_buffers = all_bufs;
-            n.last_result = Some(Arc::clone(&res_arc));
-        }
-
-        self.tree
-            .enforce_governance(&self.budget, &self.solver_cache)?;
-
-        let metrics = summarize_sol101_metrics(&res_arc);
-        self.record_snapshot_in_sqlite(cur_id, metrics.clone())?;
-        self.emit_control_event(
-            "solve_sol101",
-            json!({
-                "node_id": format!("snap_{}", cur_id.0),
-                "snapshot_id": cur_id.0,
-                "attempt_id": attempt_id,
-                "metrics": metrics,
+        let executor = PortableExecutor::new();
+        match executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(tok)) {
+            Ok(report) => report.last_solve.ok_or_else(|| {
+                control_error(
+                    control_error_code::UNSOLVED_SNAPSHOT,
+                    "SOL 101 workflow did not produce a committed Sol101RunResult",
+                )
             }),
-        );
-        self.record_interaction(
-            "solver",
-            "solve_sol101",
-            &format!(
-                "Solved SOL 101 on snapshot #{} attempt #{} ({} subcase(s), {:.2} ms)",
-                cur_id.0,
-                attempt_id,
-                res_arc.subcases.len(),
-                res_arc.elapsed_ms
-            ),
-            metrics,
-        )?;
-        Ok(res_arc)
+            Err(err) => {
+                self.record_failed_attempt(attempt_id, attempted_subcases, attempted_configs, &err);
+                Err(err)
+            }
+        }
     }
 
     /// Evaluates the active snapshot's solved subcase against a full-context `GoldenTarget`

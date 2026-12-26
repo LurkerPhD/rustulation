@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::dag::{DagGraph, DagNodeId, DagNodeSpec};
@@ -14,7 +15,7 @@ use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::variational::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintSet, DofKind, ElemId, IndependentLoadCase,
     LoadSet, MaterialId, MaterialSpec, NodeId, PropertyId, PropertySpec, ResultSink, SectionSpec,
-    SurfaceTraction,
+    SolutionType, SurfaceTraction,
 };
 use plugin_io::{CsvSink, MemoryProbeSink, VtuPvdConfig, VtuPvdSink};
 use plugin_materials::ELASTIC_PLUGIN_ID;
@@ -25,8 +26,96 @@ use crate::evaluation::{evaluate_target, GoldenTarget, TargetEvalReport};
 use crate::mutation::ModelMutation;
 use crate::registry::{EntityKind, EntitySelector, ModelCatalog};
 use crate::snapshot::ControlSession;
-use crate::solver_runner::{Sol101RunResult, SubcaseSolveConfig};
+use crate::sol106::{build_builtin_drucker_prager_case, Sol106RunResult};
+use crate::sol_ops::{
+    register_builtin_sol_operators, resolve_subcase_iterations, ActiveSubcaseArtifact,
+    AttemptIdArtifact, BaseDirArtifact, Sol101ResultArtifact, Sol103ResultArtifact,
+    Sol105ResultArtifact, Sol106ResultArtifact, SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID,
+    SLOT_SOL101_RESULT, SLOT_SOL103_RESULT, SLOT_SOL105_RESULT, SLOT_SOL106_RESULT,
+    SLOT_WORKFLOW_BASE_DIR,
+};
+use crate::solver_runner::{
+    Sol101RunResult, Sol103RunResult, Sol105RunResult, SubcaseSolveConfig,
+};
 use crate::state_bag::StateBag;
+
+/// Canonical frozen workflow JSON for `SOL 101` (Linear Static) embedded via `include_str!` (§8.5).
+pub const SOL_101_WORKFLOW_JSON: &str = include_str!("../workflows/sol_101.workflow.json");
+/// Canonical frozen workflow JSON for `SOL 103` (Real Normal Modes) embedded via `include_str!` (§8.5).
+pub const SOL_103_WORKFLOW_JSON: &str = include_str!("../workflows/sol_103.workflow.json");
+/// Canonical frozen workflow JSON for `SOL 105` (Linear Buckling) embedded via `include_str!` (§8.5).
+pub const SOL_105_WORKFLOW_JSON: &str = include_str!("../workflows/sol_105.workflow.json");
+/// Canonical frozen workflow JSON for `SOL 106` (Material Nonlinear Static) embedded via `include_str!` (§8.5).
+pub const SOL_106_WORKFLOW_JSON: &str = include_str!("../workflows/sol_106.workflow.json");
+
+/// Returns the frozen canonical `WorkflowSpec` for any implemented `SolutionType` (§8.5).
+pub fn builtin_sol_workflow(sol: SolutionType) -> WorkflowSpec {
+    static W101: OnceLock<WorkflowSpec> = OnceLock::new();
+    static W103: OnceLock<WorkflowSpec> = OnceLock::new();
+    static W105: OnceLock<WorkflowSpec> = OnceLock::new();
+    static W106: OnceLock<WorkflowSpec> = OnceLock::new();
+
+    match sol {
+        SolutionType::Static101 => W101
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_101_WORKFLOW_JSON)
+                    .expect("embedded sol_101.workflow.json must be valid")
+            })
+            .clone(),
+        SolutionType::NormalModes103 => W103
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_103_WORKFLOW_JSON)
+                    .expect("embedded sol_103.workflow.json must be valid")
+            })
+            .clone(),
+        SolutionType::LinearBuckling105 => W105
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_105_WORKFLOW_JSON)
+                    .expect("embedded sol_105.workflow.json must be valid")
+            })
+            .clone(),
+        SolutionType::NonlinearStatic106 => W106
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_106_WORKFLOW_JSON)
+                    .expect("embedded sol_106.workflow.json must be valid")
+            })
+            .clone(),
+    }
+}
+
+/// Returns the canonical `WorkflowSpec` for `sol` with an optional subcase filter applied.
+pub fn builtin_sol_workflow_with_subcases(
+    sol: SolutionType,
+    subcases: Option<Vec<u32>>,
+) -> WorkflowSpec {
+    let mut spec = builtin_sol_workflow(sol);
+    if let Some(ids) = subcases {
+        for node in &mut spec.nodes {
+            match &mut node.kind {
+                WorkflowNodeKind::ForEachSubcase {
+                    subcases: ref mut sc_slot,
+                    ..
+                } => {
+                    *sc_slot = Some(ids.clone());
+                }
+                WorkflowNodeKind::OpInvocation { op_id, params, .. }
+                    if op_id == "solver.nonlinear_loop" =>
+                {
+                    if let (Some(first), Some(obj)) = (ids.first().copied(), params.as_object_mut())
+                    {
+                        obj.insert("subcase_id".to_string(), serde_json::json!(first));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    spec
+}
+
+fn default_subcase_selection() -> String {
+    "all".to_string()
+}
 
 /// Workflow execution tier separating Eager Python scripting from Traceable DAGs and
 /// pure-Rust Portable replay (§6.1).
@@ -61,6 +150,21 @@ pub enum BuiltinModelSpec {
         e: f64,
         nu: f64,
         traction: f64,
+        thickness: f64,
+        units_tag: Option<String>,
+    },
+    DruckerPragerQuad4 {
+        length: f64,
+        nx: usize,
+        ny: usize,
+        e: f64,
+        nu: f64,
+        cohesion: f64,
+        phi_deg: f64,
+        psi_deg: f64,
+        hardening: f64,
+        traction: f64,
+        plane_strain: bool,
         thickness: f64,
         units_tag: Option<String>,
     },
@@ -124,6 +228,16 @@ pub enum WorkflowNodeKind {
         #[serde(default)]
         outputs: BTreeMap<String, String>,
     },
+    /// Iterates over resolved subcases of `CaseIR` (filtered by `subcases` and `selection`),
+    /// executing the inner DAG of `body` nodes per subcase while preserving shared `SolverCache`
+    /// and `StateBag` outputs across iterations (§8.5).
+    ForEachSubcase {
+        #[serde(default)]
+        subcases: Option<Vec<u32>>,
+        #[serde(default = "default_subcase_selection")]
+        selection: String,
+        body: Vec<WorkflowNode>,
+    },
     /// Non-portable Python callback node (allowed in `Eager` only; strictly rejected on `Portable` freeze!).
     PythonCallback {
         callable_name: String,
@@ -146,6 +260,7 @@ impl WorkflowNodeKind {
             Self::ExportResults { .. } => "control.export_results",
             Self::GenerateCatalog => "control.generate_catalog",
             Self::OpInvocation { op_id, .. } => op_id.as_str(),
+            Self::ForEachSubcase { .. } => "control.for_each_subcase",
             Self::PythonCallback { .. } => "python.callback",
             Self::DynamicControlFlow { .. } => "python.dynamic_control_flow",
         }
@@ -247,15 +362,22 @@ impl Default for OperatorRegistry {
 }
 
 impl OperatorRegistry {
-    /// Creates an `OperatorRegistry` pre-populated with built-in generic operators
-    /// (`"core.echo"`, `"control.preflight"`).
-    pub fn new() -> Self {
+    /// Creates an `OperatorRegistry` pre-populated with ALL built-in generic and fine-grained
+    /// SOL operators (`core.echo`, `control.preflight`, `fem.*`, `pass.*`, `solver.*`, `io.*`,
+    /// `control.commit_attempt`) (§8.5).
+    pub fn with_builtins() -> Self {
         let mut reg = Self {
             operators: BTreeMap::new(),
         };
         let _ = reg.register(Arc::new(BuiltinEchoOperator));
         let _ = reg.register(Arc::new(BuiltinPreflightOperator));
+        register_builtin_sol_operators(&mut reg);
         reg
+    }
+
+    /// Creates an `OperatorRegistry` pre-populated with all built-in operators.
+    pub fn new() -> Self {
+        Self::with_builtins()
     }
 
     /// Creates an empty `OperatorRegistry` with no built-in operators.
@@ -452,6 +574,7 @@ impl WorkflowValidator {
             "control.evaluate_target",
             "control.export_results",
             "control.generate_catalog",
+            "control.for_each_subcase",
         ] {
             ops.insert(op.to_string(), ver.clone());
             if op != "control.load_deck" && op != "control.build_builtin_model" {
@@ -514,6 +637,21 @@ impl WorkflowValidator {
         spec: &WorkflowSpec,
         target_tier: ExecutionTier,
     ) -> KernelResult<WorkflowValidationReport> {
+        let expects_external_session = spec
+            .metadata
+            .get("expects_external_session")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        self.validate_for_tier_with_session(spec, target_tier, expects_external_session)
+    }
+
+    /// Validates `spec` against `target_tier`, optionally allowing an externally provided `ControlSession`.
+    pub fn validate_for_tier_with_session(
+        &self,
+        spec: &WorkflowSpec,
+        target_tier: ExecutionTier,
+        has_initial_session: bool,
+    ) -> KernelResult<WorkflowValidationReport> {
         if spec.schema_version != WorkflowSpec::CURRENT_SCHEMA_VERSION {
             return Err(control_error(
                 control_error_code::INVALID_WORKFLOW,
@@ -531,13 +669,43 @@ impl WorkflowValidator {
             ));
         }
 
+        let (topo_names, portable_ready) = self.validate_node_list(
+            &spec.name,
+            &spec.nodes,
+            target_tier,
+            has_initial_session,
+        )?;
+
+        Ok(WorkflowValidationReport {
+            workflow_name: spec.name.clone(),
+            tier: target_tier,
+            node_count: spec.nodes.len(),
+            topological_order: topo_names,
+            portable_ready,
+        })
+    }
+
+    fn validate_node_list(
+        &self,
+        scope_name: &str,
+        nodes: &[WorkflowNode],
+        target_tier: ExecutionTier,
+        has_initial_session: bool,
+    ) -> KernelResult<(Vec<String>, bool)> {
+        if nodes.is_empty() {
+            return Err(control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!("Workflow scope '{scope_name}' contains no nodes"),
+            ));
+        }
+
         // 1. Check unique node IDs and build index map.
-        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(spec.nodes.len());
-        for (i, node) in spec.nodes.iter().enumerate() {
+        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
             if node.id.trim().is_empty() {
                 return Err(control_error(
                     control_error_code::INVALID_WORKFLOW,
-                    format!("Workflow node at index {i} has an empty id"),
+                    format!("Workflow node at index {i} in '{scope_name}' has an empty id"),
                 ));
             }
             if id_to_idx.insert(node.id.as_str(), i).is_some() {
@@ -551,12 +719,12 @@ impl WorkflowValidator {
 
         // 2. Build kernel::dag::DagGraph to verify acyclicity & dependency validity.
         let mut dag = DagGraph::new();
-        let mut dag_ids = Vec::with_capacity(spec.nodes.len());
-        for node in &spec.nodes {
+        let mut dag_ids = Vec::with_capacity(nodes.len());
+        for node in nodes {
             let did = dag.add_node(DagNodeSpec::new(node.id.clone()))?;
             dag_ids.push(did);
         }
-        for (i, node) in spec.nodes.iter().enumerate() {
+        for (i, node) in nodes.iter().enumerate() {
             for dep in &node.depends_on {
                 let &dep_idx = id_to_idx.get(dep.as_str()).ok_or_else(|| {
                     attach_node_context(
@@ -580,12 +748,12 @@ impl WorkflowValidator {
         let topo_dag_ids: Vec<DagNodeId> = dag.topological_order()?;
         let topo_names: Vec<String> = topo_dag_ids
             .iter()
-            .map(|id| spec.nodes[id.0].id.clone())
+            .map(|id| nodes[id.0].id.clone())
             .collect();
 
         // 3. Validate each node's device, tier constraints, and Rust operator registration.
         let mut portable_ready = true;
-        for node in &spec.nodes {
+        for node in nodes {
             if node.device != DeviceKind::Cpu {
                 return Err(attach_node_context(
                     DiagnosticError::new(
@@ -678,6 +846,49 @@ impl WorkflowValidator {
                         ));
                     }
                 }
+                WorkflowNodeKind::ForEachSubcase { body, .. } => {
+                    if target_tier == ExecutionTier::Portable {
+                        let expected_ver =
+                            self.supported_ops.get(&node.op_id).ok_or_else(|| {
+                                attach_node_context(
+                                    control_error(
+                                        control_error_code::NON_PORTABLE_WORKFLOW,
+                                        format!(
+                                            "Node '{}' references unregistered Rust operator '{}'",
+                                            node.id, node.op_id
+                                        ),
+                                    )
+                                    .with_context_str("op_id", &node.op_id),
+                                    node,
+                                )
+                            })?;
+                        if !versions_compatible(expected_ver, &node.plugin_version) {
+                            return Err(attach_node_context(
+                                DiagnosticError::new(
+                                    ErrorDomain::PLUGIN,
+                                    ErrorCode::PROTOCOL_VERSION_MISMATCH,
+                                    format!(
+                                        "Node '{}' operator '{}' version '{}' is incompatible with runtime version '{}'",
+                                        node.id, node.op_id, node.plugin_version, expected_ver
+                                    ),
+                                )
+                                .with_context_str("op_id", &node.op_id)
+                                .with_context_str("requested_version", &node.plugin_version)
+                                .with_context_str("runtime_version", expected_ver),
+                                node,
+                            ));
+                        }
+                    }
+                    let (_, body_portable) = self.validate_node_list(
+                        &format!("{scope_name}::{}", node.id),
+                        body,
+                        target_tier,
+                        true,
+                    )?;
+                    if !body_portable {
+                        portable_ready = false;
+                    }
+                }
                 _ => {
                     if target_tier == ExecutionTier::Portable {
                         let expected_ver =
@@ -715,11 +926,11 @@ impl WorkflowValidator {
             }
         }
 
-        // Verify at least one model loader appears before any session-operating node in Portable tier.
+        // Verify at least one model loader (or external session) appears before any session-operating node in Portable tier.
         if target_tier == ExecutionTier::Portable {
-            let mut has_model = false;
+            let mut has_model = has_initial_session;
             for did in &topo_dag_ids {
-                let node = &spec.nodes[did.0];
+                let node = &nodes[did.0];
                 match &node.kind {
                     WorkflowNodeKind::LoadDeck { .. } | WorkflowNodeKind::BuildBuiltinModel { .. } => {
                         has_model = true;
@@ -756,17 +967,11 @@ impl WorkflowValidator {
             }
         }
 
-        Ok(WorkflowValidationReport {
-            workflow_name: spec.name.clone(),
-            tier: target_tier,
-            node_count: spec.nodes.len(),
-            topological_order: topo_names,
-            portable_ready,
-        })
+        Ok((topo_names, portable_ready))
     }
 }
 
-/// Complete outcome produced by `PortableExecutor::execute`.
+/// Complete outcome produced by `PortableExecutor::execute` or `PortableExecutor::execute_on_session`.
 #[derive(Debug, Clone)]
 pub struct WorkflowRunReport {
     pub workflow_name: String,
@@ -774,6 +979,9 @@ pub struct WorkflowRunReport {
     pub final_snapshot: SnapshotId,
     pub catalog: Option<ModelCatalog>,
     pub last_solve: Option<Arc<Sol101RunResult>>,
+    pub last_sol103: Option<Arc<Sol103RunResult>>,
+    pub last_sol105: Option<Arc<Sol105RunResult>>,
+    pub last_sol106: Option<Arc<Sol106RunResult>>,
     pub target_evaluations: Vec<TargetEvalReport>,
     pub probe: MemoryProbeSink,
     /// Structured JSON outputs produced by dynamic `WorkflowNodeKind::OpInvocation` nodes, keyed by `node.id`.
@@ -829,7 +1037,7 @@ impl PortableExecutor {
         &self.validator
     }
 
-    /// Replays a frozen `WorkflowSpec` completely in pure Rust (honoring `Budget` & `CancellationToken`).
+    /// Replays a frozen standalone `WorkflowSpec` completely in pure Rust (honoring `Budget` & `CancellationToken`).
     pub fn execute(
         &self,
         spec: &WorkflowSpec,
@@ -838,24 +1046,196 @@ impl PortableExecutor {
     ) -> KernelResult<WorkflowRunReport> {
         let validation = self
             .validator
-            .validate_for_tier(spec, ExecutionTier::Portable)?;
+            .validate_for_tier_with_session(spec, ExecutionTier::Portable, false)?;
+        let mut owned_session: Option<ControlSession> = None;
+        self.execute_impl(
+            spec,
+            &validation.topological_order,
+            &mut owned_session,
+            StateBag::new(),
+            base_dir,
+            cancel,
+        )
+    }
 
+    /// Executes a frozen `WorkflowSpec` (such as an embedded canonical `sol_{101,103,105,106}.workflow.json`
+    /// or user-frozen custom workflow) directly against a pre-loaded `ControlSession` (§8.5).
+    pub fn execute_on_session(
+        &self,
+        session: &mut ControlSession,
+        spec: &WorkflowSpec,
+        base_dir: Option<&Path>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<WorkflowRunReport> {
+        self.execute_on_session_with_state(session, spec, StateBag::new(), base_dir, cancel)
+    }
+
+    /// Executes a frozen `WorkflowSpec` directly against a pre-loaded `ControlSession` with
+    /// pre-populated `StateBag` inputs (e.g., per-subcase candidate overrides or attempt ID).
+    pub fn execute_on_session_with_state(
+        &self,
+        session: &mut ControlSession,
+        spec: &WorkflowSpec,
+        state_bag: StateBag,
+        base_dir: Option<&Path>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<WorkflowRunReport> {
+        let validation = self
+            .validator
+            .validate_for_tier_with_session(spec, ExecutionTier::Portable, true)?;
+
+        let mut external_session = ExternalSessionRef::Borrowed(session);
+        self.execute_impl_ref(
+            spec,
+            &validation.topological_order,
+            &mut external_session,
+            state_bag,
+            base_dir,
+            cancel,
+            false,
+        )
+    }
+
+    fn execute_impl(
+        &self,
+        spec: &WorkflowSpec,
+        topological_order: &[String],
+        owned_session: &mut Option<ControlSession>,
+        state_bag: StateBag,
+        base_dir: Option<&Path>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<WorkflowRunReport> {
+        let mut session_ref = ExternalSessionRef::Owned(owned_session.take());
+        let report = self.execute_impl_ref(
+            spec,
+            topological_order,
+            &mut session_ref,
+            state_bag,
+            base_dir,
+            cancel,
+            true,
+        );
+        if let ExternalSessionRef::Owned(s) = session_ref {
+            *owned_session = s;
+        }
+        report
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_impl_ref(
+        &self,
+        spec: &WorkflowSpec,
+        topological_order: &[String],
+        session_ref: &mut ExternalSessionRef<'_>,
+        mut state_bag: StateBag,
+        base_dir: Option<&Path>,
+        cancel: Option<&CancellationToken>,
+        populate_standalone_report: bool,
+    ) -> KernelResult<WorkflowRunReport> {
         let owned_token = CancellationToken::with_budget(&spec.budget);
         let tok = cancel.unwrap_or(&owned_token);
 
-        let node_map: HashMap<&str, &WorkflowNode> =
-            spec.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        if let Some(dir) = base_dir {
+            state_bag.insert(
+                SLOT_WORKFLOW_BASE_DIR,
+                Arc::new(BaseDirArtifact(dir.to_path_buf())),
+            );
+        }
 
-        let mut session: Option<ControlSession> = None;
         let mut catalog: Option<ModelCatalog> = None;
         let mut last_solve: Option<Arc<Sol101RunResult>> = None;
         let mut target_evaluations = Vec::new();
         let mut probe = MemoryProbeSink::new();
+        if populate_standalone_report {
+            if let Some(s) = session_ref.as_ref() {
+                if let Ok(c) = s.current_case() {
+                    probe.set_external_ids(c.mesh.external_ids.clone());
+                }
+            }
+        }
         let mut op_outputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        let mut state_bag = StateBag::new();
-        let mut executed_nodes = Vec::with_capacity(validation.topological_order.len());
+        let mut executed_nodes = Vec::with_capacity(topological_order.len());
 
-        for node_id in &validation.topological_order {
+        self.execute_nodes(
+            &spec.nodes,
+            topological_order,
+            &spec.budget,
+            session_ref,
+            &mut state_bag,
+            &mut catalog,
+            &mut last_solve,
+            &mut target_evaluations,
+            &mut probe,
+            &mut op_outputs,
+            &mut executed_nodes,
+            base_dir,
+            tok,
+            populate_standalone_report,
+        )?;
+
+        if last_solve.is_none() {
+            if let Some(art) = state_bag.get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT) {
+                last_solve = Some(Arc::clone(&art.0));
+            }
+        }
+        let last_sol103 = state_bag
+            .get::<Sol103ResultArtifact>(SLOT_SOL103_RESULT)
+            .map(|a| Arc::clone(&a.0));
+        let last_sol105 = state_bag
+            .get::<Sol105ResultArtifact>(SLOT_SOL105_RESULT)
+            .map(|a| Arc::clone(&a.0));
+        let last_sol106 = state_bag
+            .get::<Sol106ResultArtifact>(SLOT_SOL106_RESULT)
+            .map(|a| Arc::clone(&a.0));
+
+        let final_snapshot = session_ref
+            .as_ref()
+            .map(|s| s.current_snapshot_id())
+            .unwrap_or(SnapshotId(0));
+        if populate_standalone_report && catalog.is_none() {
+            if let Some(s) = session_ref.as_ref() {
+                catalog = Some(s.catalog()?);
+            }
+        }
+
+        Ok(WorkflowRunReport {
+            workflow_name: spec.name.clone(),
+            executed_nodes,
+            final_snapshot,
+            catalog,
+            last_solve,
+            last_sol103,
+            last_sol105,
+            last_sol106,
+            target_evaluations,
+            probe,
+            op_outputs,
+            state_bag,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_nodes(
+        &self,
+        nodes: &[WorkflowNode],
+        topological_order: &[String],
+        budget: &Budget,
+        session_ref: &mut ExternalSessionRef<'_>,
+        state_bag: &mut StateBag,
+        catalog: &mut Option<ModelCatalog>,
+        last_solve: &mut Option<Arc<Sol101RunResult>>,
+        target_evaluations: &mut Vec<TargetEvalReport>,
+        probe: &mut MemoryProbeSink,
+        op_outputs: &mut BTreeMap<String, serde_json::Value>,
+        executed_nodes: &mut Vec<String>,
+        base_dir: Option<&Path>,
+        tok: &CancellationToken,
+        populate_standalone_report: bool,
+    ) -> KernelResult<()> {
+        let node_map: HashMap<&str, &WorkflowNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        for node_id in topological_order {
             tok.check()?;
             let node = node_map[node_id.as_str()];
 
@@ -878,30 +1258,30 @@ impl PortableExecutor {
                             },
                         )?;
                     probe.set_external_ids(case.mesh.external_ids.clone());
-                    session = Some(ControlSession::new(case)?.with_budget(spec.budget.clone()));
+                    session_ref.set_owned(ControlSession::new(case)?.with_budget(budget.clone()));
                 }
                 WorkflowNodeKind::BuildBuiltinModel { spec: model_spec } => {
                     let case = build_builtin_case(model_spec)?;
                     probe.set_external_ids(case.mesh.external_ids.clone());
-                    session = Some(ControlSession::new(case)?.with_budget(spec.budget.clone()));
+                    session_ref.set_owned(ControlSession::new(case)?.with_budget(budget.clone()));
                 }
                 WorkflowNodeKind::RegisterAlias {
                     entity_kind,
                     target,
                     alias,
                 } => {
-                    let s = session.as_mut().expect("validated model loaded first");
+                    let s = session_ref.as_mut().expect("validated model loaded first");
                     s.register_alias(*entity_kind, target, alias.clone())?;
                 }
                 WorkflowNodeKind::ApplyMutation { mutation, message } => {
-                    let s = session.as_mut().expect("validated model loaded first");
+                    let s = session_ref.as_mut().expect("validated model loaded first");
                     s.apply_mutation(mutation.clone(), message.clone())?;
                 }
                 WorkflowNodeKind::SolveSol101 {
                     subcases,
                     default_config,
                 } => {
-                    let s = session.as_mut().expect("validated model loaded first");
+                    let s = session_ref.as_mut().expect("validated model loaded first");
                     let overrides = default_config.as_ref().map(|cfg| {
                         let target_scs: Vec<u32> = match subcases {
                             Some(ids) => ids.clone(),
@@ -929,20 +1309,27 @@ impl PortableExecutor {
                         Some(tok),
                     )?;
                     for sc in res.subcases.values() {
-                        sc.write_to_sink("portable", 0, &mut probe)?;
+                        sc.write_to_sink("portable", 0, probe)?;
                     }
-                    last_solve = Some(res);
+                    *last_solve = Some(res);
                 }
                 WorkflowNodeKind::EvaluateTarget { subcase_id, target } => {
-                    let res = last_solve.as_ref().ok_or_else(|| {
-                        attach_node_context(
-                            control_error(
-                                control_error_code::UNSOLVED_SNAPSHOT,
-                                "EvaluateTarget requires a prior SolveSol101 node",
-                            ),
-                            node,
-                        )
-                    })?;
+                    let res = last_solve
+                        .as_ref()
+                        .or_else(|| {
+                            state_bag
+                                .get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT)
+                                .map(|a| &a.0)
+                        })
+                        .ok_or_else(|| {
+                            attach_node_context(
+                                control_error(
+                                    control_error_code::UNSOLVED_SNAPSHOT,
+                                    "EvaluateTarget requires a prior SOL 101 solve",
+                                ),
+                                node,
+                            )
+                        })?;
                     let sc = res.subcases.get(subcase_id).ok_or_else(|| {
                         attach_node_context(
                             control_error(
@@ -956,21 +1343,28 @@ impl PortableExecutor {
                     target_evaluations.push(eval);
                 }
                 WorkflowNodeKind::ExportResults { output_dir, format } => {
-                    let s = session.as_ref().expect("validated model loaded first");
-                    let res = last_solve.as_ref().ok_or_else(|| {
-                        attach_node_context(
-                            control_error(
-                                control_error_code::UNSOLVED_SNAPSHOT,
-                                "ExportResults requires a prior SolveSol101 node",
-                            ),
-                            node,
-                        )
-                    })?;
+                    let s = session_ref.as_ref().expect("validated model loaded first");
+                    let res = last_solve
+                        .as_ref()
+                        .or_else(|| {
+                            state_bag
+                                .get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT)
+                                .map(|a| &a.0)
+                        })
+                        .ok_or_else(|| {
+                            attach_node_context(
+                                control_error(
+                                    control_error_code::UNSOLVED_SNAPSHOT,
+                                    "ExportResults requires a prior SOL 101 solve",
+                                ),
+                                node,
+                            )
+                        })?;
                     let mesh = (*s.current_case()?.mesh).clone();
                     match format {
                         WorkflowExportFormat::MemoryProbe => {
                             for sc in res.subcases.values() {
-                                sc.write_to_sink("portable", 0, &mut probe)?;
+                                sc.write_to_sink("portable", 0, probe)?;
                             }
                         }
                         WorkflowExportFormat::VtuPvd => {
@@ -1016,8 +1410,88 @@ impl PortableExecutor {
                     }
                 }
                 WorkflowNodeKind::GenerateCatalog => {
-                    let s = session.as_ref().expect("validated model loaded first");
-                    catalog = Some(s.catalog()?);
+                    let s = session_ref.as_ref().expect("validated model loaded first");
+                    *catalog = Some(s.catalog()?);
+                }
+                WorkflowNodeKind::ForEachSubcase {
+                    subcases,
+                    selection,
+                    body,
+                } => {
+                    let s = session_ref.as_ref().expect("validated model loaded first");
+                    let case = s.current_case()?.clone();
+                    let iterations =
+                        resolve_subcase_iterations(&case, subcases.as_deref(), selection)
+                            .map_err(|e| attach_node_context(e, node))?;
+
+                    // Ensure a monotonic attempt_id is allocated if not already present.
+                    let attempt_id = if let Some(existing) =
+                        state_bag.get::<AttemptIdArtifact>(SLOT_SOL101_ATTEMPT_ID)
+                    {
+                        existing.attempt_id
+                    } else {
+                        let aid = s.allocate_attempt_id();
+                        state_bag.insert(
+                            SLOT_SOL101_ATTEMPT_ID,
+                            Arc::new(AttemptIdArtifact {
+                                attempt_id: aid,
+                                start_instant: Instant::now(),
+                            }),
+                        );
+                        aid
+                    };
+
+                    let (body_topo, _) = self.validator.validate_node_list(
+                        &node.id,
+                        body,
+                        ExecutionTier::Portable,
+                        true,
+                    )?;
+
+                    let mut iter_summaries = Vec::with_capacity(iterations.len());
+                    for (lc, preload_lc) in iterations {
+                        tok.check()?;
+                        state_bag.insert(
+                            SLOT_ACTIVE_SUBCASE,
+                            Arc::new(ActiveSubcaseArtifact {
+                                subcase_id: lc.id,
+                                load_case: lc.clone(),
+                                preload_load_case: preload_lc,
+                                attempt_id,
+                                start_instant: Instant::now(),
+                            }),
+                        );
+                        let mut iter_outputs = BTreeMap::new();
+                        let mut iter_executed = Vec::new();
+                        self.execute_nodes(
+                            body,
+                            &body_topo,
+                            budget,
+                            session_ref,
+                            state_bag,
+                            catalog,
+                            last_solve,
+                            target_evaluations,
+                            probe,
+                            &mut iter_outputs,
+                            &mut iter_executed,
+                            base_dir,
+                            tok,
+                            populate_standalone_report,
+                        )?;
+                        iter_summaries.push(serde_json::json!({
+                            "subcase_id": lc.id,
+                            "executed_nodes": iter_executed,
+                            "outputs": iter_outputs,
+                        }));
+                    }
+                    op_outputs.insert(
+                        node.id.clone(),
+                        serde_json::json!({
+                            "selection": selection,
+                            "iterations": iter_summaries,
+                        }),
+                    );
                 }
                 WorkflowNodeKind::OpInvocation {
                     op_id,
@@ -1039,14 +1513,26 @@ impl PortableExecutor {
                         )
                     })?;
                     let mut ctx = OperatorContext {
-                        session: session.as_mut(),
-                        state_bag: &mut state_bag,
+                        session: session_ref.as_mut(),
+                        state_bag,
                         inputs,
                         params,
                         outputs,
                         cancel: tok,
                     };
                     let val = op.execute(&mut ctx).map_err(|e| attach_node_context(e, node))?;
+                    if op_id == "control.commit_attempt" {
+                        if let Some(res_art) =
+                            state_bag.get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT)
+                        {
+                            if populate_standalone_report {
+                                for sc in res_art.0.subcases.values() {
+                                    sc.write_to_sink("portable", 0, probe)?;
+                                }
+                            }
+                            *last_solve = Some(Arc::clone(&res_art.0));
+                        }
+                    }
                     op_outputs.insert(node.id.clone(), val);
                 }
                 WorkflowNodeKind::PythonCallback { .. }
@@ -1058,27 +1544,35 @@ impl PortableExecutor {
             executed_nodes.push(node.id.clone());
         }
 
-        let final_snapshot = session
-            .as_ref()
-            .map(|s| s.current_snapshot_id())
-            .unwrap_or(SnapshotId(0));
-        if catalog.is_none() {
-            if let Some(s) = session.as_ref() {
-                catalog = Some(s.catalog()?);
-            }
-        }
+        Ok(())
+    }
+}
 
-        Ok(WorkflowRunReport {
-            workflow_name: spec.name.clone(),
-            executed_nodes,
-            final_snapshot,
-            catalog,
-            last_solve,
-            target_evaluations,
-            probe,
-            op_outputs,
-            state_bag,
-        })
+enum ExternalSessionRef<'a> {
+    Owned(Option<ControlSession>),
+    Borrowed(&'a mut ControlSession),
+}
+
+impl<'a> ExternalSessionRef<'a> {
+    fn as_ref(&self) -> Option<&ControlSession> {
+        match self {
+            Self::Owned(opt) => opt.as_ref(),
+            Self::Borrowed(s) => Some(*s),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut ControlSession> {
+        match self {
+            Self::Owned(opt) => opt.as_mut(),
+            Self::Borrowed(s) => Some(*s),
+        }
+    }
+
+    fn set_owned(&mut self, session: ControlSession) {
+        match self {
+            Self::Owned(opt) => *opt = Some(session),
+            Self::Borrowed(slot) => **slot = session,
+        }
     }
 }
 
@@ -1217,5 +1711,34 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
             case.validate()?;
             Ok(case)
         }
+        BuiltinModelSpec::DruckerPragerQuad4 {
+            length,
+            nx,
+            ny,
+            e,
+            nu,
+            cohesion,
+            phi_deg,
+            psi_deg,
+            hardening,
+            traction,
+            plane_strain,
+            thickness,
+            units_tag,
+        } => build_builtin_drucker_prager_case(
+            *length,
+            *nx,
+            *ny,
+            *e,
+            *nu,
+            *cohesion,
+            *phi_deg,
+            *psi_deg,
+            *hardening,
+            *traction,
+            *plane_strain,
+            *thickness,
+            units_tag.clone(),
+        ),
     }
 }

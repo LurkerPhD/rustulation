@@ -17,6 +17,8 @@ pub mod mutation;
 pub mod preflight;
 pub mod registry;
 pub mod snapshot;
+pub mod sol106;
+pub mod sol_ops;
 pub mod solver_runner;
 pub mod state_bag;
 pub mod workflow;
@@ -51,6 +53,26 @@ pub use snapshot::{
     FailedAttemptSummary, MemoryUsageReport, RaceParallelReport, SnapshotNode,
     SnapshotStorageState, SnapshotTree,
 };
+pub use sol106::{
+    build_builtin_drucker_prager_case, build_newton_config_kernel,
+    build_sol106_linear_solver_kernel, compute_case_anchor_versions,
+    effective_sol106_thread_budget, run_sol106_incremental, FemNonlinearEvaluator, FemTrialHandle,
+    RecoveredSol106Fields, Sol106Config, Sol106IncrementSummary, Sol106RunResult,
+};
+pub use sol_ops::{
+    register_builtin_sol_operators, resolve_subcase_iterations, ActiveSubcaseArtifact,
+    AlgebraicSystemArtifact, AttemptIdArtifact, BaseDirArtifact, EigenSolutionArtifact,
+    LinearSolutionArtifact, MatrixArtifact, PhysicalSystemArtifact, RecoveredDisplacementArtifact,
+    SmoothedStressArtifact, Sol101AccumulatorArtifact, Sol101OverrideConfigsArtifact,
+    Sol101ResultArtifact, Sol103AccumulatorArtifact, Sol103ConfigArtifact, Sol103ResultArtifact,
+    Sol105AccumulatorArtifact, Sol105ConfigArtifact, Sol105PreloadCacheArtifact,
+    Sol105ResultArtifact, Sol106ConfigArtifact, Sol106ResultArtifact, SubcaseResultArtifact,
+    SLOT_ACTIVE_SUBCASE, SLOT_EXPORT_VTU_REPORT, SLOT_SOL101_ACCUMULATOR, SLOT_SOL101_ATTEMPT_ID,
+    SLOT_SOL101_OVERRIDE_CONFIGS, SLOT_SOL101_RESULT, SLOT_SOL101_SMOOTHED,
+    SLOT_SOL103_ACCUMULATOR, SLOT_SOL103_CONFIG_OVERRIDE, SLOT_SOL103_RESULT,
+    SLOT_SOL105_ACCUMULATOR, SLOT_SOL105_CONFIG_OVERRIDE, SLOT_SOL105_PRELOAD_CACHE,
+    SLOT_SOL105_RESULT, SLOT_SOL106_CONFIG_OVERRIDE, SLOT_SOL106_RESULT, SLOT_WORKFLOW_BASE_DIR,
+};
 pub use solver_runner::{
     build_default_plugin_registry, run_sol101, run_sol103, run_sol105,
     validate_subcase_solve_config, verify_subcase_physics, ConstraintMethod, LinearSolverChoice,
@@ -60,10 +82,12 @@ pub use solver_runner::{
 };
 pub use state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 pub use workflow::{
-    build_builtin_case, BuiltinEchoOperator, BuiltinModelSpec, BuiltinPreflightOperator,
-    ExecutionTier, OperatorContext, OperatorRegistry, PortableExecutor, SourceLocation,
-    WorkflowExportFormat, WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowRunReport,
-    WorkflowSpec, WorkflowValidationReport, WorkflowValidator,
+    build_builtin_case, builtin_sol_workflow, builtin_sol_workflow_with_subcases,
+    BuiltinEchoOperator, BuiltinModelSpec, BuiltinPreflightOperator, ExecutionTier,
+    OperatorContext, OperatorRegistry, PortableExecutor, SourceLocation, WorkflowExportFormat,
+    WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowRunReport, WorkflowSpec,
+    WorkflowValidationReport, WorkflowValidator, SOL_101_WORKFLOW_JSON, SOL_103_WORKFLOW_JSON,
+    SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON,
 };
 
 /// Returns the crate version string.

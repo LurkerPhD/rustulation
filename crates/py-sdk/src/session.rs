@@ -7,16 +7,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use control::{
-    build_builtin_case, validate_subcase_solve_config, BatchCandidate, BuiltinModelSpec,
-    ConstraintMethod, ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget,
-    LinearSolverChoice, ModelMutation, PortableExecutor, PrecondChoice, Sol101RunResult,
-    Sol103Config, Sol105Config, SubcaseResult, SubcaseSolveConfig, WorkflowSpec,
-    WorkflowValidator,
+    build_builtin_case, resolve_subcase_iterations, validate_subcase_solve_config,
+    ActiveSubcaseArtifact, AttemptIdArtifact, BatchCandidate, BuiltinModelSpec, ConstraintMethod,
+    ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget, LinearSolverChoice,
+    ModelMutation, OperatorContext, OperatorRegistry, PortableExecutor, PrecondChoice,
+    Sol101RunResult, Sol103Config, Sol105Config, SubcaseResult, SubcaseSolveConfig, WorkflowSpec,
+    WorkflowValidator, SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::session::{Budget, CancellationToken, SnapshotId};
+use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain};
 use kits::diagnostics::LocationKind;
 use kits::variational::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
 use plugin_fem::{smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, SmoothingConfig, SmoothingMethod};
@@ -34,6 +36,7 @@ use crate::sol106::{
     build_builtin_drucker_prager_case, run_sol106_composite_kernel, PySol106Result,
     PySol106Stepper,
 };
+use crate::state_bag_py::PyStateBag;
 use crate::whitebox::{assemble_linear_system_from_case, PyCscMatrix, PyPhysicalSystem};
 
 /// Zero-copy result wrapper for a single solved SOL 101 subcase.
@@ -1539,6 +1542,272 @@ impl PySession {
     fn solver_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serialize_to_py(py, &self.inner.solver_cache().stats())
     }
+
+    /// Executes a single registered fine-grained `OperatorRegistry` operator on this session
+    /// and `state_bag`, releasing the Python GIL via `py.detach` (§8.5).
+    #[pyo3(signature = (op_id, state_bag, inputs=None, params=None, outputs=None))]
+    fn run_op(
+        &mut self,
+        py: Python<'_>,
+        op_id: &str,
+        state_bag: &mut PyStateBag,
+        inputs: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        outputs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let in_map: BTreeMap<String, String> = match inputs {
+            Some(obj) => py_to_deserialize(py, obj)?,
+            None => BTreeMap::new(),
+        };
+        let param_val: serde_json::Value = match params {
+            Some(obj) => py_to_deserialize(py, obj)?,
+            None => serde_json::json!({}),
+        };
+        let out_map: BTreeMap<String, String> = match outputs {
+            Some(obj) => py_to_deserialize(py, obj)?,
+            None => BTreeMap::new(),
+        };
+        let op_id_owned = op_id.to_string();
+        let budget = self.inner.budget().clone();
+        let cancel = CancellationToken::with_budget(&budget);
+
+        let result_val = py
+            .detach(|| -> kernel::telemetry::KernelResult<serde_json::Value> {
+                let registry = OperatorRegistry::with_builtins();
+                let op = registry.get(&op_id_owned).ok_or_else(|| {
+                    DiagnosticError::new(
+                        ErrorDomain::PLUGIN,
+                        ErrorCode::PLUGIN_NOT_FOUND,
+                        format!("Operator '{op_id_owned}' is not registered in OperatorRegistry"),
+                    )
+                })?;
+                let mut ctx = OperatorContext {
+                    session: Some(&mut self.inner),
+                    state_bag: &mut state_bag.inner,
+                    inputs: &in_map,
+                    params: &param_val,
+                    outputs: &out_map,
+                    cancel: &cancel,
+                };
+                op.execute(&mut ctx)
+            })
+            .map_err(diag_to_pyerr)?;
+
+        serialize_to_py(py, &result_val)
+    }
+
+    /// Resolves `(subcase_id, optional_preload_subcase_id)` iteration list for `ForEachSubcase`.
+    #[pyo3(signature = (subcases=None, selection="all"))]
+    fn resolve_subcase_iterations(
+        &self,
+        subcases: Option<Vec<u32>>,
+        selection: &str,
+    ) -> PyResult<Vec<(u32, Option<u32>)>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let iters = resolve_subcase_iterations(case, subcases.as_deref(), selection)
+            .map_err(diag_to_pyerr)?;
+        Ok(iters
+            .into_iter()
+            .map(|(lc, pre)| (lc.id, pre.map(|p| p.id)))
+            .collect())
+    }
+
+    /// Sets the active subcase (and optional preload subcase for SOL 105) inside `state_bag`.
+    #[pyo3(signature = (state_bag, subcase_id, preload_subcase_id=None, attempt_id=0))]
+    fn set_active_subcase(
+        &self,
+        state_bag: &mut PyStateBag,
+        subcase_id: u32,
+        preload_subcase_id: Option<u32>,
+        attempt_id: u64,
+    ) -> PyResult<()> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let all = resolve_subcase_iterations(case, None, "all").map_err(diag_to_pyerr)?;
+        let lc = all
+            .iter()
+            .find(|(c, _)| c.id == subcase_id)
+            .map(|(c, _)| c.clone())
+            .ok_or_else(|| PyValueError::new_err(format!("Subcase {subcase_id} not found")))?;
+        let preload_lc = match preload_subcase_id {
+            Some(pid) => Some(
+                all.iter()
+                    .find(|(c, _)| c.id == pid)
+                    .map(|(c, _)| c.clone())
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!("Preload subcase {pid} not found"))
+                    })?,
+            ),
+            None => None,
+        };
+        state_bag.inner.insert(
+            SLOT_ACTIVE_SUBCASE,
+            Arc::new(ActiveSubcaseArtifact {
+                subcase_id: lc.id,
+                load_case: lc,
+                preload_load_case: preload_lc,
+                attempt_id,
+                start_instant: std::time::Instant::now(),
+            }),
+        );
+        Ok(())
+    }
+
+    /// Begins a transactional SOL 101 attempt in Python Eager mode: allocates a monotonic
+    /// `attempt_id`, validates candidate `SubcaseSolveConfig` up front (recording
+    /// `last_failed_attempt` on rejection without mutating snapshot state), and records
+    /// `AttemptIdArtifact` in `state_bag`.
+    #[pyo3(signature = (
+        state_bag,
+        subcases=None,
+        constraint="elimination",
+        penalty_alpha=1e8,
+        penalty_cond_warn=1e10,
+        solver="faer_llt",
+        precond="identity",
+        tol=1e-10,
+        max_iters=1000,
+        restart=50,
+        deterministic=false,
+        enable_local_rotation=true,
+        enable_auto_spc=false,
+        auto_spc_tol=1e-12,
+        enable_scaling=false,
+        enable_reordering=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn begin_sol101_attempt(
+        &mut self,
+        state_bag: &mut PyStateBag,
+        subcases: Option<Vec<u32>>,
+        constraint: &str,
+        penalty_alpha: f64,
+        penalty_cond_warn: f64,
+        solver: &str,
+        precond: &str,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        deterministic: bool,
+        enable_local_rotation: bool,
+        enable_auto_spc: bool,
+        auto_spc_tol: f64,
+        enable_scaling: bool,
+        enable_reordering: bool,
+    ) -> PyResult<u64> {
+        let attempt_id = self.inner.allocate_attempt_id();
+        let current_case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let target_ids = match subcases {
+            Some(ids) => ids,
+            None => all_subcase_ids(current_case),
+        };
+        let cfg = build_subcase_solve_config(
+            constraint,
+            penalty_alpha,
+            penalty_cond_warn,
+            solver,
+            precond,
+            tol,
+            max_iters,
+            restart,
+            deterministic,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            enable_scaling,
+            enable_reordering,
+        )?;
+        let mut attempted_configs = BTreeMap::new();
+        for &id in &target_ids {
+            attempted_configs.insert(id, cfg.clone());
+        }
+        if let Err(err) = validate_subcase_solve_config(&cfg) {
+            self.inner
+                .record_failed_attempt(attempt_id, target_ids, attempted_configs, &err);
+            return Err(diag_to_pyerr(err));
+        }
+        state_bag.inner.insert(
+            SLOT_SOL101_ATTEMPT_ID,
+            Arc::new(AttemptIdArtifact {
+                attempt_id,
+                start_instant: std::time::Instant::now(),
+            }),
+        );
+        Ok(attempt_id)
+    }
+
+    /// Records a failed mid-pipeline SOL 101 attempt in Python Eager mode without touching
+    /// the active snapshot's accepted `solve_configs` or `last_result`.
+    #[pyo3(signature = (
+        attempt_id,
+        subcases,
+        error_code,
+        error_message,
+        constraint="elimination",
+        penalty_alpha=1e8,
+        penalty_cond_warn=1e10,
+        solver="faer_llt",
+        precond="identity",
+        tol=1e-10,
+        max_iters=1000,
+        restart=50,
+        deterministic=false,
+        enable_local_rotation=true,
+        enable_auto_spc=false,
+        auto_spc_tol=1e-12,
+        enable_scaling=false,
+        enable_reordering=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn record_sol101_attempt_failure(
+        &mut self,
+        attempt_id: u64,
+        subcases: Vec<u32>,
+        error_code: &str,
+        error_message: &str,
+        constraint: &str,
+        penalty_alpha: f64,
+        penalty_cond_warn: f64,
+        solver: &str,
+        precond: &str,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        deterministic: bool,
+        enable_local_rotation: bool,
+        enable_auto_spc: bool,
+        auto_spc_tol: f64,
+        enable_scaling: bool,
+        enable_reordering: bool,
+    ) -> PyResult<()> {
+        let cfg = build_subcase_solve_config(
+            constraint,
+            penalty_alpha,
+            penalty_cond_warn,
+            solver,
+            precond,
+            tol,
+            max_iters,
+            restart,
+            deterministic,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            enable_scaling,
+            enable_reordering,
+        )?;
+        let mut attempted_configs = BTreeMap::new();
+        for &id in &subcases {
+            attempted_configs.insert(id, cfg.clone());
+        }
+        let diag = DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            error_code.to_string(),
+            error_message.to_string(),
+        );
+        self.inner
+            .record_failed_attempt(attempt_id, subcases, attempted_configs, &diag);
+        Ok(())
+    }
 }
 
 /// Top-level PyO3 function validating a `WorkflowSpec` JSON/dict.
@@ -1628,11 +1897,51 @@ pub fn replay_portable_workflow_fn(
         }
     }
 
+    let mut sol103_summaries = Vec::new();
+    if let Some(s103) = &report.last_sol103 {
+        for sc in s103.subcases.values() {
+            sol103_summaries.push(serde_json::json!({
+                "subcase_id": sc.subcase_id,
+                "coupled_mass": sc.coupled_mass,
+                "num_modes": sc.modes.len(),
+                "frequencies_hz": sc.frequencies_hz(),
+                "eigenvalues": sc.eigenvalues(),
+                "max_eigen_residual": sc.max_eigen_residual,
+            }));
+        }
+    }
+    let mut sol105_summaries = Vec::new();
+    if let Some(s105) = &report.last_sol105 {
+        for sc in s105.subcases.values() {
+            sol105_summaries.push(serde_json::json!({
+                "subcase_id": sc.subcase_id,
+                "preload_subcase_id": sc.preload_subcase_id,
+                "num_modes": sc.modes.len(),
+                "buckling_factors": sc.buckling_factors(),
+                "max_eigen_residual": sc.max_eigen_residual,
+            }));
+        }
+    }
+    let sol106_summary = report.last_sol106.as_ref().map(|s106| {
+        serde_json::json!({
+            "final_load_factor": s106.final_load_factor,
+            "increments": s106.increments.len(),
+            "total_iterations": s106.total_iterations,
+            "total_cutbacks": s106.total_cutbacks,
+            "max_displacement": s106.fields.max_displacement,
+            "max_kappa": s106.fields.max_kappa,
+            "equilibrium_force_error": s106.fields.equilibrium.force_error,
+        })
+    });
+
     let payload = serde_json::json!({
         "workflow_name": report.workflow_name,
         "executed_nodes": report.executed_nodes,
         "final_snapshot": report.final_snapshot.0,
         "subcases": subcase_summaries,
+        "sol103": sol103_summaries,
+        "sol105": sol105_summaries,
+        "sol106": sol106_summary,
         "target_evaluations": report.target_evaluations,
         "catalog": report.catalog,
         "op_outputs": report.op_outputs,

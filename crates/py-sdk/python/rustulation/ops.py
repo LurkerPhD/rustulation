@@ -1,16 +1,16 @@
-"""Registered operators working identically in Eager mode and Traceable/Portable mode."""
+"""Registered operators working identically in Eager mode and Traceable/Portable mode (§8.5)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable
 
-from . import Session
-from .trace import TracedValue, capture_source_location, get_active_tracer
+from . import Session, StateBag
+from .trace import TracedValue, WorkflowTracer, capture_source_location, get_active_tracer
 
 
 def _extract_deps(*args: Any) -> list[str] | None:
-    deps = [a.node_id for a in args if isinstance(a, TracedValue)]
+    deps = [a.node_id for a in args if isinstance(a, TracedValue) and a.node_id]
     return deps if deps else None
 
 
@@ -77,6 +77,86 @@ def _build_solve_config_dict(
         "enable_scaling": enable_scaling,
         "enable_reordering": enable_reordering,
     }
+
+
+def invoke_op(
+    session: Session | TracedValue,
+    op_id: str,
+    *,
+    state_bag: StateBag | None = None,
+    inputs: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    outputs: dict[str, str] | None = None,
+    node_id: str | None = None,
+    depends_on: list[str] | None = None,
+    value_kind: str = "op_result",
+) -> Any:
+    """Executes a registered `OperatorRegistry` operator in Eager mode (releasing GIL),
+    or records an `OpInvocation` node in Traceable/Portable mode."""
+    tracer = get_active_tracer()
+    if tracer is not None:
+        deps = depends_on if depends_on is not None else _extract_deps(session)
+        return tracer.record_op(
+            op_id,
+            inputs=inputs,
+            params=params,
+            outputs=outputs,
+            node_id=node_id,
+            depends_on=deps,
+            value_kind=value_kind,
+        )
+    assert isinstance(session, Session)
+    bag = state_bag if state_bag is not None else StateBag()
+    return session.run_op(
+        op_id,
+        bag,
+        inputs=inputs or {},
+        params=params or {},
+        outputs=outputs or {},
+    )
+
+
+def for_each_subcase(
+    session: Session | TracedValue,
+    body_fn: Callable[[int | None, int | None], Any],
+    *,
+    state_bag: StateBag | None = None,
+    subcases: list[int] | None = None,
+    selection: str = "all",
+    attempt_id: int = 0,
+    node_id: str | None = None,
+    depends_on: list[str] | None = None,
+) -> Any:
+    """Iterates `body_fn(subcase_id, preload_subcase_id)` across resolved subcases in Eager mode
+    (sharing `SolverCache` & `StateBag`), or traces ONE `ForEachSubcase` subgraph in Trace mode."""
+    tracer = get_active_tracer()
+    if tracer is not None:
+        deps = depends_on if depends_on is not None else _extract_deps(session)
+
+        def _trace_body(_sub_tracer: WorkflowTracer) -> Any:
+            return body_fn(None, None)
+
+        return tracer.record_for_each_subcase(
+            _trace_body,
+            subcases=subcases,
+            selection=selection,
+            node_id=node_id,
+            depends_on=deps,
+        )
+
+    assert isinstance(session, Session)
+    assert state_bag is not None
+    iterations = session.resolve_subcase_iterations(subcases=subcases, selection=selection)
+    results = []
+    for sc_id, preload_id in iterations:
+        session.set_active_subcase(
+            state_bag,
+            subcase_id=sc_id,
+            preload_subcase_id=preload_id,
+            attempt_id=attempt_id,
+        )
+        results.append(body_fn(sc_id, preload_id))
+    return results
 
 
 def load_deck(
@@ -167,6 +247,71 @@ def build_builtin_model(
     )
 
 
+def build_builtin_drucker_prager(
+    *,
+    length: float = 1.0,
+    nx: int = 2,
+    ny: int = 2,
+    e: float = 10000.0,
+    nu: float = 0.3,
+    cohesion: float = 20.0,
+    phi_deg: float = 30.0,
+    psi_deg: float = 30.0,
+    hardening: float = 500.0,
+    traction: float = -150.0,
+    plane_strain: bool = True,
+    thickness: float = 1.0,
+    units_tag: str | None = "SI",
+    max_threads: int = 2,
+    node_id: str | None = None,
+) -> Session | TracedValue:
+    """Builds a self-contained `DruckerPrager` elastoplastic `Quad4` specimen (Eager or Trace)."""
+    tracer = get_active_tracer()
+    if tracer is not None:
+        return tracer.add_node(
+            op_id="control.build_builtin_model",
+            kind={
+                "kind": "build_builtin_model",
+                "spec": {
+                    "preset": "drucker_prager_quad4",
+                    "length": length,
+                    "nx": nx,
+                    "ny": ny,
+                    "e": e,
+                    "nu": nu,
+                    "cohesion": cohesion,
+                    "phi_deg": phi_deg,
+                    "psi_deg": psi_deg,
+                    "hardening": hardening,
+                    "traction": traction,
+                    "plane_strain": plane_strain,
+                    "thickness": thickness,
+                    "units_tag": units_tag,
+                },
+            },
+            node_id=node_id,
+            depends_on=[],
+            source_location=capture_source_location(),
+            value_kind="session",
+        )
+    return Session.from_builtin_drucker_prager(
+        length=length,
+        nx=nx,
+        ny=ny,
+        e=e,
+        nu=nu,
+        cohesion=cohesion,
+        phi_deg=phi_deg,
+        psi_deg=psi_deg,
+        hardening=hardening,
+        traction=traction,
+        plane_strain=plane_strain,
+        thickness=thickness,
+        units_tag=units_tag,
+        max_threads=max_threads,
+    )
+
+
 def register_alias(
     session: Session | TracedValue,
     entity_kind: str,
@@ -248,7 +393,7 @@ def solve_sol101(
     smooth_stress: bool = True,
     node_id: str | None = None,
 ) -> Any:
-    """Executes or traces `control.solve_sol101`."""
+    """Executes or traces `control.solve_sol101` (legacy single-node convenience)."""
     tracer = get_active_tracer()
     if tracer is not None:
         cfg = _build_solve_config_dict(

@@ -170,7 +170,7 @@ impl Default for SubcaseSolveConfig {
     }
 }
 
-fn cached_default_plugin_registry() -> KernelResult<&'static PluginRegistry> {
+pub(crate) fn cached_default_plugin_registry() -> KernelResult<&'static PluginRegistry> {
     static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
     if let Some(reg) = REGISTRY.get() {
         return Ok(reg);
@@ -317,13 +317,13 @@ enum CachedSolverBackend {
     Lu(Arc<FaerLuSolver>),
 }
 
-struct CachedFactorization {
-    factor: Arc<dyn NumericFactor>,
-    reduced_matrix: CscMatrix,
-    physical_k: CscMatrix,
-    physical_dof_layout: DofLayout,
-    base_spc_token: Option<UndoToken>,
-    estimated_bytes: usize,
+pub(crate) struct CachedFactorization {
+    pub(crate) factor: Arc<dyn NumericFactor>,
+    pub(crate) reduced_matrix: CscMatrix,
+    pub(crate) physical_k: CscMatrix,
+    pub(crate) physical_dof_layout: DofLayout,
+    pub(crate) base_spc_token: Option<UndoToken>,
+    pub(crate) estimated_bytes: usize,
 }
 
 /// Thread-safe rebuildable `SolverCache` keyed by `(PatternVersion, NumericVersion, SolverConfigVersion)`.
@@ -398,6 +398,24 @@ impl SolverCache {
             self.evictions.fetch_add(count, Ordering::AcqRel);
         }
         before
+    }
+
+    pub(crate) fn get_factor(&self, key: &NumericCacheKey) -> Option<Arc<CachedFactorization>> {
+        self.factors
+            .read()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+    }
+
+    pub(crate) fn insert_factor(&self, key: NumericCacheKey, entry: Arc<CachedFactorization>) {
+        if let Ok(mut map) = self.factors.write() {
+            map.insert(key, entry);
+        }
+    }
+
+    pub(crate) fn record_numeric_and_symbolic_hit(&self) {
+        self.numeric_hits.fetch_add(1, Ordering::AcqRel);
+        self.symbolic_hits.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -541,7 +559,7 @@ pub fn build_default_plugin_registry() -> KernelResult<PluginRegistry> {
 /// Computes a deterministic hash of a constraint set's structure (rows, terms, coefficients,
 /// and constraint method) while ignoring RHS values so pure RHS changes share the same signature,
 /// whereas any change to constrained DOFs / constraint equations produces a different signature.
-fn constraint_structure_signature(
+pub(crate) fn constraint_structure_signature(
     cset: Option<&ConstraintSet>,
     config: &SubcaseSolveConfig,
     has_local_frames: bool,
@@ -656,7 +674,7 @@ pub fn run_sol101(
     })
 }
 
-fn resolve_subcases_to_run(
+pub(crate) fn resolve_subcases_to_run(
     case: &CaseIR,
     requested: Option<&[u32]>,
 ) -> KernelResult<Vec<IndependentLoadCase>> {
@@ -1518,7 +1536,7 @@ pub fn verify_subcase_physics(
     Ok(max_constraint_residual)
 }
 
-fn solve_reduced_system(
+pub(crate) fn solve_reduced_system(
     reduced: &kits::variational::ReducedSystem,
     case_versions: VersionChain,
     cfg: &SubcaseSolveConfig,
@@ -1698,7 +1716,7 @@ fn build_preconditioner(
     }
 }
 
-fn compute_case_equilibrium(
+pub(crate) fn compute_case_equilibrium(
     case: &CaseIR,
     layout: &DofLayout,
     stiffness: &CscMatrix,
@@ -1801,7 +1819,7 @@ fn compute_case_equilibrium(
     compute_equilibrium_metrics([0.0, 0.0, 0.0], &actions, char_force, char_len)
 }
 
-fn build_nodal_vector_field(
+pub(crate) fn build_nodal_vector_field(
     name: &str,
     case: &CaseIR,
     layout: &DofLayout,
@@ -1840,7 +1858,7 @@ fn build_nodal_vector_field(
     Ok((field, max_mag.max(0.0), max_ext_node))
 }
 
-fn build_stress_and_strain_fields(
+pub(crate) fn build_stress_and_strain_fields(
     case: &CaseIR,
     recovery: &plugin_fem::InternalForceRecovery,
 ) -> KernelResult<(FieldBuffer, FieldBuffer, FieldBuffer, FieldBuffer, f64, Option<i64>)> {
@@ -1957,7 +1975,7 @@ fn material_used_by_continuum(case: &CaseIR, mat_id: MaterialId) -> bool {
 
 /// Groups surviving free DOFs (indexed in the reduced system) into per-node translational
 /// `[Tx, Ty, Tz]` and rotational `[Rx, Ry, Rz]` blocks for NASTRAN GPST singularity checks.
-fn build_reduced_nodal_blocks(
+pub(crate) fn build_reduced_nodal_blocks(
     layout: &DofLayout,
     reduced_to_full: &[usize],
 ) -> Vec<Vec<usize>> {
@@ -2164,7 +2182,7 @@ impl Sol105RunResult {
 }
 
 /// Builds a `FemAssembler` with all valid continuum constitutive models registered.
-fn build_fem_assembler(
+pub(crate) fn build_fem_assembler(
     case: &CaseIR,
     storage: MatrixStorage,
     deterministic: bool,
@@ -2297,7 +2315,7 @@ fn reduce_eigen_pair(
     Ok((reduced_k, reduced_b, stack))
 }
 
-fn resolve_eigen_method<'a>(
+pub(crate) fn resolve_eigen_method<'a>(
     case: &'a CaseIR,
     lc: &IndependentLoadCase,
 ) -> Option<&'a EigenMethodSpec> {
@@ -2306,7 +2324,7 @@ fn resolve_eigen_method<'a>(
         .or_else(|| case.eigen_methods.values().next())
 }
 
-fn map_norm_spec(norm: EigenNormSpec) -> EigenNormalization {
+pub(crate) fn map_norm_spec(norm: EigenNormSpec) -> EigenNormalization {
     match norm {
         EigenNormSpec::Mass => EigenNormalization::MassNormalized,
         EigenNormSpec::Max => EigenNormalization::MaxNormalized,
@@ -2482,7 +2500,7 @@ pub fn run_sol103(
 }
 
 /// Maps a displacement vector `u_src` from `src_layout` onto `dst_layout` by `DofKey`.
-fn remap_dof_vector(
+pub(crate) fn remap_dof_vector(
     u_src: &[f64],
     src_layout: &DofLayout,
     dst_layout: &DofLayout,

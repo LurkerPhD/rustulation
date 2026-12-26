@@ -252,11 +252,10 @@ def test_whitebox_sol106_drucker_prager_composite_and_single_step():
         plane_strain=True,
     )
 
-    # (a) Composite driver (Newton + LineSearch + Adaptive Cutback) loading [1.0] -> unloading [0.0]
+    # (a) Unified SOL 106 (Newton + LineSearch + Adaptive Cutback) loading [1.0] -> unloading [0.0]
     comp = run_sol_106(
         session,
         load_targets=[1.0, 0.0],
-        mode="composite",
         method="full_newton",
         solver="faer_lu",
         line_search=True,
@@ -294,7 +293,6 @@ def test_whitebox_sol106_drucker_prager_composite_and_single_step():
     step_out = run_sol_106(
         session,
         load_targets=[1.0, 0.0],
-        mode="step",
         method="full_newton",
         solver="faer_lu",
         line_search=True,
@@ -1260,7 +1258,6 @@ def test_p1_whitebox_sol101_matches_composite_across_constraints_and_solvers(
     s_wb = Session.from_builtin_uniaxial(length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
     out_wb = run_sol_101(
         s_wb,
-        mode="whitebox",
         constraint=constraint,
         penalty_alpha=1e9,
         solver=solver,
@@ -1324,7 +1321,6 @@ def test_p1_whitebox_sol101_rotated_cd_and_rbe2_exact_match(
 
     out_wb = run_sol_101(
         s_wb,
-        mode="whitebox",
         subcases=[10],
         constraint=constraint,
         penalty_alpha=1e11,
@@ -1437,11 +1433,10 @@ def test_p1_whitebox_lagrange_plus_auto_spc_rejected():
         stack.apply_pass(sys, "auto_spc", tol=1e-12)
     assert exc_low.value.code == "CAPABILITY_MISMATCH"
 
-    # (b) High-level `run_sol_101(..., mode="whitebox")` rejects lagrange + auto_spc
+    # (b) High-level `run_sol_101(...)` rejects lagrange + auto_spc
     with pytest.raises(CapabilityMismatchError) as exc_hi:
         run_sol_101(
             session,
-            mode="whitebox",
             subcases=[10],
             constraint="lagrange",
             solver="faer_lu",
@@ -1450,11 +1445,10 @@ def test_p1_whitebox_lagrange_plus_auto_spc_rejected():
         )
     assert exc_hi.value.code == "CAPABILITY_MISMATCH"
 
-    # (c) Also rejects lagrange + faer_llt in whitebox mode
+    # (c) Also rejects lagrange + faer_llt
     with pytest.raises(CapabilityMismatchError) as exc_llt:
         run_sol_101(
             session,
-            mode="whitebox",
             subcases=[10],
             constraint="lagrange",
             solver="faer_llt",
@@ -1509,7 +1503,6 @@ def test_p1_whitebox_custom_python_diagonal_scaling_pass():
 
     out = run_sol_101(
         session,
-        mode="whitebox",
         subcases=[10],
         constraint="elimination",
         solver="faer_llt",
@@ -1547,7 +1540,6 @@ def test_p1_whitebox_custom_python_diagonal_scaling_pass():
 
     out_combo = run_sol_101(
         session,
-        mode="whitebox",
         subcases=[10],
         constraint="elimination",
         solver="faer_llt",
@@ -1569,7 +1561,6 @@ def test_p1_whitebox_custom_python_diagonal_scaling_pass():
         s_tr = ops.load_deck(CANTILEVER_BDF, units_tag="N-mm")
         run_sol_101(
             s_tr,
-            mode="whitebox",
             subcases=[10],
             custom_passes=[(numpy_diag_scale_forward, numpy_diag_scale_recover)],
         )
@@ -1699,7 +1690,7 @@ def test_whitebox_sol103_cantilever_modes_and_mass_assembly():
     assert rep.is_lossless
 
     sess = rl.Session.from_case(case, max_threads=2)
-    out = rl.run_sol_103(sess, coupled_mass=True, include_mass_matrix=True)
+    out = rl.run_sol_103(sess, coupled_mass=True, tol=1e-9, include_mass_matrix=True)
     assert out.mass_matrix is not None
     assert out.mass_matrix.nrows == (n_elem + 1) * 6
     assert out.mass_matrix.nnz > 0
@@ -1967,6 +1958,250 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
     assert demo["stop_reason"]["reason"] == "max_steps_reached"
     assert abs(demo["end_time"] - 10.0) < 1e-10
     assert demo["energy_rel_drift"] < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# Wave 10 (§8.5): Mandatory CI Drift-Guard & Unified SOL Convergence Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sol_name,trace_fn",
+    [
+        ("sol_101", rsl.trace_canonical_sol_101),
+        ("sol_103", rsl.trace_canonical_sol_103),
+        ("sol_105", rsl.trace_canonical_sol_105),
+        ("sol_106", rsl.trace_canonical_sol_106),
+    ],
+)
+def test_w10_mandatory_ci_drift_guard_embedded_sol_workflows(sol_name: str, trace_fn):
+    """Mandatory CI drift-guard (§8.5): live-traces `sol_{101,103,105,106}.py` and asserts
+    exact canonical JSON equality against `crates/control/workflows/sol_{101,103,105,106}.workflow.json`."""
+    embedded_path = REPO_ROOT / "crates" / "control" / "workflows" / f"{sol_name}.workflow.json"
+    assert embedded_path.is_file(), f"Missing embedded workflow JSON: {embedded_path}"
+
+    live_json = trace_fn()
+    embedded_json = embedded_path.read_text(encoding="utf-8")
+
+    live_obj = json.loads(live_json)
+    embedded_obj = json.loads(embedded_json)
+    assert live_obj == embedded_obj, (
+        f"Drift detected between live-traced {sol_name}.py and embedded {embedded_path}!\n"
+        f"Re-freeze {embedded_path} from {sol_name}.py."
+    )
+    assert live_json.strip() == embedded_json.strip(), (
+        f"Canonical JSON formatting mismatch for {embedded_path}"
+    )
+
+
+def test_w10_unified_sol101_eager_commits_snapshot_reuses_cache_and_enforces_p0():
+    """Verify unified `run_sol_101` Eager path:
+    1. Commits verified results transactionally into `Session` snapshot with `attempt_id`
+       so `session.evaluate_target`, `session.smooth_stresses`, and `session.last_result` work.
+    2. Reuses `SolverCache` across multi-subcase runs (`numeric_hits > 0`).
+    3. Enforces P0-1 (`Lagrange + AutoSPC` / `Lagrange + faer_llt`) and P0-2 transactional
+       isolation (failed `run_sol_101` leaves accepted snapshot & configs untouched!)."""
+    # (a) Uniaxial builtin: run_sol_101 commits to Session -> evaluate_target & smooth_stresses work!
+    sess = Session.from_builtin_uniaxial(
+        length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0, thickness=1.0, units_tag="SI"
+    )
+    out = run_sol_101(sess, constraint="elimination", solver="faer_llt")
+    assert out.result.attempt_id == 1
+    assert sess.last_result is not None
+    assert sess.last_result.attempt_id == 1
+
+    valid_target = {
+        "name": "w10_uniaxial_exact",
+        "quantities": [
+            {
+                "quantity_name": "displacement",
+                "context": {
+                    "units_tag": "SI",
+                    "coord_frame": "Global",
+                    "subcase_id": 1,
+                    "step_id": 0,
+                    "location": "Node",
+                    "component_order": ["Tx", "Ty", "Tz"],
+                    "smoothing_mode": "raw",
+                    "property_group": None,
+                },
+                "tolerance": {
+                    "abs_tol": 1e-10,
+                    "rel_tol": 1e-9,
+                    "ref_floor": 1e-8,
+                    "tier": "L1",
+                },
+                "samples": [
+                    {"external_id": 3, "gp_index": None, "values": [0.01, 0.0, 0.0]},
+                ],
+                "top_k": 3,
+            }
+        ],
+    }
+    eval_rep = sess.evaluate_target(valid_target, subcase_id=1)
+    assert eval_rep["passed"] is True
+
+    smoothed = sess.smooth_stresses(subcase_id=1, method="average")
+    assert len(smoothed) >= 1
+    for buf in smoothed.values():
+        assert buf.attempt_id == 1
+
+    # (b) Multi-subcase BDF: verify SolverCache numeric factorization reuse & P0-2 safety!
+    s_bdf = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    out_bdf = run_sol_101(s_bdf, constraint="elimination", solver="faer_llt", smooth_stress=False)
+    assert out_bdf.result.attempt_id == 1
+    assert set(out_bdf.result.subcase_ids) == {10, 20}
+    assert out_bdf.result.subcase(20).factorization_reused is True
+    assert s_bdf.solver_cache_stats()["numeric_hits"] >= 1
+
+    # Failed attempt #2 (Lagrange + AutoSPC) MUST be rejected and NOT corrupt attempt #1!
+    with pytest.raises(CapabilityMismatchError):
+        run_sol_101(
+            s_bdf,
+            subcases=[10],
+            constraint="lagrange",
+            solver="faer_lu",
+            enable_auto_spc=True,
+        )
+    failed = s_bdf.last_failed_attempt
+    assert failed is not None
+    assert failed["attempt_id"] == 2
+    assert failed["error_code"] == "CAPABILITY_MISMATCH"
+    assert s_bdf.last_result is not None
+    assert s_bdf.last_result.attempt_id == 1
+    assert s_bdf.last_result.effective_configs[10]["constraint_method"]["method"] == "elimination"
+
+
+def test_w10_trace_and_portable_replay_all_four_sols_and_callback_rejection(tmp_path: Path):
+    """Verify tracing + Portable replay of fine-grained `sol_101`, `sol_103`, `sol_105`, `sol_106`
+    and exact `file:line` callback rejection for `post_ops` and `on_step_converged`."""
+    # (a) Trace fine-grained SOL 101 -> verify ForEachSubcase + OpInvocation structure & replay
+    with trace_workflow("w10_traced_sol101", tier=ExecutionTier.TRACEABLE) as wf101:
+        m = ops.build_builtin_model(nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
+        run_sol_101(m, constraint="elimination", solver="faer_llt")
+    spec101 = json.loads(wf101.freeze())
+    assert any(n["kind"]["kind"] == "for_each_subcase" for n in spec101["nodes"])
+    loop_node = next(n for n in spec101["nodes"] if n["kind"]["kind"] == "for_each_subcase")
+    body_ops = [bn["op_id"] for bn in loop_node["kind"]["body"]]
+    assert "fem.assemble_linear" in body_ops
+    assert "pass.apply" in body_ops
+    assert "solver.linear" in body_ops
+    assert "pass.recover" in body_ops
+    assert "fem.recover_fields" in body_ops
+    rep101 = wf101.replay()
+    assert len(rep101["subcases"]) == 1
+    assert rep101["subcases"][0]["max_displacement"] == pytest.approx(
+        float(np.hypot(0.01, -0.003)), rel=1e-9
+    )
+
+    # (b) Trace fine-grained SOL 106 on built-in Drucker-Prager specimen -> replay purely in Rust!
+    with trace_workflow("w10_traced_sol106", tier=ExecutionTier.TRACEABLE) as wf106:
+        m_dp = ops.build_builtin_drucker_prager(
+            length=1.0,
+            nx=2,
+            ny=2,
+            e=10000.0,
+            nu=0.3,
+            cohesion=20.0,
+            phi_deg=30.0,
+            psi_deg=30.0,
+            hardening=500.0,
+            traction=-150.0,
+            plane_strain=True,
+        )
+        run_sol_106(m_dp, load_targets=[1.0, 0.0], initial_step_size=0.25)
+    rep106 = wf106.replay()
+    assert rep106["sol106"] is not None
+    assert abs(rep106["sol106"]["final_load_factor"]) < 1e-12
+    assert rep106["sol106"]["max_kappa"] > 1e-4
+    assert rep106["sol106"]["equilibrium_force_error"] < 1e-9
+
+    # (c) SOL 106 with Python `on_step_converged` callback MUST fail freeze with exact file:line!
+    def my_step_cb(info, stepper):
+        return None
+
+    with trace_workflow("w10_sol106_cb_reject", tier=ExecutionTier.TRACEABLE) as wf106_bad:
+        m_dp2 = ops.build_builtin_drucker_prager()
+        cb_line = inspect.currentframe().f_lineno + 1
+        run_sol_106(m_dp2, load_targets=[1.0], on_step_converged=my_step_cb)
+    with pytest.raises(NonPortableWorkflowError) as exc106:
+        wf106_bad.freeze()
+    assert "NON_PORTABLE_WORKFLOW" in str(exc106.value)
+    assert "my_step_cb" in str(exc106.value)
+    assert Path(__file__).name in str(exc106.value)
+    assert str(cb_line) in str(exc106.value)
+
+    # (d) SOL 103 & SOL 105 trace + replay via BDF on disk!
+    bdf103 = tmp_path / "cantilever_103.bdf"
+    bdf103.write_text(
+        "\n".join(
+            [
+                "SOL 103",
+                "CEND",
+                "SPC = 1",
+                "METHOD = 1",
+                "BEGIN BULK",
+                "EIGRL, 1, , , 2",
+                "MAT1, 1, 2.1E11, , 0.3, 7850.0",
+                "PBAR, 1, 1, 2.5E-3, 5.20833333E-7, 5.20833333E-7, 7.8125E-7",
+                "SPC1, 1, 123456, 1",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 1.0, 0.0, 0.0",
+                "GRID, 3, , 2.0, 0.0, 0.0",
+                "CBAR, 1, 1, 1, 2, 0.0, 1.0, 0.0",
+                "CBAR, 2, 1, 2, 3, 0.0, 1.0, 0.0",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with trace_workflow("w10_traced_sol103", tier=ExecutionTier.TRACEABLE) as wf103:
+        m103 = ops.load_deck(bdf103)
+        rsl.run_sol_103(m103, coupled_mass=True)
+    rep103 = wf103.replay()
+    assert len(rep103["sol103"]) == 1
+    assert rep103["sol103"][0]["num_modes"] == 2
+    assert rep103["sol103"][0]["max_eigen_residual"] < 1e-8
+
+    bdf105 = tmp_path / "euler_105.bdf"
+    bdf105.write_text(
+        "\n".join(
+            [
+                "SOL 105",
+                "CEND",
+                "SPC = 1",
+                "SUBCASE 1",
+                "  LOAD = 1",
+                "SUBCASE 2",
+                "  STATSUB = 1",
+                "  METHOD = 1",
+                "BEGIN BULK",
+                "EIGRL, 1, , , 2",
+                "MAT1, 1, 2.0E11, , 0.3",
+                "PBAR, 1, 1, 1.0E-3, 1.0E-6, 4.0E-6, 2.0E-6",
+                "SPC1, 1, 123456, 1",
+                "FORCE, 1, 3, 0, 1.0, -1000.0, 0.0, 0.0",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 2.0, 0.0, 0.0",
+                "GRID, 3, , 4.0, 0.0, 0.0",
+                "CBAR, 1, 1, 1, 2, 0.0, 1.0, 0.0",
+                "CBAR, 2, 1, 2, 3, 0.0, 1.0, 0.0",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with trace_workflow("w10_traced_sol105", tier=ExecutionTier.TRACEABLE) as wf105:
+        m105 = ops.load_deck(bdf105)
+        rsl.run_sol_105(m105)
+    rep105 = wf105.replay()
+    assert len(rep105["sol105"]) == 1
+    assert rep105["sol105"][0]["preload_subcase_id"] == 1
+    assert rep105["sol105"][0]["num_modes"] == 2
+    assert rep105["sol105"][0]["max_eigen_residual"] < 1e-8
+
 
 
 

@@ -81,6 +81,7 @@ Sol105Result = _ext.Sol105Result
 Sol106Result = _ext.Sol106Result
 Sol106Stepper = _ext.Sol106Stepper
 Sol106Anchor = _ext.Sol106Anchor
+StateBag = _ext.StateBag
 Expr = _ext.Expr
 ExplicitStepper = _ext.ExplicitStepper
 
@@ -121,10 +122,10 @@ VersionMismatchError = _ext.VersionMismatchError
 
 # Python white-box modules & tracer
 from . import ops, sol_101, sol_103, sol_105, sol_106, trace  # noqa: E402
-from .sol_101 import Sol101Output, WhiteboxSol101Result, run_sol_101  # noqa: E402
-from .sol_103 import Sol103Output, run_sol_103  # noqa: E402
-from .sol_105 import Sol105Output, run_sol_105  # noqa: E402
-from .sol_106 import Sol106StepOutput, run_sol_106  # noqa: E402
+from .sol_101 import Sol101Output, run_sol_101, trace_canonical_sol_101  # noqa: E402
+from .sol_103 import Sol103Output, run_sol_103, trace_canonical_sol_103  # noqa: E402
+from .sol_105 import Sol105Output, run_sol_105, trace_canonical_sol_105  # noqa: E402
+from .sol_106 import Sol106StepOutput, run_sol_106, trace_canonical_sol_106  # noqa: E402
 from .trace import (  # noqa: E402
     ExecutionTier,
     SourceLocation,
@@ -157,10 +158,10 @@ __all__ = [
     "Sol103Result",
     "Sol105SubcaseResult",
     "Sol105Result",
-    "WhiteboxSol101Result",
     "Sol106Result",
     "Sol106Stepper",
     "Sol106Anchor",
+    "StateBag",
     "Expr",
     "ExplicitStepper",
     "X",
@@ -213,4 +214,8 @@ __all__ = [
     "run_sol_103",
     "run_sol_105",
     "run_sol_106",
+    "trace_canonical_sol_101",
+    "trace_canonical_sol_103",
+    "trace_canonical_sol_105",
+    "trace_canonical_sol_106",
 ]
