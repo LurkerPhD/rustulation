@@ -1857,7 +1857,13 @@ fn estimate_case_bytes(case: &CaseIR) -> usize {
     let loads: usize = case
         .load_sets
         .values()
-        .map(|ls| (ls.nodal_loads.len() + ls.tractions.len() + ls.body_forces.len()) * 48)
+        .map(|ls| {
+            (ls.nodal_loads.len()
+                + ls.tractions.len()
+                + ls.varying_tractions.len()
+                + ls.body_forces.len())
+                * 48
+        })
         .sum();
     coords + blocks + constraints + loads + 256
 }

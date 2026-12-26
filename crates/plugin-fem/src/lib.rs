@@ -16,11 +16,15 @@ pub use assembly::{
     FemAssembler, FemAssemblyConfig, FemMaterialState, InternalForceRecovery, LinearEdgeTraction,
     NonlinearAssemblyResult, SparseMatrixBuilder, SurfacePressure,
 };
-pub use constraints::{assemble_constraint_matrices, AssembledConstraints, MpcBuilder, Rbe2Spec};
+pub use constraints::{
+    assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count,
+    AssembledConstraints, MpcBuilder, Rbe2Spec,
+};
 pub use hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
     hex20_gauss_points, hex20_gauss_rule, hex20_geometry_at, hex20_shape, hex20_strain_at,
-    quad8_face_3d_pressure, quad8_face_3d_traction_uniform, Hex20GeometryAtPoint, Hex20Shape,
+    quad8_face_3d_pressure, quad8_face_3d_traction_bilinear, quad8_face_3d_traction_quadratic,
+    quad8_face_3d_traction_uniform, Hex20GeometryAtPoint, Hex20Shape,
 };
 pub use hex8::{
     hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
@@ -49,8 +53,8 @@ pub use smoothing::{
 pub use tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
     tet10_gauss_points, tet10_geometry_at, tet10_shape, tet10_strain_at, tri6_face_pressure,
-    tri6_face_traction_uniform, Tet10GeometryAtPoint, Tet10Shape, TET10_GAUSS_POINTS,
-    TET10_GAUSS_WEIGHTS,
+    tri6_face_traction_linear, tri6_face_traction_quadratic, tri6_face_traction_uniform,
+    Tet10GeometryAtPoint, Tet10Shape, TET10_GAUSS_POINTS, TET10_GAUSS_WEIGHTS,
 };
 pub use tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
@@ -561,6 +565,7 @@ mod tests {
                 face_idx: 1,
                 traction: [10.0, 0.0, 0.0],
             }],
+            varying_tractions: vec![],
             body_forces: vec![],
         };
 
@@ -1127,6 +1132,7 @@ mod tests {
                             traction: [10.0, 0.0, 0.0],
                         },
                     ],
+                    varying_tractions: vec![],
                     body_forces: vec![BodyForce {
                         property_id: None,
                         force_per_vol: [0.0, 0.0, -9.81],
@@ -2199,5 +2205,31 @@ mod tests {
 
         assert!(registry.get(FEM_SMOOTH_AVERAGE_PLUGIN_ID).is_some());
         assert!(registry.get(FEM_SMOOTH_SPR_PLUGIN_ID).is_some());
+    }
+
+    #[test]
+    fn assemble_constraint_matrices_prunes_zero_inactive_spcs_and_rejects_nonzero() {
+        let mut lb = kits::variational::DofLayoutBuilder::new();
+        lb.activate_node_dofs(NodeId(0), &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+        let layout = lb.build_serial();
+
+        let mut cset = ConstraintSet::new(1, "solid_spc");
+        cset.add_spc(ConstraintId(1), NodeId(0), DofKind::Tx, 0.0);
+        cset.add_spc(ConstraintId(2), NodeId(0), DofKind::Rx, 0.0);
+        cset.add_spc(ConstraintId(3), NodeId(0), DofKind::Ry, 0.0);
+        cset.add_spc(ConstraintId(4), NodeId(0), DofKind::Rz, 0.0);
+
+        let ((sup, mpc), pruned) =
+            assemble_constraint_matrices_with_pruned_count(&cset, &layout).unwrap();
+        assert_eq!(pruned, 3);
+        assert!(mpc.is_none());
+        let (c_s, g_s) = sup.unwrap();
+        assert_eq!(c_s.nrows(), 1);
+        assert_eq!(g_s, vec![0.0]);
+
+        // Non-zero enforced displacement on inactive Rx must still fail with InvalidTopology!
+        cset.add_spc(ConstraintId(5), NodeId(0), DofKind::Rx, 1e-3);
+        let err = assemble_constraint_matrices_with_pruned_count(&cset, &layout).unwrap_err();
+        assert_eq!(err.code.as_str(), DomainErrorCode::InvalidTopology.as_str());
     }
 }

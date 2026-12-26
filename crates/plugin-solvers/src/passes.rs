@@ -338,6 +338,35 @@ fn build_constraint_blocks_from_set(
                 format!("Empty constraint row {:?}", row.id),
             ));
         }
+        if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
+            let term = row.terms[0];
+            if !term.coeff.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite coefficient in constraint row {:?}", row.id),
+                ));
+            }
+            match layout.node_dof(term.node, term.dof) {
+                Some(dof_idx) => {
+                    let r_idx = g_s.len();
+                    s_triplets.push((r_idx, dof_idx, term.coeff));
+                    g_s.push(row.rhs);
+                }
+                None if row.rhs == 0.0 => continue,
+                None => {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Constraint row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                            row.id, term.node, term.dof, row.rhs
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
         let (triplets, g_vec) = match row.kind {
             ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
             ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),

@@ -702,6 +702,7 @@ fn m2_gate2_combined_bidirectional_passes_and_physical_recovery() {
             },
         ],
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![BodyForce {
             property_id: Some(PropertyId(1)),
             force_per_vol: [4.0, -9.81, 2.0],
@@ -1045,6 +1046,7 @@ fn m2_gate3_exact_constraint_and_solver_cross_validation() {
             face_idx: 3,
             traction: [120.0, -35.0, 20.0],
         }],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -1633,6 +1635,7 @@ fn m2_gate3_penalty_convergence_slope_and_condition_warning() {
             value: 100.0,
         }],
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
     let case = make_solid3d_case("m2_fem_penalty", mesh, 1000.0, 0.3, Some(load_set), mb.build());

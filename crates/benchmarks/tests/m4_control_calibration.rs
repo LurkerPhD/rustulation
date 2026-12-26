@@ -141,6 +141,7 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
                 traction: [traction, 0.0, 0.0],
             },
         ],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 

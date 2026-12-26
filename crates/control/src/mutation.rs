@@ -570,6 +570,14 @@ fn simulate_case_mutation(
                 }
                 touched_elems.insert(tr.elem);
             }
+            for vtr in &mut lset.varying_tractions {
+                for corner in &mut vtr.corner_tractions {
+                    for v in corner {
+                        *v *= *factor;
+                    }
+                }
+                touched_elems.insert(vtr.elem);
+            }
             for bf in &mut lset.body_forces {
                 for v in &mut bf.force_per_vol {
                     *v *= *factor;
@@ -981,7 +989,19 @@ fn load_set_magnitude_summary(lset: &kits::variational::LoadSet) -> Value {
         .tractions
         .iter()
         .map(|t| (t.traction[0].powi(2) + t.traction[1].powi(2) + t.traction[2].powi(2)).sqrt())
-        .sum();
+        .sum::<f64>()
+        + lset
+            .varying_tractions
+            .iter()
+            .map(|vt| {
+                let n = vt.corner_tractions.len().max(1) as f64;
+                vt.corner_tractions
+                    .iter()
+                    .map(|t| (t[0].powi(2) + t[1].powi(2) + t[2].powi(2)).sqrt())
+                    .sum::<f64>()
+                    / n
+            })
+            .sum::<f64>();
     let body_sum: f64 = lset
         .body_forces
         .iter()

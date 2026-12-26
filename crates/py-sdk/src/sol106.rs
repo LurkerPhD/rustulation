@@ -120,6 +120,7 @@ pub fn build_builtin_drucker_prager_case(
         name: "right_traction".to_string(),
         nodal_loads: vec![],
         tractions,
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 

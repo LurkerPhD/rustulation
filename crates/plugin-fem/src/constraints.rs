@@ -448,15 +448,31 @@ pub type AssembledConstraints = (Option<(CscMatrix, Vec<f64>)>, Option<(CscMatri
 
 /// Assembles `ConstraintSet` rows into separate `General` sparse matrices `C_s u = g_s`
 /// (supports) and `C_m u = g_m` (internal MPCs / RBE2) against `layout`.
+///
+/// Single-term zero-valued support constraints (`rhs == 0.0`) referencing an inactive DOF
+/// (such as rotational DOFs `Rx/Ry/Rz` on 3D solid nodes or `Tz/Rx/Ry/Rz` on 2D planar nodes)
+/// are pruned cleanly; non-zero enforced constraints (`rhs != 0.0`) on inactive DOFs still
+/// fail closed with `DomainErrorCode::InvalidTopology`.
 pub fn assemble_constraint_matrices(
     cset: &ConstraintSet,
     layout: &DofLayout,
 ) -> KernelResult<AssembledConstraints> {
+    let (assembled, _) = assemble_constraint_matrices_with_pruned_count(cset, layout)?;
+    Ok(assembled)
+}
+
+/// Same as `assemble_constraint_matrices`, also returning the count of pruned zero-valued
+/// inactive-DOF single-point support constraints for diagnostics/audit telemetry.
+pub fn assemble_constraint_matrices_with_pruned_count(
+    cset: &ConstraintSet,
+    layout: &DofLayout,
+) -> KernelResult<(AssembledConstraints, usize)> {
     let n_dofs = layout.num_dofs();
 
     let mut sup_triplets = Vec::new();
     let mut sup_rhs = Vec::new();
-    for (row_idx, row) in cset.support_rows().enumerate() {
+    let mut pruned_inactive_spcs = 0usize;
+    for row in cset.support_rows() {
         if !row.rhs.is_finite() {
             return Err(domain_error(
                 DOMAIN_FEM,
@@ -471,6 +487,40 @@ pub fn assemble_constraint_matrices(
                 format!("Empty support constraint row {:?}", row.id),
             ));
         }
+        if row.terms.len() == 1 {
+            let term = row.terms[0];
+            if !term.coeff.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite constraint coefficient in {:?}", row.id),
+                ));
+            }
+            match layout.node_dof(term.node, term.dof) {
+                Some(col) => {
+                    let row_idx = sup_rhs.len();
+                    sup_triplets.push((row_idx, col, term.coeff));
+                    sup_rhs.push(row.rhs);
+                }
+                None if row.rhs == 0.0 => {
+                    pruned_inactive_spcs += 1;
+                    continue;
+                }
+                None => {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Support constraint {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                            row.id, term.node, term.dof, row.rhs
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let row_idx = sup_rhs.len();
         for term in &row.terms {
             if !term.coeff.is_finite() {
                 return Err(domain_error(
@@ -558,5 +608,5 @@ pub fn assemble_constraint_matrices(
         Some((mat, mpc_rhs))
     };
 
-    Ok((support, mpc))
+    Ok(((support, mpc), pruned_inactive_spcs))
 }

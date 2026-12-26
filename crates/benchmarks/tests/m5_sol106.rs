@@ -305,6 +305,7 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
         name: "cube_tractions".to_string(),
         nodal_loads: vec![],
         tractions,
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -680,6 +681,7 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
             face_idx: 1, // right edge x = 1
             traction: [-q_ps_peak, 0.0, 0.0],
         }],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
     let case_ps = CaseIR {
@@ -823,6 +825,7 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
                 face_idx: 2, // top edge y = 1
                 traction: [32.0, -40.0, 0.0],
             }],
+            varying_tractions: vec![],
             body_forces: vec![],
         };
         let case = CaseIR {

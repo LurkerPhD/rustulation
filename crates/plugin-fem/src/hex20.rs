@@ -16,6 +16,7 @@ use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
 use kits::variational::ElemId;
 
+use crate::quad4::quad4_shape;
 use crate::quad8::{
     quad8_shape, GAUSS_1D_3PT_NODES, GAUSS_1D_3PT_WEIGHTS, QUAD8_GAUSS_POINTS, QUAD8_GAUSS_WEIGHTS,
 };
@@ -470,13 +471,15 @@ fn quad8_face_3d_area_vec(
     Ok((shape.n, da_vec, da))
 }
 
-/// Integrates consistent nodal forces (`[f64; 24]`) for uniform traction on a 3D `Quad8` face
-/// `[v0, v1, v2, v3, m01, m12, m23, m30]`.
-pub fn quad8_face_3d_traction_uniform(
+/// Integrates consistent nodal forces (`[f64; 24]`) for bilinearly varying corner tractions
+/// `[t0, t1, t2, t3]` on a 3D `Quad8` face `[v0, v1, v2, v3, m01, m12, m23, m30]`.
+pub fn quad8_face_3d_traction_bilinear(
     face_coords: &[[f64; 3]; 8],
-    traction: [f64; 3],
+    corner_tractions: &[[f64; 3]; 4],
 ) -> KernelResult<[f64; 24]> {
-    if traction.iter().any(|v| !v.is_finite())
+    if corner_tractions
+        .iter()
+        .any(|t| !t[0].is_finite() || !t[1].is_finite() || !t[2].is_finite())
         || face_coords
             .iter()
             .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
@@ -484,21 +487,76 @@ pub fn quad8_face_3d_traction_uniform(
         return Err(domain_error(
             DOMAIN_FEM,
             DomainErrorCode::NonFiniteValue,
-            "Non-finite input in quad8_face_3d_traction_uniform",
+            "Non-finite input in quad8_face_3d_traction_bilinear",
         ));
     }
     let mut f = [0.0; 24];
     for (gp, &(r, s)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
         let (n, _, da) = quad8_face_3d_area_vec(face_coords, r, s)?;
+        let q4 = quad4_shape(r, s);
+        let mut t_gp = [0.0; 3];
+        for c in 0..4 {
+            for k in 0..3 {
+                t_gp[k] += q4.n[c] * corner_tractions[c][k];
+            }
+        }
         let w_da = QUAD8_GAUSS_WEIGHTS[gp] * da;
         for a in 0..8 {
             let factor = n[a] * w_da;
-            f[3 * a] += factor * traction[0];
-            f[3 * a + 1] += factor * traction[1];
-            f[3 * a + 2] += factor * traction[2];
+            f[3 * a] += factor * t_gp[0];
+            f[3 * a + 1] += factor * t_gp[1];
+            f[3 * a + 2] += factor * t_gp[2];
         }
     }
     Ok(f)
+}
+
+/// Integrates consistent nodal forces (`[f64; 24]`) for quadratically varying nodal tractions
+/// `[t0..t7]` on a 3D `Quad8` face `[v0, v1, v2, v3, m01, m12, m23, m30]`.
+pub fn quad8_face_3d_traction_quadratic(
+    face_coords: &[[f64; 3]; 8],
+    nodal_tractions: &[[f64; 3]; 8],
+) -> KernelResult<[f64; 24]> {
+    if nodal_tractions
+        .iter()
+        .any(|t| !t[0].is_finite() || !t[1].is_finite() || !t[2].is_finite())
+        || face_coords
+            .iter()
+            .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+    {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite input in quad8_face_3d_traction_quadratic",
+        ));
+    }
+    let mut f = [0.0; 24];
+    for (gp, &(r, s)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let (n, _, da) = quad8_face_3d_area_vec(face_coords, r, s)?;
+        let mut t_gp = [0.0; 3];
+        for b in 0..8 {
+            for k in 0..3 {
+                t_gp[k] += n[b] * nodal_tractions[b][k];
+            }
+        }
+        let w_da = QUAD8_GAUSS_WEIGHTS[gp] * da;
+        for a in 0..8 {
+            let factor = n[a] * w_da;
+            f[3 * a] += factor * t_gp[0];
+            f[3 * a + 1] += factor * t_gp[1];
+            f[3 * a + 2] += factor * t_gp[2];
+        }
+    }
+    Ok(f)
+}
+
+/// Integrates consistent nodal forces (`[f64; 24]`) for uniform traction on a 3D `Quad8` face
+/// `[v0, v1, v2, v3, m01, m12, m23, m30]`.
+pub fn quad8_face_3d_traction_uniform(
+    face_coords: &[[f64; 3]; 8],
+    traction: [f64; 3],
+) -> KernelResult<[f64; 24]> {
+    quad8_face_3d_traction_bilinear(face_coords, &[traction; 4])
 }
 
 /// Integrates consistent nodal forces (`[f64; 24]`) for uniform inward pressure `p` on a

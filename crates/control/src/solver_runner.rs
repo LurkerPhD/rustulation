@@ -853,26 +853,33 @@ fn solve_single_subcase(
                 stack.push(exp, tok);
             }
 
-            // 5. Stage 2 capability negotiation (§3.1).
-            registry.validate_solver_compatibility(
-                &reduced.properties,
-                cfg.solver.plugin_id(),
-                cfg.solver.precond_id(),
-            )?;
+            // 5 & 6. Stage 2 capability negotiation (§3.1) and reduced linear solve.
+            // Fully constrained kinematic models (0 free DOFs) have an empty reduced solution
+            // `[]`; full prescribed `u` is restored via `RecoveryStack` and exact reactions
+            // `r = f_int(u) - f_ext` are recovered in physical space.
+            let (u_red, berr, sym_reused, cached_factor_opt) = if reduced.active_dof_count == 0 {
+                (Vec::new(), 0.0, false, None)
+            } else {
+                registry.validate_solver_compatibility(
+                    &reduced.properties,
+                    cfg.solver.plugin_id(),
+                    cfg.solver.precond_id(),
+                )?;
 
-            cancel.check()?;
+                cancel.check()?;
 
-            // 6. Solve reduced linear system.
-            let mut u_red = vec![0.0; reduced.active_dof_count];
-            let (berr, sym_reused, cached_factor_opt) = solve_reduced_system(
-                &reduced,
-                versions,
-                cfg,
-                &sym_key,
-                cache,
-                thread_budget,
-                &mut u_red,
-            )?;
+                let mut u_red = vec![0.0; reduced.active_dof_count];
+                let (berr, sym_reused, cached_factor_opt) = solve_reduced_system(
+                    &reduced,
+                    versions,
+                    cfg,
+                    &sym_key,
+                    cache,
+                    thread_budget,
+                    &mut u_red,
+                )?;
+                (u_red, berr, sym_reused, cached_factor_opt)
+            };
 
             // Cache numeric factorization for RHS-only / multi-subcase reuse!
             if can_use_rhs_only_fast_path {
@@ -933,6 +940,8 @@ fn solve_single_subcase(
     let equilibrium = compute_case_equilibrium(
         case,
         &physical.dof_layout,
+        &physical.stiffness,
+        &u_full_vec,
         &physical.f_ext,
         &reactions_vec,
         &support_dof_mask,
@@ -1034,6 +1043,9 @@ fn solve_reduced_system(
     u_out: &mut [f64],
 ) -> KernelResult<(f64, bool, Option<Arc<dyn NumericFactor>>)> {
     let deterministic = cfg.deterministic || thread_budget <= 1;
+    if reduced.active_dof_count == 0 {
+        return Ok((0.0, false, None));
+    }
     match cfg.solver {
         LinearSolverChoice::FaerLlt => {
             cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
@@ -1204,12 +1216,15 @@ fn build_preconditioner(
 fn compute_case_equilibrium(
     case: &CaseIR,
     layout: &DofLayout,
+    stiffness: &CscMatrix,
+    u_full: &[f64],
     f_ext: &[f64],
     reactions: &[f64],
     support_dof_mask: &[bool],
 ) -> KernelResult<EquilibriumMetrics> {
     let mut actions = Vec::with_capacity(case.mesh.num_nodes() * 2);
     let mut max_f = 0.0_f64;
+    let mut max_f_ext = 0.0_f64;
 
     for nid in 0..case.mesh.num_nodes() {
         let pos = case.mesh.coords[nid];
@@ -1231,7 +1246,9 @@ fn compute_case_equilibrium(
             }
         }
         if has_fe {
-            max_f = max_f.max((fe[0] * fe[0] + fe[1] * fe[1] + fe[2] * fe[2]).sqrt());
+            let fe_mag = (fe[0] * fe[0] + fe[1] * fe[1] + fe[2] * fe[2]).sqrt();
+            max_f = max_f.max(fe_mag);
+            max_f_ext = max_f_ext.max(fe_mag);
             actions.push((pos, fe, [0.0; 3]));
         }
         if has_re {
@@ -1240,7 +1257,17 @@ fn compute_case_equilibrium(
         }
     }
 
-    let char_force = max_f.max(1.0);
+    // For zero-external-load rigid-body motion (where both f_ext == 0 and exact reactions == 0,
+    // so numerical reactions are purely floating-point cancellation noise of order
+    // eps * ||K||_inf * ||u||_inf), use the physical stiffness-displacement force scale
+    // ||K||_inf * ||u||_inf so §7.2 relative equilibrium is not artificially inflated by a 1.0 floor.
+    let u_inf = u_full.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let k_u_scale = stiffness.norm_inf() * u_inf;
+    let char_force = if max_f_ext == 0.0 && k_u_scale > 0.0 && max_f <= 1e-8 * k_u_scale {
+        k_u_scale.max(1.0)
+    } else {
+        max_f.max(1.0)
+    };
     let char_len = crate::registry::BoundingBox::from_mesh(&case.mesh)
         .map(|bb| {
             let dx = bb.max[0] - bb.min[0];

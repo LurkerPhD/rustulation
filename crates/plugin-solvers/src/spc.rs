@@ -177,17 +177,21 @@ impl SpcEliminationPass {
                 )
                 .with_context_u64("constraint_id", u64::from(row.id.0)));
             }
-            let dof_idx = layout.node_dof(term.node, term.dof).ok_or_else(|| {
-                domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::InvalidTopology,
-                    format!(
-                        "SPC row {:?} references inactive DOF ({:?}, {:?})",
-                        row.id, term.node, term.dof
-                    ),
-                )
-                .with_context_u64("constraint_id", u64::from(row.id.0))
-            })?;
+            let dof_idx = match layout.node_dof(term.node, term.dof) {
+                Some(idx) => idx,
+                None if row.rhs == 0.0 => continue,
+                None => {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "SPC row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                            row.id, term.node, term.dof, row.rhs
+                        ),
+                    )
+                    .with_context_u64("constraint_id", u64::from(row.id.0)));
+                }
+            };
             let g = row.rhs / term.coeff;
             if !g.is_finite() {
                 return Err(domain_error(
@@ -1011,11 +1015,6 @@ impl EliminationConstraintPass {
                     format!("Non-finite RHS in constraint row {:?}", row.id),
                 ));
             }
-            let (triplets, g_vec) = match row.kind {
-                ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
-                ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),
-            };
-            let r_idx = g_vec.len();
             if row.terms.is_empty() {
                 return Err(domain_error(
                     DOMAIN_VARIATIONAL,
@@ -1023,6 +1022,40 @@ impl EliminationConstraintPass {
                     format!("Empty constraint row {:?}", row.id),
                 ));
             }
+            if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
+                let term = row.terms[0];
+                if !term.coeff.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Non-finite coefficient in constraint row {:?}", row.id),
+                    ));
+                }
+                match layout.node_dof(term.node, term.dof) {
+                    Some(dof_idx) => {
+                        let r_idx = g_s.len();
+                        s_triplets.push((r_idx, dof_idx, term.coeff));
+                        g_s.push(row.rhs);
+                    }
+                    None if row.rhs == 0.0 => continue,
+                    None => {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "Constraint row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                                row.id, term.node, term.dof, row.rhs
+                            ),
+                        ));
+                    }
+                }
+                continue;
+            }
+            let (triplets, g_vec) = match row.kind {
+                ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
+                ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),
+            };
+            let r_idx = g_vec.len();
             for term in &row.terms {
                 if !term.coeff.is_finite() {
                     return Err(domain_error(

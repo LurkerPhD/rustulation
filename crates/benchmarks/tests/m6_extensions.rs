@@ -737,6 +737,7 @@ fn m6_gate1_higher_order_patch_tests_and_bbar_near_incompressible() {
             NodalLoad { node: tip_q4[2], dof: DofKind::Ty, value: 0.25 * p_tip },
         ],
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
     let case_q4 = make_case("bbar_q4", m_q4.clone(), e_inc, nu_inc, SectionSpec::Solid2DPlaneStrain, Some(ls_q4), cs_q4);
@@ -777,6 +778,7 @@ fn m6_gate1_higher_order_patch_tests_and_bbar_near_incompressible() {
             .map(|&n| NodalLoad { node: n, dof: DofKind::Ty, value: per_node_ty })
             .collect(),
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
     let case_h8 = make_case("bbar_h8", m_h8.clone(), e_inc, nu_inc, SectionSpec::Solid3D, Some(ls_h8), cs_h8);
@@ -1773,6 +1775,7 @@ fn m6_gate5_dag_comm_serialization_and_mock_multirank_halo_allreduce() {
                 traction: [100.0, 0.0, 0.0],
             })
             .collect(),
+        varying_tractions: vec![],
         body_forces: vec![],
     };
     let case = make_case(

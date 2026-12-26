@@ -1385,6 +1385,7 @@ fn build_abaqus_case_ir(
                         name: format!("{}_LOAD", raw_step.name),
                         nodal_loads,
                         tractions: active_tractions.clone(),
+                        varying_tractions: Vec::new(),
                         body_forces: active_body_forces.clone(),
                     },
                 );

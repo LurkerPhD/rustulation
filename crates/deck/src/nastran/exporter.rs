@@ -522,6 +522,77 @@ impl DeckExporter for NastranExporter {
                 }
             }
 
+            for vtr in &lset.varying_tractions {
+                if let Some((cell_type, vtk_nodes)) = elem_meta.get(&vtr.elem) {
+                    let eid_ext = ext_elem(vtr.elem);
+                    let (g1, g34) =
+                        pload4_face_nodes(*cell_type, vtk_nodes, vtr.face_idx, &ext_node);
+                    // Extract common direction from the first non-zero corner traction (if any).
+                    let ref_dir = vtr
+                        .corner_tractions
+                        .iter()
+                        .find_map(|t| {
+                            let m = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                            if m > 1e-15 {
+                                Some([t[0] / m, t[1] / m, t[2] / m])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    let mut p_vals = [0.0; 4];
+                    let mut all_collinear = true;
+                    for (c, t) in vtr.corner_tractions.iter().take(4).enumerate() {
+                        let proj = t[0] * ref_dir[0] + t[1] * ref_dir[1] + t[2] * ref_dir[2];
+                        let rem_sq = (t[0] - proj * ref_dir[0]).powi(2)
+                            + (t[1] - proj * ref_dir[1]).powi(2)
+                            + (t[2] - proj * ref_dir[2]).powi(2);
+                        if rem_sq > 1e-12 * (1.0 + proj * proj) {
+                            all_collinear = false;
+                        }
+                        p_vals[c] = proj;
+                    }
+                    let fields = vec![
+                        lid.to_string(),
+                        eid_ext.to_string(),
+                        fmt_f64(p_vals[0], options.nastran_field_format),
+                        fmt_f64(p_vals[1], options.nastran_field_format),
+                        if vtr.corner_tractions.len() >= 3 {
+                            fmt_f64(p_vals[2], options.nastran_field_format)
+                        } else {
+                            String::new()
+                        },
+                        if vtr.corner_tractions.len() >= 4 {
+                            fmt_f64(p_vals[3], options.nastran_field_format)
+                        } else {
+                            String::new()
+                        },
+                        g1.map(|v| v.to_string()).unwrap_or_default(),
+                        g34.map(|v| v.to_string()).unwrap_or_default(),
+                        "0".to_string(),
+                        fmt_f64(ref_dir[0], options.nastran_field_format),
+                        fmt_f64(ref_dir[1], options.nastran_field_format),
+                        fmt_f64(ref_dir[2], options.nastran_field_format),
+                    ];
+                    write_card(&mut out, "PLOAD4", &fields, options.nastran_field_format);
+                    if all_collinear {
+                        report.record(ReportItem::exact(
+                            "PLOAD4",
+                            None,
+                            "Corner-varying surface traction vector",
+                        ));
+                    } else {
+                        report.record(ReportItem::approximate(
+                            "PLOAD4",
+                            None,
+                            "Non-collinear corner-varying traction projected onto reference direction for PLOAD4",
+                            "Single directional vector (N1,N2,N3) used across face corners",
+                            "Off-axis corner traction components omitted in PLOAD4 export",
+                        ));
+                    }
+                }
+            }
+
             // Emit GRAV if uniform gravity acceleration can be extracted from body forces.
             if let Some(first_bf) = lset.body_forces.first() {
                 let rho = first_bf

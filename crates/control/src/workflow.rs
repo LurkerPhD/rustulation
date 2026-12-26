@@ -847,6 +847,7 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 name: "right_tension".to_string(),
                 nodal_loads: Vec::new(),
                 tractions,
+                varying_tractions: Vec::new(),
                 body_forces: Vec::new(),
             };
 

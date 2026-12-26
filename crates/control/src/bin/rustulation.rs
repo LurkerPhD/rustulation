@@ -11,7 +11,7 @@ use control::{
     crate_version, ControlSession, EntityRegistry, ExecutionTier, ModelCatalog, PortableExecutor,
     WorkflowSpec, WorkflowValidator,
 };
-use deck::{import_deck_path, DeckFormat, ImportOptions};
+use deck::{import_deck_path, DeckFormat, ImportOptions, LossyDowngradeConfirmation};
 use kernel::session::Budget;
 use plugin_io::SqliteSessionStore;
 
@@ -52,13 +52,14 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut threads: usize = 1;
     let mut json_out = false;
     let mut subcase_filter: Option<Vec<u32>> = None;
+    let mut import_opts = ImportOptions::default();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--json]"
+                    "Usage: rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -79,6 +80,15 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --subcase value `{v}`"))?;
                 subcase_filter.get_or_insert_with(Vec::new).push(id);
+            }
+            "--allow-downgrade" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or("--allow-downgrade requires `<CARD>` or `<CARD>:<RATIONALE>`")?;
+                import_opts
+                    .downgrade_confirmations
+                    .push(parse_downgrade_arg(spec)?);
             }
             "--json" => {
                 json_out = true;
@@ -182,7 +192,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
 
     // Deck execution path (.bdf / .inp / CaseIR .json)
     let (case, _import_report) =
-        import_deck_path(&path, None, &ImportOptions::default()).map_err(|e| e.to_string())?;
+        import_deck_path(&path, None, &import_opts).map_err(|e| e.to_string())?;
     let mut session = ControlSession::new(case)
         .map_err(|e| e.to_string())?
         .with_budget(Budget {
@@ -248,13 +258,14 @@ fn cmd_catalog(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<PathBuf> = None;
     let mut format_override: Option<DeckFormat> = None;
     let mut compact = false;
+    let mut import_opts = ImportOptions::default();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--compact]"
+                    "Usage: rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -265,6 +276,15 @@ fn cmd_catalog(args: &[String]) -> Result<ExitCode, String> {
                     DeckFormat::from_str_name(v)
                         .ok_or_else(|| format!("unknown deck format `{v}`"))?,
                 );
+            }
+            "--allow-downgrade" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or("--allow-downgrade requires `<CARD>` or `<CARD>:<RATIONALE>`")?;
+                import_opts
+                    .downgrade_confirmations
+                    .push(parse_downgrade_arg(spec)?);
             }
             "--compact" => {
                 compact = true;
@@ -283,7 +303,7 @@ fn cmd_catalog(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let path = input.ok_or("missing <model.bdf|model.inp|model.json> argument")?;
-    let (case, _report) = import_deck_path(&path, format_override, &ImportOptions::default())
+    let (case, _report) = import_deck_path(&path, format_override, &import_opts)
         .map_err(|e| e.to_string())?;
     let registry = EntityRegistry::from_case(&case);
     let catalog = ModelCatalog::from_case(&case, &registry);
@@ -553,12 +573,32 @@ fn cmd_history(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn parse_downgrade_arg(spec: &str) -> Result<LossyDowngradeConfirmation, String> {
+    let (card, rationale) = match spec.split_once(':') {
+        Some((c, r)) => {
+            if r.trim().is_empty() {
+                return Err(format!(
+                    "invalid --allow-downgrade `{spec}`; rationale after `:` must be non-empty"
+                ));
+            }
+            (c.trim(), r.trim())
+        }
+        None => (spec.trim(), "CLI --allow-downgrade override"),
+    };
+    if card.is_empty() {
+        return Err(format!(
+            "invalid --allow-downgrade `{spec}`; card name must be non-empty"
+        ));
+    }
+    Ok(LossyDowngradeConfirmation::new(card, rationale))
+}
+
 fn print_usage() {
     println!("rustulation {} — Rustulation control-plane & portable replay CLI", crate_version());
     println!();
     println!("USAGE:");
-    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--json]");
-    println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--compact]");
+    println!("  rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--allow-downgrade <CARD[:RATIONALE]>] [--json]");
+    println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--allow-downgrade <CARD[:RATIONALE]>] [--compact]");
     println!("  rustulation validate <workflow.json> [--portable]");
     println!("  rustulation history <db_path> [--session <id>] [--search <query>] [--json]");
 }

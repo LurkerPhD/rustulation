@@ -169,8 +169,9 @@ pub fn lex_nastran(
     let mut deck = ParsedNastranDeck::default();
     let mut section = detect_initial_section(&expanded);
 
-    // State for assembling bulk-data continuations.
-    let mut active_card: Option<(usize, ActiveFormat, Option<String>)> = None;
+    // State for assembling bulk-data continuations:
+    // `(card_idx, active_format, next_tag, ended_with_comma)`.
+    let mut active_card: Option<(usize, ActiveFormat, Option<String>, bool)> = None;
     let mut pending_by_tag: BTreeMap<String, (usize, ActiveFormat)> = BTreeMap::new();
 
     for sl in expanded {
@@ -256,6 +257,7 @@ pub fn lex_nastran(
 
                 let is_free = code.contains(',');
                 if is_free {
+                    let ended_with_comma = code_trimmed.ends_with(',');
                     let tokens = split_free_fields(code);
                     let first = tokens.first().map(|s| s.as_str()).unwrap_or("");
                     let first_norm = normalize_cont_tag(first);
@@ -264,13 +266,51 @@ pub fn lex_nastran(
                         || first.starts_with('*')
                         || (!first_norm.is_empty() && pending_by_tag.contains_key(&first_norm));
 
-                    if first_is_cont {
+                    // Handle trailing-comma free-field continuations without a leading comma or
+                    // `+tag` (e.g., `BSURF, 1, 1050, ...,\n1054, 1002, ...`): NASTRAN bulk card
+                    // names always begin with an ASCII letter, whereas bare continuation lines
+                    // begin with a numeric/non-alphabetic token.
+                    let prev_ended_with_comma = active_card
+                        .as_ref()
+                        .map(|&(_, _, _, ewc)| ewc)
+                        .unwrap_or(false);
+                    let first_starts_alpha = first
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false);
+                    let is_bare_trailing_comma_cont =
+                        !first_is_cont && prev_ended_with_comma && !first_starts_alpha;
+
+                    if is_bare_trailing_comma_cont {
+                        let (card_idx, fmt, _, _) =
+                            active_card.as_ref().expect("prev_ended_with_comma implies active_card");
+                        let (card_idx, fmt) = (*card_idx, *fmt);
+                        // Drop trailing empty token caused by the previous line's trailing comma
+                        // so numeric continuation items flow contiguously.
+                        if deck.bulk_cards[card_idx]
+                            .fields
+                            .last()
+                            .map(|s| s.is_empty())
+                            .unwrap_or(false)
+                        {
+                            deck.bulk_cards[card_idx].fields.pop();
+                        }
+                        let mut cont_fields = tokens;
+                        if ended_with_comma
+                            && cont_fields.last().map(|s| s.is_empty()).unwrap_or(false)
+                        {
+                            cont_fields.pop();
+                        }
+                        deck.bulk_cards[card_idx].fields.append(&mut cont_fields);
+                        active_card = Some((card_idx, fmt, None, ended_with_comma));
+                    } else if first_is_cont {
                         let target = if !first_norm.is_empty() {
                             pending_by_tag
                                 .remove(&first_norm)
-                                .or_else(|| active_card.as_ref().map(|&(idx, fmt, _)| (idx, fmt)))
+                                .or_else(|| active_card.as_ref().map(|&(idx, fmt, _, _)| (idx, fmt)))
                         } else {
-                            active_card.as_ref().map(|&(idx, fmt, _)| (idx, fmt))
+                            active_card.as_ref().map(|&(idx, fmt, _, _)| (idx, fmt))
                         };
 
                         let (card_idx, fmt) = target.ok_or_else(|| {
@@ -292,7 +332,7 @@ pub fn lex_nastran(
                                 pending_by_tag.insert(norm, (card_idx, fmt));
                             }
                         }
-                        active_card = Some((card_idx, fmt, next_tag));
+                        active_card = Some((card_idx, fmt, next_tag, ended_with_comma));
                     } else {
                         let raw_name = first.trim().to_ascii_uppercase();
                         let (card_name, fmt) = if let Some(stripped) = raw_name.strip_suffix('*') {
@@ -314,10 +354,11 @@ pub fn lex_nastran(
                                 pending_by_tag.insert(norm, (card_idx, fmt));
                             }
                         }
-                        active_card = Some((card_idx, fmt, next_tag));
+                        active_card = Some((card_idx, fmt, next_tag, ended_with_comma));
                     }
                 } else {
-                    // Fixed-field (Small 8-char or Large 16-char).
+                    // Fixed-field (Small 8-char or Large 16-char), or final single-token bare
+                    // continuation after a trailing-comma free-field line.
                     let field1 = slice_cols(code, 0, 8).trim().to_string();
                     let field1_upper = field1.to_ascii_uppercase();
                     let field1_norm = normalize_cont_tag(&field1);
@@ -325,14 +366,39 @@ pub fn lex_nastran(
                         || field1.starts_with('+')
                         || field1.starts_with('*')
                         || (!field1_norm.is_empty() && pending_by_tag.contains_key(&field1_norm));
+                    let prev_ended_with_comma = active_card
+                        .as_ref()
+                        .map(|&(_, _, _, ewc)| ewc)
+                        .unwrap_or(false);
+                    let field1_starts_alpha = field1
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false);
 
-                    if is_cont {
+                    if !is_cont && prev_ended_with_comma && !field1_starts_alpha {
+                        let (card_idx, fmt, _, _) =
+                            active_card.as_ref().expect("prev_ended_with_comma implies active_card");
+                        let (card_idx, fmt) = (*card_idx, *fmt);
+                        if deck.bulk_cards[card_idx]
+                            .fields
+                            .last()
+                            .map(|s| s.is_empty())
+                            .unwrap_or(false)
+                        {
+                            deck.bulk_cards[card_idx].fields.pop();
+                        }
+                        deck.bulk_cards[card_idx]
+                            .fields
+                            .push(code_trimmed.to_string());
+                        active_card = Some((card_idx, fmt, None, false));
+                    } else if is_cont {
                         let target = if !field1_norm.is_empty() {
                             pending_by_tag
                                 .remove(&field1_norm)
-                                .or_else(|| active_card.as_ref().map(|&(idx, fmt, _)| (idx, fmt)))
+                                .or_else(|| active_card.as_ref().map(|&(idx, fmt, _, _)| (idx, fmt)))
                         } else {
-                            active_card.as_ref().map(|&(idx, fmt, _)| (idx, fmt))
+                            active_card.as_ref().map(|&(idx, fmt, _, _)| (idx, fmt))
                         };
 
                         let (card_idx, active_fmt) = target.ok_or_else(|| {
@@ -359,7 +425,7 @@ pub fn lex_nastran(
                                 pending_by_tag.insert(norm, (card_idx, line_fmt));
                             }
                         }
-                        active_card = Some((card_idx, line_fmt, next_tag));
+                        active_card = Some((card_idx, line_fmt, next_tag, false));
                     } else {
                         let (card_name, is_large) =
                             if let Some(stripped) = field1_upper.strip_suffix('*') {
@@ -386,7 +452,7 @@ pub fn lex_nastran(
                                 pending_by_tag.insert(norm, (card_idx, fmt));
                             }
                         }
-                        active_card = Some((card_idx, fmt, next_tag));
+                        active_card = Some((card_idx, fmt, next_tag, false));
                     }
                 }
             }

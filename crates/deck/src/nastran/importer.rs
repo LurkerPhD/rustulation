@@ -13,7 +13,7 @@ use kits::variational::{
     ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
     IndependentLoadCase, LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec,
     MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
-    SurfaceTraction,
+    SurfaceTraction, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -154,6 +154,8 @@ struct RawPload4 {
     g34: Option<i64>,
     cid: i64,
     dir: Option<[f64; 3]>,
+    sorl: Option<String>,
+    ldir: Option<String>,
     file: Option<String>,
     line: usize,
 }
@@ -199,11 +201,16 @@ fn build_case_ir(
     if let Some(ref sol) = parsed.executive.sol {
         metadata.insert("nastran.sol".to_string(), sol.clone());
         match sol.as_str() {
-            "101" | "SESTATIC" | "SESTATICS" => {
+            "1" | "101" | "SESTATIC" | "SESTATICS" => {
+                let msg = if sol == "1" {
+                    "Linear static analysis (SOL 1 aliased to SOL 101)"
+                } else {
+                    "Linear static analysis (SOL 101)"
+                };
                 report.record(ReportItem::exact(
                     "SOL",
                     Some("SOL 101".to_string()),
-                    "Linear static analysis (SOL 101)",
+                    msg,
                 ));
             }
             "106" | "NLSTATIC" | "NLSTATICS" => {
@@ -332,41 +339,76 @@ fn build_case_ir(
             "PSOLID" => {
                 let pid = req_i64(card, 0, "PID")?;
                 let mid = req_i64(card, 1, "MID")?;
+                let in_opt = card
+                    .fields
+                    .get(3)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                let isop_opt = card
+                    .fields
+                    .get(5)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                let non_default_in =
+                    !in_opt.is_empty() && !matches!(in_opt.as_str(), "3" | "THREE" | "FULL");
+                let non_default_isop = !isop_opt.is_empty() && isop_opt != "FULL";
                 raw_properties.insert(pid, (mid, SectionSpec::Solid3D, None));
-                report.record(
+                let item = if non_default_in || non_default_isop {
+                    ReportItem::approximate(
+                        "PSOLID",
+                        Some(format!("Property({pid})")),
+                        format!(
+                            "3D solid property specifies non-default integration options (IN='{in_opt}', ISOP='{isop_opt}')"
+                        ),
+                        "Full isoparametric Gauss quadrature (2x2x2 Hex8, 3x3x3 Hex20, 4-pt Tet10) is used instead of reduced/bubble integration",
+                        "Coarse-mesh bending stiffness may differ from reduced/incompatible-mode NASTRAN formulations",
+                    )
+                } else {
                     ReportItem::exact(
                         "PSOLID",
                         Some(format!("Property({pid})")),
                         "3D solid property",
                     )
-                    .with_source(card.file.clone(), Some(card.line)),
-                );
+                };
+                report.record(item.with_source(card.file.clone(), Some(card.line)));
             }
             "PSHELL" => {
                 let pid = req_i64(card, 0, "PID")?;
-                let mid1 = req_i64(card, 1, "MID1")?;
+                let mid1_opt = opt_i64(card, 1)?;
                 let t = opt_f64(card, 2)?.unwrap_or(1.0);
                 let mid2 = opt_i64(card, 3)?;
-                let (section, fidelity_item) = match mid2 {
-                    Some(m2) if m2 > 0 => (
-                        SectionSpec::Shell { thickness: t },
-                        ReportItem::exact(
+                let mid3 = opt_i64(card, 5)?;
+                let mid4 = opt_i64(card, 10)?;
+                let has_bending_or_shear = mid2.map(|m| m > 0).unwrap_or(false)
+                    || mid3.map(|m| m > 0).unwrap_or(false)
+                    || mid4.map(|m| m > 0).unwrap_or(false);
+                if has_bending_or_shear || mid1_opt.map(|m| m <= 0).unwrap_or(true) {
+                    let fallback_mid = mid1_opt.or(mid2).or(mid3).or(mid4).unwrap_or(0);
+                    raw_properties.insert(pid, (fallback_mid, SectionSpec::Shell { thickness: t }, None));
+                    report.record(
+                        ReportItem::unsupported_physics(
                             "PSHELL",
-                            Some(format!("Property({pid})")),
-                            format!("Shell property (t={t}, MID2={m2})"),
-                        ),
-                    ),
-                    _ => (
-                        SectionSpec::Solid2DPlaneStress { thickness: t },
+                            format!(
+                                "Bending/shear PSHELL (PID={pid}, t={t}, MID1={mid1_opt:?}, MID2={mid2:?}, MID3={mid3:?}, MID4={mid4:?}) requires v0.2 bending shell elements (Fail-Closed)"
+                            ),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else {
+                    let mid1 = mid1_opt.expect("checked Some(>0)");
+                    raw_properties.insert(
+                        pid,
+                        (mid1, SectionSpec::Solid2DPlaneStress { thickness: t }, None),
+                    );
+                    report.record(
                         ReportItem::equivalent(
                             "PSHELL",
                             Some(format!("Property({pid})")),
-                            format!("Membrane PSHELL (no MID2) mapped to Solid2DPlaneStress (t={t})"),
-                        ),
-                    ),
-                };
-                raw_properties.insert(pid, (mid1, section, None));
-                report.record(fidelity_item.with_source(card.file.clone(), Some(card.line)));
+                            format!("Membrane PSHELL (no MID2/MID3/MID4) mapped to Solid2DPlaneStress (t={t})"),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
             }
             "SPC" => {
                 let entries = parse_spc(card)?;
@@ -450,11 +492,26 @@ fn build_case_ir(
             }
             "PLOAD4" => {
                 let p = parse_pload4(card)?;
-                raw_pload4s.push(p);
-                report.record(
-                    ReportItem::exact("PLOAD4", None, "Face pressure traction")
+                let unsupported_sorl = p
+                    .sorl
+                    .as_deref()
+                    .map(|s| !s.eq_ignore_ascii_case("SURF"))
+                    .unwrap_or(false);
+                let unsupported_ldir = p.ldir.is_some();
+                if unsupported_sorl || unsupported_ldir {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "PLOAD4",
+                            format!(
+                                "PLOAD4 {} uses unsupported SORL={:?} / LDIR={:?} option (Fail-Closed)",
+                                p.sid, p.sorl, p.ldir
+                            ),
+                        )
                         .with_source(card.file.clone(), Some(card.line)),
-                );
+                    );
+                } else {
+                    raw_pload4s.push(p);
+                }
             }
             "GRAV" => {
                 let g = parse_grav(card)?;
@@ -507,6 +564,43 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+        }
+    }
+
+    // Classify deferred PLOAD4 cards now that all elements (order-independent) are known.
+    let raw_elem_types: HashMap<i64, CellType> =
+        raw_elems.iter().map(|e| (e.eid, e.cell_type)).collect();
+    let mut supported_pload4s: Vec<RawPload4> = Vec::with_capacity(raw_pload4s.len());
+    for pl in raw_pload4s {
+        let is_2d_surface_pressure = raw_elem_types
+            .get(&pl.eid)
+            .map(|ct| ct.dimension() == 2 && pl.g1.is_none() && pl.g34.is_none())
+            .unwrap_or(false);
+        if is_2d_surface_pressure {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "PLOAD4",
+                    format!(
+                        "PLOAD4 {} applies out-of-plane surface pressure to 2D element {} (requires bending shell, Fail-Closed)",
+                        pl.sid, pl.eid
+                    ),
+                )
+                .with_source(pl.file.clone(), Some(pl.line)),
+            );
+        } else {
+            let is_non_uniform = !(pl.pressures[0] == pl.pressures[1]
+                && pl.pressures[1] == pl.pressures[2]
+                && pl.pressures[2] == pl.pressures[3]);
+            let msg = if is_non_uniform {
+                "Exact corner-varying isoparametric face pressure traction"
+            } else {
+                "Face pressure traction"
+            };
+            report.record(
+                ReportItem::exact("PLOAD4", None, msg)
+                    .with_source(pl.file.clone(), Some(pl.line)),
+            );
+            supported_pload4s.push(pl);
         }
     }
 
@@ -981,7 +1075,7 @@ fn build_case_ir(
         }
     }
 
-    for pl in &raw_pload4s {
+    for pl in &supported_pload4s {
         let (elem_id, cell_type, vtk_nodes) = elem_lookup.get(&pl.eid).ok_or_else(|| {
             DeckError::parse_error(
                 pl.file.as_deref(),
@@ -990,37 +1084,25 @@ fn build_case_ir(
                 format!("PLOAD4 {} references undefined element {}", pl.sid, pl.eid),
             )
         })?;
-        let p_avg = 0.25 * (pl.pressures[0] + pl.pressures[1] + pl.pressures[2] + pl.pressures[3]);
-        let face_idx = resolve_pload4_face(
-            *cell_type,
-            vtk_nodes,
-            pl.g1.and_then(|g| mesh.external_ids.internal_node_id(g)),
-            pl.g34.and_then(|g| mesh.external_ids.internal_node_id(g)),
-            pl,
-        )?;
-        let traction = if let Some(dir_vec) = pl.dir {
-            let fid = *ext_cid_to_frame.get(&pl.cid).ok_or_else(|| {
-                DeckError::parse_error(
-                    pl.file.as_deref(),
-                    pl.line,
-                    Some("PLOAD4"),
-                    format!("PLOAD4 {} references undefined CID {}", pl.sid, pl.cid),
-                )
-            })?;
-            let frame = mesh.frames[&fid];
-            let norm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
-            let unit = if norm > 1e-15 {
-                [dir_vec[0] / norm, dir_vec[1] / norm, dir_vec[2] / norm]
-            } else {
-                [0.0, 0.0, 0.0]
-            };
-            let g_dir = rotate_vector(&frame.axes, unit);
-            [p_avg * g_dir[0], p_avg * g_dir[1], p_avg * g_dir[2]]
-        } else {
-            let n_out = compute_face_outward_normal(*cell_type, vtk_nodes, face_idx, &mesh.coords);
-            // NASTRAN positive pressure acts inward (-outward_normal) in tension-positive convention.
-            [-p_avg * n_out[0], -p_avg * n_out[1], -p_avg * n_out[2]]
+        let g1_nid = pl.g1.and_then(|g| mesh.external_ids.internal_node_id(g));
+        let g34_nid = pl.g34.and_then(|g| mesh.external_ids.internal_node_id(g));
+        let face_idx = resolve_pload4_face(*cell_type, vtk_nodes, g1_nid, g34_nid, pl)?;
+        let face = cell_type.canonical_faces()[face_idx];
+        let n_corners = match *cell_type {
+            CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => 2,
+            CellType::Tet4 | CellType::Tet10 => 3,
+            CellType::Hex8 | CellType::Hex20 => 4,
         };
+        let corner_pressures = map_pload4_corner_pressures(
+            &pl.pressures,
+            face,
+            vtk_nodes,
+            n_corners,
+            g1_nid,
+        );
+        let pressures_uniform = corner_pressures
+            .iter()
+            .all(|&p| (p - corner_pressures[0]).abs() <= 0.0);
 
         let lset = base_loads.entry(pl.sid).or_insert_with(|| {
             let name = load_names
@@ -1034,11 +1116,66 @@ fn build_case_ir(
                 ..Default::default()
             }
         });
-        lset.tractions.push(SurfaceTraction {
-            elem: *elem_id,
-            face_idx,
-            traction,
-        });
+
+        let mut corner_tractions: Vec<[f64; 3]> = Vec::with_capacity(n_corners);
+        if let Some(dir_vec) = pl.dir {
+            let fid = *ext_cid_to_frame.get(&pl.cid).ok_or_else(|| {
+                DeckError::parse_error(
+                    pl.file.as_deref(),
+                    pl.line,
+                    Some("PLOAD4"),
+                    format!("PLOAD4 {} references undefined CID {}", pl.sid, pl.cid),
+                )
+            })?;
+            let frame = mesh.frames[&fid];
+            let norm = (dir_vec[0] * dir_vec[0]
+                + dir_vec[1] * dir_vec[1]
+                + dir_vec[2] * dir_vec[2])
+            .sqrt();
+            let unit = if norm > 1e-15 {
+                [dir_vec[0] / norm, dir_vec[1] / norm, dir_vec[2] / norm]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            for (c, &p_c) in corner_pressures.iter().enumerate() {
+                let basis = frame.basis_at(mesh.coord(vtk_nodes[face[c]]));
+                let g_dir = rotate_vector(&basis, unit);
+                corner_tractions.push([p_c * g_dir[0], p_c * g_dir[1], p_c * g_dir[2]]);
+            }
+        } else {
+            for (c, &p_c) in corner_pressures.iter().enumerate() {
+                let n_out = compute_face_corner_outward_normal(
+                    *cell_type,
+                    vtk_nodes,
+                    face_idx,
+                    c,
+                    &mesh.coords,
+                );
+                // NASTRAN positive pressure acts inward (-outward_normal) in tension-positive convention.
+                corner_tractions.push([-p_c * n_out[0], -p_c * n_out[1], -p_c * n_out[2]]);
+            }
+        }
+
+        let tractions_uniform = pressures_uniform
+            && corner_tractions.iter().all(|t| {
+                (t[0] - corner_tractions[0][0]).abs() <= 1e-14
+                    && (t[1] - corner_tractions[0][1]).abs() <= 1e-14
+                    && (t[2] - corner_tractions[0][2]).abs() <= 1e-14
+            });
+
+        if tractions_uniform {
+            lset.tractions.push(SurfaceTraction {
+                elem: *elem_id,
+                face_idx,
+                traction: corner_tractions[0],
+            });
+        } else {
+            lset.varying_tractions.push(VaryingSurfaceTraction {
+                elem: *elem_id,
+                face_idx,
+                corner_tractions,
+            });
+        }
     }
 
     for gr in &raw_gravs {
@@ -1128,6 +1265,17 @@ fn build_case_ir(
                             factor * tr.traction[1],
                             factor * tr.traction[2],
                         ],
+                    });
+                }
+                for vtr in &src.varying_tractions {
+                    combined.varying_tractions.push(VaryingSurfaceTraction {
+                        elem: vtr.elem,
+                        face_idx: vtr.face_idx,
+                        corner_tractions: vtr
+                            .corner_tractions
+                            .iter()
+                            .map(|t| [factor * t[0], factor * t[1], factor * t[2]])
+                            .collect(),
                     });
                 }
                 for bf in &src.body_forces {
@@ -1336,6 +1484,24 @@ fn parse_case_control(
             continue;
         }
 
+        // Case Control `PARAM,NAME,VAL` or `PARAM NAME VAL`: route through `classify_param_card`
+        // identically to Bulk Data `PARAM` cards!
+        if let Some(rest) = strip_param_prefix(text) {
+            let fields: Vec<String> = if rest.contains(',') {
+                rest.split(',').map(|s| s.trim().to_string()).collect()
+            } else {
+                rest.split_whitespace().map(|s| s.to_string()).collect()
+            };
+            let synthetic_card = RawBulkCard {
+                name: "PARAM".to_string(),
+                fields,
+                file: cl.file.clone(),
+                line: cl.line,
+            };
+            classify_param_card(&synthetic_card, report, metadata);
+            continue;
+        }
+
         // Split key = value (handling parenthesized modifiers like DISPLACEMENT(PLOT) = ALL).
         let (lhs_raw, rhs_raw) = match text.split_once('=') {
             Some((l, r)) => (l.trim(), r.trim()),
@@ -1350,120 +1516,93 @@ fn parse_case_control(
             .unwrap_or("")
             .to_ascii_uppercase();
 
-        match key_base.as_str() {
-            "TITLE" => {
-                if title.is_none() {
-                    title = Some(rhs_raw.to_string());
-                }
-                report.record(
-                    ReportItem::ignored_non_physical("TITLE", "Display title preserved in metadata")
-                        .with_source(cl.file.clone(), Some(cl.line)),
-                );
+        if matches_nastran_abbrev(&key_base, "TITLE", 4) {
+            if title.is_none() {
+                title = Some(rhs_raw.to_string());
             }
-            "SUBTITLE" => {
-                metadata.insert("nastran.subtitle".to_string(), rhs_raw.to_string());
-                report.record(
-                    ReportItem::ignored_non_physical(
-                        "SUBTITLE",
-                        "Display subtitle preserved in metadata",
-                    )
+            report.record(
+                ReportItem::ignored_non_physical("TITLE", "Display title preserved in metadata")
                     .with_source(cl.file.clone(), Some(cl.line)),
-                );
+            );
+        } else if matches_nastran_abbrev(&key_base, "SUBTITLE", 4) {
+            metadata.insert("nastran.subtitle".to_string(), rhs_raw.to_string());
+            report.record(
+                ReportItem::ignored_non_physical(
+                    "SUBTITLE",
+                    "Display subtitle preserved in metadata",
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
+        } else if matches_nastran_abbrev(&key_base, "LABEL", 4) {
+            if in_subcase {
+                if let Some(sc) = subcases.last_mut() {
+                    sc.label = Some(rhs_raw.to_string());
+                }
+            } else {
+                global_label = Some(rhs_raw.to_string());
             }
-            "LABEL" => {
+            report.record(
+                ReportItem::exact("LABEL", None, format!("Subcase label `{rhs_raw}`"))
+                    .with_source(cl.file.clone(), Some(cl.line)),
+            );
+        } else if key_base == "SPC" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
                 if in_subcase {
                     if let Some(sc) = subcases.last_mut() {
-                        sc.label = Some(rhs_raw.to_string());
+                        sc.spc = Some(val);
                     }
                 } else {
-                    global_label = Some(rhs_raw.to_string());
+                    global_spc = Some(val);
                 }
                 report.record(
-                    ReportItem::exact("LABEL", None, format!("Subcase label `{rhs_raw}`"))
+                    ReportItem::exact("SPC=", Some(format!("SPC({val})")), "Case Control SPC selection")
                         .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
-            "SPC" => {
-                if let Ok(val) = rhs_raw.parse::<i64>() {
-                    if in_subcase {
-                        if let Some(sc) = subcases.last_mut() {
-                            sc.spc = Some(val);
-                        }
-                    } else {
-                        global_spc = Some(val);
+        } else if key_base == "MPC" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.mpc = Some(val);
                     }
-                    report.record(
-                        ReportItem::exact("SPC=", Some(format!("SPC({val})")), "Case Control SPC selection")
-                            .with_source(cl.file.clone(), Some(cl.line)),
-                    );
+                } else {
+                    global_mpc = Some(val);
                 }
-            }
-            "MPC" => {
-                if let Ok(val) = rhs_raw.parse::<i64>() {
-                    if in_subcase {
-                        if let Some(sc) = subcases.last_mut() {
-                            sc.mpc = Some(val);
-                        }
-                    } else {
-                        global_mpc = Some(val);
-                    }
-                    report.record(
-                        ReportItem::exact("MPC=", Some(format!("MPC({val})")), "Case Control MPC selection")
-                            .with_source(cl.file.clone(), Some(cl.line)),
-                    );
-                }
-            }
-            "LOAD" => {
-                if let Ok(val) = rhs_raw.parse::<i64>() {
-                    if in_subcase {
-                        if let Some(sc) = subcases.last_mut() {
-                            sc.load = Some(val);
-                        }
-                    } else {
-                        global_load = Some(val);
-                    }
-                    report.record(
-                        ReportItem::exact("LOAD=", Some(format!("LOAD({val})")), "Case Control LOAD selection")
-                            .with_source(cl.file.clone(), Some(cl.line)),
-                    );
-                }
-            }
-            "ECHO"
-            | "DISPLACEMENT"
-            | "DISP"
-            | "STRESS"
-            | "ELSTRESS"
-            | "STRAIN"
-            | "SPCFORCES"
-            | "MPCFORCES"
-            | "OLOAD"
-            | "ELFORCE"
-            | "FORCE"
-            | "GPFORCE"
-            | "ESE"
-            | "SET"
-            | "LINE"
-            | "MAXLINES"
-            | "PAGE"
-            | "OUTPUT"
-            | "NLPARM" => {
                 report.record(
-                    ReportItem::ignored_non_physical(
-                        &key_base,
-                        format!("Non-physical Case Control output/display request `{text}` ignored"),
-                    )
-                    .with_source(cl.file.clone(), Some(cl.line)),
+                    ReportItem::exact("MPC=", Some(format!("MPC({val})")), "Case Control MPC selection")
+                        .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
-            other => {
+        } else if key_base == "LOAD" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.load = Some(val);
+                    }
+                } else {
+                    global_load = Some(val);
+                }
                 report.record(
-                    ReportItem::unsupported_physics(
-                        other,
-                        format!("Unsupported Case Control directive `{text}` (Fail-Closed)"),
-                    )
-                    .with_source(cl.file.clone(), Some(cl.line)),
+                    ReportItem::exact("LOAD=", Some(format!("LOAD({val})")), "Case Control LOAD selection")
+                        .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if is_non_physical_case_control_key(&key_base) {
+            report.record(
+                ReportItem::ignored_non_physical(
+                    &key_base,
+                    format!("Non-physical Case Control output/display request `{text}` ignored"),
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
+        } else {
+            report.record(
+                ReportItem::unsupported_physics(
+                    &key_base,
+                    format!("Unsupported Case Control directive `{text}` (Fail-Closed)"),
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
         }
     }
 
@@ -1498,7 +1637,8 @@ fn classify_param_card(
         | "GRDPNT"
         | "NEWSEQ"
         | "SRCOMPS"
-        | "OMACHPR" => {
+        | "OMACHPR"
+        | "STR_CID" => {
             report.record(
                 ReportItem::ignored_non_physical(
                     card_tag,
@@ -1519,6 +1659,46 @@ fn classify_param_card(
             );
         }
     }
+}
+
+fn strip_param_prefix(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("PARAM") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let first = rest.chars().next()?;
+    if first == ',' || first.is_whitespace() {
+        Some(rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace()))
+    } else {
+        None
+    }
+}
+
+fn matches_nastran_abbrev(key: &str, full: &str, min_len: usize) -> bool {
+    key.len() >= min_len && key.len() <= full.len() && full.starts_with(key)
+}
+
+fn is_non_physical_case_control_key(key: &str) -> bool {
+    matches!(key, "ECHO" | "SET" | "LINE" | "PAGE" | "ESE" | "GPKE" | "NLPARM")
+        || matches_nastran_abbrev(key, "DISPLACEMENT", 4)
+        || matches_nastran_abbrev(key, "STRESS", 4)
+        || matches_nastran_abbrev(key, "ELSTRESS", 4)
+        || matches_nastran_abbrev(key, "STRAIN", 4)
+        || matches_nastran_abbrev(key, "SPCFORCES", 4)
+        || matches_nastran_abbrev(key, "MPCFORCES", 4)
+        || matches_nastran_abbrev(key, "OLOAD", 4)
+        || matches_nastran_abbrev(key, "ELFORCES", 4)
+        || matches_nastran_abbrev(key, "FORCES", 4)
+        || matches_nastran_abbrev(key, "GPFORCES", 4)
+        || matches_nastran_abbrev(key, "GPSTRESS", 4)
+        || matches_nastran_abbrev(key, "STRFIELD", 4)
+        || matches_nastran_abbrev(key, "GPSDCON", 4)
+        || matches_nastran_abbrev(key, "ELSDCON", 4)
+        || matches_nastran_abbrev(key, "VOLUME", 4)
+        || matches_nastran_abbrev(key, "SURFACE", 4)
+        || matches_nastran_abbrev(key, "MAXLINES", 4)
+        || matches_nastran_abbrev(key, "OUTPUT", 4)
 }
 
 fn strip_keyword_prefix<'a>(upper: &'a str, kw: &str) -> Option<&'a str> {
@@ -1926,6 +2106,16 @@ fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
     } else {
         None
     };
+    let sorl = card
+        .fields
+        .get(12)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let ldir = card
+        .fields
+        .get(13)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
     Ok(RawPload4 {
         sid,
         eid,
@@ -1934,6 +2124,8 @@ fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
         g34,
         cid,
         dir,
+        sorl,
+        ldir,
         file: card.file.clone(),
         line: card.line,
     })
@@ -2199,6 +2391,41 @@ fn resolve_pload4_face(
             Ok(0)
         }
         _ => Ok(0),
+    }
+}
+
+fn map_pload4_corner_pressures(
+    pressures: &[f64; 4],
+    face: &[usize],
+    vtk_nodes: &[NodeId],
+    n_corners: usize,
+    g1_nid: Option<NodeId>,
+) -> Vec<f64> {
+    let start_pos = g1_nid
+        .and_then(|g1| (0..n_corners).position(|c| vtk_nodes[face[c]] == g1))
+        .unwrap_or(0);
+    (0..n_corners)
+        .map(|c| pressures[(c + n_corners - start_pos) % n_corners])
+        .collect()
+}
+
+fn compute_face_corner_outward_normal(
+    cell_type: CellType,
+    vtk_nodes: &[NodeId],
+    face_idx: usize,
+    corner_idx: usize,
+    coords: &[[f64; 3]],
+) -> [f64; 3] {
+    let face = cell_type.canonical_faces()[face_idx];
+    if matches!(cell_type, CellType::Hex8 | CellType::Hex20) {
+        let p_cur = coords[vtk_nodes[face[corner_idx]].0];
+        let p_next = coords[vtk_nodes[face[(corner_idx + 1) % 4]].0];
+        let p_prev = coords[vtk_nodes[face[(corner_idx + 3) % 4]].0];
+        // Outward CCW order: (p_next - p_cur) x (p_prev - p_cur) points outward.
+        normalize3(cross3(sub3(p_next, p_cur), sub3(p_prev, p_cur)))
+            .unwrap_or_else(|| compute_face_outward_normal(cell_type, vtk_nodes, face_idx, coords))
+    } else {
+        compute_face_outward_normal(cell_type, vtk_nodes, face_idx, coords)
     }
 }
 

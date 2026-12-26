@@ -26,7 +26,7 @@ use control::{
     TargetSample, ToleranceSpec, ToleranceTier, TrialStatus, WorkflowExportFormat, WorkflowNode,
     WorkflowNodeKind, WorkflowSpec, WorkflowValidator,
 };
-use deck::{import_deck_str, DeckFormat, ImportOptions};
+use deck::{import_deck_str, DeckFormat, DeckImporter, ImportOptions};
 use kernel::data_plane::{FieldBuffer, LocationTag};
 use kernel::pass::VersionLayer;
 use kernel::session::{Budget, CancellationToken, RetentionPolicy, SnapshotId};
@@ -219,6 +219,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
             },
         ],
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -239,6 +240,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
             },
         ],
         tractions: vec![],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -298,6 +300,7 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
                 traction: [traction, 0.0, 0.0],
             },
         ],
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -2022,6 +2025,375 @@ fn sqlite_session_store_autologging_and_rustulation_history_cli() {
     drop(session);
     let reopened = SqliteSessionStore::open(&db_path).unwrap();
     assert_eq!(reopened.search_interactions("stiffened").unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bdf_bug1_prune_zero_inactive_spcs_and_reject_nonzero_inactive_spcs() {
+    // 3D solid Hex8 with standard NASTRAN `SPC1 ... 123456` and `SPC1 ... 456` (zero inactive Rx/Ry/Rz)
+    let bdf_3d = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1,1,1.0+6,,0.0
+PSOLID,1,1
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+SPC1,1,123456,1,2,3,4
+SPC1,1,456,5,THRU,8
+FORCE,1,5,0,25.0,0.0,0.0,1.0
+FORCE,1,6,0,25.0,0.0,0.0,1.0
+FORCE,1,7,0,25.0,0.0,0.0,1.0
+FORCE,1,8,0,25.0,0.0,0.0,1.0
+ENDDATA
+";
+    let (case_3d, rep_3d) = deck::NastranImporter
+        .import_str(bdf_3d, &deck::ImportOptions::default())
+        .unwrap();
+    assert!(rep_3d.can_solve());
+    let mut sess_3d = ControlSession::new(case_3d).unwrap();
+    let res_3d = sess_3d.solve_sol101(None, None).unwrap();
+    let sc = res_3d.first_subcase().unwrap();
+    // Uniaxial tension: sigma_zz = 100 / 1 = 100, eps_zz = 100 / 1e6 = 1e-4 -> u_z(top) = 1e-4
+    assert!((sc.max_displacement - 1.0e-4).abs() < 1e-12);
+    assert!(sc.equilibrium.force_error < 1e-14);
+
+    // 2D planar membrane with zero inactive DOFs `345` (Tz/Rx/Ry)
+    let bdf_2d = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1,1,1.0+6,,0.0
+PSHELL,1,1,1.0
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+CQUAD4,1,1,1,2,3,4
+SPC1,1,345,1,THRU,4
+SPC1,1,12,1
+SPC1,1,1,4
+FORCE,1,2,0,50.0,1.0,0.0,0.0
+FORCE,1,3,0,50.0,1.0,0.0,0.0
+ENDDATA
+";
+    let (case_2d, _) = deck::NastranImporter
+        .import_str(bdf_2d, &deck::ImportOptions::default())
+        .unwrap();
+    let mut sess_2d = ControlSession::new(case_2d).unwrap();
+    let res_2d = sess_2d.solve_sol101(None, None).unwrap();
+    let sc_2d = res_2d.first_subcase().unwrap();
+    assert!((sc_2d.max_displacement - 1.0e-4).abs() < 1e-12);
+    assert!(sc_2d.equilibrium.force_error < 1e-14);
+
+    // Non-zero enforced displacement on an inactive DOF (Rx = 0.01 on 3D solid node 5) MUST fail closed!
+    let bdf_nonzero_inactive = bdf_3d.replace("SPC1,1,456,5,THRU,8", "SPC,1,5,4,0.01");
+    let (case_bad, _) = deck::NastranImporter
+        .import_str(&bdf_nonzero_inactive, &deck::ImportOptions::default())
+        .unwrap();
+    let mut sess_bad = ControlSession::new(case_bad).unwrap();
+    let err = sess_bad.solve_sol101(None, None).unwrap_err();
+    assert_eq!(
+        err.code.as_str(),
+        kits::diagnostics::DomainErrorCode::InvalidTopology.as_str()
+    );
+}
+
+#[test]
+fn bdf_bug2_pload4_bilinear_nonuniform_exact_nodal_reactions() {
+    let bdf = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1    1       1.0+9           0.0
+PSOLID  1       1
+GRID    1               0.      0.      0.
+GRID    2               1.      0.      0.
+GRID    3               1.      1.      0.
+GRID    4               0.      1.      0.
+GRID    5               0.      0.      1.
+GRID    6               1.      0.      1.
+GRID    7               1.      1.      1.
+GRID    8               0.      1.      1.
+CHEXA   1       1       1       2       3       4       5       6       +H1
++H1     7       8
+SPC1    1       123     1       2       3       4
+PLOAD4  1       1       0.0     0.0     80.0    80.0    5       7
+ENDDATA
+";
+    let (case, rep) = deck::NastranImporter
+        .import_str(bdf, &deck::ImportOptions::default())
+        .unwrap();
+    assert!(rep.lossless);
+    assert_eq!(rep.approximate_count, 0);
+
+    let mut sess = ControlSession::new(case).unwrap();
+    let res = sess.solve_sol101(None, None).unwrap();
+    let sc = res.first_subcase().unwrap();
+
+    // Bottom nodes 1,2,3,4 (internal NodeId 0,1,2,3) reactions must be exact [20/3, 20/3, 40/3, 40/3]!
+    let expected = [20.0 / 3.0, 20.0 / 3.0, 40.0 / 3.0, 40.0 / 3.0];
+    for (nid, &exp_rz) in expected.iter().enumerate() {
+        let dof = sc.dof_layout.node_dof(NodeId(nid), DofKind::Tz).unwrap();
+        let rz = sc.reactions[dof];
+        assert!(
+            (rz - exp_rz).abs() < 1e-10,
+            "Node {} Rz = {}, expected {}",
+            nid + 1,
+            rz,
+            exp_rz
+        );
+    }
+    assert!(sc.equilibrium.force_error < 1e-14);
+    assert!(sc.equilibrium.moment_error < 1e-14);
+
+    // Also verify Hex20 bilinear PLOAD4 equilibrium & exact resultant force = 40.0!
+    let bdf_hex20 = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1,1,1.0+9,,0.0
+PSOLID,1,1
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+GRID,9,,0.5,0.,0.
+GRID,10,,1.,0.5,0.
+GRID,11,,0.5,1.,0.
+GRID,12,,0.,0.5,0.
+GRID,13,,0.,0.,0.5
+GRID,14,,1.,0.,0.5
+GRID,15,,1.,1.,0.5
+GRID,16,,0.,1.,0.5
+GRID,17,,0.5,0.,1.
+GRID,18,,1.,0.5,1.
+GRID,19,,0.5,1.,1.
+GRID,20,,0.,0.5,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8,9,10,11,12,13,14,
+,15,16,17,18,19,20
+SPC1,1,123,1,2,3,4,9,10,
+,11,12
+PLOAD4,1,1,0.0,0.0,80.0,80.0,5,7
+ENDDATA
+";
+    let (case20, _) = deck::NastranImporter
+        .import_str(bdf_hex20, &deck::ImportOptions::default())
+        .unwrap();
+    let mut sess20 = ControlSession::new(case20).unwrap();
+    let res20 = sess20.solve_sol101(None, None).unwrap();
+    let sc20 = res20.first_subcase().unwrap();
+    let total_rz: f64 = [0usize, 1, 2, 3, 8, 9, 10, 11]
+        .iter()
+        .map(|&nid| sc20.reactions[sc20.dof_layout.node_dof(NodeId(nid), DofKind::Tz).unwrap()])
+        .sum();
+    assert!((total_rz - 40.0).abs() < 1e-10, "Hex20 total Rz = {total_rz}");
+    assert!(sc20.equilibrium.force_error < 1e-14);
+    assert!(sc20.equilibrium.moment_error < 1e-14);
+}
+
+#[test]
+fn bdf_bug6_zero_free_dof_kinematic_solve_and_rigid_equilibrium_scaling() {
+    // 1. Fully constrained 0-free-DOF kinematic model (SPC + RBE2 eliminating all 30 DOFs)
+    let bdf_rbe2_0dof = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+MAT1    1       1.0+6           0.25
+PSOLID  1       1
+GRID    1               0.      0.      0.
+GRID    2               1.      0.      0.
+GRID    3               1.      1.      0.
+GRID    4               0.      1.      0.
+GRID    5               0.      0.      1.
+GRID    6               1.      0.      1.
+GRID    7               1.      1.      1.
+GRID    8               0.      1.      1.
+GRID    9               1.      0.5     0.5
+CHEXA   1       1       1       2       3       4       5       6       +H1
++H1     7       8
+SPC1    1       123     1       4       5       8
+SPC     1       9       1       0.01
+SPC     1       9       2       0.0
+SPC     1       9       3       0.0
+SPC     1       9       4       0.0
+SPC     1       9       5       0.0
+SPC     1       9       6       0.0
+RBE2    5       9       123     2       3       7       6
+ENDDATA
+";
+    let (case0, _) = deck::NastranImporter
+        .import_str(bdf_rbe2_0dof, &deck::ImportOptions::default())
+        .unwrap();
+    let mut sess0 = ControlSession::new(case0).unwrap();
+    let res0 = sess0.solve_sol101(None, None).unwrap();
+    let sc0 = res0.first_subcase().unwrap();
+    assert_eq!(sc0.backward_error, 0.0);
+    // Right-face slave nodes 2,3,6,7 (internal 1,2,5,6) must inherit exact u_x = 0.01!
+    for nid in [1usize, 2, 5, 6] {
+        let dof = sc0.dof_layout.node_dof(NodeId(nid), DofKind::Tx).unwrap();
+        assert!((sc0.u_full[dof] - 0.01).abs() < 1e-14);
+    }
+    assert!(sc0.equilibrium.force_error < 1e-13);
+    assert!(sc0.equilibrium.moment_error < 1e-13);
+
+    // 2. Pure-SPC 0-free-DOF high-E zero-external-load rigid-body translation (Bug #6a + #6c)
+    let bdf_rigid = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+MAT1,1,2.1+11,,0.3
+PSOLID,1,1
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+SPC,1,1,1,0.1
+SPC,1,2,1,0.1
+SPC,1,3,1,0.1
+SPC,1,4,1,0.1
+SPC,1,5,1,0.1
+SPC,1,6,1,0.1
+SPC,1,7,1,0.1
+SPC,1,8,1,0.1
+SPC1,1,23,1,THRU,8
+ENDDATA
+";
+    let (case_rigid, _) = deck::NastranImporter
+        .import_str(bdf_rigid, &deck::ImportOptions::default())
+        .unwrap();
+    let mut sess_rigid = ControlSession::new(case_rigid).unwrap();
+    let res_rigid = sess_rigid.solve_sol101(None, None).unwrap();
+    let sc_rigid = res_rigid.first_subcase().unwrap();
+    assert!((sc_rigid.max_displacement - 0.1).abs() < 1e-14);
+    assert!(
+        sc_rigid.equilibrium.force_error < 1e-12,
+        "Zero-load rigid translation eq_F inflated to {}",
+        sc_rigid.equilibrium.force_error
+    );
+    assert!(
+        sc_rigid.equilibrium.moment_error < 1e-12,
+        "Zero-load rigid translation eq_M inflated to {}",
+        sc_rigid.equilibrium.moment_error
+    );
+}
+
+#[test]
+fn bdf_bug6_rustulation_run_cli_allow_downgrade() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustulation_cli_downgrade_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let bdf_path = dir.join("model_with_conm2.bdf");
+
+    let bdf = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1,1,1.0+6,,0.0
+PSOLID,1,1
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+CONM2,99,5,0,1.0
+SPC1,1,123456,1,2,3,4
+FORCE,1,5,0,25.0,0.,0.,1.
+FORCE,1,6,0,25.0,0.,0.,1.
+FORCE,1,7,0,25.0,0.,0.,1.
+FORCE,1,8,0,25.0,0.,0.,1.
+ENDDATA
+";
+    fs::write(&bdf_path, bdf).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rustulation");
+
+    // Without --allow-downgrade: must fail closed!
+    let out_blocked = Command::new(bin)
+        .args(["run", bdf_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run rustulation run blocked");
+    assert!(
+        !out_blocked.status.success(),
+        "Expected Fail-Closed without --allow-downgrade"
+    );
+
+    // With `--allow-downgrade CONM2` (optional rationale omitted): must succeed!
+    let out_short = Command::new(bin)
+        .args([
+            "run",
+            bdf_path.to_str().unwrap(),
+            "--allow-downgrade",
+            "CONM2",
+            "--json",
+        ])
+        .output()
+        .expect("run rustulation run --allow-downgrade CONM2");
+    assert!(
+        out_short.status.success(),
+        "rustulation run --allow-downgrade CONM2 failed: {}",
+        String::from_utf8_lossy(&out_short.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out_short.stdout).unwrap();
+    let max_u = parsed["subcases"][0]["max_displacement"].as_f64().unwrap();
+    assert!((max_u - 1.0e-4).abs() < 1e-12);
+
+    // With `--allow-downgrade CONM2:static_no_inertia` (explicit rationale): must also succeed!
+    let out_full = Command::new(bin)
+        .args([
+            "run",
+            bdf_path.to_str().unwrap(),
+            "--allow-downgrade",
+            "CONM2:static_no_inertia",
+            "--json",
+        ])
+        .output()
+        .expect("run rustulation run --allow-downgrade CONM2:static_no_inertia");
+    assert!(
+        out_full.status.success(),
+        "rustulation run --allow-downgrade with rationale failed: {}",
+        String::from_utf8_lossy(&out_full.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

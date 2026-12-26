@@ -1145,3 +1145,285 @@ fn abaqus_unsupported_physics_fail_closed_and_inp_to_bdf_roundtrip() {
     assert_eq!(case_rt.mesh.num_elements(), 1);
 }
 
+#[test]
+fn nastran_case_control_output_requests_abbrevs_param_and_sol1() {
+    let bdf = "\
+SOL 1
+CEND
+TITL = Real World Case Control Test
+SUBTI = Abbreviated Subtitle
+ECHO = NONE
+DISP(PLOT) = ALL
+STRE(SORT1,REAL) = ALL
+STRA(PLOT) = ALL
+SPCF(PLOT) = ALL
+SPCFORCE(PRINT) = ALL
+MPCFORCE(PLOT) = ALL
+OLOA(PLOT) = ALL
+OLOAD(PRINT) = ALL
+FORCE(PLOT) = ALL
+ESE = ALL
+GPFORCE(PLOT) = ALL
+GPSTRESS(PLOT,PRINT) = ALL
+STRFIELD(PLOT,PRINT) = ALL
+GPSDCON(PLOT,PRINT) = ALL
+ELSDCON(PLOT,PRINT) = ALL
+GPKE = ALL
+OUTPUT(POST)
+SET 200 = ALL
+SURFACE 100 SET 200 NORMAL X3
+VOLUME 101 SET 200
+PARAM,POST,1
+PARAM,PRTMAXIM,YES
+SUBCASE 1
+  LABE = STATIC_CASE
+  SPC = 1
+  LOAD = 1
+BEGIN BULK
+PARAM,STR_CID,-2
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+CQUAD4,1,1,1,2,3,4
+PSHELL,1,1,1.0
+MAT1,1,2.0+5,,0.3
+SPC1,1,12,1,4
+FORCE,1,2,0,10.0,1.0,0.0,0.0
+ENDDATA
+";
+    let (case, report) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("real-world Case Control / SOL 1 / PARAM,STR_CID should import cleanly");
+    assert!(report.can_solve());
+    assert!(report.lossless);
+    assert_eq!(report.unsupported_physics_count, 0);
+    assert!(report.ignored_non_physical_count >= 20);
+    assert_eq!(case.name, "Real World Case Control Test");
+    assert_eq!(
+        case.metadata.get("nastran.param.STR_CID").map(String::as_str),
+        Some("-2")
+    );
+    assert_eq!(
+        case.metadata.get("nastran.param.POST").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        case.metadata
+            .get("nastran.param.PRTMAXIM")
+            .map(String::as_str),
+        Some("YES")
+    );
+
+    // Physics-affecting Case Control PARAM (e.g., AUTOMSET) must STILL fail closed!
+    let bdf_bad_param = bdf.replace("PARAM,POST,1", "PARAM,AUTOMSET,YES");
+    let err = NastranImporter
+        .import_str(&bdf_bad_param, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
+}
+
+#[test]
+fn nastran_pshell_bending_mid2_fail_closed_and_membrane_supported() {
+    let bdf_bending = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+CQUAD4,1,1,1,2,3,4
+PSHELL,1,1,0.5,1
+MAT1,1,2.0+5,,0.3
+SPC1,1,123456,1,4
+ENDDATA
+";
+    // Default Fail-Closed blocks bending PSHELL (MID2 > 0)
+    let err = NastranImporter
+        .import_str(bdf_bending, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
+
+    // Inspect mode (fail_on_unsupported_physics: false) reports can_solve == false
+    let opts = ImportOptions {
+        fail_on_unsupported_physics: false,
+        ..Default::default()
+    };
+    let (_case, report) = NastranImporter.import_str(bdf_bending, &opts).unwrap();
+    assert!(!report.can_solve());
+    assert!(!report.lossless);
+    assert_eq!(report.unsupported_physics_count, 1);
+
+    // Pure membrane PSHELL (blank MID2/MID3/MID4) remains supported as Solid2DPlaneStress
+    let bdf_membrane = bdf_bending.replace("PSHELL,1,1,0.5,1", "PSHELL,1,1,0.5");
+    let (case_mem, rep_mem) = NastranImporter
+        .import_str(&bdf_membrane, &ImportOptions::default())
+        .unwrap();
+    assert!(rep_mem.can_solve());
+    assert!(rep_mem.lossless);
+    assert_eq!(
+        case_mem.properties.values().next().unwrap().section,
+        SectionSpec::Solid2DPlaneStress { thickness: 0.5 }
+    );
+}
+
+#[test]
+fn nastran_psolid_nondefault_integration_options_marked_approximate() {
+    let bdf_reduced = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+PSOLID,1,1,0,2,,REDUCED
+MAT1,1,1.0+6,,0.25
+SPC1,1,123,1,2,3,4
+ENDDATA
+";
+    let (_case, report) = NastranImporter
+        .import_str(bdf_reduced, &ImportOptions::default())
+        .unwrap();
+    assert!(report.can_solve());
+    assert!(!report.lossless);
+    assert_eq!(report.approximate_count, 1);
+    assert!(report
+        .items
+        .iter()
+        .any(|it| it.card_name == "PSOLID" && it.fidelity == deck::FidelityLevel::Approximate));
+
+    // Default / FULL PSOLID stays Exact & lossless
+    let bdf_full = bdf_reduced.replace("PSOLID,1,1,0,2,,REDUCED", "PSOLID,1,1,0,3,,FULL");
+    let (_case_full, report_full) = NastranImporter
+        .import_str(&bdf_full, &ImportOptions::default())
+        .unwrap();
+    assert!(report_full.can_solve());
+    assert!(report_full.lossless);
+    assert_eq!(report_full.approximate_count, 0);
+}
+
+#[test]
+fn nastran_pload4_nonuniform_and_unsupported_sorl_or_2d_surface() {
+    let bdf = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1,1,1.0+9,,0.0
+PSOLID,1,1
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+GRID,6,,1.,0.,1.
+GRID,7,,1.,1.,1.
+GRID,8,,0.,1.,1.
+CHEXA,1,1,1,2,3,4,5,6,
+,7,8
+SPC1,1,123,1,2,3,4
+PLOAD4,1,1,0.0,0.0,80.0,80.0,5,7
+ENDDATA
+";
+    let (case, report) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .unwrap();
+    assert!(report.lossless);
+    assert_eq!(report.approximate_count, 0);
+    let ls = &case.load_sets[&1];
+    assert!(ls.tractions.is_empty());
+    assert_eq!(ls.varying_tractions.len(), 1);
+    let vt = &ls.varying_tractions[0];
+    assert_eq!(vt.face_idx, 1);
+    assert_eq!(
+        vt.corner_tractions,
+        vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -80.0],
+            [0.0, 0.0, -80.0],
+        ]
+    );
+
+    // Shifted G1=6, G3=8 with rotated [P1..P4] = [0, 80, 80, 0] must yield identical corner tractions!
+    let bdf_rot = bdf.replace(
+        "PLOAD4,1,1,0.0,0.0,80.0,80.0,5,7",
+        "PLOAD4,1,1,0.0,80.0,80.0,0.0,6,8",
+    );
+    let (case_rot, _) = NastranImporter
+        .import_str(&bdf_rot, &ImportOptions::default())
+        .unwrap();
+    assert_eq!(
+        case_rot.load_sets[&1].varying_tractions[0].corner_tractions,
+        vt.corner_tractions
+    );
+
+    // Unsupported SORL=LINE must fail closed as UnsupportedPhysics
+    let bdf_sorl = bdf.replace(
+        "PLOAD4,1,1,0.0,0.0,80.0,80.0,5,7",
+        "PLOAD4,1,1,0.0,0.0,80.0,80.0,5,7\n,0,0.,0.,1.,LINE",
+    );
+    let err = NastranImporter
+        .import_str(&bdf_sorl, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
+
+    // Out-of-plane surface PLOAD4 on 2D membrane CQUAD4 (no G1/G34) must fail closed
+    let bdf_2d_surf = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+CQUAD4,1,1,1,2,3,4
+PSHELL,1,1,1.0
+MAT1,1,1.0+9,,0.0
+SPC1,1,12,1,4
+PLOAD4,1,1,0.0,0.0,80.0,80.0
+ENDDATA
+";
+    let err_2d = NastranImporter
+        .import_str(bdf_2d_surf, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_2d, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
+}
+
+#[test]
+fn nastran_free_field_trailing_comma_continuation_without_leading_comma() {
+    let bdf = "\
+SOL 101
+CEND
+BEGIN BULK
+PSOLID,1,1,0,2,
+GRID           1            0.0     0.0     0.0
+BSURF, 1,1050,1133,1146,1125,1143,1055,
+1054,1002,1025,1077,1194,1157,1164,1131,
+1106,1154,1440
+ENDDATA
+";
+    let parsed = deck::nastran::lexer::lex_nastran(bdf, None, &ImportOptions::default()).unwrap();
+    let names: Vec<&str> = parsed.bulk_cards.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["PSOLID", "GRID", "BSURF"]);
+    let bsurf = &parsed.bulk_cards[2];
+    assert_eq!(bsurf.fields.len(), 18);
+    assert_eq!(bsurf.fields[0], "1");
+    assert_eq!(bsurf.fields[7], "1054");
+    assert_eq!(bsurf.fields[15], "1106");
+    assert_eq!(bsurf.fields[17], "1440");
+}
+

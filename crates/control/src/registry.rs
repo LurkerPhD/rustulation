@@ -197,7 +197,7 @@ impl EntityRegistry {
             if !lset.nodal_loads.is_empty() {
                 tags.insert("nodal_load".to_string());
             }
-            if !lset.tractions.is_empty() {
+            if !lset.tractions.is_empty() || !lset.varying_tractions.is_empty() {
                 tags.insert("traction".to_string());
             }
             if !lset.body_forces.is_empty() {
@@ -740,6 +740,36 @@ impl ModelCatalog {
                     }
                 }
 
+                for vtr in &lset.varying_tractions {
+                    if let Some(&(b_idx, local_idx)) = elem_to_block.get(&vtr.elem) {
+                        let block = &case.mesh.blocks[b_idx];
+                        let enodes = block.nodes_of(local_idx);
+                        let faces = block.cell_type.canonical_faces();
+                        if let Some(face) = faces.get(vtr.face_idx) {
+                            let face_nodes: Vec<NodeId> = face.iter().map(|&k| enodes[k]).collect();
+                            for &nid in &face_nodes {
+                                nodes.insert(nid);
+                            }
+                            let measure = face_measure(
+                                &case.mesh,
+                                block.cell_type,
+                                &face_nodes,
+                                case.properties.get(&block.property_id).map(|p| p.section),
+                            );
+                            let n = vtr.corner_tractions.len().max(1) as f64;
+                            let mut avg = [0.0; 3];
+                            for t in &vtr.corner_tractions {
+                                avg[0] += t[0] / n;
+                                avg[1] += t[1] / n;
+                                avg[2] += t[2] / n;
+                            }
+                            for k in 0..3 {
+                                resultant[k] += avg[k] * measure;
+                            }
+                        }
+                    }
+                }
+
                 for bf in &lset.body_forces {
                     for block in &case.mesh.blocks {
                         if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
@@ -775,7 +805,7 @@ impl ModelCatalog {
                     aliases: rec.map(|r| r.aliases.clone()).unwrap_or_default(),
                     tags: rec.map(|r| r.tags.clone()).unwrap_or_default(),
                     nodal_load_count: lset.nodal_loads.len(),
-                    traction_count: lset.tractions.len(),
+                    traction_count: lset.tractions.len() + lset.varying_tractions.len(),
                     body_force_count: lset.body_forces.len(),
                     affected_node_count: nodes.len(),
                     resultant_force: resultant,

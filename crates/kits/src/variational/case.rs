@@ -146,6 +146,17 @@ pub struct SurfaceTraction {
     pub traction: [f64; 3],
 }
 
+/// Corner-varying distributed traction vectors `[t_0, ..., t_{k-1}]` on a canonical
+/// element face/edge, interpolated isoparametrically over the face's corner vertices
+/// (`2` for 2D edges, `3` for 3D triangular faces, `4` for 3D quadrilateral faces;
+/// quadratic faces may also supply full face nodal tractions of length `3`, `6`, or `8`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VaryingSurfaceTraction {
+    pub elem: ElemId,
+    pub face_idx: usize,
+    pub corner_tractions: Vec<[f64; 3]>,
+}
+
 /// Body force per unit volume.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BodyForce {
@@ -160,6 +171,8 @@ pub struct LoadSet {
     pub name: String,
     pub nodal_loads: Vec<NodalLoad>,
     pub tractions: Vec<SurfaceTraction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub varying_tractions: Vec<VaryingSurfaceTraction>,
     pub body_forces: Vec<BodyForce>,
 }
 

@@ -447,13 +447,15 @@ fn tri6_face_shape_and_area_vec(
     Ok((n, da_vec, da))
 }
 
-/// Integrates consistent nodal forces (`[f64; 18]`) for uniform traction on a 3D `Tri6` face
-/// `[v0, v1, v2, m01, m12, m20]`.
-pub fn tri6_face_traction_uniform(
+/// Integrates consistent nodal forces (`[f64; 18]`) for linearly varying corner tractions
+/// `[t0, t1, t2]` on a 3D `Tri6` face `[v0, v1, v2, m01, m12, m20]`.
+pub fn tri6_face_traction_linear(
     face_coords: &[[f64; 3]; 6],
-    traction: [f64; 3],
+    corner_tractions: &[[f64; 3]; 3],
 ) -> KernelResult<[f64; 18]> {
-    if traction.iter().any(|v| !v.is_finite())
+    if corner_tractions
+        .iter()
+        .any(|t| !t[0].is_finite() || !t[1].is_finite() || !t[2].is_finite())
         || face_coords
             .iter()
             .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
@@ -461,21 +463,77 @@ pub fn tri6_face_traction_uniform(
         return Err(domain_error(
             DOMAIN_FEM,
             DomainErrorCode::NonFiniteValue,
-            "Non-finite input in tri6_face_traction_uniform",
+            "Non-finite input in tri6_face_traction_linear",
         ));
     }
     let mut f = [0.0; 18];
     for &(r, s, w) in &TRI6_FACE_GP {
         let (n, _, da) = tri6_face_shape_and_area_vec(face_coords, r, s)?;
+        let l0 = 1.0 - r - s;
+        let l1 = r;
+        let l2 = s;
+        let t_gp = [
+            l0 * corner_tractions[0][0] + l1 * corner_tractions[1][0] + l2 * corner_tractions[2][0],
+            l0 * corner_tractions[0][1] + l1 * corner_tractions[1][1] + l2 * corner_tractions[2][1],
+            l0 * corner_tractions[0][2] + l1 * corner_tractions[1][2] + l2 * corner_tractions[2][2],
+        ];
         let w_da = w * da;
         for a in 0..6 {
             let factor = n[a] * w_da;
-            f[3 * a] += factor * traction[0];
-            f[3 * a + 1] += factor * traction[1];
-            f[3 * a + 2] += factor * traction[2];
+            f[3 * a] += factor * t_gp[0];
+            f[3 * a + 1] += factor * t_gp[1];
+            f[3 * a + 2] += factor * t_gp[2];
         }
     }
     Ok(f)
+}
+
+/// Integrates consistent nodal forces (`[f64; 18]`) for quadratically varying nodal tractions
+/// `[t0, t1, t2, t01, t12, t20]` on a 3D `Tri6` face `[v0, v1, v2, m01, m12, m20]`.
+pub fn tri6_face_traction_quadratic(
+    face_coords: &[[f64; 3]; 6],
+    nodal_tractions: &[[f64; 3]; 6],
+) -> KernelResult<[f64; 18]> {
+    if nodal_tractions
+        .iter()
+        .any(|t| !t[0].is_finite() || !t[1].is_finite() || !t[2].is_finite())
+        || face_coords
+            .iter()
+            .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+    {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite input in tri6_face_traction_quadratic",
+        ));
+    }
+    let mut f = [0.0; 18];
+    for &(r, s, w) in &TRI6_FACE_GP {
+        let (n, _, da) = tri6_face_shape_and_area_vec(face_coords, r, s)?;
+        let mut t_gp = [0.0; 3];
+        for b in 0..6 {
+            for k in 0..3 {
+                t_gp[k] += n[b] * nodal_tractions[b][k];
+            }
+        }
+        let w_da = w * da;
+        for a in 0..6 {
+            let factor = n[a] * w_da;
+            f[3 * a] += factor * t_gp[0];
+            f[3 * a + 1] += factor * t_gp[1];
+            f[3 * a + 2] += factor * t_gp[2];
+        }
+    }
+    Ok(f)
+}
+
+/// Integrates consistent nodal forces (`[f64; 18]`) for uniform traction on a 3D `Tri6` face
+/// `[v0, v1, v2, m01, m12, m20]`.
+pub fn tri6_face_traction_uniform(
+    face_coords: &[[f64; 3]; 6],
+    traction: [f64; 3],
+) -> KernelResult<[f64; 18]> {
+    tri6_face_traction_linear(face_coords, &[traction; 3])
 }
 
 /// Integrates consistent nodal forces (`[f64; 18]`) for uniform inward pressure `p` on a

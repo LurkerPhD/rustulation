@@ -28,13 +28,13 @@ use serde::{Deserialize, Serialize};
 use crate::constraints::assemble_constraint_matrices;
 use crate::hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
-    hex20_gauss_points, hex20_strain_at, quad8_face_3d_pressure, quad8_face_3d_traction_uniform,
-    Hex20GeometryAtPoint,
+    hex20_gauss_points, hex20_strain_at, quad8_face_3d_pressure, quad8_face_3d_traction_bilinear,
+    quad8_face_3d_traction_quadratic, quad8_face_3d_traction_uniform, Hex20GeometryAtPoint,
 };
 use crate::hex8::{
     hex8_apply_bbar, hex8_element_body_forces, hex8_element_internal_forces,
     hex8_element_stiffness, hex8_gauss_points, hex8_strain_at, quad4_face_3d_pressure,
-    quad4_face_3d_traction_uniform, Hex8GeometryAtPoint,
+    quad4_face_3d_traction_bilinear, quad4_face_3d_traction_uniform, Hex8GeometryAtPoint,
 };
 use crate::quad4::{
     extract_in_plane_tangent_3x3, quad4_apply_bbar, quad4_edge_traction_linear,
@@ -42,19 +42,19 @@ use crate::quad4::{
     quad4_element_stiffness, quad4_gauss_points, quad4_strain_at, Quad4GeometryAtPoint,
 };
 use crate::quad8::{
-    quad8_edge_pressure, quad8_edge_traction_uniform, quad8_element_body_forces,
-    quad8_element_internal_forces, quad8_element_stiffness, quad8_gauss_points, quad8_strain_at,
-    Quad8GeometryAtPoint,
+    quad8_edge_pressure, quad8_edge_traction_quadratic, quad8_edge_traction_uniform,
+    quad8_element_body_forces, quad8_element_internal_forces, quad8_element_stiffness,
+    quad8_gauss_points, quad8_strain_at, Quad8GeometryAtPoint,
 };
 use crate::tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
-    tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_uniform,
-    Tet10GeometryAtPoint,
+    tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_linear,
+    tri6_face_traction_quadratic, tri6_face_traction_uniform, Tet10GeometryAtPoint,
 };
 use crate::tet4::{
     tet4_element_body_forces, tet4_element_internal_forces, tet4_element_stiffness,
-    tet4_gauss_point, tet4_strain_at, tri3_face_pressure, tri3_face_traction_uniform,
-    Tet4GeometryAtPoint,
+    tet4_gauss_point, tet4_strain_at, tri3_face_pressure, tri3_face_traction_linear,
+    tri3_face_traction_uniform, Tet4GeometryAtPoint,
 };
 use crate::tri3::{
     tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
@@ -2434,6 +2434,239 @@ fn assemble_nodal_and_surface_loads(
                 ];
                 let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
                 let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+            }
+        }
+    }
+
+    for vtr in &load_set.varying_tractions {
+        if vtr
+            .corner_tractions
+            .iter()
+            .any(|t| t.iter().any(|v| !v.is_finite()))
+        {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite varying surface traction entry",
+            ));
+        }
+        let &(b_idx, local_idx) = elem_lookup.get(&vtr.elem).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("VaryingSurfaceTraction references unknown {:?}", vtr.elem),
+            )
+        })?;
+        let block = &case.mesh.blocks[b_idx];
+        let faces = block.cell_type.canonical_faces();
+        let face = faces.get(vtr.face_idx).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "VaryingSurfaceTraction face_idx {} out of range for {:?}",
+                    vtr.face_idx, block.cell_type
+                ),
+            )
+        })?;
+        let nodes = block.nodes_of(local_idx);
+
+        match block.cell_type {
+            CellType::Tri3 | CellType::Quad4 => {
+                if vtr.corner_tractions.len() != 2 {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "VaryingSurfaceTraction on {:?} edge expects 2 corner tractions, got {}",
+                            block.cell_type,
+                            vtr.corner_tractions.len()
+                        ),
+                    ));
+                }
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]]];
+                let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+                let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
+                let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
+                let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
+                let fe = quad4_edge_traction_linear(p0, p1, t0, t1, thickness)?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Quad8 => {
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                let coords = [
+                    [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                    [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                    [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                ];
+                let edge_t = match vtr.corner_tractions.len() {
+                    2 => {
+                        let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
+                        let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
+                        let tm = [0.5 * (t0[0] + t1[0]), 0.5 * (t0[1] + t1[1])];
+                        [t0, t1, tm]
+                    }
+                    3 => [
+                        [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]],
+                        [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]],
+                        [vtr.corner_tractions[2][0], vtr.corner_tractions[2][1]],
+                    ],
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "VaryingSurfaceTraction on Quad8 edge expects 2 or 3 tractions, got {other}"
+                            ),
+                        ));
+                    }
+                };
+                let fe = quad8_edge_traction_quadratic(&coords, &edge_t, thickness)?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Tet4 => {
+                if vtr.corner_tractions.len() != 3 {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "VaryingSurfaceTraction on Tet4 face expects 3 corner tractions, got {}",
+                            vtr.corner_tractions.len()
+                        ),
+                    ));
+                }
+                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                let fe = tri3_face_traction_linear(
+                    case.mesh.coords[f_nodes[0].0],
+                    case.mesh.coords[f_nodes[1].0],
+                    case.mesh.coords[f_nodes[2].0],
+                    vtr.corner_tractions[0],
+                    vtr.corner_tractions[1],
+                    vtr.corner_tractions[2],
+                )?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Tet10 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                    nodes[face[4]],
+                    nodes[face[5]],
+                ];
+                let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                let fe = match vtr.corner_tractions.len() {
+                    3 => tri6_face_traction_linear(
+                        &coords,
+                        &[
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                        ],
+                    )?,
+                    6 => tri6_face_traction_quadratic(
+                        &coords,
+                        &[
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                            vtr.corner_tractions[3],
+                            vtr.corner_tractions[4],
+                            vtr.corner_tractions[5],
+                        ],
+                    )?,
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "VaryingSurfaceTraction on Tet10 face expects 3 or 6 tractions, got {other}"
+                            ),
+                        ));
+                    }
+                };
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Hex8 => {
+                if vtr.corner_tractions.len() != 4 {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "VaryingSurfaceTraction on Hex8 face expects 4 corner tractions, got {}",
+                            vtr.corner_tractions.len()
+                        ),
+                    ));
+                }
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                ];
+                let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                let fe = quad4_face_3d_traction_bilinear(
+                    &coords,
+                    &[
+                        vtr.corner_tractions[0],
+                        vtr.corner_tractions[1],
+                        vtr.corner_tractions[2],
+                        vtr.corner_tractions[3],
+                    ],
+                )?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+            }
+            CellType::Hex20 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                    nodes[face[4]],
+                    nodes[face[5]],
+                    nodes[face[6]],
+                    nodes[face[7]],
+                ];
+                let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                let fe = match vtr.corner_tractions.len() {
+                    4 => quad8_face_3d_traction_bilinear(
+                        &coords,
+                        &[
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                            vtr.corner_tractions[3],
+                        ],
+                    )?,
+                    8 => quad8_face_3d_traction_quadratic(
+                        &coords,
+                        &[
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                            vtr.corner_tractions[3],
+                            vtr.corner_tractions[4],
+                            vtr.corner_tractions[5],
+                            vtr.corner_tractions[6],
+                            vtr.corner_tractions[7],
+                        ],
+                    )?,
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "VaryingSurfaceTraction on Hex20 face expects 4 or 8 tractions, got {other}"
+                            ),
+                        ));
+                    }
+                };
                 scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
             }
         }

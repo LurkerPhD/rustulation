@@ -494,7 +494,10 @@ fn emit_step_loads<FN: Fn(NodeId) -> i64, FE: Fn(ElemId) -> i64>(
         ));
     }
 
-    if !lset.tractions.is_empty() || !lset.body_forces.is_empty() {
+    if !lset.tractions.is_empty()
+        || !lset.varying_tractions.is_empty()
+        || !lset.body_forces.is_empty()
+    {
         writeln!(out, "*DLOAD, OP={op_str}").unwrap();
         for tr in &lset.tractions {
             if let Some((ct, vtk_nodes)) = elem_meta.get(&tr.elem) {
@@ -525,6 +528,34 @@ fn emit_step_loads<FN: Fn(NodeId) -> i64, FE: Fn(ElemId) -> i64>(
                 } else {
                     report.record(ReportItem::exact("*DLOAD", None, "Normal face pressure"));
                 }
+            }
+        }
+        for vtr in &lset.varying_tractions {
+            if let Some((ct, vtk_nodes)) = elem_meta.get(&vtr.elem) {
+                let n_out = face_outward_normal(*ct, vtk_nodes, vtr.face_idx, &case.mesh.coords);
+                let count = vtr.corner_tractions.len().max(1) as f64;
+                let mut avg = [0.0; 3];
+                for t in &vtr.corner_tractions {
+                    avg[0] += t[0] / count;
+                    avg[1] += t[1] / count;
+                    avg[2] += t[2] / count;
+                }
+                let p_normal = -(avg[0] * n_out[0] + avg[1] * n_out[1] + avg[2] * n_out[2]);
+                writeln!(
+                    out,
+                    "{}, P{}, {:.15e}",
+                    ext_elem(vtr.elem),
+                    vtr.face_idx + 1,
+                    p_normal
+                )
+                .unwrap();
+                report.record(ReportItem::approximate(
+                    "*DLOAD",
+                    None,
+                    "Corner-varying surface traction averaged to uniform scalar Abaqus P<face> pressure",
+                    "Abaqus *DLOAD P-pressure is uniform over the element face",
+                    "Spatial variation of corner tractions across the face is not preserved in *DLOAD",
+                ));
             }
         }
         for bf in &lset.body_forces {

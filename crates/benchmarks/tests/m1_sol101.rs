@@ -404,6 +404,7 @@ fn build_uniaxial_tension_case(
         name: "right_uniform_tension".to_string(),
         nodal_loads: vec![],
         tractions,
+        varying_tractions: vec![],
         body_forces: vec![],
     };
 
@@ -1038,6 +1039,7 @@ fn m1_gate3_zero_load_equilibrium_non_finite_guards_and_reaction_consistency() {
                 traction: [60.0, 10.0, 0.0],
             },
         ],
+        varying_tractions: vec![],
         body_forces: vec![BodyForce {
             property_id: Some(PropertyId(1)),
             force_per_vol: [5.0, -12.0, 0.0],
@@ -1175,6 +1177,7 @@ fn m1_gate4_plugin_registration_capability_validation_and_deterministic_vs_paral
             value: -35.0,
         }],
         tractions,
+        varying_tractions: vec![],
         body_forces: vec![BodyForce {
             property_id: Some(PropertyId(1)),
             force_per_vol: [2.5, -4.0, 0.0],
