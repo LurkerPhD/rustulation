@@ -66,7 +66,7 @@ fn make_case(
     let cid = cset.id;
     CaseIR {
         name: name.to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(
             mat_id,
             MaterialSpec {
@@ -1453,7 +1453,7 @@ fn m6_gate3_per_property_nodal_smoothing_preserves_bimaterial_jump() {
 
     let case = CaseIR {
         name: "m6_bimaterial_smoothing".into(),
-        mesh: mesh.clone(),
+        mesh: std::sync::Arc::new(mesh.clone()),
         materials: BTreeMap::from([
             (
                 MaterialId(1),

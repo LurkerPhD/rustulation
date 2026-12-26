@@ -1095,37 +1095,6 @@ fn check_solver_constraint_compatibility(
             message: diag.message,
         });
     }
-    if matches!(cfg.constraint_method, ConstraintMethod::Lagrange)
-        && matches!(
-            cfg.solver,
-            LinearSolverChoice::FaerLlt | LinearSolverChoice::Pcg { .. }
-        )
-    {
-        // Confirm via real PluginRegistry capability check if available.
-        let mut msg = format!(
-            "Lagrange multiplier saddle-point systems are indefinite and incompatible with '{}'; switch to 'solver.faer_lu' or 'solver.minres'",
-            cfg.solver.plugin_id()
-        );
-        if let Ok(reg) = build_default_plugin_registry() {
-            let mut props = kernel::plugin::SystemProperties::default();
-            props.is_saddle_point = true;
-            props.expected_definiteness = kernel::plugin::ExpectedDefiniteness::Indefinite;
-            props.needs_pivoting = kernel::plugin::NeedsPivoting::Partial;
-            props.symmetry = kernel::plugin::Symmetry::Symmetric;
-            if let Err(diag) = reg.validate_solver_compatibility(
-                &props,
-                cfg.solver.plugin_id(),
-                cfg.solver.precond_id(),
-            ) {
-                msg = diag.message;
-            }
-        }
-        warnings.push(MutationWarning {
-            code: "CAPABILITY_MISMATCH".to_string(),
-            severity: WarningSeverity::Warning,
-            message: msg,
-        });
-    }
 }
 
 /// Convenience helper for testing registry availability directly.

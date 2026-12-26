@@ -190,7 +190,7 @@ pub fn import_bdf(
     let (mut case, report) = import_deck_path(Path::new(path), Some(DeckFormat::NastranBdf), &opts)
         .map_err(deck_to_pyerr)?;
     if let Some(u) = units_tag {
-        case.mesh.units_tag = Some(u);
+        case.mesh_mut().units_tag = Some(u);
     }
     Ok((
         PyCaseModel::from_case(case),
@@ -211,7 +211,7 @@ pub fn import_bdf_str(
     let (mut case, report) =
         import_deck_str(DeckFormat::NastranBdf, text, &opts).map_err(deck_to_pyerr)?;
     if let Some(u) = units_tag {
-        case.mesh.units_tag = Some(u);
+        case.mesh_mut().units_tag = Some(u);
     }
     Ok((
         PyCaseModel::from_case(case),
@@ -232,7 +232,7 @@ pub fn import_inp(
     let (mut case, report) = import_deck_path(Path::new(path), Some(DeckFormat::AbaqusInp), &opts)
         .map_err(deck_to_pyerr)?;
     if let Some(u) = units_tag {
-        case.mesh.units_tag = Some(u);
+        case.mesh_mut().units_tag = Some(u);
     }
     Ok((
         PyCaseModel::from_case(case),
@@ -253,7 +253,7 @@ pub fn import_inp_str(
     let (mut case, report) =
         import_deck_str(DeckFormat::AbaqusInp, text, &opts).map_err(deck_to_pyerr)?;
     if let Some(u) = units_tag {
-        case.mesh.units_tag = Some(u);
+        case.mesh_mut().units_tag = Some(u);
     }
     Ok((
         PyCaseModel::from_case(case),

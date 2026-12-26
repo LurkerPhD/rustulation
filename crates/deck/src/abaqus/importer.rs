@@ -1419,7 +1419,7 @@ fn build_abaqus_case_ir(
 
     let case = CaseIR {
         name: model_name,
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials,
         properties,
         load_sets,

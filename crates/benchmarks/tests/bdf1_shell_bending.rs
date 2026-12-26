@@ -448,7 +448,7 @@ fn build_patch_shell_case(
     };
     let case = CaseIR {
         name: format!("patch_{cell_type:?}"),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, LoadSet::default())]),
@@ -754,7 +754,7 @@ fn build_ss_square_plate_case(
     };
     let case = CaseIR {
         name: format!("navier_{cell_type:?}"),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, lset)]),
@@ -967,7 +967,7 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
 
     let case = CaseIR {
         name: "cantilever_plate".to_string(),
-        mesh: MeshIR {
+        mesh: std::sync::Arc::new(MeshIR {
             coords,
             blocks: vec![block],
             groups: vec![],
@@ -975,7 +975,7 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
             node_frames: BTreeMap::new(),
             external_ids: ExternalIdMap::one_based(2 * (nx + 1), nx),
             units_tag: None,
-        },
+        }),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {

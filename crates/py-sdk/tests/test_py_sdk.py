@@ -1779,5 +1779,102 @@ def test_whitebox_sol105_euler_column_buckling_and_geom_stiff():
     assert abs(buck_mode1[-1, 1]) > 0.0
 
 
+# ---------------------------------------------------------------------------
+# Wave 8 (`P1` v1.2): Auto-Solve Preflight & Zero-Copy `Arc<MeshIR>` Sharing
+# ---------------------------------------------------------------------------
+
+
+def test_p1_session_preflight_and_ops_preflight(tmp_path: Path):
+    """Verify `session.preflight()` and `ops.preflight(...)` in Eager & Portable trace modes."""
+    session = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    rep = session.preflight()
+    rep_via_ops = ops.preflight(session)
+    assert rep == rep_via_ops
+
+    summary = rep["summary"]
+    assert summary["num_nodes"] == 13
+    assert summary["num_elements"] == 2
+    assert summary["num_dofs"] >= 36
+    assert summary["num_subcases"] == 2
+    assert summary["has_local_frames"] is True
+    assert summary["has_mpc_or_rbe"] is True
+    assert summary["has_springs_or_bushings"] is False
+    assert summary["has_thermal_loads"] is False
+
+    mem = rep["memory_estimate"]
+    assert mem["estimate_stage"] == "symbolic_graph_heuristic"
+    assert mem["estimated_stiffness_bytes"] > 0
+    assert mem["estimated_direct_factor_bytes_low"] >= mem["estimated_stiffness_bytes"]
+    assert mem["estimated_direct_factor_bytes_high"] >= mem["estimated_direct_factor_bytes_low"]
+    assert mem["fits_budget"] is True
+    assert len(mem["uncertainty_note"]) > 0
+
+    recipes = rep["compatible_recipes"]
+    assert len(recipes) > 0
+    assert rep["recommended_recipe"]["recommended"] is True
+
+    # Ensure ZERO forbidden combinations exist in compatible_recipes
+    for r in recipes:
+        cm = r["constraint_method"]["method"]
+        solver_name = r["solver"]["solver"]
+        if cm == "lagrange":
+            assert r["enable_auto_spc"] is False, f"Forbidden Lagrange+AutoSPC: {r['recipe_id']}"
+            assert solver_name not in ("faer_llt", "pcg"), (
+                f"Forbidden Lagrange+{solver_name}: {r['recipe_id']}"
+            )
+        if solver_name in ("pcg", "minres"):
+            assert r["precond"] != "ilu0", f"Forbidden {solver_name}+ilu0: {r['recipe_id']}"
+
+    # Verify Lagrange + faer_lu (AutoSPC=False) IS offered as a valid alternative
+    assert any(
+        r["constraint_method"]["method"] == "lagrange"
+        and r["solver"]["solver"] == "faer_lu"
+        and r["enable_auto_spc"] is False
+        for r in recipes
+    )
+
+    # Trace `ops.preflight(...)` as a dynamic `op_invocation` and replay purely in Rust!
+    wf_path = tmp_path / "preflight_op_workflow.json"
+    with trace_workflow("portable_preflight_op", tier=ExecutionTier.TRACEABLE) as wf:
+        m = ops.build_builtin_model(nx=2, ny=2, node_id="build_m")
+        ops.preflight(m, node_id="run_preflight")
+
+    wf.freeze(wf_path)
+    replay = replay_portable_workflow(str(wf_path))
+    assert "run_preflight" in replay["op_outputs"]
+    assert replay["op_outputs"]["run_preflight"]["summary"]["num_dofs"] == 18
+
+
+def test_p1_zero_copy_mesh_sharing_across_mutations():
+    """Verify 20 material mutations share 1 `Arc<MeshIR>` pointer (`unique_mesh_arcs == 1`)."""
+    session = Session.from_builtin_uniaxial(
+        length=2.0, nx=6, ny=6, e=210_000.0, nu=0.3, traction=100.0, thickness=1.0
+    )
+    root_mesh_ptr = session.mesh_ptr()
+    mem_initial = session.memory_usage()
+    assert mem_initial["unique_mesh_arcs"] == 1
+    assert mem_initial["snapshot_mesh_bytes"] > 0
+
+    mat_name = session.catalog()["materials"][0]["name"]
+    for i in range(1, 21):
+        session.apply_mutation(
+            {
+                "op": "update_material_param",
+                "target": {"by": "name", "value": mat_name},
+                "param": "E",
+                "value": 210_000.0 + i * 2_500.0,
+            },
+            message=f"mat update {i}",
+        )
+        assert session.mesh_ptr() == root_mesh_ptr
+
+    mem_after = session.memory_usage()
+    assert mem_after["resident_snapshots"] == 21
+    assert mem_after["unique_mesh_arcs"] == 1
+    assert mem_after["unique_case_arcs"] == 21
+    assert mem_after["snapshot_mesh_bytes"] == mem_initial["snapshot_mesh_bytes"]
+
+
+
 
 

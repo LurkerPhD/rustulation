@@ -5,12 +5,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
-use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
+use kernel::data_plane::{CscMatrix, DeviceKind, FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::{NumericVersion, PatternVersion, SolverConfigVersion, VersionChain};
-use kernel::plugin::PluginRegistry;
+use kernel::plugin::{
+    ExpectedDefiniteness, NeedsPivoting, PluginRegistry, PrecondRequirement, Symmetry,
+    SystemProperties,
+};
 use kernel::session::CancellationToken;
 use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult, Suggestion,
@@ -36,7 +39,7 @@ use plugin_solvers::{
     PenaltyConstraintPass, ReorderingPass, ShiftInvertLanczosSolver, SpcEliminationPass,
     SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
 };
-use kits::variational::solver::{
+use kits::algebra::{
     IdentityPreconditioner, IterativeLinearSolver, NumericFactor, Preconditioner,
 };
 use serde::{Deserialize, Serialize};
@@ -167,11 +170,24 @@ impl Default for SubcaseSolveConfig {
     }
 }
 
+fn cached_default_plugin_registry() -> KernelResult<&'static PluginRegistry> {
+    static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
+    if let Some(reg) = REGISTRY.get() {
+        return Ok(reg);
+    }
+    let reg = build_default_plugin_registry()?;
+    Ok(REGISTRY.get_or_init(|| reg))
+}
+
 /// Shared preflight and execution validator for `SubcaseSolveConfig`.
 ///
-/// Explicitly rejects structurally unsafe pass combinations before assembling or solving:
-/// - `ConstraintMethod::Lagrange` combined with `enable_auto_spc == true`: AutoSPC eliminates
-///   zero-diagonal rows and would silently destroy Lagrange multiplier constraint rows.
+/// Single source of truth used by BOTH `preflight_analyze` and `run_sol101` / `configure_subcase`:
+/// 1. Explicitly rejects `ConstraintMethod::Lagrange` combined with `enable_auto_spc == true`.
+/// 2. Validates penalty parameters (`alpha > 0`, `cond_warn_threshold > 0`, finite).
+/// 3. Performs Stage-2 `PluginRegistry::validate_solver_compatibility` against the exact
+///    `SystemProperties` produced by `cfg.constraint_method` and `cfg.storage` (including
+///    automatic `ExpandSymmetryPass` before `FaerLu`/`Gmres`), rejecting incompatible pairs
+///    such as `Lagrange + faer_llt`, `Lagrange + pcg`, `Pcg + ilu0`, or `Minres + ilu0`.
 pub fn validate_subcase_solve_config(cfg: &SubcaseSolveConfig) -> KernelResult<()> {
     if matches!(cfg.constraint_method, ConstraintMethod::Lagrange) && cfg.enable_auto_spc {
         return Err(DiagnosticError::new(
@@ -194,6 +210,68 @@ pub fn validate_subcase_solve_config(cfg: &SubcaseSolveConfig) -> KernelResult<(
             "Use ConstraintMethod::Elimination with enable_auto_spc = true",
         )));
     }
+
+    if let ConstraintMethod::Penalty {
+        alpha,
+        cond_warn_threshold,
+    } = cfg.constraint_method
+    {
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Err(control_error(
+                control_error_code::INVALID_MUTATION,
+                format!("Penalty alpha must be finite and > 0, got {alpha}"),
+            ));
+        }
+        if !cond_warn_threshold.is_finite() || cond_warn_threshold <= 0.0 {
+            return Err(control_error(
+                control_error_code::INVALID_MUTATION,
+                format!(
+                    "Penalty cond_warn_threshold must be finite and > 0, got {cond_warn_threshold}"
+                ),
+            ));
+        }
+    }
+
+    // Account for automatic ExpandSymmetryPass before backends requiring General storage.
+    let effective_storage = if matches!(
+        cfg.solver,
+        LinearSolverChoice::FaerLu | LinearSolverChoice::Gmres { .. }
+    ) {
+        MatrixStorage::General
+    } else {
+        cfg.storage
+    };
+
+    let props = match cfg.constraint_method {
+        ConstraintMethod::Elimination | ConstraintMethod::Penalty { .. } => SystemProperties {
+            symmetry: Symmetry::Symmetric,
+            expected_definiteness: ExpectedDefiniteness::PositiveDefinite,
+            needs_pivoting: NeedsPivoting::No,
+            precond_requirement: PrecondRequirement::Any,
+            device: DeviceKind::Cpu,
+            storage: effective_storage,
+            dim: None,
+            is_saddle_point: false,
+        },
+        ConstraintMethod::Lagrange => SystemProperties {
+            symmetry: Symmetry::Symmetric,
+            expected_definiteness: ExpectedDefiniteness::Indefinite,
+            needs_pivoting: NeedsPivoting::Partial,
+            precond_requirement: PrecondRequirement::Any,
+            device: DeviceKind::Cpu,
+            storage: effective_storage,
+            dim: None,
+            is_saddle_point: true,
+        },
+    };
+
+    let registry = cached_default_plugin_registry()?;
+    registry.validate_solver_compatibility(
+        &props,
+        cfg.solver.plugin_id(),
+        cfg.solver.precond_id(),
+    )?;
+
     Ok(())
 }
 

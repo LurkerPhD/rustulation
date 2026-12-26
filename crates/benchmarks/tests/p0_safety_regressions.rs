@@ -228,7 +228,7 @@ fn p0_1_self_equilibrating_load_broken_constraint_caught_by_raw_cu_minus_g_gate(
     };
     let case = CaseIR {
         name: "self_equilibrating_quad4".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, lset)]),
@@ -455,7 +455,7 @@ fn p0_1_non_rigid_mpc_passes_verification_with_exact_cross_validation() {
 
     let case = CaseIR {
         name: "non_rigid_mpc_quad4".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, lset)]),

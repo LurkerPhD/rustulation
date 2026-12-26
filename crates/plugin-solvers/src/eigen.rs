@@ -56,7 +56,7 @@ use kernel::plugin::{
 };
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult, Suggestion};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::NumericFactor;
+use kits::algebra::NumericFactor;
 use serde::{Deserialize, Serialize};
 
 use crate::faer_llt::{

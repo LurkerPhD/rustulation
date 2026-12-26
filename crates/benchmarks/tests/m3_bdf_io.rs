@@ -1177,7 +1177,7 @@ fn m3_gate4_vtu_pvd_csv_memory_probe_jsonl_html_and_tui_end_to_end() {
     };
     let mut vtu_cfg = VtuPvdConfig::new(&vtu_dir);
     vtu_cfg.compression = compression;
-    let mut vtu_sink = VtuPvdSink::new(case.mesh.clone(), vtu_cfg).unwrap();
+    let mut vtu_sink = VtuPvdSink::new((*case.mesh).clone(), vtu_cfg).unwrap();
     vtu_sink.set_timestep("main", 10, 0, 1.0);
     vtu_sink.set_timestep("main", 20, 0, 2.0);
 
@@ -1256,7 +1256,7 @@ fn m3_gate4_vtu_pvd_csv_memory_probe_jsonl_html_and_tui_end_to_end() {
 
     // 4. CSV export verification (external IDs + exact tables).
     let csv_dir = temp_test_dir("csv");
-    let mut csv_sink = CsvSink::new(case.mesh.clone(), &csv_dir).unwrap();
+    let mut csv_sink = CsvSink::new((*case.mesh).clone(), &csv_dir).unwrap();
     csv_sink.write_field(&k10_node, &disp_10_buf).unwrap();
     csv_sink.write_field(&k10_elem, &elem_stress_10_buf).unwrap();
     csv_sink.write_field(&k10_gp, &gp_stress_10_buf).unwrap();
@@ -1741,7 +1741,7 @@ ENDDATA
 
     let case3 = CaseIR {
         name: "rotated_cd_loaded_rbe2".to_string(),
-        mesh: mesh3,
+        mesh: std::sync::Arc::new(mesh3),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {

@@ -314,7 +314,7 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
 
     CaseIR {
         name: "m5_hex8_dp".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {
@@ -708,7 +708,7 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
     };
     let case_ps = CaseIR {
         name: "m5_quad4_plane_strain_dp".to_string(),
-        mesh: mesh_ps,
+        mesh: std::sync::Arc::new(mesh_ps),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {
@@ -871,7 +871,7 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
         };
         let case = CaseIR {
             name: "m5_dp_quadratic".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials: BTreeMap::from([(
                 MaterialId(1),
                 MaterialSpec {

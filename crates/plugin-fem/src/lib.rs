@@ -640,7 +640,7 @@ mod tests {
 
         CaseIR {
             name: "quad4_test".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials,
             properties,
             load_sets: BTreeMap::from([(1, load_set)]),
@@ -1177,7 +1177,7 @@ coupled_mass: false,
         let mesh = generate_hex8_grid(2.0, 3.0, 4.0, 2, 1, 1, PropertyId(1)).unwrap();
         let case = CaseIR {
             name: "hex8_loads".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials: BTreeMap::from([(
                 MaterialId(1),
                 MaterialSpec {
@@ -1372,7 +1372,7 @@ coupled_mass: false,
         let mesh = build_mixed_hex8_tet4_mesh();
         let case = CaseIR {
             name: "mixed_3d".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials: BTreeMap::from([(
                 MaterialId(1),
                 MaterialSpec {
@@ -1564,7 +1564,7 @@ coupled_mass: false,
         // Assemble C_s and C_m separately via PhysicalSystem.
         let case = CaseIR {
             name: "rbe2_3d_test".to_string(),
-            mesh: mesh.clone(),
+            mesh: std::sync::Arc::new(mesh.clone()),
             materials: BTreeMap::from([(
                 MaterialId(1),
                 MaterialSpec {
@@ -1955,7 +1955,7 @@ coupled_mass: false,
         let mesh = generate_hex8_grid(1.0, 1.0, 1.0, 1, 1, 1, PropertyId(1)).unwrap();
         let case = CaseIR {
             name: "bbar_hex8".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials: BTreeMap::from([(
                 MaterialId(1),
                 MaterialSpec {
@@ -2033,7 +2033,7 @@ coupled_mass: false,
 
         let case = CaseIR {
             name: "bimaterial_strip".to_string(),
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             materials: BTreeMap::from([
                 (
                     MaterialId(1),

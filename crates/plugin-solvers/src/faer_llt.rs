@@ -36,7 +36,7 @@ use kernel::plugin::{
 };
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult, Suggestion};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::{LinearSolver, NumericFactor, SymbolicFactor};
+use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
 use kits::variational::system::linear_backward_error;
 use serde::{Deserialize, Serialize};
 

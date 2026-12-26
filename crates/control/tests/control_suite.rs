@@ -252,7 +252,7 @@ fn build_dual_spring_quad4_case() -> CaseIR {
 
     let case = CaseIR {
         name: "dual_spring_quad4".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials,
         properties,
         load_sets: BTreeMap::from([(1, lset1), (2, lset2)]),
@@ -335,7 +335,7 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
 
     let case = CaseIR {
         name: "uniaxial_plate".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([
             (
                 MaterialId(1),

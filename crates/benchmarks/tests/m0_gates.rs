@@ -168,7 +168,7 @@ fn m0_end_to_end_protocol_wiring() {
 
     let case = CaseIR {
         name: "m0_smoke_case".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials,
         properties,
         load_sets: BTreeMap::from([(1, lset)]),

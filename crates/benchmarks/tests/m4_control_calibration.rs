@@ -150,7 +150,7 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
 
     let case = CaseIR {
         name: "m4_uniaxial_plate".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {

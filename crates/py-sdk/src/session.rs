@@ -321,7 +321,7 @@ impl PySession {
             import_deck_path(Path::new(path), Some(DeckFormat::NastranBdf), &ImportOptions::default())
                 .map_err(deck_to_pyerr)?;
         if let Some(u) = units_tag {
-            case.mesh.units_tag = Some(u);
+            case.mesh_mut().units_tag = Some(u);
         }
         let session = ControlSession::new(case)
             .map_err(diag_to_pyerr)?
@@ -340,7 +340,7 @@ impl PySession {
             import_deck_path(Path::new(path), Some(DeckFormat::AbaqusInp), &ImportOptions::default())
                 .map_err(deck_to_pyerr)?;
         if let Some(u) = units_tag {
-            case.mesh.units_tag = Some(u);
+            case.mesh_mut().units_tag = Some(u);
         }
         let session = ControlSession::new(case)
             .map_err(diag_to_pyerr)?
@@ -441,6 +441,25 @@ impl PySession {
     fn catalog(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let cat = self.inner.catalog().map_err(diag_to_pyerr)?;
         serialize_to_py(py, &cat)
+    }
+
+    /// Runs Auto-Solve preflight analysis on the active snapshot and returns `PreflightReport` as a `dict`.
+    fn preflight(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let rep = self.inner.preflight().map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &rep)
+    }
+
+    /// Returns deduplicated `MemoryUsageReport` across `SnapshotTree` and `SolverCache` as a `dict`.
+    fn memory_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mem = self.inner.memory_usage();
+        serialize_to_py(py, &mem)
+    }
+
+    /// Returns the raw pointer address of the active snapshot's shared `Arc<MeshIR>`.
+    /// Useful for verifying zero-copy structural sharing across model mutations.
+    fn mesh_ptr(&self) -> PyResult<usize> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        Ok(Arc::as_ptr(&case.mesh) as usize)
     }
 
     /// Returns the `ModelCatalog` serialized as a JSON string.
@@ -1409,7 +1428,7 @@ impl PySession {
         include_smoothed: bool,
         extra_fields: Option<Vec<Py<PyFieldBuffer>>>,
     ) -> PyResult<Py<PyAny>> {
-        let mesh = self.inner.current_case().map_err(diag_to_pyerr)?.mesh.clone();
+        let mesh = (*self.inner.current_case().map_err(diag_to_pyerr)?.mesh).clone();
         let last = self
             .inner
             .tree()
@@ -1616,6 +1635,7 @@ pub fn replay_portable_workflow_fn(
         "subcases": subcase_summaries,
         "target_evaluations": report.target_evaluations,
         "catalog": report.catalog,
+        "op_outputs": report.op_outputs,
     });
     serialize_to_py(py, &payload)
 }

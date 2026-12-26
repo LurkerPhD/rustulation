@@ -2159,7 +2159,7 @@ impl PyWhiteboxSubcaseResult {
 
                 let mut cfg = VtuPvdConfig::new(&out_dir_owned);
                 cfg.per_property_group_smoothing = include_smoothed;
-                let mut sink = VtuPvdSink::new(mesh, cfg)?;
+                let mut sink = VtuPvdSink::new((*mesh).clone(), cfg)?;
 
                 let node_key = ResultKey {
                     branch_id: branch_owned.clone(),

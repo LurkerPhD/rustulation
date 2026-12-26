@@ -243,7 +243,7 @@ pub fn build_builtin_drucker_prager_case(
 
     let case = CaseIR {
         name: "builtin_drucker_prager_quad4".to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials: BTreeMap::from([(MaterialId(1), mat)]),
         properties: BTreeMap::from([(PropertyId(1), prop)]),
         load_sets: BTreeMap::from([(1, lset)]),

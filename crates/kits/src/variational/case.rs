@@ -3,6 +3,7 @@
 //! between `IndependentLoadCase` and `SequentialStep`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
@@ -817,11 +818,34 @@ pub enum AnalysisSequence {
     SequentialSteps(Vec<SequentialStep>),
 }
 
+mod serde_arc_mesh {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::variational::mesh::MeshIR;
+
+    pub fn serialize<S>(mesh: &Arc<MeshIR>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        mesh.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<MeshIR>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        MeshIR::deserialize(deserializer).map(Arc::new)
+    }
+}
+
 /// Complete format-agnostic CAE model and analysis description.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseIR {
     pub name: String,
-    pub mesh: MeshIR,
+    #[serde(with = "serde_arc_mesh")]
+    pub mesh: Arc<MeshIR>,
     pub materials: BTreeMap<MaterialId, MaterialSpec>,
     pub properties: BTreeMap<PropertyId, PropertySpec>,
     pub load_sets: BTreeMap<u32, LoadSet>,
@@ -868,6 +892,14 @@ pub struct CaseIR {
 }
 
 impl CaseIR {
+    /// Returns a mutable reference to the mesh via copy-on-write (`Arc::make_mut`).
+    ///
+    /// Preserves structural sharing whenever no mutation touches the mesh itself, and clones
+    /// the `MeshIR` only when this `Arc` is shared and a caller genuinely mutates mesh data.
+    pub fn mesh_mut(&mut self) -> &mut MeshIR {
+        Arc::make_mut(&mut self.mesh)
+    }
+
     /// Total count of structural stiffness-bearing elements (continuum/shell/1D blocks + springs + bushings).
     pub fn total_structural_elements(&self) -> usize {
         self.mesh.num_elements() + self.springs.len() + self.bushings.len()
@@ -1530,7 +1562,7 @@ mod tests {
 
         let good_case = CaseIR {
             name: "seq_test".to_string(),
-            mesh: mesh.clone(),
+            mesh: Arc::new(mesh),
             materials: materials.clone(),
             properties: properties.clone(),
             load_sets: BTreeMap::from([(1, LoadSet::default())]),

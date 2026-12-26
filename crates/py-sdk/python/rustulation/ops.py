@@ -388,6 +388,32 @@ def generate_catalog(
     return session.catalog()
 
 
+def preflight(
+    session: Session | TracedValue,
+    *,
+    node_id: str | None = None,
+) -> Any:
+    """Runs Auto-Solve preflight analysis (`summary`, `memory_estimate`, validated `compatible_recipes`)."""
+    tracer = get_active_tracer()
+    if tracer is not None:
+        return tracer.add_node(
+            op_id="control.preflight",
+            kind={
+                "kind": "op_invocation",
+                "op_id": "control.preflight",
+                "inputs": {},
+                "params": {},
+                "outputs": {},
+            },
+            node_id=node_id,
+            depends_on=_extract_deps(session),
+            source_location=capture_source_location(),
+            value_kind="preflight_report",
+        )
+    assert isinstance(session, Session)
+    return session.preflight()
+
+
 def python_op(
     fn: Callable[..., Any],
     *args: Any,

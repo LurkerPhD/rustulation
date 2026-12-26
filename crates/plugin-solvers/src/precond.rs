@@ -19,7 +19,7 @@ use kernel::plugin::{
 };
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::{LinearOperator, Preconditioner};
+use kits::algebra::{LinearOperator, Preconditioner};
 
 /// Canonical plugin slot name for orthogonal preconditioners.
 pub const PRECOND_SLOT: &str = "preconditioner";

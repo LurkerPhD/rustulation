@@ -26,6 +26,7 @@ use crate::mutation::ModelMutation;
 use crate::registry::{EntityKind, EntitySelector, ModelCatalog};
 use crate::snapshot::ControlSession;
 use crate::solver_runner::{Sol101RunResult, SubcaseSolveConfig};
+use crate::state_bag::StateBag;
 
 /// Workflow execution tier separating Eager Python scripting from Traceable DAGs and
 /// pure-Rust Portable replay (§6.1).
@@ -113,6 +114,16 @@ pub enum WorkflowNodeKind {
     },
     /// Captures a compact low-token `ModelCatalog` snapshot.
     GenerateCatalog,
+    /// Open extensible operator invocation dispatched dynamically via `OperatorRegistry` (§8.1 #2).
+    OpInvocation {
+        op_id: String,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default)]
+        outputs: BTreeMap<String, String>,
+    },
     /// Non-portable Python callback node (allowed in `Eager` only; strictly rejected on `Portable` freeze!).
     PythonCallback {
         callable_name: String,
@@ -124,7 +135,7 @@ pub enum WorkflowNodeKind {
 
 impl WorkflowNodeKind {
     /// Canonical pure-Rust operator ID for portable nodes (or Python placeholder ID).
-    pub fn canonical_op_id(&self) -> &'static str {
+    pub fn canonical_op_id(&self) -> &str {
         match self {
             Self::LoadDeck { .. } => "control.load_deck",
             Self::BuildBuiltinModel { .. } => "control.build_builtin_model",
@@ -134,9 +145,153 @@ impl WorkflowNodeKind {
             Self::EvaluateTarget { .. } => "control.evaluate_target",
             Self::ExportResults { .. } => "control.export_results",
             Self::GenerateCatalog => "control.generate_catalog",
+            Self::OpInvocation { op_id, .. } => op_id.as_str(),
             Self::PythonCallback { .. } => "python.callback",
             Self::DynamicControlFlow { .. } => "python.dynamic_control_flow",
         }
+    }
+}
+
+/// Runtime execution context passed to dynamically registered `WorkflowOperator`s.
+pub struct OperatorContext<'a> {
+    pub session: Option<&'a mut ControlSession>,
+    pub state_bag: &'a mut StateBag,
+    pub inputs: &'a BTreeMap<String, String>,
+    pub params: &'a serde_json::Value,
+    pub outputs: &'a BTreeMap<String, String>,
+    pub cancel: &'a CancellationToken,
+}
+
+/// Extensible pure-Rust workflow operator interface (§8.1 #2).
+///
+/// Allows non-FEM domains (FDM/FVM/MPM) and custom control operators to plug into
+/// `WorkflowValidator` and `PortableExecutor` without editing closed enums.
+pub trait WorkflowOperator: Send + Sync {
+    fn op_id(&self) -> &str;
+
+    fn version(&self) -> &str {
+        crate::crate_version()
+    }
+
+    /// Returns `true` if this operator requires a prior `LoadDeck`/`BuildBuiltinModel`
+    /// FEM session; `false` allows standalone or non-FEM workflows.
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value>;
+}
+
+/// Built-in generic domain-agnostic echo/parameter operator (`"core.echo"`).
+#[derive(Debug, Default)]
+pub struct BuiltinEchoOperator;
+
+impl WorkflowOperator for BuiltinEchoOperator {
+    fn op_id(&self) -> &str {
+        "core.echo"
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        Ok(serde_json::json!({
+            "op_id": self.op_id(),
+            "inputs": ctx.inputs,
+            "params": ctx.params,
+            "outputs": ctx.outputs,
+        }))
+    }
+}
+
+/// Built-in Auto-Solve preflight operator (`"control.preflight"`).
+#[derive(Debug, Default)]
+pub struct BuiltinPreflightOperator;
+
+impl WorkflowOperator for BuiltinPreflightOperator {
+    fn op_id(&self) -> &str {
+        "control.preflight"
+    }
+
+    fn requires_session(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let session = ctx.session.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'control.preflight' requires an active ControlSession",
+            )
+        })?;
+        let report = session.preflight()?;
+        serde_json::to_value(&report).map_err(|e| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!("Failed to serialize PreflightReport: {e}"),
+            )
+        })
+    }
+}
+
+/// Dynamic registry mapping `op_id -> Arc<dyn WorkflowOperator>` consulted by
+/// `WorkflowValidator` and `PortableExecutor` for `WorkflowNodeKind::OpInvocation` nodes.
+#[derive(Clone)]
+pub struct OperatorRegistry {
+    operators: BTreeMap<String, Arc<dyn WorkflowOperator>>,
+}
+
+impl Default for OperatorRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OperatorRegistry {
+    /// Creates an `OperatorRegistry` pre-populated with built-in generic operators
+    /// (`"core.echo"`, `"control.preflight"`).
+    pub fn new() -> Self {
+        let mut reg = Self {
+            operators: BTreeMap::new(),
+        };
+        let _ = reg.register(Arc::new(BuiltinEchoOperator));
+        let _ = reg.register(Arc::new(BuiltinPreflightOperator));
+        reg
+    }
+
+    /// Creates an empty `OperatorRegistry` with no built-in operators.
+    pub fn empty() -> Self {
+        Self {
+            operators: BTreeMap::new(),
+        }
+    }
+
+    /// Registers a `WorkflowOperator` under its `op_id()`.
+    pub fn register(&mut self, op: Arc<dyn WorkflowOperator>) -> KernelResult<()> {
+        let id = op.op_id().trim();
+        if id.is_empty() {
+            return Err(control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "WorkflowOperator op_id cannot be empty",
+            ));
+        }
+        self.operators.insert(id.to_string(), op);
+        Ok(())
+    }
+
+    pub fn get(&self, op_id: &str) -> Option<&Arc<dyn WorkflowOperator>> {
+        self.operators.get(op_id)
+    }
+
+    pub fn contains(&self, op_id: &str) -> bool {
+        self.operators.contains_key(op_id)
+    }
+
+    pub fn op_ids(&self) -> Vec<String> {
+        self.operators.keys().cloned().collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn WorkflowOperator>)> {
+        self.operators.iter().map(|(k, v)| (k.as_str(), v))
     }
 }
 
@@ -272,6 +427,7 @@ pub struct WorkflowValidationReport {
 /// and enforces strict `Traceable` / `Portable` freeze gates (§6.1).
 pub struct WorkflowValidator {
     supported_ops: BTreeMap<String, String>,
+    session_required_ops: std::collections::BTreeSet<String>,
 }
 
 impl Default for WorkflowValidator {
@@ -281,10 +437,12 @@ impl Default for WorkflowValidator {
 }
 
 impl WorkflowValidator {
-    /// Creates a validator registered with all pure-Rust built-in control-plane operators.
+    /// Creates a validator registered with all pure-Rust built-in control-plane operators
+    /// and default `OperatorRegistry` built-ins (`core.echo`, `control.preflight`).
     pub fn new() -> Self {
         let ver = crate::crate_version().to_string();
         let mut ops = BTreeMap::new();
+        let mut session_required_ops = std::collections::BTreeSet::new();
         for op in [
             "control.load_deck",
             "control.build_builtin_model",
@@ -296,8 +454,35 @@ impl WorkflowValidator {
             "control.generate_catalog",
         ] {
             ops.insert(op.to_string(), ver.clone());
+            if op != "control.load_deck" && op != "control.build_builtin_model" {
+                session_required_ops.insert(op.to_string());
+            }
         }
-        Self { supported_ops: ops }
+        let mut validator = Self {
+            supported_ops: ops,
+            session_required_ops,
+        };
+        validator.register_from_operator_registry(&OperatorRegistry::new());
+        validator
+    }
+
+    /// Creates a validator synchronized with a custom `OperatorRegistry`.
+    pub fn with_operator_registry(mut self, registry: &OperatorRegistry) -> Self {
+        self.register_from_operator_registry(registry);
+        self
+    }
+
+    /// Registers all operators from `registry` into this validator.
+    pub fn register_from_operator_registry(&mut self, registry: &OperatorRegistry) {
+        for (id, op) in registry.iter() {
+            self.supported_ops
+                .insert(id.to_string(), op.version().to_string());
+            if op.requires_session() {
+                self.session_required_ops.insert(id.to_string());
+            } else {
+                self.session_required_ops.remove(id);
+            }
+        }
     }
 
     /// Registers an additional pure-Rust operator ID and its supported version string.
@@ -451,6 +636,48 @@ impl WorkflowValidator {
                         ));
                     }
                 }
+                WorkflowNodeKind::OpInvocation { op_id, .. } => {
+                    if op_id.trim().is_empty() {
+                        return Err(attach_node_context(
+                            control_error(
+                                control_error_code::INVALID_WORKFLOW,
+                                format!("OpInvocation node '{}' has an empty op_id", node.id),
+                            ),
+                            node,
+                        ));
+                    }
+                    let expected_ver = self.supported_ops.get(op_id).ok_or_else(|| {
+                        attach_node_context(
+                            control_error(
+                                control_error_code::NON_PORTABLE_WORKFLOW,
+                                format!(
+                                    "Node '{}' references unregistered dynamic operator '{}'",
+                                    node.id, op_id
+                                ),
+                            )
+                            .with_context_str("op_id", op_id),
+                            node,
+                        )
+                    })?;
+                    if target_tier == ExecutionTier::Portable
+                        && !versions_compatible(expected_ver, &node.plugin_version)
+                    {
+                        return Err(attach_node_context(
+                            DiagnosticError::new(
+                                ErrorDomain::PLUGIN,
+                                ErrorCode::PROTOCOL_VERSION_MISMATCH,
+                                format!(
+                                    "Node '{}' operator '{}' version '{}' is incompatible with runtime version '{}'",
+                                    node.id, op_id, node.plugin_version, expected_ver
+                                ),
+                            )
+                            .with_context_str("op_id", op_id)
+                            .with_context_str("requested_version", &node.plugin_version)
+                            .with_context_str("runtime_version", expected_ver),
+                            node,
+                        ));
+                    }
+                }
                 _ => {
                     if target_tier == ExecutionTier::Portable {
                         let expected_ver =
@@ -493,9 +720,23 @@ impl WorkflowValidator {
             let mut has_model = false;
             for did in &topo_dag_ids {
                 let node = &spec.nodes[did.0];
-                match node.kind {
+                match &node.kind {
                     WorkflowNodeKind::LoadDeck { .. } | WorkflowNodeKind::BuildBuiltinModel { .. } => {
                         has_model = true;
+                    }
+                    WorkflowNodeKind::OpInvocation { op_id, .. } => {
+                        if self.session_required_ops.contains(op_id) && !has_model {
+                            return Err(attach_node_context(
+                                control_error(
+                                    control_error_code::INVALID_WORKFLOW,
+                                    format!(
+                                        "Node '{}' (op '{}') requires a session but executes before any LoadDeck or BuildBuiltinModel node in topological order",
+                                        node.id, op_id
+                                    ),
+                                ),
+                                node,
+                            ));
+                        }
                     }
                     _ => {
                         if !has_model {
@@ -535,12 +776,17 @@ pub struct WorkflowRunReport {
     pub last_solve: Option<Arc<Sol101RunResult>>,
     pub target_evaluations: Vec<TargetEvalReport>,
     pub probe: MemoryProbeSink,
+    /// Structured JSON outputs produced by dynamic `WorkflowNodeKind::OpInvocation` nodes, keyed by `node.id`.
+    pub op_outputs: BTreeMap<String, serde_json::Value>,
+    /// Final workflow `StateBag` carrying any domain artifacts written by `OpInvocation` nodes.
+    pub state_bag: StateBag,
 }
 
 /// Pure-Rust workflow replay engine executing frozen `ExecutionTier::Portable` `WorkflowSpec`
-/// JSON files with ZERO Python dependency (§6.1).
+/// JSON files with ZERO Python dependency (§6.1, §8.1 #2).
 pub struct PortableExecutor {
     validator: WorkflowValidator,
+    operators: OperatorRegistry,
 }
 
 impl Default for PortableExecutor {
@@ -551,9 +797,36 @@ impl Default for PortableExecutor {
 
 impl PortableExecutor {
     pub fn new() -> Self {
+        let operators = OperatorRegistry::new();
+        let validator = WorkflowValidator::new().with_operator_registry(&operators);
         Self {
-            validator: WorkflowValidator::new(),
+            validator,
+            operators,
         }
+    }
+
+    /// Creates a `PortableExecutor` backed by a custom `OperatorRegistry`.
+    pub fn with_operator_registry(operators: OperatorRegistry) -> Self {
+        let validator = WorkflowValidator::new().with_operator_registry(&operators);
+        Self {
+            validator,
+            operators,
+        }
+    }
+
+    /// Registers a dynamic `WorkflowOperator` on both the executor and its `WorkflowValidator`.
+    pub fn register_operator(&mut self, op: Arc<dyn WorkflowOperator>) -> KernelResult<()> {
+        self.operators.register(op)?;
+        self.validator.register_from_operator_registry(&self.operators);
+        Ok(())
+    }
+
+    pub fn operator_registry(&self) -> &OperatorRegistry {
+        &self.operators
+    }
+
+    pub fn validator(&self) -> &WorkflowValidator {
+        &self.validator
     }
 
     /// Replays a frozen `WorkflowSpec` completely in pure Rust (honoring `Budget` & `CancellationToken`).
@@ -578,6 +851,8 @@ impl PortableExecutor {
         let mut last_solve: Option<Arc<Sol101RunResult>> = None;
         let mut target_evaluations = Vec::new();
         let mut probe = MemoryProbeSink::new();
+        let mut op_outputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut state_bag = StateBag::new();
         let mut executed_nodes = Vec::with_capacity(validation.topological_order.len());
 
         for node_id in &validation.topological_order {
@@ -691,7 +966,7 @@ impl PortableExecutor {
                             node,
                         )
                     })?;
-                    let mesh = s.current_case()?.mesh.clone();
+                    let mesh = (*s.current_case()?.mesh).clone();
                     match format {
                         WorkflowExportFormat::MemoryProbe => {
                             for sc in res.subcases.values() {
@@ -744,6 +1019,36 @@ impl PortableExecutor {
                     let s = session.as_ref().expect("validated model loaded first");
                     catalog = Some(s.catalog()?);
                 }
+                WorkflowNodeKind::OpInvocation {
+                    op_id,
+                    inputs,
+                    params,
+                    outputs,
+                } => {
+                    let op = self.operators.get(op_id).ok_or_else(|| {
+                        attach_node_context(
+                            control_error(
+                                control_error_code::NON_PORTABLE_WORKFLOW,
+                                format!(
+                                    "Dynamic operator '{}' for node '{}' is not registered in OperatorRegistry",
+                                    op_id, node.id
+                                ),
+                            )
+                            .with_context_str("op_id", op_id),
+                            node,
+                        )
+                    })?;
+                    let mut ctx = OperatorContext {
+                        session: session.as_mut(),
+                        state_bag: &mut state_bag,
+                        inputs,
+                        params,
+                        outputs,
+                        cancel: tok,
+                    };
+                    let val = op.execute(&mut ctx).map_err(|e| attach_node_context(e, node))?;
+                    op_outputs.insert(node.id.clone(), val);
+                }
                 WorkflowNodeKind::PythonCallback { .. }
                 | WorkflowNodeKind::DynamicControlFlow { .. } => {
                     unreachable!("rejected by WorkflowValidator::validate_for_tier(Portable)")
@@ -755,8 +1060,8 @@ impl PortableExecutor {
 
         let final_snapshot = session
             .as_ref()
-            .expect("validated model loaded")
-            .current_snapshot_id();
+            .map(|s| s.current_snapshot_id())
+            .unwrap_or(SnapshotId(0));
         if catalog.is_none() {
             if let Some(s) = session.as_ref() {
                 catalog = Some(s.catalog()?);
@@ -771,6 +1076,8 @@ impl PortableExecutor {
             last_solve,
             target_evaluations,
             probe,
+            op_outputs,
+            state_bag,
         })
     }
 }
@@ -858,7 +1165,7 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
 
             let case = CaseIR {
                 name: "uniaxial_quad4".to_string(),
-                mesh,
+                mesh: Arc::new(mesh),
                 materials: BTreeMap::from([(
                     MaterialId(1),
                     MaterialSpec {

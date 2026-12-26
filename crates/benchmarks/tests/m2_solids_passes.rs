@@ -87,7 +87,7 @@ fn make_solid3d_case(
     let cid = cset.id;
     CaseIR {
         name: name.to_string(),
-        mesh,
+        mesh: std::sync::Arc::new(mesh),
         materials,
         properties,
         load_sets,

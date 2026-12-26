@@ -34,11 +34,13 @@ use crate::mutation::{
     apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
     MutationPreview, SnapshotDiff,
 };
+use crate::preflight::{preflight_analyze, PreflightReport};
 use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
 use crate::solver_runner::{
     run_sol101, run_sol103, run_sol105, Sol101RunResult, Sol103Config, Sol103RunResult,
     Sol105Config, Sol105RunResult, SolverCache, SubcaseSolveConfig,
 };
+use crate::state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 
 /// Residency state of a snapshot node in `SnapshotTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,17 +71,24 @@ pub struct SnapshotNode {
     pub field_buffers: Vec<FieldBuffer>,
     pub last_result: Option<Arc<Sol101RunResult>>,
     pub tags: BTreeMap<String, String>,
+    /// Extensible domain-agnostic artifact bag (§8.1 #1) synchronized with standard slots
+    /// such as `"model.mesh"` (`MeshArtifact(Arc<MeshIR>)`) and open to custom FDM/FVM/MPM artifacts.
+    pub state_bag: StateBag,
 }
 
-/// Deduplicated memory accounting summary for `SnapshotTree` + `SolverCache` (§3.4).
+/// Deduplicated memory accounting summary for `SnapshotTree` + `SolverCache` (§3.4, §8.1 #1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryUsageReport {
     pub total_bytes: usize,
+    pub snapshot_mesh_bytes: usize,
     pub snapshot_case_bytes: usize,
     pub snapshot_buffer_bytes: usize,
+    pub snapshot_artifact_bytes: usize,
     pub rebuildable_cache_bytes: usize,
+    pub unique_mesh_arcs: usize,
     pub unique_case_arcs: usize,
     pub unique_buffer_arcs: usize,
+    pub unique_artifact_arcs: usize,
     pub resident_snapshots: usize,
     pub spilled_snapshots: usize,
     pub evicted_snapshots: usize,
@@ -137,6 +146,12 @@ impl SnapshotTree {
         default_retention: RetentionPolicy,
     ) -> Self {
         let root_id = SnapshotId(1);
+        let base_arc = Arc::new(base_case);
+        let mut state_bag = StateBag::new();
+        state_bag.insert(
+            SLOT_MODEL_MESH,
+            Arc::new(MeshArtifact::new(Arc::clone(&base_arc.mesh))),
+        );
         let root = SnapshotNode {
             id: root_id,
             parent_id: None,
@@ -147,11 +162,12 @@ impl SnapshotTree {
             retention: RetentionPolicy::Pinned,
             pinned: true,
             state: SnapshotStorageState::Resident,
-            case: Some(Arc::new(base_case)),
+            case: Some(base_arc),
             solve_configs: BTreeMap::new(),
             field_buffers: Vec::new(),
             last_result: None,
             tags: BTreeMap::new(),
+            state_bag,
         };
         let mut nodes = BTreeMap::new();
         nodes.insert(root_id, root);
@@ -284,6 +300,15 @@ impl SnapshotTree {
                 format!("Parent snapshot {:?} not found", parent_id),
             ));
         }
+        let mut state_bag = self
+            .nodes
+            .get(&parent_id)
+            .map(|p| p.state_bag.clone())
+            .unwrap_or_default();
+        state_bag.insert(
+            SLOT_MODEL_MESH,
+            Arc::new(MeshArtifact::new(Arc::clone(&case.mesh))),
+        );
         let id = SnapshotId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let eff_retention = retention.unwrap_or(self.default_retention);
         let node = SnapshotNode {
@@ -301,10 +326,48 @@ impl SnapshotTree {
             field_buffers,
             last_result,
             tags: BTreeMap::new(),
+            state_bag,
         };
         self.nodes.insert(id, node);
         self.insertion_order.push(id);
         Ok(id)
+    }
+
+    /// Inserts a typed domain-agnostic `StateArtifact` into `snapshot_id`'s `StateBag`.
+    pub fn insert_state_artifact<T: StateArtifact + 'static>(
+        &mut self,
+        snapshot_id: SnapshotId,
+        slot: impl Into<String>,
+        artifact: Arc<T>,
+    ) -> KernelResult<()> {
+        let node = self.nodes.get_mut(&snapshot_id).ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", snapshot_id),
+            )
+        })?;
+        if node.state != SnapshotStorageState::Resident {
+            return Err(control_error(
+                control_error_code::SNAPSHOT_EVICTED,
+                format!(
+                    "Cannot attach state artifact to non-resident snapshot {:?}",
+                    snapshot_id
+                ),
+            ));
+        }
+        node.state_bag.insert(slot, artifact);
+        Ok(())
+    }
+
+    /// Retrieves a typed `StateArtifact` from `snapshot_id`'s `StateBag`.
+    pub fn get_state_artifact<T: StateArtifact + 'static>(
+        &self,
+        snapshot_id: SnapshotId,
+        slot: &str,
+    ) -> Option<&T> {
+        self.nodes
+            .get(&snapshot_id)
+            .and_then(|n| n.state_bag.get::<T>(slot))
     }
 
     /// Attaches `FieldBuffer`s (e.g. via CoW update or solver output) to an existing resident snapshot.
@@ -331,14 +394,19 @@ impl SnapshotTree {
 
     /// Computes deduplicated memory usage across all resident snapshots and rebuildable `SolverCache`.
     ///
-    /// Shared `Arc` backing buffers (`FieldBuffer` and `Arc<CaseIR>`) are counted ONCE per unique
-    /// allocation pointer; CoW copies have distinct pointers and are counted separately (§3.4).
+    /// Shared `Arc` backing allocations (`Arc<MeshIR>`, `Arc<CaseIR>` metadata, `FieldBuffer`
+    /// slices, and custom `StateBag` artifacts) are counted ONCE per unique pointer; CoW copies
+    /// have distinct pointers and are counted separately (§3.4, §8.1 #1).
     pub fn memory_usage(&self, solver_cache: &SolverCache) -> MemoryUsageReport {
+        let mut seen_mesh_ptrs: HashSet<usize> = HashSet::new();
         let mut seen_case_ptrs: HashSet<usize> = HashSet::new();
         let mut seen_buf_ptrs: HashSet<usize> = HashSet::new();
+        let mut seen_artifact_ptrs: HashSet<usize> = HashSet::new();
 
+        let mut snapshot_mesh_bytes = 0usize;
         let mut snapshot_case_bytes = 0usize;
         let mut snapshot_buffer_bytes = 0usize;
+        let mut snapshot_artifact_bytes = 0usize;
         let mut resident_snapshots = 0usize;
         let mut spilled_snapshots = 0usize;
         let mut evicted_snapshots = 0usize;
@@ -348,9 +416,26 @@ impl SnapshotTree {
                 SnapshotStorageState::Resident => {
                     resident_snapshots += 1;
                     if let Some(case_arc) = &node.case {
-                        let ptr = Arc::as_ptr(case_arc) as usize;
-                        if seen_case_ptrs.insert(ptr) {
-                            snapshot_case_bytes += estimate_case_bytes(case_arc);
+                        let mesh_ptr = Arc::as_ptr(&case_arc.mesh) as usize;
+                        if seen_mesh_ptrs.insert(mesh_ptr) {
+                            snapshot_mesh_bytes += case_arc.mesh.estimated_bytes();
+                        }
+                        let case_ptr = Arc::as_ptr(case_arc) as usize;
+                        if seen_case_ptrs.insert(case_ptr) {
+                            snapshot_case_bytes += estimate_case_metadata_bytes(case_arc);
+                        }
+                    }
+                    for (_slot, art) in node.state_bag.iter() {
+                        if let Some(ma) = art.as_any().downcast_ref::<MeshArtifact>() {
+                            let mesh_ptr = ma.mesh_ptr_addr();
+                            if seen_mesh_ptrs.insert(mesh_ptr) {
+                                snapshot_mesh_bytes += ma.memory_bytes();
+                            }
+                        } else {
+                            let art_ptr = Arc::as_ptr(art) as *const () as usize;
+                            if seen_artifact_ptrs.insert(art_ptr) {
+                                snapshot_artifact_bytes += art.memory_bytes();
+                            }
                         }
                     }
                     for buf in &node.field_buffers {
@@ -382,15 +467,23 @@ impl SnapshotTree {
         }
 
         let rebuildable_cache_bytes = solver_cache.estimated_bytes();
-        let total_bytes = snapshot_case_bytes + snapshot_buffer_bytes + rebuildable_cache_bytes;
+        let total_bytes = snapshot_mesh_bytes
+            + snapshot_case_bytes
+            + snapshot_buffer_bytes
+            + snapshot_artifact_bytes
+            + rebuildable_cache_bytes;
 
         MemoryUsageReport {
             total_bytes,
+            snapshot_mesh_bytes,
             snapshot_case_bytes,
             snapshot_buffer_bytes,
+            snapshot_artifact_bytes,
             rebuildable_cache_bytes,
+            unique_mesh_arcs: seen_mesh_ptrs.len(),
             unique_case_arcs: seen_case_ptrs.len(),
             unique_buffer_arcs: seen_buf_ptrs.len(),
+            unique_artifact_arcs: seen_artifact_ptrs.len(),
             resident_snapshots,
             spilled_snapshots,
             evicted_snapshots,
@@ -473,7 +566,12 @@ impl SnapshotTree {
                     .unwrap_or_default();
 
                 let node = self.nodes.get_mut(&id).expect("node exists");
-                node.case = Some(Arc::new(case));
+                let case_arc = Arc::new(case);
+                node.state_bag.insert(
+                    SLOT_MODEL_MESH,
+                    Arc::new(MeshArtifact::new(Arc::clone(&case_arc.mesh))),
+                );
+                node.case = Some(case_arc);
                 node.solve_configs = solve_configs;
                 node.field_buffers = bundle.buffers;
                 node.last_result = None;
@@ -540,6 +638,7 @@ impl SnapshotTree {
             node.case = None;
             node.field_buffers.clear();
             node.last_result = None;
+            node.state_bag.clear();
             node.state = SnapshotStorageState::SpilledToDisk {
                 checkpoint_id: node.id,
             };
@@ -547,6 +646,7 @@ impl SnapshotTree {
             node.case = None;
             node.field_buffers.clear();
             node.last_result = None;
+            node.state_bag.clear();
             node.state = SnapshotStorageState::Evicted;
         }
 
@@ -1025,6 +1125,27 @@ impl ControlSession {
     pub fn catalog(&self) -> KernelResult<ModelCatalog> {
         let case = self.current_case()?;
         Ok(ModelCatalog::from_case(case, &self.registry))
+    }
+
+    /// Runs Auto-Solve preflight analysis on the active snapshot against `self.budget` (§8.3 #3).
+    pub fn preflight(&self) -> KernelResult<PreflightReport> {
+        let case = self.current_case()?;
+        Ok(preflight_analyze(case, &self.budget))
+    }
+
+    /// Inserts a typed `StateArtifact` into the active snapshot's `StateBag`.
+    pub fn insert_state_artifact<T: StateArtifact + 'static>(
+        &mut self,
+        slot: impl Into<String>,
+        artifact: Arc<T>,
+    ) -> KernelResult<()> {
+        let cur = self.tree.current_id();
+        self.tree.insert_state_artifact(cur, slot, artifact)
+    }
+
+    /// Retrieves a typed `StateArtifact` from the active snapshot's `StateBag`.
+    pub fn get_state_artifact<T: StateArtifact + 'static>(&self, slot: &str) -> Option<&T> {
+        self.tree.get_state_artifact::<T>(self.tree.current_id(), slot)
     }
 
     /// Returns deduplicated memory usage across `SnapshotTree` and `SolverCache`.
@@ -2002,17 +2123,9 @@ fn buffer_arc_identity_and_bytes(buf: &FieldBuffer) -> Option<(usize, usize)> {
     }
 }
 
-fn estimate_case_bytes(case: &CaseIR) -> usize {
-    let coords = case.mesh.coords.len() * std::mem::size_of::<[f64; 3]>();
-    let blocks: usize = case
-        .mesh
-        .blocks
-        .iter()
-        .map(|b| {
-            b.elem_ids.len() * std::mem::size_of::<usize>()
-                + b.connectivity.len() * std::mem::size_of::<usize>()
-        })
-        .sum();
+fn estimate_case_metadata_bytes(case: &CaseIR) -> usize {
+    let materials = case.materials.len() * 128;
+    let properties = case.properties.len() * 128;
     let constraints: usize = case
         .constraint_sets
         .values()
@@ -2025,11 +2138,17 @@ fn estimate_case_bytes(case: &CaseIR) -> usize {
             (ls.nodal_loads.len()
                 + ls.tractions.len()
                 + ls.varying_tractions.len()
-                + ls.body_forces.len())
+                + ls.body_forces.len()
+                + ls.line_loads.len())
                 * 48
         })
         .sum();
-    coords + blocks + constraints + loads + 256
+    let discrete = (case.springs.len()
+        + case.bushings.len()
+        + case.point_masses.len()
+        + case.scalar_masses.len())
+        * 96;
+    materials + properties + constraints + loads + discrete + 256
 }
 
 fn now_epoch_ms() -> u64 {

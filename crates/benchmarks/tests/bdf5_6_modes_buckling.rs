@@ -655,7 +655,7 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
     // `method_id`, `statsub_id`) and serde round-trip safety.
     let mut case = CaseIR {
         name: "direct_protocol_test".to_string(),
-        mesh: MeshIR {
+        mesh: std::sync::Arc::new(MeshIR {
             coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             blocks: vec![ElementBlock {
                 cell_type: CellType::Line2,
@@ -672,7 +672,7 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
             node_frames: BTreeMap::new(),
             external_ids: ExternalIdMap::default(),
             units_tag: Some("SI".to_string()),
-        },
+        }),
         materials: BTreeMap::from([(
             MaterialId(1),
             MaterialSpec {

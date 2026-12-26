@@ -15,7 +15,7 @@ use kernel::plugin::{
 };
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult, Suggestion};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::{
+use kits::algebra::{
     IterativeLinearSolver, IterativeSolveStats, LinearOperator, Preconditioner,
 };
 use kryst::error::KError;

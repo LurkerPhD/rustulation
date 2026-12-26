@@ -13,9 +13,11 @@
 pub mod error;
 pub mod evaluation;
 pub mod mutation;
+pub mod preflight;
 pub mod registry;
 pub mod snapshot;
 pub mod solver_runner;
+pub mod state_bag;
 pub mod workflow;
 
 pub use error::{control_error, control_error_code, DOMAIN_CONTROL};
@@ -28,6 +30,10 @@ pub use evaluation::{
 pub use mutation::{
     apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
     MutationDiffEntry, MutationPreview, MutationWarning, SnapshotDiff, WarningSeverity,
+};
+pub use preflight::{
+    preflight_analyze, PreflightMemoryEstimate, PreflightModelSummary, PreflightReport,
+    RecipeOption, ESTIMATE_STAGE_SYMBOLIC_GRAPH_HEURISTIC,
 };
 pub use registry::{
     BoundaryCatalogEntry, BoundingBox, EntityKind, EntityRecord, EntityRegistry, EntitySelector,
@@ -46,10 +52,12 @@ pub use solver_runner::{
     Sol103RunResult, Sol103SubcaseResult, Sol105Config, Sol105RunResult, Sol105SubcaseResult,
     SolverCache, SolverCacheStats, SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
 };
+pub use state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 pub use workflow::{
-    build_builtin_case, BuiltinModelSpec, ExecutionTier, PortableExecutor, SourceLocation,
-    WorkflowExportFormat, WorkflowNode, WorkflowNodeKind, WorkflowRunReport, WorkflowSpec,
-    WorkflowValidationReport, WorkflowValidator,
+    build_builtin_case, BuiltinEchoOperator, BuiltinModelSpec, BuiltinPreflightOperator,
+    ExecutionTier, OperatorContext, OperatorRegistry, PortableExecutor, SourceLocation,
+    WorkflowExportFormat, WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowRunReport,
+    WorkflowSpec, WorkflowValidationReport, WorkflowValidator,
 };
 
 /// Returns the crate version string.

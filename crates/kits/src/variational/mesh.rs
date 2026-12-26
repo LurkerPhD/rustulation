@@ -764,6 +764,38 @@ impl MeshIR {
         self.blocks.iter().map(ElementBlock::num_elems).sum()
     }
 
+    /// Estimates heap + struct memory footprint in bytes for deduplicated `Arc<MeshIR>` accounting.
+    pub fn estimated_bytes(&self) -> usize {
+        let coords = self.coords.len() * std::mem::size_of::<[f64; 3]>();
+        let blocks: usize = self
+            .blocks
+            .iter()
+            .map(|b| {
+                std::mem::size_of::<ElementBlock>()
+                    + b.elem_ids.len() * std::mem::size_of::<ElemId>()
+                    + b.connectivity.len() * std::mem::size_of::<NodeId>()
+                    + b.shell_mat_orient.len() * std::mem::size_of::<ShellMaterialOrientation>()
+                    + b.line2_aux.len() * std::mem::size_of::<Line2ElementAux>()
+            })
+            .sum();
+        let groups: usize = self
+            .groups
+            .iter()
+            .map(|g| {
+                std::mem::size_of::<PhysicalGroup>()
+                    + g.name.len()
+                    + g.nodes.len() * std::mem::size_of::<NodeId>()
+                    + g.elements.len() * std::mem::size_of::<ElemId>()
+            })
+            .sum();
+        let frames = self.frames.len() * std::mem::size_of::<LocalFrame>()
+            + self.node_frames.len() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<FrameId>());
+        let ext_ids = (self.external_ids.node_int_to_ext.len()
+            + self.external_ids.elem_int_to_ext.len())
+            * (std::mem::size_of::<i64>() * 2 + std::mem::size_of::<usize>());
+        std::mem::size_of::<MeshIR>() + coords + blocks + groups + frames + ext_ids
+    }
+
     pub fn coord(&self, node: NodeId) -> [f64; 3] {
         self.coords[node.0]
     }

@@ -1,7 +1,7 @@
 //! M5 Nonlinear Solver Engine (`nonlinear.newton`, `nonlinear.modified_newton`).
 //!
 //! Pure-Rust, firewall-compliant nonlinear solver module (zero dependency on `plugin-fem`,
-//! `plugin-materials`, or any third-party solver crate; plugs into any `kits::variational::solver::LinearSolver`).
+//! `plugin-materials`, or any third-party solver crate; plugs into any `kits::algebra::LinearSolver`).
 //!
 //! ## Core Invariants
 //! - **M5 State Transaction (§4.1):** Every Newton iteration and every LineSearch trial
@@ -32,7 +32,7 @@ use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::{LinearSolver, NumericFactor, SymbolicFactor};
+use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
 use kits::variational::system::PhysicalSystem;
 use serde::{Deserialize, Serialize};
 
