@@ -1,0 +1,9 @@
+[package]
+name = "plugin-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernel = { workspace = true }
+thiserror = { workspace = true }

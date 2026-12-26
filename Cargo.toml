@@ -3,11 +3,16 @@ resolver = "2"
 members = [
     "crates/kernel",
     "crates/kits",
+    "crates/deck",
     "crates/plugin-fem",
     "crates/plugin-materials",
     "crates/plugin-solvers",
+    "crates/plugin-io",
+    "crates/plugin-tui",
+    "crates/control",
     "crates/benchmarks",
 ]
+exclude = ["crates/py-sdk"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +27,10 @@ thiserror = "2"
 
 kernel = { path = "crates/kernel" }
 kits = { path = "crates/kits" }
+deck = { path = "crates/deck" }
 plugin-fem = { path = "crates/plugin-fem" }
 plugin-materials = { path = "crates/plugin-materials" }
 plugin-solvers = { path = "crates/plugin-solvers" }
+plugin-io = { path = "crates/plugin-io" }
+plugin-tui = { path = "crates/plugin-tui" }
+control = { path = "crates/control" }
