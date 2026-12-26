@@ -1,0 +1,12 @@
+//! L1 Pure Microkernel for Rustulation.
+//!
+//! Strictly domain-agnostic: zero physics/mechanics concepts and zero solver, mesh,
+//! IO, UI, or Python dependencies.
+
+pub mod comm;
+pub mod dag;
+pub mod data_plane;
+pub mod pass;
+pub mod plugin;
+pub mod session;
+pub mod telemetry;

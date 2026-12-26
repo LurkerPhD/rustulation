@@ -1,0 +1,412 @@
+//! Format-agnostic `CaseIR` with three-level `Element -> Property/Section -> Material`
+//! hierarchy, general linear constraints `Cu = g` (`Cs` vs `Cm`), and explicit separation
+//! between `IndependentLoadCase` and `SequentialStep`.
+
+use std::collections::BTreeMap;
+
+use kernel::telemetry::KernelResult;
+use serde::{Deserialize, Serialize};
+
+use crate::continuum::AnalysisMode;
+use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+use crate::variational::dof::{ConstraintId, DofKind};
+use crate::variational::mesh::{ElemId, MaterialId, MeshIR, NodeId, PropertyId};
+
+/// Declarative material definition referenced by `PropertySpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialSpec {
+    pub id: MaterialId,
+    pub name: String,
+    pub model_plugin_id: String,
+    pub params: BTreeMap<String, f64>,
+    pub aliases: Vec<String>,
+}
+
+/// Section definition carried by `PropertySpec`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SectionSpec {
+    Solid2DPlaneStress { thickness: f64 },
+    Solid2DPlaneStrain,
+    Solid3D,
+    Shell { thickness: f64 },
+    Beam { area: f64, iy: f64, iz: f64 },
+}
+
+impl SectionSpec {
+    pub fn analysis_mode(&self) -> Option<AnalysisMode> {
+        match *self {
+            Self::Solid2DPlaneStress { thickness } => Some(AnalysisMode::PlaneStress { thickness }),
+            Self::Solid2DPlaneStrain => Some(AnalysisMode::PlaneStrain),
+            Self::Solid3D => Some(AnalysisMode::Solid3D),
+            Self::Shell { .. } | Self::Beam { .. } => None,
+        }
+    }
+}
+
+/// Intermediate property linking element blocks to section and material definitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PropertySpec {
+    pub id: PropertyId,
+    pub name: String,
+    pub material_id: MaterialId,
+    pub section: SectionSpec,
+    pub aliases: Vec<String>,
+}
+
+/// Distinguishes support rows (`Cs`) from internal multi-point constraint rows (`Cm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConstraintRowKind {
+    /// External support / boundary condition row (`C_s u = g_s`).
+    Support,
+    /// Internal coupling row such as MPC / RBE2 / RBE3 / Periodic (`C_m u = g_m`).
+    InternalMpc,
+}
+
+/// Single linear term `coeff * u(node, dof)` in a constraint row.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintTerm {
+    pub node: NodeId,
+    pub dof: DofKind,
+    pub coeff: f64,
+}
+
+/// General linear constraint equation `Σ coeff_k u_k = rhs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearConstraintRow {
+    pub id: ConstraintId,
+    pub kind: ConstraintRowKind,
+    pub terms: Vec<ConstraintTerm>,
+    pub rhs: f64,
+    pub label: Option<String>,
+}
+
+/// Named collection of general linear constraints (`C u = g`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintSet {
+    pub id: u32,
+    pub name: String,
+    pub rows: Vec<LinearConstraintRow>,
+}
+
+impl ConstraintSet {
+    pub fn new(id: u32, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn add_spc(
+        &mut self,
+        id: ConstraintId,
+        node: NodeId,
+        dof: DofKind,
+        prescribed_value: f64,
+    ) {
+        self.rows.push(LinearConstraintRow {
+            id,
+            kind: ConstraintRowKind::Support,
+            terms: vec![ConstraintTerm {
+                node,
+                dof,
+                coeff: 1.0,
+            }],
+            rhs: prescribed_value,
+            label: None,
+        });
+    }
+
+    pub fn support_rows(&self) -> impl Iterator<Item = &LinearConstraintRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.kind == ConstraintRowKind::Support)
+    }
+
+    pub fn mpc_rows(&self) -> impl Iterator<Item = &LinearConstraintRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.kind == ConstraintRowKind::InternalMpc)
+    }
+}
+
+/// Nodal concentrated force/moment load.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NodalLoad {
+    pub node: NodeId,
+    pub dof: DofKind,
+    pub value: f64,
+}
+
+/// Distributed traction vector on a canonical element face/edge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceTraction {
+    pub elem: ElemId,
+    pub face_idx: usize,
+    pub traction: [f64; 3],
+}
+
+/// Body force per unit volume.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BodyForce {
+    pub property_id: Option<PropertyId>,
+    pub force_per_vol: [f64; 3],
+}
+
+/// Named load set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadSet {
+    pub id: u32,
+    pub name: String,
+    pub nodal_loads: Vec<NodalLoad>,
+    pub tractions: Vec<SurfaceTraction>,
+    pub body_forces: Vec<BodyForce>,
+}
+
+/// Inheritance rule for loads or constraints in a `SequentialStep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepInheritance {
+    Inherit,
+    Replace,
+    Clear,
+}
+
+/// Independent load case expanding from a common base state (e.g. NASTRAN `SUBCASE`).
+///
+/// Independent load cases NEVER inherit converged state history from each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndependentLoadCase {
+    pub id: u32,
+    pub name: String,
+    pub load_set_id: Option<u32>,
+    pub constraint_set_id: Option<u32>,
+}
+
+/// History-dependent sequential analysis step (e.g. Abaqus `*STEP` / `SOL 106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequentialStep {
+    pub id: u32,
+    pub name: String,
+    pub parent_step_id: Option<u32>,
+    pub load_policy: StepInheritance,
+    pub load_set_id: Option<u32>,
+    pub constraint_policy: StepInheritance,
+    pub constraint_set_id: Option<u32>,
+}
+
+/// Explicitly distinguishes independent load cases from history-inheriting sequential steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnalysisSequence {
+    IndependentCases(Vec<IndependentLoadCase>),
+    SequentialSteps(Vec<SequentialStep>),
+}
+
+/// Complete format-agnostic CAE model and analysis description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseIR {
+    pub name: String,
+    pub mesh: MeshIR,
+    pub materials: BTreeMap<MaterialId, MaterialSpec>,
+    pub properties: BTreeMap<PropertyId, PropertySpec>,
+    pub load_sets: BTreeMap<u32, LoadSet>,
+    pub constraint_sets: BTreeMap<u32, ConstraintSet>,
+    pub analysis: AnalysisSequence,
+    /// Optional format-specific audit/comment metadata ignored by numerical solvers.
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl CaseIR {
+    /// Validates mesh integrity and `Element -> Property -> Material` / case references.
+    pub fn validate(&self) -> KernelResult<()> {
+        self.mesh.validate()?;
+
+        for block in &self.mesh.blocks {
+            let prop = self.properties.get(&block.property_id).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Element block references missing PropertyId {:?}", block.property_id),
+                )
+            })?;
+            if !self.materials.contains_key(&prop.material_id) {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "Property {:?} references missing MaterialId {:?}",
+                        prop.id, prop.material_id
+                    ),
+                ));
+            }
+        }
+
+        match &self.analysis {
+            AnalysisSequence::IndependentCases(cases) => {
+                for lc in cases {
+                    if let Some(lid) = lc.load_set_id {
+                        if !self.load_sets.contains_key(&lid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!("Load case {} references missing load_set_id {}", lc.id, lid),
+                            ));
+                        }
+                    }
+                    if let Some(cid) = lc.constraint_set_id {
+                        if !self.constraint_sets.contains_key(&cid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing constraint_set_id {}",
+                                    lc.id, cid
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            AnalysisSequence::SequentialSteps(steps) => {
+                let mut seen = Vec::new();
+                for step in steps {
+                    if let Some(pid) = step.parent_step_id {
+                        if !seen.contains(&pid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "SequentialStep {} references unknown or later parent_step_id {}",
+                                    step.id, pid
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(lid) = step.load_set_id {
+                        if !self.load_sets.contains_key(&lid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!("Step {} references missing load_set_id {}", step.id, lid),
+                            ));
+                        }
+                    }
+                    if let Some(cid) = step.constraint_set_id {
+                        if !self.constraint_sets.contains_key(&cid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Step {} references missing constraint_set_id {}",
+                                    step.id, cid
+                                ),
+                            ));
+                        }
+                    }
+                    seen.push(step.id);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::variational::builtin::generate_quad4_grid;
+
+    #[test]
+    fn case_ir_validates_sequential_steps_and_constraint_row_kinds() {
+        let mesh = generate_quad4_grid(1.0, 1.0, 1, 1, PropertyId(1)).unwrap();
+        let mut cset = ConstraintSet::new(1, "mixed");
+        cset.add_spc(ConstraintId(1), NodeId(0), DofKind::Tx, 0.0);
+        cset.rows.push(LinearConstraintRow {
+            id: ConstraintId(2),
+            kind: ConstraintRowKind::InternalMpc,
+            terms: vec![
+                ConstraintTerm {
+                    node: NodeId(1),
+                    dof: DofKind::Tx,
+                    coeff: 1.0,
+                },
+                ConstraintTerm {
+                    node: NodeId(2),
+                    dof: DofKind::Tx,
+                    coeff: -1.0,
+                },
+            ],
+            rhs: 0.0,
+            label: Some("tie_x".to_string()),
+        });
+        assert_eq!(cset.support_rows().count(), 1);
+        assert_eq!(cset.mpc_rows().count(), 1);
+
+        let mut materials = BTreeMap::new();
+        materials.insert(
+            MaterialId(1),
+            MaterialSpec {
+                id: MaterialId(1),
+                name: "elastic".to_string(),
+                model_plugin_id: "material.elastic".to_string(),
+                params: BTreeMap::new(),
+                aliases: vec![],
+            },
+        );
+        let mut properties = BTreeMap::new();
+        properties.insert(
+            PropertyId(1),
+            PropertySpec {
+                id: PropertyId(1),
+                name: "p1".to_string(),
+                material_id: MaterialId(1),
+                section: SectionSpec::Solid2DPlaneStrain,
+                aliases: vec![],
+            },
+        );
+
+        let good_case = CaseIR {
+            name: "seq_test".to_string(),
+            mesh: mesh.clone(),
+            materials: materials.clone(),
+            properties: properties.clone(),
+            load_sets: BTreeMap::from([(1, LoadSet::default())]),
+            constraint_sets: BTreeMap::from([(1, cset.clone())]),
+            analysis: AnalysisSequence::SequentialSteps(vec![
+                SequentialStep {
+                    id: 1,
+                    name: "step1".to_string(),
+                    parent_step_id: None,
+                    load_policy: StepInheritance::Replace,
+                    load_set_id: Some(1),
+                    constraint_policy: StepInheritance::Replace,
+                    constraint_set_id: Some(1),
+                },
+                SequentialStep {
+                    id: 2,
+                    name: "step2".to_string(),
+                    parent_step_id: Some(1),
+                    load_policy: StepInheritance::Inherit,
+                    load_set_id: None,
+                    constraint_policy: StepInheritance::Clear,
+                    constraint_set_id: None,
+                },
+            ]),
+            metadata: BTreeMap::new(),
+        };
+        assert!(good_case.validate().is_ok());
+
+        // Invalid parent step ordering must fail validation.
+        let mut bad_case = good_case;
+        bad_case.analysis = AnalysisSequence::SequentialSteps(vec![SequentialStep {
+            id: 1,
+            name: "bad_parent".to_string(),
+            parent_step_id: Some(99),
+            load_policy: StepInheritance::Inherit,
+            load_set_id: None,
+            constraint_policy: StepInheritance::Inherit,
+            constraint_set_id: None,
+        }]);
+        assert!(bad_case.validate().is_err());
+    }
+}

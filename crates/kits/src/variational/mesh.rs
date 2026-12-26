@@ -1,0 +1,545 @@
+//! Canonical `MeshIR` with `(CellType, PropertyId)` SoA element blocks, VTK node/face
+//! ordering, local coordinate frames, physical groups, and bidirectional `ExternalIdMap`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use kernel::telemetry::KernelResult;
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ElemId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PropertyId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MaterialId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FrameId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GroupId(pub u32);
+
+/// Supported v0.1 solid element topologies following canonical VTK/CGNS node ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CellType {
+    Tri3,
+    Quad4,
+    Quad8,
+    Tet4,
+    Tet10,
+    Hex8,
+    Hex20,
+}
+
+const TRI3_COORDS: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+const QUAD4_COORDS: [[f64; 3]; 4] = [
+    [-1.0, -1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+];
+const QUAD8_COORDS: [[f64; 3]; 8] = [
+    [-1.0, -1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [-1.0, 0.0, 0.0],
+];
+const TET4_COORDS: [[f64; 3]; 4] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
+const TET10_COORDS: [[f64; 3]; 10] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.5, 0.0, 0.0],
+    [0.5, 0.5, 0.0],
+    [0.0, 0.5, 0.0],
+    [0.0, 0.0, 0.5],
+    [0.5, 0.0, 0.5],
+    [0.0, 0.5, 0.5],
+];
+const HEX8_COORDS: [[f64; 3]; 8] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, 1.0, -1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+];
+const HEX20_COORDS: [[f64; 3]; 20] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, 1.0, -1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, -1.0, 1.0],
+    [1.0, 0.0, 1.0],
+    [0.0, 1.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+];
+
+const TRI3_FACES: [&[usize]; 3] = [&[0, 1], &[1, 2], &[2, 0]];
+const QUAD4_FACES: [&[usize]; 4] = [&[0, 1], &[1, 2], &[2, 3], &[3, 0]];
+const QUAD8_FACES: [&[usize]; 4] = [&[0, 1, 4], &[1, 2, 5], &[2, 3, 6], &[3, 0, 7]];
+const TET4_FACES: [&[usize]; 4] = [&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
+const TET10_FACES: [&[usize]; 4] = [
+    &[0, 2, 1, 6, 5, 4],
+    &[0, 1, 3, 4, 8, 7],
+    &[1, 2, 3, 5, 9, 8],
+    &[2, 0, 3, 6, 7, 9],
+];
+const HEX8_FACES: [&[usize]; 6] = [
+    &[0, 3, 2, 1],
+    &[4, 5, 6, 7],
+    &[0, 1, 5, 4],
+    &[1, 2, 6, 5],
+    &[2, 3, 7, 6],
+    &[3, 0, 4, 7],
+];
+const HEX20_FACES: [&[usize]; 6] = [
+    &[0, 3, 2, 1, 11, 10, 9, 8],
+    &[4, 5, 6, 7, 12, 13, 14, 15],
+    &[0, 1, 5, 4, 8, 17, 12, 16],
+    &[1, 2, 6, 5, 9, 18, 13, 17],
+    &[2, 3, 7, 6, 10, 19, 14, 18],
+    &[3, 0, 4, 7, 11, 16, 15, 19],
+];
+
+impl CellType {
+    pub fn num_nodes(&self) -> usize {
+        match self {
+            Self::Tri3 => 3,
+            Self::Quad4 => 4,
+            Self::Quad8 => 8,
+            Self::Tet4 => 4,
+            Self::Tet10 => 10,
+            Self::Hex8 => 8,
+            Self::Hex20 => 20,
+        }
+    }
+
+    pub fn dimension(&self) -> usize {
+        match self {
+            Self::Tri3 | Self::Quad4 | Self::Quad8 => 2,
+            Self::Tet4 | Self::Tet10 | Self::Hex8 | Self::Hex20 => 3,
+        }
+    }
+
+    /// Standard VTK cell type ID for Binary VTU export.
+    pub fn vtk_cell_type_id(&self) -> u8 {
+        match self {
+            Self::Tri3 => 5,
+            Self::Quad4 => 9,
+            Self::Quad8 => 23,
+            Self::Tet4 => 10,
+            Self::Tet10 => 24,
+            Self::Hex8 => 12,
+            Self::Hex20 => 25,
+        }
+    }
+
+    /// Canonical VTK reference-element node coordinates.
+    pub fn reference_node_coords(&self) -> &'static [[f64; 3]] {
+        match self {
+            Self::Tri3 => &TRI3_COORDS,
+            Self::Quad4 => &QUAD4_COORDS,
+            Self::Quad8 => &QUAD8_COORDS,
+            Self::Tet4 => &TET4_COORDS,
+            Self::Tet10 => &TET10_COORDS,
+            Self::Hex8 => &HEX8_COORDS,
+            Self::Hex20 => &HEX20_COORDS,
+        }
+    }
+
+    /// Canonical outward-oriented boundary edges (2D) or faces (3D).
+    pub fn canonical_faces(&self) -> &'static [&'static [usize]] {
+        match self {
+            Self::Tri3 => &TRI3_FACES,
+            Self::Quad4 => &QUAD4_FACES,
+            Self::Quad8 => &QUAD8_FACES,
+            Self::Tet4 => &TET4_FACES,
+            Self::Tet10 => &TET10_FACES,
+            Self::Hex8 => &HEX8_FACES,
+            Self::Hex20 => &HEX20_FACES,
+        }
+    }
+}
+
+/// Contiguous element block bucketed by `(CellType, PropertyId)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementBlock {
+    pub cell_type: CellType,
+    pub property_id: PropertyId,
+    pub elem_ids: Vec<ElemId>,
+    /// Flat row-major connectivity of length `elem_ids.len() * cell_type.num_nodes()`.
+    pub connectivity: Vec<NodeId>,
+}
+
+impl ElementBlock {
+    pub fn new(cell_type: CellType, property_id: PropertyId) -> Self {
+        Self {
+            cell_type,
+            property_id,
+            elem_ids: Vec::new(),
+            connectivity: Vec::new(),
+        }
+    }
+
+    pub fn push_element(&mut self, elem_id: ElemId, nodes: &[NodeId]) -> KernelResult<()> {
+        if nodes.len() != self.cell_type.num_nodes() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "CellType {:?} requires {} nodes, got {}",
+                    self.cell_type,
+                    self.cell_type.num_nodes(),
+                    nodes.len()
+                ),
+            ));
+        }
+        self.elem_ids.push(elem_id);
+        self.connectivity.extend_from_slice(nodes);
+        Ok(())
+    }
+
+    pub fn num_elems(&self) -> usize {
+        self.elem_ids.len()
+    }
+
+    pub fn nodes_of(&self, local_idx: usize) -> &[NodeId] {
+        let npe = self.cell_type.num_nodes();
+        let start = local_idx * npe;
+        &self.connectivity[start..start + npe]
+    }
+
+    pub fn validate(&self, num_nodes: usize) -> KernelResult<()> {
+        let expected = self.elem_ids.len() * self.cell_type.num_nodes();
+        if self.connectivity.len() != expected {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "ElementBlock connectivity length {} != num_elems * nodes_per_elem ({})",
+                    self.connectivity.len(),
+                    expected
+                ),
+            ));
+        }
+        for &nid in &self.connectivity {
+            if nid.0 >= num_nodes {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Node index {} out of bounds (num_nodes = {})", nid.0, num_nodes),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Coordinate frame geometry type (maps cleanly to `.bdf` `CORD2R/C/S`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameKind {
+    Rectangular,
+    Cylindrical,
+    Spherical,
+}
+
+/// Local coordinate frame attached to nodes (`CD`) or geometry definition (`CP`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LocalFrame {
+    pub id: FrameId,
+    pub kind: FrameKind,
+    pub origin: [f64; 3],
+    /// Orthonormal basis vectors `[e1, e2, e3]` expressed in global Cartesian coordinates.
+    pub axes: [[f64; 3]; 3],
+}
+
+impl LocalFrame {
+    pub fn global() -> Self {
+        Self {
+            id: FrameId(0),
+            kind: FrameKind::Rectangular,
+            origin: [0.0, 0.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    /// Returns the local-to-global orthogonal basis `[e1, e2, e3]` at a global point `point`.
+    pub fn basis_at(&self, point: [f64; 3]) -> [[f64; 3]; 3] {
+        match self.kind {
+            FrameKind::Rectangular => self.axes,
+            FrameKind::Cylindrical => {
+                let d = [
+                    point[0] - self.origin[0],
+                    point[1] - self.origin[1],
+                    point[2] - self.origin[2],
+                ];
+                let x_loc = dot3(d, self.axes[0]);
+                let y_loc = dot3(d, self.axes[1]);
+                let r = (x_loc * x_loc + y_loc * y_loc).sqrt();
+                if r <= 1e-15 {
+                    return self.axes;
+                }
+                let c = x_loc / r;
+                let s = y_loc / r;
+                let er = add_scaled3(self.axes[0], c, self.axes[1], s);
+                let et = add_scaled3(self.axes[0], -s, self.axes[1], c);
+                [er, et, self.axes[2]]
+            }
+            FrameKind::Spherical => {
+                let d = [
+                    point[0] - self.origin[0],
+                    point[1] - self.origin[1],
+                    point[2] - self.origin[2],
+                ];
+                let x_loc = dot3(d, self.axes[0]);
+                let y_loc = dot3(d, self.axes[1]);
+                let z_loc = dot3(d, self.axes[2]);
+                let rho = (x_loc * x_loc + y_loc * y_loc + z_loc * z_loc).sqrt();
+                let r_xy = (x_loc * x_loc + y_loc * y_loc).sqrt();
+                if rho <= 1e-15 || r_xy <= 1e-15 {
+                    return self.axes;
+                }
+                let cp = x_loc / r_xy;
+                let sp = y_loc / r_xy;
+                let ct = z_loc / rho;
+                let st = r_xy / rho;
+                let e_phi = add_scaled3(self.axes[0], -sp, self.axes[1], cp);
+                let e_xy = add_scaled3(self.axes[0], cp, self.axes[1], sp);
+                let e_r = add_scaled3(e_xy, st, self.axes[2], ct);
+                let e_theta = add_scaled3(e_xy, ct, self.axes[2], -st);
+                [e_r, e_theta, e_phi]
+            }
+        }
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn add_scaled3(a: [f64; 3], sa: f64, b: [f64; 3], sb: f64) -> [f64; 3] {
+    [
+        a[0] * sa + b[0] * sb,
+        a[1] * sa + b[1] * sb,
+        a[2] * sa + b[2] * sb,
+    ]
+}
+
+/// Named node/element group carrying semantic names and aliases (e.g. `$ HMNAME`, `$ ANSA_NAME`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub nodes: Vec<NodeId>,
+    pub elements: Vec<ElemId>,
+}
+
+/// Bidirectional mapping between internal dense IDs and original external `.bdf`/`.inp` IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalIdMap {
+    pub node_int_to_ext: Vec<i64>,
+    pub node_ext_to_int: HashMap<i64, NodeId>,
+    pub elem_int_to_ext: Vec<i64>,
+    pub elem_ext_to_int: HashMap<i64, ElemId>,
+    pub prop_int_to_ext: BTreeMap<PropertyId, i64>,
+    pub prop_ext_to_int: HashMap<i64, PropertyId>,
+    pub mat_int_to_ext: BTreeMap<MaterialId, i64>,
+    pub mat_ext_to_int: HashMap<i64, MaterialId>,
+}
+
+impl ExternalIdMap {
+    /// Creates a 1-based external ID mapping (`internal i <-> external i + 1`).
+    pub fn one_based(num_nodes: usize, num_elems: usize) -> Self {
+        let mut map = Self::default();
+        for i in 0..num_nodes {
+            let ext = (i + 1) as i64;
+            map.node_int_to_ext.push(ext);
+            map.node_ext_to_int.insert(ext, NodeId(i));
+        }
+        for i in 0..num_elems {
+            let ext = (i + 1) as i64;
+            map.elem_int_to_ext.push(ext);
+            map.elem_ext_to_int.insert(ext, ElemId(i));
+        }
+        map
+    }
+
+    pub fn external_node_id(&self, id: NodeId) -> Option<i64> {
+        self.node_int_to_ext.get(id.0).copied()
+    }
+
+    pub fn internal_node_id(&self, ext: i64) -> Option<NodeId> {
+        self.node_ext_to_int.get(&ext).copied()
+    }
+
+    pub fn external_elem_id(&self, id: ElemId) -> Option<i64> {
+        self.elem_int_to_ext.get(id.0).copied()
+    }
+
+    pub fn internal_elem_id(&self, ext: i64) -> Option<ElemId> {
+        self.elem_ext_to_int.get(&ext).copied()
+    }
+}
+
+/// Format-agnostic mesh intermediate representation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeshIR {
+    pub coords: Vec<[f64; 3]>,
+    pub blocks: Vec<ElementBlock>,
+    pub groups: Vec<PhysicalGroup>,
+    pub frames: BTreeMap<FrameId, LocalFrame>,
+    pub node_frames: BTreeMap<NodeId, FrameId>,
+    pub external_ids: ExternalIdMap,
+    pub units_tag: Option<String>,
+}
+
+impl MeshIR {
+    pub fn num_nodes(&self) -> usize {
+        self.coords.len()
+    }
+
+    pub fn num_elements(&self) -> usize {
+        self.blocks.iter().map(ElementBlock::num_elems).sum()
+    }
+
+    pub fn coord(&self, node: NodeId) -> [f64; 3] {
+        self.coords[node.0]
+    }
+
+    pub fn group_by_name(&self, name: &str) -> Option<&PhysicalGroup> {
+        self.groups
+            .iter()
+            .find(|g| g.name == name || g.aliases.iter().any(|a| a == name))
+    }
+
+    /// Validates coordinates, element block connectivities, unique element IDs, and node frames.
+    pub fn validate(&self) -> KernelResult<()> {
+        for (idx, c) in self.coords.iter().enumerate() {
+            if c.iter().any(|v| !v.is_finite()) {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Node {} has non-finite coordinates", idx),
+                ));
+            }
+        }
+        let mut seen_elems = HashSet::new();
+        for block in &self.blocks {
+            block.validate(self.coords.len())?;
+            for &eid in &block.elem_ids {
+                if !seen_elems.insert(eid) {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Duplicate ElemId {:?}", eid),
+                    ));
+                }
+            }
+        }
+        for (&nid, &fid) in &self.node_frames {
+            if nid.0 >= self.coords.len() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("node_frames references invalid NodeId {:?}", nid),
+                ));
+            }
+            if !self.frames.contains_key(&fid) {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("node_frames references missing FrameId {:?}", fid),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vtk_canonical_cells_have_consistent_coords_and_outward_faces() {
+        let all_cells = [
+            CellType::Tri3,
+            CellType::Quad4,
+            CellType::Quad8,
+            CellType::Tet4,
+            CellType::Tet10,
+            CellType::Hex8,
+            CellType::Hex20,
+        ];
+        for ct in all_cells {
+            let coords = ct.reference_node_coords();
+            assert_eq!(coords.len(), ct.num_nodes());
+
+            // Centroid of reference element.
+            let mut centroid = [0.0; 3];
+            for c in coords {
+                for k in 0..3 {
+                    centroid[k] += c[k] / (coords.len() as f64);
+                }
+            }
+
+            for face in ct.canonical_faces() {
+                for &idx in *face {
+                    assert!(idx < ct.num_nodes());
+                }
+                if ct.dimension() == 3 {
+                    let p0 = coords[face[0]];
+                    let p1 = coords[face[1]];
+                    let p2 = coords[face[2]];
+                    let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    let n = [
+                        u[1] * v[2] - u[2] * v[1],
+                        u[2] * v[0] - u[0] * v[2],
+                        u[0] * v[1] - u[1] * v[0],
+                    ];
+                    let to_face = [p0[0] - centroid[0], p0[1] - centroid[1], p0[2] - centroid[2]];
+                    assert!(
+                        dot3(n, to_face) > 0.0,
+                        "Face {:?} of {:?} is not outward-oriented",
+                        face,
+                        ct
+                    );
+                }
+            }
+        }
+    }
+}
