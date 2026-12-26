@@ -621,7 +621,9 @@ pub fn run_verified_pass<S>(
         match v.verify(pass.id(), declared, &before, &ctx.versions, state)? {
             VerificationOutcome::Consistent => {}
             VerificationOutcome::UndeclaredMutation { conservative_layer } => {
-                ctx.versions = before.bump_from(conservative_layer);
+                // Strictly monotonic: bump from current ctx.versions so any layers already
+                // mutated during pass.run (e.g., rhs or an earlier layer) are never rewound.
+                ctx.versions = ctx.versions.bump_from(conservative_layer);
                 // Conservative invalidation: discard pass's over-optimistic preservation claims.
                 preserved = PreservedAnalyses::none();
             }
@@ -742,5 +744,55 @@ mod tests {
         let evicted = run_verified_pass(&SneakyPass, &mut state, &mut ctx, Some(&verifier)).unwrap();
         assert_eq!(evicted, vec![key]);
         assert_ne!(ctx.versions.topology, old_topo);
+    }
+
+    struct PartialBumpPass;
+    impl Pass<u64> for PartialBumpPass {
+        fn id(&self) -> &str {
+            "partial_bump"
+        }
+        fn declared_invalidated_layer(&self) -> Option<VersionLayer> {
+            Some(VersionLayer::RhsOnly)
+        }
+        fn run(&self, state: &mut u64, ctx: &mut PassContext) -> KernelResult<PreservedAnalyses> {
+            *state += 1;
+            ctx.versions = ctx.versions.bump_topology().bump_rhs_only();
+            Ok(PreservedAnalyses::all())
+        }
+    }
+
+    struct PatternFallbackVerifier;
+    impl VerifierPass<u64> for PatternFallbackVerifier {
+        fn verify(
+            &self,
+            _pass_id: &str,
+            _declared: Option<VersionLayer>,
+            _before: &VersionChain,
+            _after: &VersionChain,
+            _state: &u64,
+        ) -> KernelResult<VerificationOutcome> {
+            Ok(VerificationOutcome::UndeclaredMutation {
+                conservative_layer: VersionLayer::Pattern,
+            })
+        }
+    }
+
+    #[test]
+    fn verifier_conservative_invalidation_never_rewinds_earlier_or_rhs_bumps() {
+        let mut ctx = PassContext::new(VersionChain::new());
+        let before = ctx.versions;
+        let mut state = 0u64;
+        run_verified_pass(
+            &PartialBumpPass,
+            &mut state,
+            &mut ctx,
+            Some(&PatternFallbackVerifier),
+        )
+        .unwrap();
+        // Topology and rhs bumped during pass.run must NOT be rewound to `before`!
+        assert_ne!(ctx.versions.topology, before.topology);
+        assert_ne!(ctx.versions.rhs, before.rhs);
+        assert_ne!(ctx.versions.pattern, before.pattern);
+        assert_ne!(ctx.versions.numeric, before.numeric);
     }
 }

@@ -945,7 +945,7 @@ impl CscMatrix {
         CsrMatrix::from_triplets(self.nrows, self.ncols, self.storage, &triplets)
     }
 
-    /// Infinity norm `||A||_inf = max_i sum_j |A_ij|`.
+    /// Infinity norm `||A||_inf = max_i sum_j |A_ij|`. Propagates `NaN` if any entry is `NaN`.
     pub fn norm_inf(&self) -> f64 {
         let mut row_sums = vec![0.0; self.nrows];
         for j in 0..self.ncols {
@@ -958,7 +958,9 @@ impl CscMatrix {
                 }
             }
         }
-        row_sums.into_iter().fold(0.0_f64, f64::max)
+        row_sums
+            .into_iter()
+            .fold(0.0_f64, |acc, v| if acc.is_nan() || v.is_nan() { f64::NAN } else { acc.max(v) })
     }
 
     /// Explicit device transfer boundary. v0.1 supports CPU only.
@@ -1486,5 +1488,18 @@ mod tests {
         .unwrap();
         assert_eq!(empty.nnz(), 0);
         assert!(empty.to_device(DeviceKind::Cuda(0)).is_err());
+
+        // norm_inf must propagate NaN rather than silently swallowing it.
+        let nan_mat = CscMatrix::try_new(
+            2,
+            2,
+            MatrixStorage::General,
+            DeviceKind::Cpu,
+            vec![0, 1, 2],
+            vec![0, 1],
+            vec![f64::NAN, 1.0],
+        )
+        .unwrap();
+        assert!(nan_mat.norm_inf().is_nan());
     }
 }

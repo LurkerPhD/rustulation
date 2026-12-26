@@ -211,7 +211,15 @@ pub fn global_norm_l2_f64(
     Ok(global_dot_f64(comm, map, a, a)?.sqrt())
 }
 
-/// Global infinity norm over owned entries only.
+fn max_propagate_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// Global infinity norm over owned entries only. Propagates `NaN` rather than dropping it.
 pub fn global_norm_inf_f64(
     comm: &dyn CommBackend,
     map: &PartitionedIndexMap,
@@ -221,7 +229,7 @@ pub fn global_norm_inf_f64(
     let local_max = a_owned
         .iter()
         .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
+        .fold(0.0_f64, max_propagate_nan);
     comm.all_reduce_max_f64(local_max)
 }
 
@@ -364,7 +372,7 @@ impl CommBackend for MockMultiRank {
                 .scalar_slots
                 .iter()
                 .copied()
-                .fold(f64::NEG_INFINITY, f64::max)
+                .fold(f64::NEG_INFINITY, max_propagate_nan)
         };
         self.barrier.wait();
         Ok(max_val)
@@ -551,5 +559,27 @@ mod tests {
         let map = PartitionedIndexMap::try_new(0, 2, vec![0], vec![(1, 1)]).unwrap();
         let mut buf = vec![1.0, 0.0];
         assert!(SerialComm.halo_exchange_f64(&map, &mut buf).is_err());
+    }
+
+    #[test]
+    fn norm_inf_and_all_reduce_max_propagate_nan() {
+        let serial_map = PartitionedIndexMap::serial(2);
+        let res = global_norm_inf_f64(&SerialComm, &serial_map, &[f64::NAN, 3.0]).unwrap();
+        assert!(res.is_nan());
+
+        let world = MockMultiRank::new_world(2).unwrap();
+        let handles: Vec<_> = world
+            .into_iter()
+            .enumerate()
+            .map(|(r, comm)| {
+                thread::spawn(move || {
+                    let local = if r == 0 { f64::NAN } else { 5.0 };
+                    comm.all_reduce_max_f64(local).unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap().is_nan());
+        }
     }
 }

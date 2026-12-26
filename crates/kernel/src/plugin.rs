@@ -460,11 +460,14 @@ impl PluginRegistry {
 
         let reasons = check_pair_reasons(system, solver_cap, precond_cap.map(|(_, c)| c));
         if reasons.is_empty() {
+            let needs_spd_precond = solver_cap.required_precond
+                == PrecondRequirement::SymmetricPositiveDefinite
+                || (solver_cap.is_iterative
+                    && system.precond_requirement == PrecondRequirement::SymmetricPositiveDefinite);
             return Ok(CompatibilityDecision {
                 solver_id: solver_id.to_string(),
                 precond_id: precond_id.map(str::to_string),
-                uses_identity_precond: precond_id.is_none()
-                    && solver_cap.required_precond == PrecondRequirement::SymmetricPositiveDefinite,
+                uses_identity_precond: precond_id.is_none() && needs_spd_precond,
             });
         }
 
@@ -525,8 +528,12 @@ impl PluginRegistry {
             }
         }
 
-        // If SPD preconditioner requirement failed on the requested solver, suggest identity or SPD preconditioners.
-        if requested_solver_cap.required_precond == PrecondRequirement::SymmetricPositiveDefinite {
+        // If SPD preconditioner requirement failed on the requested solver/system, suggest identity or SPD preconditioners.
+        let needs_spd_precond = requested_solver_cap.required_precond
+            == PrecondRequirement::SymmetricPositiveDefinite
+            || (requested_solver_cap.is_iterative
+                && system.precond_requirement == PrecondRequirement::SymmetricPositiveDefinite);
+        if needs_spd_precond {
             if requested_precond_id.is_some()
                 && check_pair_reasons(system, requested_solver_cap, None).is_empty()
             {
@@ -713,7 +720,8 @@ fn check_pair_reasons(
         }
     }
 
-    // Preconditioner compatibility checks (e.g., MINRES requires SPD precond; None = identity is SPD).
+    // Preconditioner compatibility checks enforcing BOTH solver.required_precond AND
+    // system.precond_requirement. Unknown cannot act as a verified compatibility guarantee.
     match solver.required_precond {
         PrecondRequirement::SymmetricPositiveDefinite => {
             if let Some(pcap) = precond {
@@ -728,6 +736,36 @@ fn check_pair_reasons(
         PrecondRequirement::None => {
             if precond.is_some() {
                 reasons.push("direct solver does not accept a preconditioner".to_string());
+            }
+        }
+        PrecondRequirement::Any => {}
+        PrecondRequirement::Unknown => {
+            if precond.is_some() {
+                reasons.push(
+                    "solver declares PrecondRequirement::Unknown; unknown preconditioner contract cannot verify supplied preconditioner"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    match system.precond_requirement {
+        PrecondRequirement::SymmetricPositiveDefinite => {
+            if let Some(pcap) = precond {
+                if !pcap.guaranteed_spd {
+                    reasons.push(
+                        "system requires an SPD preconditioner (or None for identity), but supplied preconditioner is not guaranteed SPD"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        PrecondRequirement::None => {
+            if precond.is_some() {
+                reasons.push(
+                    "system declares PrecondRequirement::None; no preconditioner is allowed"
+                        .to_string(),
+                );
             }
         }
         PrecondRequirement::Any | PrecondRequirement::Unknown => {}
@@ -1073,5 +1111,81 @@ mod tests {
                 .as_str(),
             ErrorCode::CAPABILITY_MISMATCH
         );
+    }
+
+    #[test]
+    fn system_precond_requirement_and_unknown_solver_precond_enforced() {
+        let mut reg = sample_registry();
+        reg.register(make_solver_desc(
+            "solver.gmres_any",
+            SolverCapability {
+                supported_symmetries: vec![Symmetry::Unsymmetric, Symmetry::Symmetric],
+                supported_definiteness: vec![
+                    ExpectedDefiniteness::PositiveDefinite,
+                    ExpectedDefiniteness::Indefinite,
+                    ExpectedDefiniteness::Unknown,
+                ],
+                supports_partial_pivoting: false,
+                supports_block_2x2_pivoting: false,
+                required_precond: PrecondRequirement::Any,
+                supported_storages: vec![MatrixStorage::General],
+                supported_devices: vec![DeviceKind::Cpu],
+                is_iterative: true,
+            },
+        ))
+        .unwrap();
+        reg.register(make_solver_desc(
+            "solver.iter_unknown_pc",
+            SolverCapability {
+                supported_symmetries: vec![Symmetry::Symmetric],
+                supported_definiteness: vec![ExpectedDefiniteness::PositiveDefinite],
+                supports_partial_pivoting: false,
+                supports_block_2x2_pivoting: false,
+                required_precond: PrecondRequirement::Unknown,
+                supported_storages: vec![MatrixStorage::General],
+                supported_devices: vec![DeviceKind::Cpu],
+                is_iterative: true,
+            },
+        ))
+        .unwrap();
+
+        let sys_spd_pc = SystemProperties {
+            symmetry: Symmetry::Symmetric,
+            expected_definiteness: ExpectedDefiniteness::PositiveDefinite,
+            precond_requirement: PrecondRequirement::SymmetricPositiveDefinite,
+            storage: MatrixStorage::General,
+            dim: Some((4, 4)),
+            ..Default::default()
+        };
+
+        // System requires SPD preconditioner: non-SPD preconditioner MUST be rejected even for solver with Any!
+        let err = reg
+            .validate_solver_compatibility(
+                &sys_spd_pc,
+                "solver.gmres_any",
+                Some("precond.ilu0_non_spd"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), ErrorCode::CAPABILITY_MISMATCH);
+        assert!(err
+            .suggestions
+            .iter()
+            .any(|s| s.plugin_id.as_deref() == Some("precond.jacobi_spd")));
+
+        // Identity (None) on iterative solver with system SPD requirement sets uses_identity_precond.
+        let decision = reg
+            .validate_solver_compatibility(&sys_spd_pc, "solver.gmres_any", None)
+            .unwrap();
+        assert!(decision.uses_identity_precond);
+
+        // Solver declaring Unknown precond requirement rejects arbitrary preconditioner.
+        let err_unk = reg
+            .validate_solver_compatibility(
+                &sys_spd_pc,
+                "solver.iter_unknown_pc",
+                Some("precond.jacobi_spd"),
+            )
+            .unwrap_err();
+        assert_eq!(err_unk.code.as_str(), ErrorCode::CAPABILITY_MISMATCH);
     }
 }

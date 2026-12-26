@@ -308,18 +308,20 @@ impl DagGraph {
             adj[e.from.0].push(e.to.0);
         }
 
-        for pair in collective_ids.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if !is_reachable(&adj, a, b) && !is_reachable(&adj, b, a) {
-                return Err(DiagnosticError::new(
-                    ErrorDomain::DAG,
-                    ErrorCode::COMM_ORDER_VIOLATION,
-                    format!(
-                        "Collective comm nodes {:?} and {:?} lack a serial dependency edge",
-                        DagNodeId(a),
-                        DagNodeId(b)
-                    ),
-                ));
+        for i in 0..collective_ids.len() {
+            for j in (i + 1)..collective_ids.len() {
+                let (a, b) = (collective_ids[i], collective_ids[j]);
+                if !is_reachable(&adj, a, b) && !is_reachable(&adj, b, a) {
+                    return Err(DiagnosticError::new(
+                        ErrorDomain::DAG,
+                        ErrorCode::COMM_ORDER_VIOLATION,
+                        format!(
+                            "Collective comm nodes {:?} and {:?} lack a serial dependency edge",
+                            DagNodeId(a),
+                            DagNodeId(b)
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
@@ -423,5 +425,31 @@ mod tests {
             .unwrap();
         let waves = st_dag.parallel_waves().unwrap();
         assert_eq!(waves, vec![vec![s0], vec![s1]]);
+    }
+
+    #[test]
+    fn validate_comm_serialization_rejects_non_total_order_v_shape() {
+        // Construct c0 -> c1 <- c2 where c0 and c2 are unordered despite consecutive pairs being connected.
+        let mut dag = DagGraph {
+            nodes: vec![
+                DagNodeSpec::new("c0").with_comm(CommSideEffect::Collective),
+                DagNodeSpec::new("c1").with_comm(CommSideEffect::Collective),
+                DagNodeSpec::new("c2").with_comm(CommSideEffect::Collective),
+            ],
+            edges: BTreeSet::new(),
+            last_collective: None,
+        };
+        dag.edges.insert(DagEdge {
+            from: DagNodeId(0),
+            to: DagNodeId(1),
+            kind: DagEdgeKind::Explicit,
+        });
+        dag.edges.insert(DagEdge {
+            from: DagNodeId(2),
+            to: DagNodeId(1),
+            kind: DagEdgeKind::Explicit,
+        });
+        let err = dag.validate_comm_serialization().unwrap_err();
+        assert_eq!(err.code.as_str(), ErrorCode::COMM_ORDER_VIOLATION);
     }
 }

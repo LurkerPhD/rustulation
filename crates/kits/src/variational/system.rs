@@ -275,21 +275,44 @@ pub struct EquilibriumMetrics {
     pub moment_error: f64,
 }
 
+fn max_propagate_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 /// Computes normalized force and moment equilibrium errors `e_F` and `e_M` per §7.2.
 ///
 /// Each entry in `nodal_actions` is `(position_x, force_F, moment_M)` containing ALL
 /// external loads and recovered support reactions in a common global Cartesian frame.
+/// Rejects any non-finite input or result per §7.2.
 pub fn compute_equilibrium_metrics(
     origin: [f64; 3],
     nodal_actions: &[([f64; 3], [f64; 3], [f64; 3])],
     char_force_f0: f64,
     char_length_l0: f64,
 ) -> KernelResult<EquilibriumMetrics> {
+    if !char_force_f0.is_finite() || !char_length_l0.is_finite() {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Characteristic force F0 and length L0 must be finite",
+        ));
+    }
     if char_force_f0 <= 0.0 || char_length_l0 <= 0.0 {
         return Err(domain_error(
             DOMAIN_VARIATIONAL,
             DomainErrorCode::InvalidMaterialParams,
             "Characteristic force F0 and length L0 must be strictly positive",
+        ));
+    }
+    if origin.iter().any(|v| !v.is_finite()) {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite origin coordinate in compute_equilibrium_metrics",
         ));
     }
 
@@ -299,6 +322,16 @@ pub fn compute_equilibrium_metrics(
     let mut m_abs_sum = 0.0;
 
     for &(x, f, m) in nodal_actions {
+        if x.iter().any(|v| !v.is_finite())
+            || f.iter().any(|v| !v.is_finite())
+            || m.iter().any(|v| !v.is_finite())
+        {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite position, force, or moment in compute_equilibrium_metrics",
+            ));
+        }
         let r = [x[0] - origin[0], x[1] - origin[1], x[2] - origin[2]];
         let rxf = [
             r[1] * f[2] - r[2] * f[1],
@@ -319,6 +352,13 @@ pub fn compute_equilibrium_metrics(
 
     let force_error = f_norm / char_force_f0.max(f_abs_sum);
     let moment_error = m_norm / (char_force_f0 * char_length_l0).max(m_abs_sum);
+    if !force_error.is_finite() || !moment_error.is_finite() {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite equilibrium metric computed",
+        ));
+    }
 
     Ok(EquilibriumMetrics {
         force_sum: f_sum,
@@ -329,22 +369,56 @@ pub fn compute_equilibrium_metrics(
 }
 
 /// Linear system backward error `||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)` per §7.2.
+///
+/// Rejects dimension mismatches and any non-finite entries in `a`, `x`, `b`, or the result.
 pub fn linear_backward_error(a: &CscMatrix, x: &[f64], b: &[f64]) -> KernelResult<f64> {
+    if b.len() != a.nrows() {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::InvalidTopology,
+            format!("RHS length {} != A.nrows() {}", b.len(), a.nrows()),
+        ));
+    }
+    if a.values().iter().any(|v| !v.is_finite())
+        || x.iter().any(|v| !v.is_finite())
+        || b.iter().any(|v| !v.is_finite())
+    {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite entry in A, x, or b during linear_backward_error",
+        ));
+    }
     let mut ax = vec![0.0; a.nrows()];
     a.spmv(x, &mut ax)?;
     let res_inf = ax
         .iter()
         .zip(b.iter())
         .map(|(v, bi)| (v - bi).abs())
-        .fold(0.0_f64, f64::max);
+        .fold(0.0_f64, max_propagate_nan);
     let a_inf = a.norm_inf();
-    let x_inf = x.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let b_inf = b.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let x_inf = x.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
+    let b_inf = b.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
     let denom = a_inf * x_inf + b_inf;
+    if !res_inf.is_finite() || !denom.is_finite() {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite residual or denominator in linear_backward_error",
+        ));
+    }
     if denom == 0.0 && res_inf == 0.0 {
         return Ok(0.0);
     }
-    Ok(res_inf / denom)
+    let err = res_inf / denom;
+    if !err.is_finite() {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite backward error computed",
+        ));
+    }
+    Ok(err)
 }
 
 #[cfg(test)]
@@ -466,5 +540,55 @@ mod tests {
         let lambda_m = [-10.0];
         let r_s = compute_support_reactions(&f_int, &f_ext, Some(&c_m), Some(&lambda_m)).unwrap();
         assert_eq!(r_s, vec![-10.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn backward_error_and_equilibrium_reject_non_finite_and_len_mismatch() {
+        let eye2 = CscMatrix::from_triplets(
+            2,
+            2,
+            MatrixStorage::General,
+            &[(0, 0, 1.0), (1, 1, 1.0)],
+        )
+        .unwrap();
+
+        // NaN in x MUST fail with NonFiniteValue, never return Ok(0.0).
+        let err_nan_x = linear_backward_error(&eye2, &[f64::NAN, 0.0], &[1.0, 0.0]).unwrap_err();
+        assert_eq!(err_nan_x.code.as_str(), DomainErrorCode::NonFiniteValue.as_str());
+
+        // Inf in b MUST fail with NonFiniteValue.
+        let err_inf_b = linear_backward_error(&eye2, &[1.0, 0.0], &[f64::INFINITY, 0.0]).unwrap_err();
+        assert_eq!(err_inf_b.code.as_str(), DomainErrorCode::NonFiniteValue.as_str());
+
+        // Mismatched b length MUST fail.
+        assert!(linear_backward_error(&eye2, &[1.0, 0.0], &[1.0]).is_err());
+
+        // Non-finite F0, L0, origin, or nodal actions MUST fail with NonFiniteValue.
+        assert_eq!(
+            compute_equilibrium_metrics([0.0; 3], &[], f64::NAN, 1.0)
+                .unwrap_err()
+                .code
+                .as_str(),
+            DomainErrorCode::NonFiniteValue.as_str()
+        );
+        assert_eq!(
+            compute_equilibrium_metrics([0.0; 3], &[], 1.0, f64::INFINITY)
+                .unwrap_err()
+                .code
+                .as_str(),
+            DomainErrorCode::NonFiniteValue.as_str()
+        );
+        assert_eq!(
+            compute_equilibrium_metrics(
+                [0.0; 3],
+                &[([0.0; 3], [f64::NAN, 0.0, 0.0], [0.0; 3])],
+                1.0,
+                1.0
+            )
+            .unwrap_err()
+            .code
+            .as_str(),
+            DomainErrorCode::NonFiniteValue.as_str()
+        );
     }
 }
