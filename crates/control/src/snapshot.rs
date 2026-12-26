@@ -3,6 +3,7 @@
 //! and parallel `batch_evaluate` (§3.4, §6.2).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -13,14 +14,21 @@ use kernel::session::{
     compute_thread_budget, Budget, CancellationToken, RetentionPolicy, SnapshotId,
     ThreadBudgetPlan,
 };
-use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, EventSink, KernelResult};
+use kernel::telemetry::{
+    DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult,
+};
 use kits::variational::CaseIR;
-use plugin_io::{CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore, MemoryProbeSink};
+use plugin_io::{
+    CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore, MemoryProbeSink,
+    SqliteSessionStore,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::error::{control_error, control_error_code};
 use crate::evaluation::{
-    evaluate_target, BatchCandidate, BatchTrialRow, GoldenTarget, TrialStatus, TrialTable,
+    evaluate_target, evaluate_target_for_step, BatchCandidate, BatchTrialRow, GoldenTarget,
+    TargetEvalReport, TrialStatus, TrialTable,
 };
 use crate::mutation::{
     apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
@@ -673,15 +681,39 @@ impl SnapshotTree {
     }
 }
 
+static SESSION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TeeEventSink {
+    sinks: Vec<Arc<dyn EventSink>>,
+}
+
+impl EventSink for TeeEventSink {
+    fn emit(&self, event: Event) {
+        for sink in &self.sinks {
+            sink.emit(event.clone());
+        }
+    }
+
+    fn flush(&self) -> KernelResult<()> {
+        for sink in &self.sinks {
+            sink.flush()?;
+        }
+        Ok(())
+    }
+}
+
 /// Unified stateful control-plane session owning `SnapshotTree`, `EntityRegistry`,
-/// `SolverCache`, `Budget`, and optional `EventSink`.
+/// `SolverCache`, `Budget`, optional `EventSink`, and optional `SqliteSessionStore`.
 pub struct ControlSession {
+    session_id: String,
     tree: SnapshotTree,
     registry: EntityRegistry,
     solver_cache: Arc<SolverCache>,
     default_solve_config: SubcaseSolveConfig,
     budget: Budget,
     event_sink: Option<Arc<dyn EventSink>>,
+    sqlite_store: Option<Arc<SqliteSessionStore>>,
+    control_event_seq: AtomicU64,
 }
 
 impl ControlSession {
@@ -690,14 +722,179 @@ impl ControlSession {
         base_case.validate()?;
         let registry = EntityRegistry::from_case(&base_case);
         let tree = SnapshotTree::new(base_case, "initial base model", RetentionPolicy::KeepAll);
+        let seq = SESSION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("sess_{}_{}_{}", now_epoch_ms(), std::process::id(), seq);
         Ok(Self {
+            session_id,
             tree,
             registry,
             solver_cache: Arc::new(SolverCache::new()),
             default_solve_config: SubcaseSolveConfig::default(),
             budget: Budget::default(),
             event_sink: None,
+            sqlite_store: None,
+            control_event_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Returns this session's unique identifier.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Returns the attached `SqliteSessionStore`, if any.
+    pub fn sqlite_store(&self) -> Option<&Arc<SqliteSessionStore>> {
+        self.sqlite_store.as_ref()
+    }
+
+    /// Opens (or creates) a local SQLite database at `path` and attaches it to this session.
+    ///
+    /// Once attached, the session automatically persists session creation, snapshots,
+    /// mutations (with preview diffs and before/after snapshot IDs), forks, rollbacks,
+    /// `solve_sol101` / `batch_evaluate` telemetry events, and `evaluate_target` reports.
+    pub fn attach_sqlite_store(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> KernelResult<Arc<SqliteSessionStore>> {
+        let store = Arc::new(SqliteSessionStore::open(path)?);
+        self.attach_existing_sqlite_store(Arc::clone(&store))?;
+        Ok(store)
+    }
+
+    /// Attaches an already-opened `SqliteSessionStore` (e.g. shared or in-memory) to this session.
+    pub fn attach_existing_sqlite_store(
+        &mut self,
+        store: Arc<SqliteSessionStore>,
+    ) -> KernelResult<()> {
+        let (model_name, metadata) = match self.current_case() {
+            Ok(case) => (
+                case.name.clone(),
+                json!({
+                    "num_nodes": case.mesh.num_nodes(),
+                    "num_elements": case.mesh.num_elements(),
+                    "units_tag": case.mesh.units_tag,
+                    "max_threads": self.budget.max_threads,
+                }),
+            ),
+            Err(_) => (
+                "unknown".to_string(),
+                json!({ "max_threads": self.budget.max_threads }),
+            ),
+        };
+
+        store.record_session(&self.session_id, &model_name, &metadata)?;
+
+        // Backfill all snapshots currently present in the SnapshotTree (including root snapshot).
+        for &sid in self.tree.snapshot_ids() {
+            if let Some(node) = self.tree.get(sid) {
+                let metrics = node
+                    .last_result
+                    .as_deref()
+                    .map(summarize_sol101_metrics)
+                    .unwrap_or_else(|| json!({}));
+                let version_json = serde_json::to_value(node.versions).unwrap_or_else(|_| json!({}));
+                let snap_key = self.db_snapshot_id(node.id);
+                let parent_key = node.parent_id.map(|p| self.db_snapshot_id(p));
+                store.record_snapshot(
+                    &self.session_id,
+                    &snap_key,
+                    parent_key.as_deref(),
+                    &node.message,
+                    &version_json,
+                    node.pinned,
+                    &metrics,
+                )?;
+            }
+        }
+
+        let cur_snap_key = self.db_snapshot_id(self.tree.current_id());
+        store.record_interaction(
+            &self.session_id,
+            "system",
+            "session_created",
+            &format!("Session {} attached for model '{}'", self.session_id, model_name),
+            &metadata,
+            Some(&cur_snap_key),
+        )?;
+
+        let sqlite_sink: Arc<dyn EventSink> =
+            Arc::new(store.event_sink(self.session_id.clone())?);
+        self.event_sink = match self.event_sink.take() {
+            Some(existing) => Some(Arc::new(TeeEventSink {
+                sinks: vec![existing, sqlite_sink],
+            })),
+            None => Some(sqlite_sink),
+        };
+        self.sqlite_store = Some(store);
+        Ok(())
+    }
+
+    /// Records a structured interaction in the attached SQLite store (no-op returning `Ok(None)`
+    /// if no SQLite store is attached).
+    pub fn record_interaction(
+        &self,
+        actor: &str,
+        kind: &str,
+        summary: &str,
+        payload: serde_json::Value,
+    ) -> KernelResult<Option<i64>> {
+        let Some(store) = &self.sqlite_store else {
+            return Ok(None);
+        };
+        let cur_snap = self.db_snapshot_id(self.tree.current_id());
+        let id = store.record_interaction(
+            &self.session_id,
+            actor,
+            kind,
+            summary,
+            &payload,
+            Some(&cur_snap),
+        )?;
+        Ok(Some(id))
+    }
+
+    fn db_snapshot_id(&self, id: SnapshotId) -> String {
+        format!("{}:snap_{}", self.session_id, id.0)
+    }
+
+    fn record_snapshot_in_sqlite(
+        &self,
+        snapshot_id: SnapshotId,
+        metrics: serde_json::Value,
+    ) -> KernelResult<()> {
+        let Some(store) = &self.sqlite_store else {
+            return Ok(());
+        };
+        if let Some(node) = self.tree.get(snapshot_id) {
+            let snap_key = self.db_snapshot_id(node.id);
+            let parent_key = node.parent_id.map(|p| self.db_snapshot_id(p));
+            let version_json = serde_json::to_value(node.versions).unwrap_or_else(|_| json!({}));
+            store.record_snapshot(
+                &self.session_id,
+                &snap_key,
+                parent_key.as_deref(),
+                &node.message,
+                &version_json,
+                node.pinned,
+                &metrics,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn emit_control_event(&self, kind: &str, payload: serde_json::Value) {
+        if let Some(sink) = &self.event_sink {
+            let seq = self.control_event_seq.fetch_add(1, Ordering::Relaxed);
+            sink.emit(Event {
+                seq,
+                timestamp_ms: now_epoch_ms(),
+                source: "control.session".to_string(),
+                kind: EventKind::Custom {
+                    kind: kind.to_string(),
+                    payload,
+                },
+            });
+        }
     }
 
     pub fn with_budget(mut self, budget: Budget) -> Self {
@@ -805,6 +1002,48 @@ impl ControlSession {
             .enforce_governance(&self.budget, &self.solver_cache)
     }
 
+    /// Commits an explicit child snapshot of the current HEAD with `message` and switches HEAD to it.
+    pub fn snapshot(&mut self, message: impl Into<String>) -> KernelResult<SnapshotId> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let cur_node = self.tree.get(cur_id).expect("resident").clone();
+        let case = cur_node.case.expect("resident has CaseIR");
+        let msg = message.into();
+        let new_id = self.tree.commit_child(
+            cur_id,
+            cur_node.branch_id.clone(),
+            cur_node.versions,
+            msg.clone(),
+            case,
+            cur_node.solve_configs,
+            cur_node.field_buffers,
+            cur_node.last_result.clone(),
+            None,
+        )?;
+        self.tree.current = new_id;
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        let metrics = cur_node
+            .last_result
+            .as_deref()
+            .map(summarize_sol101_metrics)
+            .unwrap_or_else(|| json!({}));
+        self.record_snapshot_in_sqlite(new_id, metrics)?;
+        self.record_interaction(
+            "control",
+            "snapshot",
+            &format!("Committed snapshot #{}: {}", new_id.0, msg),
+            json!({
+                "parent_snapshot_id": cur_id.0,
+                "snapshot_id": new_id.0,
+                "branch_id": cur_node.branch_id,
+                "message": msg,
+            }),
+        )?;
+        Ok(new_id)
+    }
+
     /// Forks a new child snapshot from `snapshot_id` and switches HEAD to the new child.
     pub fn fork(
         &mut self,
@@ -812,22 +1051,56 @@ impl ControlSession {
         branch_id: impl Into<String>,
         message: impl Into<String>,
     ) -> KernelResult<SnapshotId> {
-        let id = self.tree.fork(snapshot_id, branch_id, message)?;
+        let branch = branch_id.into();
+        let msg = message.into();
+        let id = self.tree.fork(snapshot_id, branch.clone(), msg.clone())?;
         if let Some(case) = self.tree.current().case.clone() {
             self.registry.sync_from_case(&case);
         }
         self.tree
             .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        let metrics = self
+            .tree
+            .get(id)
+            .and_then(|n| n.last_result.as_deref())
+            .map(summarize_sol101_metrics)
+            .unwrap_or_else(|| json!({}));
+        self.record_snapshot_in_sqlite(id, metrics)?;
+        self.record_interaction(
+            "control",
+            "fork",
+            &format!(
+                "Forked snapshot #{} from #{} on branch '{}': {}",
+                id.0, snapshot_id.0, branch, msg
+            ),
+            json!({
+                "parent_snapshot_id": snapshot_id.0,
+                "snapshot_id": id.0,
+                "branch_id": branch,
+                "message": msg,
+            }),
+        )?;
         Ok(id)
     }
 
     /// Rolls back HEAD to `snapshot_id` (reloading from checkpoint store if spilled;
     /// explicit error if evicted or missing).
     pub fn rollback(&mut self, snapshot_id: SnapshotId) -> KernelResult<SnapshotId> {
+        let prev_id = self.tree.current_id();
         let id = self.tree.rollback(snapshot_id)?;
         if let Some(case) = self.tree.current().case.clone() {
             self.registry.sync_from_case(&case);
         }
+        self.record_interaction(
+            "control",
+            "rollback",
+            &format!("Rolled back HEAD from snapshot #{} to #{}", prev_id.0, id.0),
+            json!({
+                "before_snapshot_id": prev_id.0,
+                "after_snapshot_id": id.0,
+            }),
+        )?;
         Ok(id)
     }
 
@@ -883,12 +1156,13 @@ impl ControlSession {
         )?;
 
         let branch = branch_override.unwrap_or(base_node.branch_id);
+        let msg = message.into();
         let new_case_arc = Arc::new(new_case);
         let new_id = self.tree.commit_child(
             base_snapshot,
-            branch,
+            branch.clone(),
             new_versions,
-            message,
+            msg.clone(),
             Arc::clone(&new_case_arc),
             new_configs,
             base_node.field_buffers,
@@ -899,6 +1173,43 @@ impl ControlSession {
         self.registry.sync_from_case(&new_case_arc);
         self.tree
             .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        if let Some(store) = &self.sqlite_store {
+            let before_key = self.db_snapshot_id(base_snapshot);
+            let after_key = self.db_snapshot_id(new_id);
+            let target_desc = format_mutation_target(&mutation);
+            let mut_json = serde_json::to_value(&mutation).unwrap_or_else(|_| json!({}));
+            let prev_json = serde_json::to_value(&preview).unwrap_or_else(|_| json!({}));
+            self.record_snapshot_in_sqlite(new_id, json!({}))?;
+            store.record_mutation(
+                &self.session_id,
+                &target_desc,
+                &mut_json,
+                &prev_json,
+                Some(&before_key),
+                Some(&after_key),
+            )?;
+            store.record_interaction(
+                &self.session_id,
+                "control",
+                "apply_mutation",
+                &format!(
+                    "Applied mutation on '{}' (#{} -> #{}): {}",
+                    target_desc, base_snapshot.0, new_id.0, msg
+                ),
+                &json!({
+                    "target": target_desc,
+                    "message": msg,
+                    "branch_id": branch,
+                    "before_snapshot_id": base_snapshot.0,
+                    "after_snapshot_id": new_id.0,
+                    "mutation": mut_json,
+                    "preview": prev_json,
+                }),
+                Some(&after_key),
+            )?;
+        }
+
         Ok((new_id, preview))
     }
 
@@ -941,7 +1252,126 @@ impl ControlSession {
 
         self.tree
             .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        let metrics = summarize_sol101_metrics(&res_arc);
+        self.record_snapshot_in_sqlite(cur_id, metrics.clone())?;
+        self.emit_control_event(
+            "solve_sol101",
+            json!({
+                "node_id": format!("snap_{}", cur_id.0),
+                "snapshot_id": cur_id.0,
+                "metrics": metrics,
+            }),
+        );
+        self.record_interaction(
+            "solver",
+            "solve_sol101",
+            &format!(
+                "Solved SOL 101 on snapshot #{} ({} subcase(s), {:.2} ms)",
+                cur_id.0,
+                res_arc.subcases.len(),
+                res_arc.elapsed_ms
+            ),
+            metrics,
+        )?;
         Ok(res_arc)
+    }
+
+    /// Evaluates the active snapshot's solved subcase against a full-context `GoldenTarget`
+    /// and logs the evaluation report to SQLite when attached.
+    pub fn evaluate_target(
+        &self,
+        target: &GoldenTarget,
+        subcase_id: Option<u32>,
+    ) -> KernelResult<TargetEvalReport> {
+        self.evaluate_target_for_step(target, subcase_id, 0)
+    }
+
+    /// Evaluates the active snapshot's solved subcase (at explicit `step_id`) against a
+    /// full-context `GoldenTarget` and logs the evaluation report to SQLite when attached.
+    pub fn evaluate_target_for_step(
+        &self,
+        target: &GoldenTarget,
+        subcase_id: Option<u32>,
+        step_id: u32,
+    ) -> KernelResult<TargetEvalReport> {
+        let cur_id = self.tree.current_id();
+        let last = self
+            .tree
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::UNSOLVED_SNAPSHOT,
+                    format!(
+                        "Active snapshot {:?} has no SOL 101 result; call solve_sol101 first",
+                        cur_id
+                    ),
+                )
+            })?;
+        let target_sc_id = subcase_id
+            .or_else(|| target.quantities.first().map(|q| q.context.subcase_id))
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_MUTATION,
+                    format!(
+                        "Cannot infer subcase_id from GoldenTarget '{}'",
+                        target.name
+                    ),
+                )
+            })?;
+        let sc = last.subcases.get(&target_sc_id).ok_or_else(|| {
+            control_error(
+                control_error_code::ENTITY_NOT_FOUND,
+                format!("Solved subcase {target_sc_id} not found on snapshot {:?}", cur_id),
+            )
+        })?;
+
+        let report = evaluate_target_for_step(sc, step_id, target)?;
+        self.record_evaluation_in_sqlite(Some(cur_id), &report)?;
+        Ok(report)
+    }
+
+    fn record_evaluation_in_sqlite(
+        &self,
+        snapshot_id: Option<SnapshotId>,
+        report: &TargetEvalReport,
+    ) -> KernelResult<()> {
+        let Some(store) = &self.sqlite_store else {
+            return Ok(());
+        };
+        let snap_key = snapshot_id.map(|s| self.db_snapshot_id(s));
+        let (rmse, max_rel_err) = summarize_target_eval_metrics(report);
+        let report_json = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+        store.record_evaluation(
+            &self.session_id,
+            snap_key.as_deref(),
+            &report.target_name,
+            report.passed,
+            rmse,
+            max_rel_err,
+            &report_json,
+        )?;
+        store.record_interaction(
+            &self.session_id,
+            "evaluator",
+            "evaluate_target",
+            &format!(
+                "Evaluated target '{}': {}",
+                report.target_name,
+                if report.passed { "PASS" } else { "FAIL" }
+            ),
+            &json!({
+                "target_name": report.target_name,
+                "passed": report.passed,
+                "rmse": rmse,
+                "max_rel_err": max_rel_err,
+                "report": report_json,
+            }),
+            snap_key.as_deref(),
+        )?;
+        Ok(())
     }
 
     /// Computes quantitative differences between two solved snapshots for `subcase_id`.
@@ -1314,6 +1744,47 @@ impl ControlSession {
             }
         }
 
+        let succeeded_count = rows
+            .iter()
+            .filter(|r| r.status == TrialStatus::Succeeded)
+            .count();
+        for row in &rows {
+            if let Some(sid) = row.snapshot_id {
+                let metrics = json!({
+                    "label": row.label,
+                    "subcase_id": row.subcase_id,
+                    "max_displacement": row.max_displacement,
+                    "max_von_mises": row.max_von_mises,
+                    "elapsed_ms": row.elapsed_ms,
+                });
+                self.record_snapshot_in_sqlite(sid, metrics)?;
+            }
+            if let Some(eval_rep) = &row.target_eval {
+                self.record_evaluation_in_sqlite(row.snapshot_id, eval_rep)?;
+            }
+        }
+        let batch_payload = json!({
+            "node_id": format!("snap_{}", base_snapshot.0),
+            "base_snapshot": base_snapshot.0,
+            "total_candidates": rows.len(),
+            "succeeded": succeeded_count,
+            "active_branches": race.thread_plan.active_branches,
+            "threads_per_branch": race.thread_plan.threads_per_branch,
+            "max_observed_concurrent": race.max_observed_concurrent,
+        });
+        self.emit_control_event("batch_evaluate", batch_payload.clone());
+        self.record_interaction(
+            "control",
+            "batch_evaluate",
+            &format!(
+                "Batch evaluated {} candidate(s) from snapshot #{} ({} succeeded)",
+                rows.len(),
+                base_snapshot.0,
+                succeeded_count
+            ),
+            batch_payload,
+        )?;
+
         Ok(TrialTable {
             base_snapshot,
             thread_plan: race.thread_plan,
@@ -1396,4 +1867,71 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn summarize_sol101_metrics(result: &Sol101RunResult) -> serde_json::Value {
+    let subcases: Vec<_> = result
+        .subcases
+        .values()
+        .map(|sc| {
+            json!({
+                "subcase_id": sc.subcase_id,
+                "max_displacement": sc.max_displacement,
+                "max_displacement_ext_node": sc.max_displacement_ext_node,
+                "max_von_mises": sc.max_von_mises,
+                "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
+                "equilibrium_force_error": sc.equilibrium.force_error,
+                "equilibrium_moment_error": sc.equilibrium.moment_error,
+                "backward_error": sc.backward_error,
+                "symbolic_reused": sc.symbolic_reused,
+                "factorization_reused": sc.factorization_reused,
+            })
+        })
+        .collect();
+    json!({
+        "elapsed_ms": result.elapsed_ms,
+        "subcases": subcases,
+    })
+}
+
+fn summarize_target_eval_metrics(report: &TargetEvalReport) -> (Option<f64>, Option<f64>) {
+    if report.quantities.is_empty() {
+        return (None, None);
+    }
+    let rmse_sum_sq: f64 = report.quantities.iter().map(|q| q.rmse * q.rmse).sum();
+    let rmse = Some((rmse_sum_sq / report.quantities.len() as f64).sqrt());
+    let max_rel_err = report
+        .quantities
+        .iter()
+        .filter_map(|q| q.max_rel_err)
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+    (rmse, max_rel_err)
+}
+
+fn format_selector(sel: &EntitySelector) -> String {
+    match sel {
+        EntitySelector::Name(s) => s.clone(),
+        EntitySelector::ExternalId(id) => format!("ext:{id}"),
+        EntitySelector::InternalId(id) => format!("int:{id}"),
+    }
+}
+
+fn format_mutation_target(mutation: &ModelMutation) -> String {
+    match mutation {
+        ModelMutation::UpdateBc { target, .. } => format!("bc:{}", format_selector(target)),
+        ModelMutation::RemoveBc { target, .. } => format!("bc:{}", format_selector(target)),
+        ModelMutation::ScaleLoad { target, .. } => format!("load:{}", format_selector(target)),
+        ModelMutation::SetNodalLoad { target, .. } => format!("load:{}", format_selector(target)),
+        ModelMutation::UpdateMaterialParam { target, param, .. } => {
+            format!("material:{}.{param}", format_selector(target))
+        }
+        ModelMutation::SwapRegionMaterial {
+            region_or_property, ..
+        } => format!("region_or_property:{}", format_selector(region_or_property)),
+        ModelMutation::SetSubcaseConstraintMethod { subcase, .. }
+        | ModelMutation::SetSubcaseSolver { subcase, .. }
+        | ModelMutation::SetSubcaseSets { subcase, .. } => {
+            format!("subcase:{}", format_selector(subcase))
+        }
+    }
 }

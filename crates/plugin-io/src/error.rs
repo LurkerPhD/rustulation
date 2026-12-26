@@ -27,6 +27,9 @@ pub enum IoPluginError {
     CheckpointNotFound { snapshot_id: u64 },
     #[error("Checkpoint '{snapshot_id}' is corrupt: {reason}")]
     CheckpointCorrupt { snapshot_id: u64, reason: String },
+    #[cfg(feature = "sqlite")]
+    #[error("SQLite persistence error: {0}")]
+    Sqlite(String),
 }
 
 impl From<IoPluginError> for DiagnosticError {
@@ -60,6 +63,10 @@ impl From<IoPluginError> for DiagnosticError {
             )
             .with_context_u64("snapshot_id", snapshot_id)
             .with_context_str("reason", reason),
+            #[cfg(feature = "sqlite")]
+            IoPluginError::Sqlite(msg) => {
+                DiagnosticError::new(DOMAIN_IO, "SQLITE_ERROR", msg)
+            }
         }
     }
 }
@@ -82,6 +89,11 @@ pub(crate) fn codec_err(msg: impl Into<String>) -> DiagnosticError {
 
 pub(crate) fn invalid_field_err(msg: impl Into<String>) -> DiagnosticError {
     IoPluginError::InvalidField(msg.into()).into()
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_err(msg: impl Into<String>) -> DiagnosticError {
+    IoPluginError::Sqlite(msg.into()).into()
 }
 
 /// Sanitizes an arbitrary identifier (such as a `branch_id` or field name) into a

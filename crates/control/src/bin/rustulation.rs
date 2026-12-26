@@ -2,6 +2,7 @@
 //! - `rustulation run <workflow.json|model.bdf|model.inp>`
 //! - `rustulation catalog <model.bdf|model.inp|model.json>`
 //! - `rustulation validate <workflow.json>`
+//! - `rustulation history <db_path> [--session <id>] [--search <query>] [--json]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,6 +13,7 @@ use control::{
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::session::Budget;
+use plugin_io::SqliteSessionStore;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,8 +40,9 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
         "run" => cmd_run(&args[1..]),
         "catalog" => cmd_catalog(&args[1..]),
         "validate" => cmd_validate(&args[1..]),
+        "history" => cmd_history(&args[1..]),
         other => Err(format!(
-            "unknown subcommand `{other}` (expected `run`, `catalog`, or `validate`; run `rustulation --help`)"
+            "unknown subcommand `{other}` (expected `run`, `catalog`, `validate`, or `history`; run `rustulation --help`)"
         )),
     }
 }
@@ -348,6 +351,208 @@ fn cmd_validate(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn cmd_history(args: &[String]) -> Result<ExitCode, String> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut session_filter: Option<String> = None;
+    let mut search_query: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: rustulation history <db_path> [--session <id>] [--search <query>] [--json]"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--session" | "-s" => {
+                i += 1;
+                let v = args.get(i).ok_or("--session requires a session ID")?;
+                session_filter = Some(v.clone());
+            }
+            "--search" | "-q" => {
+                i += 1;
+                let v = args.get(i).ok_or("--search requires a query string")?;
+                search_query = Some(v.clone());
+            }
+            "--json" => {
+                json_out = true;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option `{arg}` for `rustulation history`"));
+            }
+            path => {
+                if db_path.is_some() {
+                    return Err(format!("unexpected extra argument `{path}`"));
+                }
+                db_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let path = db_path.ok_or("missing <db_path> argument")?;
+    if !path.exists() {
+        return Err(format!("SQLite database `{}` does not exist", path.display()));
+    }
+    let store = SqliteSessionStore::open(&path).map_err(|e| e.to_string())?;
+
+    if let Some(query) = search_query {
+        let hits = match &session_filter {
+            Some(sid) => store.search_interactions_for_session(sid, &query),
+            None => store.search_interactions(&query),
+        }
+        .map_err(|e| e.to_string())?;
+
+        if json_out {
+            let payload = serde_json::json!({
+                "db_path": path.display().to_string(),
+                "session": session_filter,
+                "query": query,
+                "hits": hits,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Search {:?} in '{}' ({} hit(s)):",
+                query,
+                path.display(),
+                hits.len()
+            );
+            for h in &hits {
+                println!(
+                    "  [{}] #{} {} [{} / {}]: {}",
+                    h.session_id, h.seq, h.timestamp, h.actor, h.kind, h.summary
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(sid) = session_filter {
+        let interactions = store
+            .query_interactions(&sid, None)
+            .map_err(|e| e.to_string())?;
+        let snapshots = store.query_snapshots(&sid).map_err(|e| e.to_string())?;
+        let mutations = store.query_mutations(&sid).map_err(|e| e.to_string())?;
+        let evaluations = store.query_evaluations(&sid).map_err(|e| e.to_string())?;
+        let events = store.query_events(&sid, None).map_err(|e| e.to_string())?;
+
+        if json_out {
+            let payload = serde_json::json!({
+                "db_path": path.display().to_string(),
+                "session_id": sid,
+                "interactions": interactions,
+                "snapshots": snapshots,
+                "mutations": mutations,
+                "evaluations": evaluations,
+                "events": events,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Session '{}' ({} interaction(s), {} snapshot(s), {} mutation(s), {} evaluation(s), {} event(s)):",
+                sid,
+                interactions.len(),
+                snapshots.len(),
+                mutations.len(),
+                evaluations.len(),
+                events.len()
+            );
+            for item in &interactions {
+                println!(
+                    "  #{} {} [{} / {}]: {}",
+                    item.seq, item.timestamp, item.actor, item.kind, item.summary
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let sessions = store.list_sessions().map_err(|e| e.to_string())?;
+    if json_out {
+        let mut items = Vec::with_capacity(sessions.len());
+        for s in &sessions {
+            let interactions = store
+                .query_interactions(&s.session_id, None)
+                .map_err(|e| e.to_string())?;
+            let snapshots = store
+                .query_snapshots(&s.session_id)
+                .map_err(|e| e.to_string())?;
+            let mutations = store
+                .query_mutations(&s.session_id)
+                .map_err(|e| e.to_string())?;
+            let evaluations = store
+                .query_evaluations(&s.session_id)
+                .map_err(|e| e.to_string())?;
+            let events = store
+                .query_events(&s.session_id, None)
+                .map_err(|e| e.to_string())?;
+            items.push(serde_json::json!({
+                "session_id": s.session_id,
+                "created_at": s.created_at,
+                "model_name": s.model_name,
+                "metadata_json": s.metadata_json,
+                "counts": {
+                    "interactions": interactions.len(),
+                    "snapshots": snapshots.len(),
+                    "mutations": mutations.len(),
+                    "evaluations": evaluations.len(),
+                    "events": events.len(),
+                },
+            }));
+        }
+        let payload = serde_json::json!({
+            "db_path": path.display().to_string(),
+            "sessions": items,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "History in '{}' ({} session(s)):",
+            path.display(),
+            sessions.len()
+        );
+        for s in &sessions {
+            let n_int = store
+                .query_interactions(&s.session_id, None)
+                .map_err(|e| e.to_string())?
+                .len();
+            let n_snap = store
+                .query_snapshots(&s.session_id)
+                .map_err(|e| e.to_string())?
+                .len();
+            let n_mut = store
+                .query_mutations(&s.session_id)
+                .map_err(|e| e.to_string())?
+                .len();
+            let n_eval = store
+                .query_evaluations(&s.session_id)
+                .map_err(|e| e.to_string())?
+                .len();
+            let n_evt = store
+                .query_events(&s.session_id, None)
+                .map_err(|e| e.to_string())?
+                .len();
+            println!(
+                "  {} | {} | model='{}' | interactions={} snapshots={} mutations={} evaluations={} events={}",
+                s.session_id, s.created_at, s.model_name, n_int, n_snap, n_mut, n_eval, n_evt
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_usage() {
     println!("rustulation {} — Rustulation control-plane & portable replay CLI", crate_version());
     println!();
@@ -355,4 +560,5 @@ fn print_usage() {
     println!("  rustulation run <workflow.json|model.bdf|model.inp> [--threads <N>] [--subcase <id>] [--json]");
     println!("  rustulation catalog <model.bdf|model.inp|model.json> [--format <bdf|inp|json>] [--compact]");
     println!("  rustulation validate <workflow.json> [--portable]");
+    println!("  rustulation history <db_path> [--session <id>] [--search <query>] [--json]");
 }

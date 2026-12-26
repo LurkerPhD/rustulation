@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use control::{
-    build_builtin_case, evaluate_target_for_step, BatchCandidate, BuiltinModelSpec,
-    ConstraintMethod, ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget,
-    LinearSolverChoice, ModelMutation, PortableExecutor, PrecondChoice, Sol101RunResult,
-    SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
+    build_builtin_case, BatchCandidate, BuiltinModelSpec, ConstraintMethod, ControlSession,
+    EntityKind, EntitySelector, ExecutionTier, GoldenTarget, LinearSolverChoice, ModelMutation,
+    PortableExecutor, PrecondChoice, Sol101RunResult, SubcaseResult, SubcaseSolveConfig,
+    WorkflowSpec, WorkflowValidator,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
@@ -20,7 +20,7 @@ use kits::continuum::ConstitutiveModel;
 use kits::diagnostics::LocationKind;
 use kits::variational::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
 use plugin_fem::{smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, SmoothingConfig, SmoothingMethod};
-use plugin_io::{VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
+use plugin_io::{InteractionRecord, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_materials::Elastic;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -753,6 +753,169 @@ impl PySession {
         )
     }
 
+    /// Returns this session's unique identifier.
+    #[getter]
+    fn session_id(&self) -> String {
+        self.inner.session_id().to_string()
+    }
+
+    /// Attaches a local SQLite persistence database at `path` to this session, returning `session_id`.
+    fn attach_sqlite(&mut self, path: &str) -> PyResult<String> {
+        self.inner
+            .attach_sqlite_store(path)
+            .map_err(diag_to_pyerr)?;
+        Ok(self.inner.session_id().to_string())
+    }
+
+    /// Records a structured interaction in the attached SQLite database, returning its row `id`.
+    #[pyo3(signature = (actor, kind, summary, payload=None))]
+    fn record_interaction(
+        &self,
+        py: Python<'_>,
+        actor: &str,
+        kind: &str,
+        summary: &str,
+        payload: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<i64> {
+        let payload_val: serde_json::Value = match payload {
+            Some(obj) => py_to_deserialize(py, obj)?,
+            None => serde_json::json!({}),
+        };
+        let Some(row_id) = self
+            .inner
+            .record_interaction(actor, kind, summary, payload_val)
+            .map_err(diag_to_pyerr)?
+        else {
+            return Err(PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            ));
+        };
+        Ok(row_id)
+    }
+
+    /// Queries recorded interactions from the attached SQLite store (defaults to the active
+    /// `session_id`, optionally filtered by `kind`).
+    #[pyo3(signature = (kind=None, session_id=None))]
+    fn query_history(
+        &self,
+        py: Python<'_>,
+        kind: Option<&str>,
+        session_id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sid = session_id.unwrap_or_else(|| self.inner.session_id());
+        let rows = store
+            .query_interactions(sid, kind)
+            .map_err(diag_to_pyerr)?;
+        let items: Vec<serde_json::Value> = rows.iter().map(interaction_record_to_json).collect();
+        serialize_to_py(py, &items)
+    }
+
+    /// Full-text FTS5 keyword search over persisted interactions (searches across all sessions
+    /// in the attached SQLite DB by default, or restricts to `session_id` if provided).
+    #[pyo3(signature = (query, session_id=None))]
+    fn search_history(
+        &self,
+        py: Python<'_>,
+        query: &str,
+        session_id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let rows = match session_id {
+            Some(sid) => store.search_interactions_for_session(sid, query),
+            None => store.search_interactions(query),
+        }
+        .map_err(diag_to_pyerr)?;
+        let items: Vec<serde_json::Value> = rows.iter().map(interaction_record_to_json).collect();
+        serialize_to_py(py, &items)
+    }
+
+    /// Lists all sessions recorded in the attached SQLite database.
+    fn list_sessions(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sessions = store.list_sessions().map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &sessions)
+    }
+
+    /// Queries persisted telemetry events from the attached SQLite database.
+    #[pyo3(signature = (kind=None, session_id=None))]
+    fn query_events(
+        &self,
+        py: Python<'_>,
+        kind: Option<&str>,
+        session_id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sid = session_id.unwrap_or_else(|| self.inner.session_id());
+        let rows = store.query_events(sid, kind).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Queries persisted snapshots from the attached SQLite database.
+    #[pyo3(signature = (session_id=None))]
+    fn query_snapshots(&self, py: Python<'_>, session_id: Option<&str>) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sid = session_id.unwrap_or_else(|| self.inner.session_id());
+        let rows = store.query_snapshots(sid).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Queries persisted mutations from the attached SQLite database.
+    #[pyo3(signature = (session_id=None))]
+    fn query_mutations(&self, py: Python<'_>, session_id: Option<&str>) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sid = session_id.unwrap_or_else(|| self.inner.session_id());
+        let rows = store.query_mutations(sid).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Queries persisted target evaluations from the attached SQLite database.
+    #[pyo3(signature = (session_id=None))]
+    fn query_evaluations(&self, py: Python<'_>, session_id: Option<&str>) -> PyResult<Py<PyAny>> {
+        let store = self.inner.sqlite_store().ok_or_else(|| {
+            PyValueError::new_err(
+                "No SQLite store is attached; call session.attach_sqlite(path) first",
+            )
+        })?;
+        let sid = session_id.unwrap_or_else(|| self.inner.session_id());
+        let rows = store.query_evaluations(sid).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Commits an explicit child snapshot of the active HEAD with `message`.
+    #[pyo3(signature = (message="snapshot"))]
+    fn snapshot(&mut self, message: &str) -> PyResult<u64> {
+        let sid = self
+            .inner
+            .snapshot(message.to_string())
+            .map_err(diag_to_pyerr)?;
+        Ok(sid.0)
+    }
+
     /// Returns the active snapshot ID.
     fn current_snapshot_id(&self) -> u64 {
         self.inner.current_snapshot_id().0
@@ -827,22 +990,10 @@ impl PySession {
         step_id: u32,
     ) -> PyResult<Py<PyAny>> {
         let golden: GoldenTarget = py_to_deserialize(py, target)?;
-        let last = self
+        let report = self
             .inner
-            .tree()
-            .current()
-            .last_result
-            .as_ref()
-            .ok_or_else(|| {
-                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
-            })?;
-        let target_sc_id = subcase_id
-            .or_else(|| golden.quantities.first().map(|q| q.context.subcase_id))
-            .ok_or_else(|| PyValueError::new_err("Cannot infer subcase_id from GoldenTarget"))?;
-        let sc = last.subcases.get(&target_sc_id).ok_or_else(|| {
-            PyValueError::new_err(format!("Solved subcase {target_sc_id} not found"))
-        })?;
-        let report = evaluate_target_for_step(sc, step_id, &golden).map_err(diag_to_pyerr)?;
+            .evaluate_target_for_step(&golden, subcase_id, step_id)
+            .map_err(diag_to_pyerr)?;
         serialize_to_py(py, &report)
     }
 
@@ -1157,6 +1308,23 @@ fn write_subcase_to_vtu_sink(
         }
     }
     Ok(())
+}
+
+fn interaction_record_to_json(rec: &InteractionRecord) -> serde_json::Value {
+    let payload: serde_json::Value =
+        serde_json::from_str(&rec.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+    serde_json::json!({
+        "id": rec.id,
+        "session_id": rec.session_id,
+        "seq": rec.seq,
+        "timestamp": rec.timestamp,
+        "actor": rec.actor,
+        "kind": rec.kind,
+        "summary": rec.summary,
+        "payload": payload,
+        "payload_json": rec.payload_json,
+        "snapshot_id": rec.snapshot_id,
+    })
 }
 
 fn all_subcase_ids(case: &kits::variational::CaseIR) -> Vec<u32> {

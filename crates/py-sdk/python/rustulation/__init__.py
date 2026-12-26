@@ -4,9 +4,10 @@ Exposes:
 - Zero-copy read-only NumPy `FieldBuffer` with controlled CoW (`with_updated_values`)
 - Bidirectional deck import/export (`import_bdf`, `import_inp`, `export_bdf`, `export_inp`)
 - Unified stateful control-plane `Session` (`catalog`, `register_alias`, `preview_mutation`,
-  `apply_mutation`, `solve_sol101`, `solve_sol106`, `create_sol106_stepper`, `snapshot_list`,
-  `fork`, `rollback`, `diff_snapshots`, `evaluate_target`, `batch_evaluate`, `export_vtu`,
-  `validate_workflow`, `freeze_portable_workflow`, `replay_portable_workflow`)
+  `apply_mutation`, `solve_sol101`, `solve_sol106`, `create_sol106_stepper`, `snapshot`,
+  `snapshot_list`, `fork`, `rollback`, `diff_snapshots`, `evaluate_target`, `batch_evaluate`,
+  `export_vtu`, `attach_sqlite`, `record_interaction`, `query_history`, `search_history`,
+  `list_sessions`, `validate_workflow`, `freeze_portable_workflow`, `replay_portable_workflow`)
 - `ExecutionTier` (`EAGER`, `TRACEABLE`, `PORTABLE`) workflow tracing & pure-Rust freeze/replay
 - White-box human-readable `sol_101` and `sol_106` solution sequences
 """

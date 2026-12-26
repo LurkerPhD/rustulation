@@ -579,3 +579,141 @@ def test_traceable_portable_freeze_pure_rust_cli_replay_and_callback_rejection(t
     assert Path(__file__).name in dyn_msg
     assert str(branch_line) in dyn_msg
     assert any(n["op_id"] == "python.dynamic_control_flow" for n in dyn_wf.nodes)
+
+
+# ---------------------------------------------------------------------------
+# 7. Local SQLite session persistence, auto-logging, FTS5 search & reload
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_session_persistence_search_and_reload(tmp_path: Path):
+    db_path = tmp_path / "rustulation_sessions.db"
+
+    # Session 1: attach SQLite, run mutations/solves/evaluations/interactions, then drop it.
+    s1 = Session.from_builtin_uniaxial(
+        length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0, thickness=1.0, units_tag="SI"
+    )
+    sid1 = s1.attach_sqlite(str(db_path))
+    assert sid1 == s1.session_id
+    assert db_path.is_file()
+
+    snap0 = s1.current_snapshot_id()
+    mat_name = s1.catalog()["materials"][0]["name"]
+
+    row_id = s1.record_interaction(
+        "engineer",
+        "hypothesis",
+        "Doubling spar flange modulus reduces tip deflection by half",
+        payload={"material": mat_name, "expected_ratio": 0.5, "tag": "calibr_alpha"},
+    )
+    assert row_id > 0
+
+    s1.solve_sol101()
+    valid_target = {
+        "name": "uniaxial_sqlite_target",
+        "quantities": [
+            {
+                "quantity_name": "displacement",
+                "context": {
+                    "units_tag": "SI",
+                    "coord_frame": "Global",
+                    "subcase_id": 1,
+                    "step_id": 0,
+                    "location": "Node",
+                    "component_order": ["Tx", "Ty", "Tz"],
+                    "smoothing_mode": "raw",
+                    "property_group": None,
+                },
+                "tolerance": {
+                    "abs_tol": 1e-10,
+                    "rel_tol": 1e-9,
+                    "ref_floor": 1e-8,
+                    "tier": "L1",
+                },
+                "samples": [
+                    {"external_id": 3, "gp_index": None, "values": [0.01, 0.0, 0.0]},
+                ],
+                "top_k": 3,
+            }
+        ],
+    }
+    eval_ok = s1.evaluate_target(valid_target, subcase_id=1)
+    assert eval_ok["passed"] is True
+
+    snap_cp = s1.snapshot("pre-mutation checkpoint")
+    assert snap_cp != snap0
+
+    mutation = {
+        "op": "update_material_param",
+        "target": {"by": "name", "value": mat_name},
+        "param": "E",
+        "value": 2000.0,
+    }
+    snap1, preview = s1.apply_mutation(mutation, message="double Young modulus to 2000")
+    assert preview["valid"] is True
+    assert snap1 != snap_cp
+
+    s1.fork(snap0, "alt_sweep", "branch for parameter sweep")
+    s1.rollback(snap0)
+
+    # Query current session history (all & filtered by kind)
+    all_hist = s1.query_history()
+    kinds = [h["kind"] for h in all_hist]
+    for expected in (
+        "session_created",
+        "hypothesis",
+        "solve_sol101",
+        "evaluate_target",
+        "snapshot",
+        "apply_mutation",
+        "fork",
+        "rollback",
+    ):
+        assert expected in kinds, f"Expected kind {expected!r} in {kinds}"
+
+    hyp_only = s1.query_history(kind="hypothesis")
+    assert len(hyp_only) == 1
+    assert hyp_only[0]["actor"] == "engineer"
+    assert hyp_only[0]["payload"]["tag"] == "calibr_alpha"
+
+    # FTS5 search matches both summary and JSON payload
+    hits_summary = s1.search_history("flange")
+    assert len(hits_summary) == 1
+    assert hits_summary[0]["kind"] == "hypothesis"
+    hits_payload = s1.search_history("calibr_alpha")
+    assert len(hits_payload) == 1
+    assert hits_payload[0]["session_id"] == sid1
+
+    # Drop session 1 completely and reload SQLite in a brand new Session 2!
+    del s1
+    gc.collect()
+
+    s2 = Session.from_builtin_uniaxial(
+        length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0, thickness=1.0, units_tag="SI"
+    )
+    sid2 = s2.attach_sqlite(str(db_path))
+    assert sid2 != sid1
+
+    # Verify both sessions exist in DB across reload
+    sessions = s2.list_sessions()
+    session_ids = [s["session_id"] for s in sessions]
+    assert sid1 in session_ids and sid2 in session_ids
+
+    # FTS5 search from session 2 finds session 1's interactions across reload!
+    reloaded_hits = s2.search_history("flange")
+    assert len(reloaded_hits) == 1
+    assert reloaded_hits[0]["session_id"] == sid1
+    assert reloaded_hits[0]["payload"]["expected_ratio"] == pytest.approx(0.5)
+
+    # Full structured tables from session 1 remain queryable from session 2!
+    s1_hist = s2.query_history(session_id=sid1)
+    assert len(s1_hist) == len(all_hist)
+    s1_muts = s2.query_mutations(session_id=sid1)
+    assert len(s1_muts) == 1
+    s1_snaps = s2.query_snapshots(session_id=sid1)
+    assert len(s1_snaps) >= 4
+    s1_evals = s2.query_evaluations(session_id=sid1)
+    assert len(s1_evals) == 1
+    assert s1_evals[0]["passed"] is True
+    s1_events = s2.query_events(session_id=sid1)
+    assert any(e["kind"] == "solve_sol101" for e in s1_events)

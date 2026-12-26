@@ -39,7 +39,7 @@ use kits::variational::{
     MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
     SurfaceTraction,
 };
-use plugin_io::{DirectoryCheckpointStore, LOC_NODE_SMOOTHED};
+use plugin_io::{DirectoryCheckpointStore, SqliteSessionStore, LOC_NODE_SMOOTHED};
 use plugin_materials::ELASTIC_PLUGIN_ID;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1798,4 +1798,230 @@ fn m4_parameter_inversion_recovers_e_and_nu_and_registry_rejects_ambiguous_alias
     assert!(eval.passed);
     let norm_rmse = eval.quantities[0].rmse / obs_scale;
     assert!(norm_rmse < 1e-4, "Normalized observation RMSE {norm_rmse} >= 1e-4");
+}
+
+#[test]
+fn sqlite_session_store_autologging_and_rustulation_history_cli() {
+    let dir = temp_dir("sqlite_history");
+    let db_path = dir.join("history.sqlite");
+
+    let case = control::build_builtin_case(&BuiltinModelSpec::UniaxialQuad4 {
+        length: 1.0,
+        nx: 2,
+        ny: 2,
+        e: 1000.0,
+        nu: 0.3,
+        traction: 10.0,
+        thickness: 1.0,
+        units_tag: Some("SI".to_string()),
+    })
+    .unwrap();
+
+    let mut session = ControlSession::new(case)
+        .unwrap()
+        .with_budget(Budget {
+            max_threads: 2,
+            ..Budget::default()
+        });
+    let store = session.attach_sqlite_store(&db_path).unwrap();
+    let sid = session.session_id().to_string();
+    assert!(session.sqlite_store().is_some());
+
+    let snap0 = session.current_snapshot_id();
+    let mat_name = session.catalog().unwrap().materials[0].name.clone();
+
+    // Custom interaction
+    let custom_id = session
+        .record_interaction(
+            "engineer",
+            "hypothesis",
+            "Test stiffened cantilever rib modulus hypothesis",
+            serde_json::json!({"target_material": mat_name, "note": "baseline check"}),
+        )
+        .unwrap();
+    assert!(custom_id.is_some());
+
+    // Solve baseline
+    session.solve_sol101(Some(&[1]), None).unwrap();
+
+    // Evaluate baseline against exact uniaxial target (node 3 at x=1,y=0 => u_x=0.01)
+    let target = GoldenTarget {
+        name: "uniaxial_baseline".to_string(),
+        quantities: vec![QuantityTarget {
+            quantity_name: "displacement".to_string(),
+            context: EvaluationContext {
+                units_tag: "SI".to_string(),
+                coord_frame: "Global".to_string(),
+                subcase_id: 1,
+                step_id: 0,
+                location: LocationTag::new(LOC_NODE),
+                component_order: vec!["Tx".into(), "Ty".into(), "Tz".into()],
+                smoothing_mode: SmoothingMode::Raw,
+                property_group: None,
+            },
+            tolerance: ToleranceSpec {
+                abs_tol: 1e-10,
+                rel_tol: 1e-9,
+                ref_floor: 1e-8,
+                tier: Some(ToleranceTier::L1),
+            },
+            samples: vec![TargetSample {
+                external_id: 3,
+                gp_index: None,
+                values: vec![0.01, 0.0, 0.0],
+            }],
+            top_k: 3,
+        }],
+    };
+    let eval_rep = session.evaluate_target(&target, Some(1)).unwrap();
+    assert!(eval_rep.passed);
+
+    // Explicit snapshot
+    let snap_cp = session.snapshot("baseline checkpoint before mutation").unwrap();
+    assert_ne!(snap_cp, snap0);
+
+    // Apply mutation
+    let (snap_mut, preview) = session
+        .apply_mutation(
+            ModelMutation::UpdateMaterialParam {
+                target: EntitySelector::name(mat_name.clone()),
+                param: "E".into(),
+                value: 2000.0,
+            },
+            "double Young modulus for stiffness check",
+        )
+        .unwrap();
+    assert!(preview.valid);
+    assert_ne!(snap_mut, snap_cp);
+
+    // Fork & rollback
+    let fork_id = session.fork(snap0, "alt_branch", "explore alternate stiffness").unwrap();
+    assert_ne!(fork_id, snap0);
+    session.rollback(snap0).unwrap();
+
+    // Batch evaluate with target
+    let budget = Budget {
+        max_threads: 2,
+        ..Budget::default()
+    };
+    let cancel = CancellationToken::with_budget(&budget);
+    let cands = vec![
+        BatchCandidate {
+            label: "E_1000".into(),
+            mutations: vec![],
+        },
+        BatchCandidate {
+            label: "E_2000".into(),
+            mutations: vec![ModelMutation::UpdateMaterialParam {
+                target: EntitySelector::name(mat_name),
+                param: "E".into(),
+                value: 2000.0,
+            }],
+        },
+    ];
+    let table = session
+        .batch_evaluate(snap0, cands, Some(&target), &budget, &cancel)
+        .unwrap();
+    assert_eq!(table.rows.len(), 2);
+
+    // Verify all tables populated in SQLite store
+    let sessions = store.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, sid);
+
+    let interactions = store.query_interactions(&sid, None).unwrap();
+    let kinds: Vec<&str> = interactions.iter().map(|i| i.kind.as_str()).collect();
+    for expected_kind in [
+        "session_created",
+        "hypothesis",
+        "solve_sol101",
+        "evaluate_target",
+        "snapshot",
+        "apply_mutation",
+        "fork",
+        "rollback",
+        "batch_evaluate",
+    ] {
+        assert!(
+            kinds.contains(&expected_kind),
+            "Missing auto-logged interaction kind '{expected_kind}' in {kinds:?}"
+        );
+    }
+
+    let mutations = store.query_mutations(&sid).unwrap();
+    assert_eq!(mutations.len(), 1);
+    assert!(mutations[0].before_snapshot_id.as_deref().unwrap().ends_with(&format!("snap_{}", snap_cp.0)));
+    assert!(mutations[0].after_snapshot_id.as_deref().unwrap().ends_with(&format!("snap_{}", snap_mut.0)));
+    assert!(mutations[0].preview_json.contains("\"valid\":true"));
+
+    let snapshots = store.query_snapshots(&sid).unwrap();
+    assert!(snapshots.len() >= 5);
+
+    let evaluations = store.query_evaluations(&sid).unwrap();
+    // 1 direct evaluate_target + 2 batch_evaluate candidates
+    assert_eq!(evaluations.len(), 3);
+    assert!(evaluations[0].passed);
+
+    let events = store.query_events(&sid, None).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "solve_sol101"),
+        "Missing solve_sol101 event in SQLite events table"
+    );
+    assert!(
+        events.iter().any(|e| e.kind == "batch_evaluate"),
+        "Missing batch_evaluate event in SQLite events table"
+    );
+
+    // FTS5 search
+    let hits = store.search_interactions("stiffened").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, "hypothesis");
+
+    // Verify `rustulation history` CLI subcommand (list, --session, --search, --json)
+    let bin = env!("CARGO_BIN_EXE_rustulation");
+
+    let out_list = Command::new(bin)
+        .args(["history", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run rustulation history");
+    assert!(
+        out_list.status.success(),
+        "rustulation history failed: {}",
+        String::from_utf8_lossy(&out_list.stderr)
+    );
+    let list_json: serde_json::Value = serde_json::from_slice(&out_list.stdout).unwrap();
+    assert_eq!(list_json["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["sessions"][0]["session_id"], sid);
+
+    let out_sess = Command::new(bin)
+        .args(["history", db_path.to_str().unwrap(), "--session", &sid, "--json"])
+        .output()
+        .expect("run rustulation history --session");
+    assert!(out_sess.status.success());
+    let sess_json: serde_json::Value = serde_json::from_slice(&out_sess.stdout).unwrap();
+    assert_eq!(sess_json["mutations"].as_array().unwrap().len(), 1);
+    assert_eq!(sess_json["evaluations"].as_array().unwrap().len(), 3);
+
+    let out_search = Command::new(bin)
+        .args([
+            "history",
+            db_path.to_str().unwrap(),
+            "--search",
+            "stiffened",
+            "--json",
+        ])
+        .output()
+        .expect("run rustulation history --search");
+    assert!(out_search.status.success());
+    let search_json: serde_json::Value = serde_json::from_slice(&out_search.stdout).unwrap();
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(search_json["hits"][0]["kind"], "hypothesis");
+
+    // Reopen from disk to confirm durability
+    drop(store);
+    drop(session);
+    let reopened = SqliteSessionStore::open(&db_path).unwrap();
+    assert_eq!(reopened.search_interactions("stiffened").unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

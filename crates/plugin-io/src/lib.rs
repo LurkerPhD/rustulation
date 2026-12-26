@@ -6,6 +6,8 @@ pub mod csv;
 pub mod error;
 pub mod events;
 pub mod memory_probe;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod vtu;
 
 pub use checkpoint::{
@@ -23,6 +25,11 @@ pub use events::{
 pub use memory_probe::{
     compute_field_stats, CapturedField, FieldExtremaLocation, FieldStats, MemoryProbeSink,
     StepSnapshot, IO_MEMORY_PROBE_ID,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{
+    EvaluationRecord, EventRecord, InteractionRecord, MutationRecord, SessionRecord,
+    SnapshotRecord, SqliteEventSink, SqliteSessionStore, IO_SQLITE_STORE_ID,
 };
 pub use vtu::{
     decode_vtk_binary_uncompressed, decode_vtk_binary_zlib, decode_vtk_f64_array,
@@ -48,6 +55,9 @@ pub const EVENT_SINK_SLOT: &str = "event_sink";
 
 /// Plugin slot for snapshot checkpoint stores (`DirectoryCheckpointStore`).
 pub const CHECKPOINT_STORE_SLOT: &str = "checkpoint_store";
+
+/// Plugin slot for local session/history persistence stores (`SqliteSessionStore`).
+pub const SESSION_STORE_SLOT: &str = "session_store";
 
 /// Returns the crate version string.
 pub fn crate_version() -> &'static str {
@@ -203,15 +213,52 @@ pub fn checkpoint_dir_descriptor() -> PluginDescriptor {
     desc
 }
 
+/// Static `PluginDescriptor` for `io.sqlite_store`.
+#[cfg(feature = "sqlite")]
+pub fn sqlite_store_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        IO_SQLITE_STORE_ID,
+        SESSION_STORE_SLOT,
+        crate_version(),
+        "Local bundled SQLite session, interaction (FTS5), telemetry event, snapshot, mutation, and evaluation store",
+    );
+    desc.provides = vec![
+        SESSION_STORE_SLOT.to_string(),
+        EVENT_SINK_SLOT.to_string(),
+        "io.sqlite".to_string(),
+        "io.fts5".to_string(),
+    ];
+    desc.write_slots = BTreeSet::from(["sqlite_db".to_string()]);
+    desc.param_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SQLite Session & Event Store Configuration",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "db_path": { "type": "string" }
+        },
+        "required": ["db_path"]
+    });
+    desc.deterministic = true;
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Session;
+    desc
+}
+
 /// Returns all static `PluginDescriptor`s exposed by `plugin-io`.
 pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
-    vec![
+    #[allow(unused_mut)]
+    let mut descriptors = vec![
         export_vtu_descriptor(),
         export_csv_descriptor(),
         memory_probe_descriptor(),
         jsonl_events_descriptor(),
         checkpoint_dir_descriptor(),
-    ]
+    ];
+    #[cfg(feature = "sqlite")]
+    descriptors.push(sqlite_store_descriptor());
+    descriptors
 }
 
 /// Registers all `plugin-io` descriptors into a `PluginRegistry`.
@@ -404,6 +451,11 @@ mod tests {
         assert_send_sync::<MemoryProbeSink>();
         assert_send_sync::<JsonlEventSink>();
         assert_send_sync::<DirectoryCheckpointStore>();
+        #[cfg(feature = "sqlite")]
+        {
+            assert_send_sync::<SqliteSessionStore>();
+            assert_send_sync::<SqliteEventSink>();
+        }
 
         let mut reg = PluginRegistry::new();
         register_plugins(&mut reg).unwrap();
@@ -412,6 +464,11 @@ mod tests {
         assert!(reg.get(IO_MEMORY_PROBE_ID).is_some());
         assert!(reg.get(IO_JSONL_EVENTS_ID).is_some());
         assert!(reg.get(IO_CHECKPOINT_DIR_ID).is_some());
+        #[cfg(feature = "sqlite")]
+        {
+            assert!(reg.get(IO_SQLITE_STORE_ID).is_some());
+            assert_eq!(reg.by_slot(SESSION_STORE_SLOT).len(), 1);
+        }
         assert_eq!(reg.by_slot(RESULT_SINK_SLOT).len(), 3);
         assert_eq!(reg.by_slot(EVENT_SINK_SLOT).len(), 1);
         assert_eq!(reg.by_slot(CHECKPOINT_STORE_SLOT).len(), 1);
