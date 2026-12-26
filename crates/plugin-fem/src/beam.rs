@@ -726,6 +726,72 @@ pub fn beam_condense_pins(
     (k_out, f_out)
 }
 
+/// Builds the exact 12×12 elastic pin-condensation projection matrix `P` such that
+/// `u_full = P * u_kept` (zeroing released columns), `P^T K_loc P == K_cond`,
+/// and any secondary local matrix `A_loc` (e.g. `K_g_loc`, consistent `M_loc`)
+/// condenses consistently as `A_cond = P^T A_loc P`.
+pub fn beam_pin_condensation_operator(
+    k_loc: &[[f64; 12]; 12],
+    pa: u8,
+    pb: u8,
+) -> [[f64; 12]; 12] {
+    let pa_mask = pa & 0x3F;
+    let pb_mask = pb & 0x3F;
+    let mut p = [[0.0; 12]; 12];
+    if pa_mask == 0 && pb_mask == 0 {
+        for i in 0..12 {
+            p[i][i] = 1.0;
+        }
+        return p;
+    }
+
+    let mut released = Vec::with_capacity(12);
+    let mut kept = Vec::with_capacity(12);
+    for i in 0..6 {
+        if (pa_mask & (1u8 << i)) != 0 {
+            released.push(i);
+        } else {
+            kept.push(i);
+        }
+    }
+    for i in 0..6 {
+        if (pb_mask & (1u8 << i)) != 0 {
+            released.push(6 + i);
+        } else {
+            kept.push(6 + i);
+        }
+    }
+
+    let nr = released.len();
+    let nc = kept.len();
+    if nc == 0 {
+        return p;
+    }
+
+    let mut k_rr = vec![vec![0.0; nr]; nr];
+    for a in 0..nr {
+        for b in 0..nr {
+            k_rr[a][b] = k_loc[released[a]][released[b]];
+        }
+    }
+    let k_rr_pinv = symmetric_pseudoinverse(&k_rr, 1e-12);
+
+    for &ia in &kept {
+        p[ia][ia] = 1.0;
+    }
+    for a in 0..nr {
+        let ir = released[a];
+        for &ik in &kept {
+            let mut acc = 0.0;
+            for b in 0..nr {
+                acc += k_rr_pinv[a][b] * k_loc[released[b]][ik];
+            }
+            p[ir][ik] = -acc;
+        }
+    }
+    p
+}
+
 /// Builds the combined 12×12 transformation matrix `M = T * H` mapping global grid DOFs
 /// `[u_A, θ_A, u_B, θ_B]` to local offset-end DOFs `[u_A'_loc, θ_A_loc, u_B'_loc, θ_B_loc]`.
 ///

@@ -4,8 +4,10 @@ pub mod assembly;
 pub mod beam;
 pub mod constraints;
 pub mod discrete;
+pub mod geom_stiff;
 pub mod hex20;
 pub mod hex8;
+pub mod mass;
 pub mod pyramid5;
 pub mod quad4;
 pub mod quad8;
@@ -24,11 +26,20 @@ pub use assembly::{
 };
 pub use beam::{
     beam_body_forces_global, beam_condense_pins, beam_geometry, beam_global_stiffness,
-    beam_local_stiffness, beam_pload1_global, beam_recover, beam_recover_with_thermal,
-    beam_thermal_loads_global, beam_transform_matrix, rod_body_forces_12, rod_body_forces_6,
-    rod_geometry, rod_recover_12, rod_recover_12_with_thermal, rod_recover_6,
-    rod_recover_6_with_thermal, rod_stiffness_12x12, rod_stiffness_6x6, rod_thermal_loads_12,
-    rod_thermal_loads_6, BeamGeometry, BeamMaterial, BeamProperties, RodGeometry, RodProperties,
+    beam_local_stiffness, beam_pin_condensation_operator, beam_pload1_global, beam_recover,
+    beam_recover_with_thermal, beam_thermal_loads_global, beam_transform_matrix,
+    rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12,
+    rod_recover_12_with_thermal, rod_recover_6, rod_recover_6_with_thermal, rod_stiffness_12x12,
+    rod_stiffness_6x6, rod_thermal_loads_12, rod_thermal_loads_6, BeamGeometry, BeamMaterial,
+    BeamProperties, RodGeometry, RodProperties,
+};
+pub use geom_stiff::{
+    assemble_geometric_stiffness_matrix, beam_global_geom_stiffness, beam_local_geom_stiffness,
+    rod_geom_stiffness_12x12, rod_geom_stiffness_6x6,
+};
+pub use mass::{
+    assemble_mass_matrix, beam_global_mass, beam_local_mass, conm2_mass_6x6, rod_mass_12x12,
+    rod_mass_6x6,
 };
 pub use constraints::{
     assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count, expand_rbe3_rows,
@@ -641,6 +652,8 @@ mod tests {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -652,6 +665,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         }
     }
 
@@ -1219,6 +1235,8 @@ mod tests {
                 constraint_set_id: None,
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1230,6 +1248,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1381,6 +1402,8 @@ mod tests {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1392,6 +1415,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         };
 
         let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
@@ -1568,6 +1594,8 @@ mod tests {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -1579,6 +1607,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1958,6 +1989,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
@@ -2057,6 +2091,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+sol_type: kits::variational::SolutionType::Static101,
+eigen_methods: BTreeMap::new(),
+coupled_mass: false,
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig::default())

@@ -97,6 +97,8 @@ fn make_case(
             constraint_set_id: Some(cid),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -107,6 +109,9 @@ fn make_case(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     }
 }
 
@@ -1503,6 +1508,8 @@ fn m6_gate3_per_property_nodal_smoothing_preserves_bimaterial_jump() {
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -1513,6 +1520,9 @@ fn m6_gate3_per_property_nodal_smoothing_preserves_bimaterial_jump() {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     let (_, _, rec, _, _, berr) = solve_spc_llt(&case, false, None);

@@ -266,6 +266,8 @@ fn build_dual_spring_quad4_case() -> CaseIR {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             },
             IndependentLoadCase {
                 id: 2,
@@ -274,6 +276,8 @@ fn build_dual_spring_quad4_case() -> CaseIR {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             },
         ]),
         metadata: BTreeMap::new(),
@@ -285,6 +289,9 @@ fn build_dual_spring_quad4_case() -> CaseIR {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
     case.validate().unwrap();
     case
@@ -371,6 +378,8 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -381,6 +390,9 @@ fn build_uniaxial_case(e: f64, nu: f64, traction: f64) -> CaseIR {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
     case.validate().unwrap();
     case
@@ -1154,6 +1166,8 @@ fn dual_spring_rhs_factorization_reuse_and_bc_change_matches_cold_start() {
             constraint_set_id: Some(2),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         });
     }
     let mut multi_sess = ControlSession::new(multi_bc_case).unwrap();

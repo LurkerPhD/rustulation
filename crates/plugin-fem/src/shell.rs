@@ -1979,7 +1979,7 @@ fn recover_shell_fiber_stress(
 }
 
 #[inline]
-fn jacobian_2d<const N: usize>(
+pub(crate) fn jacobian_2d<const N: usize>(
     dn_dxi: &[f64; N],
     dn_deta: &[f64; N],
     xy: &[[f64; 2]; N],
@@ -2118,7 +2118,7 @@ fn add_rank1_sym<const N: usize>(k: &mut [[f64; N]; N], v: &[f64; N], scale: f64
 
 /// Applies the rigid-link offset transformation `K <- H^T K H` where at each node `a`:
 /// `u_ref = u_grid + dz[a] * θ_y`, `v_ref = v_grid - dz[a] * θ_x`.
-fn apply_rigid_link_stiffness<const NODES: usize, const DOFS: usize>(
+pub(crate) fn apply_rigid_link_stiffness<const NODES: usize, const DOFS: usize>(
     k: &mut [[f64; DOFS]; DOFS],
     dz: &[f64; NODES],
 ) {
@@ -2165,7 +2165,7 @@ fn apply_rigid_link_stiffness<const NODES: usize, const DOFS: usize>(
 }
 
 /// Transforms local grid displacements `d_grid` to reference-plane displacements `d_ref = H * d_grid`.
-fn apply_rigid_link_disp<const NODES: usize, const DOFS: usize>(
+pub(crate) fn apply_rigid_link_disp<const NODES: usize, const DOFS: usize>(
     u_loc: &mut [f64; DOFS],
     dz: &[f64; NODES],
 ) {
@@ -2204,7 +2204,7 @@ fn apply_rigid_link_force<const NODES: usize, const DOFS: usize>(
 
 /// Transforms a local `DOFS × DOFS` stiffness matrix into global coordinates via block-orthogonal
 /// `K_glob = T^T K_loc T`, where each 3×3 block transforms as `Q * K_loc_block * Q^T`.
-fn transform_stiffness_local_to_global<const NODES: usize, const DOFS: usize>(
+pub(crate) fn transform_stiffness_local_to_global<const NODES: usize, const DOFS: usize>(
     frame: &ShellFrame,
     k_loc: &[[f64; DOFS]; DOFS],
 ) -> [[f64; DOFS]; DOFS] {
@@ -2258,7 +2258,7 @@ fn transform_stiffness_local_to_global<const NODES: usize, const DOFS: usize>(
     k_glob
 }
 
-fn transform_vec_global_to_local<const NODES: usize, const DOFS: usize>(
+pub(crate) fn transform_vec_global_to_local<const NODES: usize, const DOFS: usize>(
     frame: &ShellFrame,
     v_glob: &[f64; DOFS],
 ) -> [f64; DOFS] {

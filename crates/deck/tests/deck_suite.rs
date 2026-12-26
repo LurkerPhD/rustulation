@@ -1262,6 +1262,7 @@ ENDDATA
             z2: None,
             k6rot: 100.0,
             z_offset: 0.0,
+            nsm: 0.0,
         }
     );
 
@@ -1289,6 +1290,7 @@ ENDDATA
             z2: Some(0.25),
             k6rot: 100.0,
             z_offset: 0.0,
+            nsm: 0.0,
         }
     );
 
@@ -1867,13 +1869,22 @@ ENDDATA
     assert!(wtmass_rep.can_solve());
     assert!((wtmass_case.wtmass - 0.00259).abs() < 1e-12);
 
+    // PARAM,COUPMASS is now supported and propagates to CaseIR.coupled_mass!
+    let coupmass_bdf = bdf.replace("PARAM, BAILOUT, 0", "PARAM, COUPMASS, 1");
+    let (coupmass_case, coupmass_rep) = NastranImporter
+        .import_str(&coupmass_bdf, &ImportOptions::default())
+        .expect("PARAM,COUPMASS,1 must import cleanly");
+    assert!(coupmass_rep.can_solve());
+    assert!(coupmass_case.coupled_mass);
+
     // Every unsupported physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
     for bad_param in [
         "PARAM, BAILOUT, -1",
         "PARAM, AUTOSPC, BOGUS",
         "PARAM, WTMASS, -1.0",
         "PARAM, QUAD4TYP, BOGUS",
-        "PARAM, COUPMASS, 1",
+        "PARAM, COUPMASS, BOGUS",
+        "PARAM, ART_MASS, Y",
     ] {
         let mutated = bdf.replace("PARAM, BAILOUT, 0", bad_param);
         let err = NastranImporter

@@ -1126,6 +1126,107 @@ impl FemAssembler {
         })
     }
 
+    /// Assembles the global physical-space symmetric mass matrix `M` (`CscMatrix`) respecting
+    /// `case.wtmass` and `coupled` (`PARAM,COUPMASS`), matching `self.config.storage`.
+    pub fn assemble_mass(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        coupled: bool,
+    ) -> KernelResult<CscMatrix> {
+        crate::mass::assemble_mass_matrix(case, layout, self.config.storage, coupled)
+    }
+
+    /// Assembles the global physical-space symmetric geometric stiffness matrix `K_g(u_static)`
+    /// for `SOL 105` linear buckling (`(K + λ K_g) φ = 0`), without thermal preload.
+    pub fn assemble_geometric_stiffness(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        u_static: &[f64],
+    ) -> KernelResult<CscMatrix> {
+        crate::geom_stiff::assemble_geometric_stiffness_matrix(
+            self,
+            case,
+            layout,
+            u_static,
+            None,
+            None,
+            self.config.storage,
+        )
+    }
+
+    /// Assembles the global physical-space symmetric geometric stiffness matrix `K_g(u_static)`
+    /// for `SOL 105` linear buckling, accounting for optional thermal preload sets.
+    pub fn assemble_geometric_stiffness_with_thermal(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        u_static: &[f64],
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
+    ) -> KernelResult<CscMatrix> {
+        crate::geom_stiff::assemble_geometric_stiffness_matrix(
+            self,
+            case,
+            layout,
+            u_static,
+            temp_load_set_id,
+            temp_init_set_id,
+            self.config.storage,
+        )
+    }
+
+    /// Recovers Gauss-point strains and stresses per block on a `DofLayout` (used by `geom_stiff`).
+    pub(crate) fn compute_block_gauss_recovery_with_thermal(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        u: &[f64],
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
+    ) -> KernelResult<Vec<BlockGaussRecovery>> {
+        let n_dofs = layout.num_dofs();
+        validate_displacement_vec(u, n_dofs)?;
+        let thermal_ctx = resolve_thermal_context(case, temp_load_set_id, temp_init_set_id)?;
+        let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            let res = self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                layout,
+                u,
+                None,
+                false,
+                None,
+                None,
+                None,
+                thermal_ctx.as_ref(),
+                None,
+                true,
+            )?;
+            recovered_blocks.push(res.recovery.expect("recovery requested"));
+        }
+        Ok(recovered_blocks)
+    }
+
+    pub(crate) fn resolve_1d_material_pub(
+        &self,
+        case: &CaseIR,
+        mat_id: MaterialId,
+    ) -> KernelResult<BeamMaterial> {
+        self.resolve_1d_material(case, mat_id)
+    }
+
+    pub(crate) fn resolve_shell_constitutive_pub(
+        &self,
+        case: &CaseIR,
+        property_id: PropertyId,
+    ) -> KernelResult<(ShellConstitutive, MaterialId)> {
+        self.resolve_shell_constitutive(case, property_id)
+    }
+
     /// Computes physical-space internal forces contributed by discrete elements that are NOT
     /// intrinsically rigid-body self-equilibrating in global 3D space:
     /// - Grounded `CBUSH` bushings (`node_b.is_none()`)
@@ -3918,6 +4019,7 @@ impl FemAssembler {
                 z2,
                 k6rot,
                 z_offset,
+                ..
             } => {
                 let thickness = *thickness;
                 let bending_inertia_ratio = *bending_inertia_ratio;
@@ -6829,7 +6931,9 @@ impl FemAssembler {
                     }
                     SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. } => {
                         let area_density = match &prop.section {
-                            SectionSpec::Shell { thickness, .. } => case.wtmass * rho_mat * (*thickness),
+                            SectionSpec::Shell { thickness, nsm, .. } => {
+                                case.wtmass * (rho_mat * (*thickness) + *nsm)
+                            }
                             SectionSpec::CompositeShell {
                                 plies,
                                 symmetric,

@@ -607,6 +607,30 @@ impl ShiftInvertLanczosSolver {
     ) -> KernelResult<EigenSolution> {
         solve_block_lanczos(k, b, config)
     }
+
+    /// Convenience entry point for `SOL 103` Normal Modes (`K φ = λ M φ`).
+    pub fn solve_modes(
+        &self,
+        k: &CscMatrix,
+        m: &CscMatrix,
+        config: &EigenConfig,
+    ) -> KernelResult<EigenSolution> {
+        let mut cfg = config.clone();
+        cfg.problem = EigenProblemKind::NormalModes;
+        solve_block_lanczos(k, m, &cfg)
+    }
+
+    /// Convenience entry point for `SOL 105` Linear Buckling (`(K + λ K_g) φ = 0`).
+    pub fn solve_buckling(
+        &self,
+        k: &CscMatrix,
+        k_g: &CscMatrix,
+        config: &EigenConfig,
+    ) -> KernelResult<EigenSolution> {
+        let mut cfg = config.clone();
+        cfg.problem = EigenProblemKind::LinearBuckling;
+        solve_block_lanczos(k, k_g, &cfg)
+    }
 }
 
 impl EigenSolver for ShiftInvertLanczosSolver {
@@ -1252,7 +1276,7 @@ fn check_w_norm_sq(
 ) -> KernelResult<f64> {
     let norm_sq = dot(v, wv);
     let v_n2 = norm2(v);
-    let neg_tol = 1e-10 * op.w_norm_inf.max(1.0) * v_n2 * v_n2;
+    let neg_tol = 1e-10 * op.w_norm_inf * v_n2 * v_n2;
     if norm_sq < -neg_tol {
         let msg = match op.problem {
             EigenProblemKind::NormalModes => format!(
@@ -1310,10 +1334,17 @@ fn generate_fresh_w_orthonormal_block(
             if out_q.len() == count {
                 break;
             }
+            // Pre-normalize v to unit Euclidean norm so W-norm checks are 100% scale-invariant
+            // across arbitrary physical unit systems (e.g. micron-scale masses ~1e-18 kg).
+            let v_n2 = norm2(&v);
+            if v_n2 == 0.0 || !v_n2.is_finite() {
+                continue;
+            }
+            scale_in_place(&mut v, 1.0 / v_n2);
             let mut wv_orig = vec![0.0; n];
             op.apply_w(&v, &mut wv_orig)?;
             let orig_norm_sq = check_w_norm_sq(op, &v, &wv_orig)?;
-            if orig_norm_sq <= 1e-30 {
+            if orig_norm_sq <= 1e-28 * op.w_norm_inf {
                 continue;
             }
             let orig_norm = orig_norm_sq.sqrt();
@@ -1348,7 +1379,7 @@ fn generate_fresh_w_orthonormal_block(
                 norm_sq = check_w_norm_sq(op, &v, &wv)?;
             }
 
-            let tol_norm = (1e-12 * orig_norm).max(1e-15);
+            let tol_norm = 1e-12 * orig_norm;
             if norm_sq > tol_norm * tol_norm {
                 let inv_n = 1.0 / norm_sq.sqrt();
                 scale_in_place(&mut v, inv_n);
@@ -1446,7 +1477,8 @@ fn evaluate_physical_mode(
     // Rayleigh quotient polishing: eliminates shift cancellation (crucial for rigid-body zero modes!).
     let phi_k_phi = dot(&phi, &k_phi);
     let phi_b_phi = dot(&phi, &b_phi);
-    let lambda_rq = if phi_b_phi.abs() > 1e-30 {
+    let phi_norm_rq = norm2(&phi);
+    let lambda_rq = if phi_b_phi.abs() > 1e-28 * op.b_norm_inf * phi_norm_rq * phi_norm_rq {
         let candidate = phi_k_phi / phi_b_phi;
         if candidate.is_finite() {
             Some(candidate)
@@ -1474,13 +1506,10 @@ fn evaluate_physical_mode(
         let b_norm = b_sq.sqrt();
         let phi_norm = norm2(&phi);
         let backward_err =
-            r_norm / ((op.k_norm_inf + lam.abs() * op.b_norm_inf) * phi_norm + 1e-30);
+            r_norm / ((op.k_norm_inf + lam.abs() * op.b_norm_inf) * phi_norm + f64::MIN_POSITIVE);
         let local_denom = k_norm + lam.abs() * b_norm;
-        // Use exact prompt formula `||K φ - λ B φ||_2 / (||K φ||_2 + |λ| ||B φ||_2 + 1e-30)`
-        // on all non-zero modes, and fall back to scale-normalized backward error strictly on
-        // rigid-body zero modes where BOTH ||K φ||_2 and |λ| ||B φ||_2 vanish at machine epsilon.
         let residual = if local_denom > 1e-11 * op.k_norm_inf * phi_norm {
-            r_norm / (local_denom + 1e-30)
+            r_norm / (local_denom + f64::MIN_POSITIVE)
         } else {
             backward_err
         };
@@ -1535,10 +1564,11 @@ fn compute_mode_residuals(
     let k_norm = k_sq.sqrt();
     let b_norm = b_sq.sqrt();
     let phi_norm = norm2(phi);
-    let backward_err = r_norm / ((op.k_norm_inf + lambda.abs() * op.b_norm_inf) * phi_norm + 1e-30);
+    let backward_err =
+        r_norm / ((op.k_norm_inf + lambda.abs() * op.b_norm_inf) * phi_norm + f64::MIN_POSITIVE);
     let local_denom = k_norm + lambda.abs() * b_norm;
     let residual = if local_denom > 1e-11 * op.k_norm_inf * phi_norm {
-        r_norm / (local_denom + 1e-30)
+        r_norm / (local_denom + f64::MIN_POSITIVE)
     } else {
         backward_err
     };
@@ -1850,10 +1880,14 @@ fn solve_block_lanczos(
 
         for c in 0..blen {
             let mut v = std::mem::take(&mut u_cols[c]);
+            let v_n2 = norm2(&v);
+            if v_n2 == 0.0 || !v_n2.is_finite() {
+                continue;
+            }
             let mut wv_orig = vec![0.0; n];
             op.apply_w(&v, &mut wv_orig)?;
             let orig_norm_sq = check_w_norm_sq(&op, &v, &wv_orig)?;
-            if orig_norm_sq <= 1e-30 {
+            if orig_norm_sq <= 1e-28 * op.w_norm_inf * v_n2 * v_n2 {
                 continue;
             }
             let orig_norm = orig_norm_sq.sqrt();
@@ -1891,7 +1925,7 @@ fn solve_block_lanczos(
                 }
             }
 
-            let tol_norm = (1e-12 * orig_norm).max(1e-15);
+            let tol_norm = 1e-12 * orig_norm;
             if norm_sq > tol_norm * tol_norm {
                 let norm = norm_sq.sqrt();
                 let inv_n = 1.0 / norm;
@@ -1970,7 +2004,7 @@ fn solve_block_lanczos(
                 .iter()
                 .map(|t| t.abs())
                 .fold(0.0_f64, f64::max)
-                .max(1e-30);
+                .max(f64::MIN_POSITIVE);
 
             // Build Ritz candidates with exact Lanczos operator residual `||B_next * Y[bs..be, j]||_2`.
             let b_next_len = b_rows.len();
@@ -2424,7 +2458,7 @@ fn solve_subspace_iteration(
             .iter()
             .map(|t| t.abs())
             .fold(0.0_f64, f64::max)
-            .max(1e-30);
+            .max(f64::MIN_POSITIVE);
 
         // 4. Evaluate candidates and check convergence.
         let mut candidates: Vec<RitzCandidate> = Vec::with_capacity(q);
@@ -2494,10 +2528,14 @@ fn solve_subspace_iteration(
             for col in 0..q {
                 axpy(&mut v, y_col[col], &u_cols[col]);
             }
+            let v_n2 = norm2(&v);
+            if v_n2 == 0.0 || !v_n2.is_finite() {
+                continue;
+            }
             let mut wv_orig = vec![0.0; n];
             op.apply_w(&v, &mut wv_orig)?;
             let orig_sq = check_w_norm_sq(&op, &v, &wv_orig)?;
-            if orig_sq <= 1e-30 {
+            if orig_sq <= 1e-28 * op.w_norm_inf * v_n2 * v_n2 {
                 continue;
             }
             let orig_norm = orig_sq.sqrt();
@@ -2511,7 +2549,7 @@ fn solve_subspace_iteration(
             let mut wv = vec![0.0; n];
             op.apply_w(&v, &mut wv)?;
             let norm_sq = check_w_norm_sq(&op, &v, &wv)?;
-            let tol_norm = (1e-12 * orig_norm).max(1e-15);
+            let tol_norm = 1e-12 * orig_norm;
             if norm_sq > tol_norm * tol_norm {
                 let inv = 1.0 / norm_sq.sqrt();
                 scale_in_place(&mut v, inv);

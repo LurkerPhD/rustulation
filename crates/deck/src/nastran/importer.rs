@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
     AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, CompositePly, ConstraintId,
-    ConstraintRowKind, ConstraintSet, ConstraintTerm, DofKind, ElemId, ElementBlock,
-    ExternalIdMap, FrameId, FrameKind, GroupId, IndependentLoadCase, Line2ElementAux,
-    LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
-    MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PointMassElement,
-    PropertyId, PropertySpec, RotationalBodyForce, ScalarMassElement, ScalarSpringElement,
-    SectionSpec, ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SurfaceTraction,
-    ThermalLoadSet, VaryingSurfaceTraction,
+    ConstraintRowKind, ConstraintSet, ConstraintTerm, DofKind, EigenMethodSpec, EigenNormSpec,
+    ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId, IndependentLoadCase,
+    Line2ElementAux, LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow,
+    LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup,
+    PointMassElement, PropertyId, PropertySpec, RotationalBodyForce, ScalarMassElement,
+    ScalarSpringElement, SectionSpec, ShellMaterialOrientation, ShellThermalLoad,
+    Solid3DFormulation, SolutionType, SurfaceTraction, ThermalLoadSet, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -478,6 +478,8 @@ struct ParsedSubcase {
     load: Option<i64>,
     temp_load: Option<i64>,
     temp_init: Option<i64>,
+    method: Option<i64>,
+    statsub: Option<i64>,
 }
 
 fn build_case_ir(
@@ -488,12 +490,14 @@ fn build_case_ir(
     let mut report = ImportReport::new(DeckFormat::NastranBdf, source_path);
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut model_name = String::from("nastran_model");
+    let mut sol_type = SolutionType::Static101;
 
     // --- 1. Executive Control ---
     if let Some(ref sol) = parsed.executive.sol {
         metadata.insert("nastran.sol".to_string(), sol.clone());
         match sol.as_str() {
             "1" | "101" | "SESTATIC" | "SESTATICS" => {
+                sol_type = SolutionType::Static101;
                 let msg = if sol == "1" {
                     "Linear static analysis (SOL 1 aliased to SOL 101)"
                 } else {
@@ -505,7 +509,24 @@ fn build_case_ir(
                     msg,
                 ));
             }
+            "3" | "103" | "SEMODES" | "MODES" => {
+                sol_type = SolutionType::NormalModes103;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 103".to_string()),
+                    format!("Real normal modes eigenvalue analysis (SOL {sol} -> SOL 103)"),
+                ));
+            }
+            "5" | "105" | "SEBUCKL" | "BUCK" | "BUCKLING" => {
+                sol_type = SolutionType::LinearBuckling105;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 105".to_string()),
+                    format!("Linear buckling analysis (SOL {sol} -> SOL 105)"),
+                ));
+            }
             "106" | "NLSTATIC" | "NLSTATICS" => {
+                sol_type = SolutionType::NonlinearStatic106;
                 report.record(ReportItem::exact(
                     "SOL",
                     Some("SOL 106".to_string()),
@@ -607,6 +628,7 @@ fn build_case_ir(
     let mut raw_pload4s: Vec<RawPload4> = Vec::new();
     let mut raw_gravs: Vec<RawGrav> = Vec::new();
     let mut raw_load_combos: Vec<RawLoadCombo> = Vec::new();
+    let mut eigen_methods: BTreeMap<u32, EigenMethodSpec> = BTreeMap::new();
 
     for card in &parsed.bulk_cards {
         match card.name.as_str() {
@@ -1191,6 +1213,7 @@ fn build_case_ir(
                                 z2,
                                 k6rot: 100.0,
                                 z_offset: 0.0,
+                                nsm,
                             },
                             None,
                         ),
@@ -1356,6 +1379,45 @@ fn build_case_ir(
                 report.record(
                     ReportItem::exact("FORCE1", None, "Node-directed concentrated nodal force")
                         .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "EIGRL" => {
+                let spec = parse_eigrl(card)?;
+                let sid = spec.id;
+                eigen_methods.insert(sid, spec);
+                report.record(
+                    ReportItem::exact(
+                        "EIGRL",
+                        Some(format!("EigenMethod({sid})")),
+                        "Block Lanczos real eigenvalue extraction parameters (EIGRL)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "EIGR" => {
+                let spec = parse_eigr(card)?;
+                let sid = spec.id;
+                eigen_methods.insert(sid, spec);
+                report.record(
+                    ReportItem::exact(
+                        "EIGR",
+                        Some(format!("EigenMethod({sid})")),
+                        "Real eigenvalue extraction parameters (EIGR -> Shift-Invert Lanczos)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "EIGB" => {
+                let spec = parse_eigb(card)?;
+                let sid = spec.id;
+                eigen_methods.insert(sid, spec);
+                report.record(
+                    ReportItem::exact(
+                        "EIGB",
+                        Some(format!("EigenMethod({sid})")),
+                        "Linear buckling eigenvalue extraction parameters (EIGB)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
                 );
             }
             "FORCE2" => {
@@ -1839,6 +1901,7 @@ fn build_case_ir(
                 z2: ps.z2,
                 k6rot: k6rot_value,
                 z_offset: 0.0,
+                nsm: ps.nsm,
             };
             if ps.nsm > 0.0 {
                 prop_nsm.insert(pid, ps.nsm);
@@ -3349,6 +3412,15 @@ fn build_case_ir(
         .and_then(|v| parse_nastran_f64(v).ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0);
+    let coupled_mass: bool = metadata
+        .get("nastran.param.COUPMASS")
+        .and_then(|v| {
+            parse_nastran_i64(v)
+                .map(|i| i > 0)
+                .or_else(|_| parse_nastran_f64(v).map(|f| f > 0.0))
+                .ok()
+        })
+        .unwrap_or(false);
 
     for sl in &raw_sloads {
         let nid = mesh.external_ids.internal_node_id(sl.spoint).ok_or_else(|| {
@@ -3752,6 +3824,7 @@ fn build_case_ir(
         let default_mpc = mpc_sets.keys().next().copied();
         let default_load = final_load_sets.keys().next().copied().map(|v| v as i64);
         let default_temp = thermal_load_sets.keys().next().copied().map(|v| v as i64);
+        let default_method = eigen_methods.keys().next().copied().map(|v| v as i64);
         vec![ParsedSubcase {
             id: 1,
             label: Some("DEFAULT".to_string()),
@@ -3760,6 +3833,8 @@ fn build_case_ir(
             load: default_load,
             temp_load: default_temp,
             temp_init: None,
+            method: default_method,
+            statsub: None,
         }]
     } else {
         subcases
@@ -3884,6 +3959,31 @@ fn build_case_ir(
             }
         };
 
+        let method_id = match sc.method {
+            Some(mid) => {
+                let uid = u32::try_from(mid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} METHOD={mid} invalid", sc.id))
+                })?;
+                if !eigen_methods.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined METHOD set {mid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let statsub_id = match sc.statsub {
+            Some(ssid) => {
+                let uid = u32::try_from(ssid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} STATSUB={ssid} invalid", sc.id))
+                })?;
+                Some(uid)
+            }
+            None => None,
+        };
+
         let name = sc
             .label
             .unwrap_or_else(|| format!("SUBCASE_{}", sc.id));
@@ -3894,6 +3994,8 @@ fn build_case_ir(
             constraint_set_id,
             temp_load_set_id,
             temp_init_set_id,
+            method_id,
+            statsub_id,
         });
     }
 
@@ -3943,6 +4045,9 @@ fn build_case_ir(
         scalar_points,
         wtmass,
         thermal_load_sets,
+        sol_type,
+        eigen_methods,
+        coupled_mass,
     };
 
     case.validate()?;
@@ -3985,6 +4090,8 @@ fn parse_case_control(
     let mut global_load: Option<i64> = None;
     let mut global_temp_load: Option<i64> = None;
     let mut global_temp_init: Option<i64> = None;
+    let mut global_method: Option<i64> = None;
+    let mut global_statsub: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -4009,6 +4116,8 @@ fn parse_case_control(
                 load: global_load,
                 temp_load: global_temp_load,
                 temp_init: global_temp_init,
+                method: global_method,
+                statsub: global_statsub,
             });
             in_subcase = true;
             report.record(
@@ -4178,6 +4287,55 @@ fn parse_case_control(
                     );
                 }
             }
+        } else if matches_nastran_abbrev(&key_base, "METHOD", 4) {
+            let modifier = lhs_raw
+                .split_once('(')
+                .and_then(|(_, after)| after.split(')').next())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if !modifier.is_empty() && !matches_nastran_abbrev(&modifier, "STRUCTURE", 4) {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        &key_base,
+                        format!("Unsupported METHOD({modifier}) directive `{text}` (Fail-Closed)"),
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            } else if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.method = Some(val);
+                    }
+                } else {
+                    global_method = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "METHOD=",
+                        Some(format!("METHOD({val})")),
+                        "Case Control real eigenvalue extraction method selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if matches_nastran_abbrev(&key_base, "STATSUB", 4) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.statsub = Some(val);
+                    }
+                } else {
+                    global_statsub = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "STATSUB=",
+                        Some(format!("STATSUB({val})")),
+                        "Case Control buckling static preload subcase selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
         } else if is_non_physical_case_control_key(&key_base) {
             report.record(
                 ReportItem::ignored_non_physical(
@@ -4195,6 +4353,28 @@ fn parse_case_control(
                 .with_source(cl.file.clone(), Some(cl.line)),
             );
         }
+    }
+
+    if subcases.is_empty()
+        && (global_spc.is_some()
+            || global_mpc.is_some()
+            || global_load.is_some()
+            || global_temp_load.is_some()
+            || global_temp_init.is_some()
+            || global_method.is_some()
+            || global_statsub.is_some())
+    {
+        subcases.push(ParsedSubcase {
+            id: 1,
+            label: global_label,
+            spc: global_spc,
+            mpc: global_mpc,
+            load: global_load,
+            temp_load: global_temp_load,
+            temp_init: global_temp_init,
+            method: global_method,
+            statsub: global_statsub,
+        });
     }
 
     (title, subcases)
@@ -4246,6 +4426,41 @@ fn classify_param_card(
                     ReportItem::unsupported_physics(
                         card_tag,
                         format!("Invalid PARAM,AUTOSPC,{param_val} (expected YES/NO, Fail-Closed)"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
+    if param_name == "COUPMASS" {
+        let parsed_val = if param_val.is_empty() {
+            Ok(-1)
+        } else {
+            parse_nastran_i64(&param_val)
+                .or_else(|_| parse_nastran_f64(&param_val).map(|f| if f > 0.0 { 1 } else { -1 }))
+        };
+        match parsed_val {
+            Ok(v) => {
+                let coupled = v > 0;
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some(format!("CaseIR.coupled_mass({coupled})")),
+                        format!(
+                            "Mass matrix formulation PARAM,COUPMASS,{v} ({})",
+                            if coupled { "coupled/consistent" } else { "lumped" }
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            Err(_) => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!("Invalid PARAM,COUPMASS,{param_val} (expected integer, Fail-Closed)"),
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
@@ -4434,6 +4649,7 @@ fn classify_param_card(
                 | "OMACHPR"
                 | "STR_CID"
                 | "SOLLIB"
+                | "LANCMETH"
                 | "SPARSTOR"
                 | "EQCHECK"
                 | "MAXRATIO"
@@ -4483,8 +4699,24 @@ fn matches_nastran_abbrev(key: &str, full: &str, min_len: usize) -> bool {
 }
 
 fn is_non_physical_case_control_key(key: &str) -> bool {
-    matches!(key, "ECHO" | "SET" | "LINE" | "PAGE" | "ESE" | "GPKE" | "NLPARM")
+    matches!(
+        key,
+        "ECHO"
+            | "SET"
+            | "LINE"
+            | "PAGE"
+            | "ESE"
+            | "GPKE"
+            | "EKIN"
+            | "NLPARM"
+            | "MODES"
+            | "BMODES"
+            | "MODALSE"
+            | "ELDATA"
+    )
         || matches_nastran_abbrev(key, "DISPLACEMENTS", 4)
+        || matches_nastran_abbrev(key, "EIGENVECTORS", 4)
+        || matches_nastran_abbrev(key, "VECTORS", 4)
         || matches_nastran_abbrev(key, "ACCELERATIONS", 4)
         || matches_nastran_abbrev(key, "VELOCITY", 4)
         || matches_nastran_abbrev(key, "VELOCITIES", 4)
@@ -4493,6 +4725,8 @@ fn is_non_physical_case_control_key(key: &str) -> bool {
         || matches_nastran_abbrev(key, "SACCELERATIONS", 4)
         || matches_nastran_abbrev(key, "MEFFMASS", 4)
         || matches_nastran_abbrev(key, "MPFACTOR", 4)
+        || matches_nastran_abbrev(key, "GROUNDCHECK", 4)
+        || matches_nastran_abbrev(key, "WEIGHTCHECK", 4)
         || matches_nastran_abbrev(key, "MAXMIN", 4)
         || matches_nastran_abbrev(key, "STRESSES", 4)
         || matches_nastran_abbrev(key, "ELSTRESS", 4)
@@ -7465,6 +7699,103 @@ fn parse_sload(card: &RawBulkCard) -> Result<Vec<RawSload>, DeckError> {
         }
     }
     Ok(out)
+}
+
+fn parse_eigen_norm(raw: Option<&str>, default_norm: EigenNormSpec) -> EigenNormSpec {
+    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+        Some("MAX") => EigenNormSpec::Max,
+        Some("MASS") => EigenNormSpec::Mass,
+        _ => default_norm,
+    }
+}
+
+fn parse_eigrl(card: &RawBulkCard) -> Result<EigenMethodSpec, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let id = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("EIGRL"),
+            format!("EIGRL SID {sid_raw} must be positive"),
+        )
+    })?;
+    let v1 = opt_f64(card, 1)?;
+    let v2 = opt_f64(card, 2)?;
+    let nd = opt_i64(card, 3)?.and_then(|n| if n > 0 { Some(n as usize) } else { None });
+    let norm = parse_eigen_norm(card.fields.get(7).map(String::as_str), EigenNormSpec::Mass);
+    Ok(EigenMethodSpec {
+        id,
+        v1,
+        v2,
+        nd,
+        norm,
+        is_buckling: false,
+    })
+}
+
+fn parse_eigr(card: &RawBulkCard) -> Result<EigenMethodSpec, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let id = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("EIGR"),
+            format!("EIGR SID {sid_raw} must be positive"),
+        )
+    })?;
+    // Field 2 (idx 1) is METHOD (GIV/MGIV/HOU/MHOU/INV/SINV/LAN/AGIV/AHOU)
+    let v1 = opt_f64(card, 2)?;
+    let v2 = opt_f64(card, 3)?;
+    // Field 6 (idx 4) is NE (estimate), Field 7 (idx 5) is ND (desired roots)
+    let nd = opt_i64(card, 5)?.and_then(|n| if n > 0 { Some(n as usize) } else { None });
+    // Continuation field 2 (idx 8) is NORM
+    let norm = parse_eigen_norm(card.fields.get(8).map(String::as_str), EigenNormSpec::Mass);
+    Ok(EigenMethodSpec {
+        id,
+        v1,
+        v2,
+        nd,
+        norm,
+        is_buckling: false,
+    })
+}
+
+fn parse_eigb(card: &RawBulkCard) -> Result<EigenMethodSpec, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let id = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("EIGB"),
+            format!("EIGB SID {sid_raw} must be positive"),
+        )
+    })?;
+    // Field 2 (idx 1) is METHOD (INV/SINV/LAN)
+    let v1 = opt_f64(card, 2)?;
+    let v2 = opt_f64(card, 3)?;
+    // Field 6 (idx 4) is NEP, Field 7 (idx 5) is NDP, Field 8 (idx 6) is NDN
+    let nep = opt_i64(card, 4)?.unwrap_or(0);
+    let ndp = opt_i64(card, 5)?.unwrap_or(0);
+    let ndn = opt_i64(card, 6)?.unwrap_or(0);
+    let nd = if ndp > 0 {
+        Some(ndp as usize)
+    } else if ndn > 0 {
+        Some(ndn as usize)
+    } else if nep > 0 {
+        Some(nep as usize)
+    } else {
+        None
+    };
+    // Continuation field 2 (idx 8) is NORM (default MAX for buckling)
+    let norm = parse_eigen_norm(card.fields.get(8).map(String::as_str), EigenNormSpec::Max);
+    Ok(EigenMethodSpec {
+        id,
+        v1,
+        v2,
+        nd,
+        norm,
+        is_buckling: true,
+    })
 }
 
 fn parse_rforce(card: &RawBulkCard) -> Result<RawRforce, DeckError> {

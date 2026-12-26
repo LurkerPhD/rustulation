@@ -352,6 +352,8 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -362,6 +364,9 @@ fn build_unit_cube_hex8_dp_case(dp: DruckerPrager, tractions: Vec<SurfaceTractio
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     }
 }
 
@@ -741,6 +746,8 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -751,6 +758,9 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     let asm_ps = FemAssembler::new(FemAssemblyConfig {
@@ -899,6 +909,8 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             }]),
             metadata: BTreeMap::new(),
             auto_spc: None,
@@ -909,6 +921,9 @@ fn m5_gate2_full_newton_quadratic_convergence_modified_newton_and_non_associated
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
+            sol_type: kits::variational::SolutionType::Static101,
+            eigen_methods: BTreeMap::new(),
+            coupled_mass: false,
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage,

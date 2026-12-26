@@ -842,6 +842,105 @@ impl LocalFrameRotationPass {
     pub fn descriptor(&self) -> PluginDescriptor {
         local_frame_rotation_descriptor()
     }
+
+    /// Applies the identical orthogonal congruence `A_local = T^T A_global T` to any symmetric
+    /// or general matrix `A` (such as mass `M` or geometric stiffness `K_g`), preserving `MatrixStorage`.
+    pub fn transform_matrix(&self, matrix: &CscMatrix) -> KernelResult<CscMatrix> {
+        if matrix.device() != DeviceKind::Cpu {
+            return Err(DiagnosticError::new(
+                ErrorDomain::DATA_PLANE,
+                ErrorCode::UNSUPPORTED_DEVICE,
+                format!(
+                    "LocalFrameRotationPass::transform_matrix supports CPU only, got {:?}",
+                    matrix.device()
+                ),
+            ));
+        }
+        let n = matrix.nrows();
+        if matrix.ncols() != n {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "LocalFrameRotationPass::transform_matrix requires square matrix, got {}x{}",
+                    n,
+                    matrix.ncols()
+                ),
+            ));
+        }
+        if self.blocks.is_empty() {
+            return Ok(matrix.clone());
+        }
+
+        let mut t_rows: Vec<Vec<(usize, f64)>> = (0..n).map(|i| vec![(i, 1.0)]).collect();
+        for (dofs, r) in &self.blocks {
+            let k = dofs.len();
+            for (local_i, &d_i) in dofs.iter().enumerate() {
+                if d_i >= n {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Rotation DOF {} out of bounds for dim {}", d_i, n),
+                    ));
+                }
+                let mut row = Vec::with_capacity(k);
+                for (local_j, &d_j) in dofs.iter().enumerate() {
+                    if d_j >= n {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Rotation DOF {} out of bounds for dim {}", d_j, n),
+                        ));
+                    }
+                    let coeff = r[local_i * k + local_j];
+                    if coeff != 0.0 {
+                        row.push((d_j, coeff));
+                    }
+                }
+                t_rows[d_i] = row;
+            }
+        }
+
+        let storage = matrix.storage();
+        let mut triplets = Vec::new();
+        for col in 0..n {
+            for idx in matrix.col_ptrs()[col]..matrix.col_ptrs()[col + 1] {
+                let row = matrix.row_indices()[idx];
+                let val = matrix.values()[idx];
+                if val == 0.0 {
+                    continue;
+                }
+                let mut emit = |r: usize, c: usize, v: f64| {
+                    for &(a, ta) in &t_rows[r] {
+                        for &(b, tb) in &t_rows[c] {
+                            let prod = ta * v * tb;
+                            if prod == 0.0 {
+                                continue;
+                            }
+                            match storage {
+                                MatrixStorage::General => triplets.push((a, b, prod)),
+                                MatrixStorage::SymmetricLower => {
+                                    if a >= b {
+                                        triplets.push((a, b, prod));
+                                    }
+                                }
+                                MatrixStorage::SymmetricUpper => {
+                                    if a <= b {
+                                        triplets.push((a, b, prod));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                emit(row, col, val);
+                if storage != MatrixStorage::General && row != col {
+                    emit(col, row, val);
+                }
+            }
+        }
+        CscMatrix::from_triplets(n, n, storage, &triplets)
+    }
 }
 
 impl SystemPass for LocalFrameRotationPass {
@@ -1078,6 +1177,87 @@ impl AutoSpcPass {
 
     pub fn descriptor(&self) -> PluginDescriptor {
         auto_spc_descriptor()
+    }
+
+    /// Restricts a secondary matrix `A` (such as mass `M` or geometric stiffness `K_g`)
+    /// to the exact surviving DOFs recorded in `token` (`A_kept = Z^T A Z`).
+    pub fn transform_matrix(
+        &self,
+        matrix: &CscMatrix,
+        token: &UndoToken,
+    ) -> KernelResult<CscMatrix> {
+        if token.pass_id != self.id() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::UndoTokenMismatch,
+                format!(
+                    "UndoToken pass_id '{}' does not match '{}'",
+                    token.pass_id,
+                    self.id()
+                ),
+            ));
+        }
+        let (full_dim, free_to_full) = match &token.payload {
+            UndoPayload::DofElimination {
+                full_dim,
+                free_to_full,
+                ..
+            } => (*full_dim, free_to_full),
+            _ => {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::UndoTokenMismatch,
+                    "UndoToken payload mismatch in AutoSpcPass::transform_matrix",
+                ));
+            }
+        };
+        if matrix.nrows() != full_dim || matrix.ncols() != full_dim {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "AutoSpcPass::transform_matrix dimension mismatch: matrix {}x{}, expected {}x{}",
+                    matrix.nrows(),
+                    matrix.ncols(),
+                    full_dim,
+                    full_dim
+                ),
+            ));
+        }
+        let n_free = free_to_full.len();
+        if n_free == full_dim {
+            return Ok(matrix.clone());
+        }
+        let mut full_to_free = vec![None; full_dim];
+        for (f_idx, &full_idx) in free_to_full.iter().enumerate() {
+            full_to_free[full_idx] = Some(f_idx);
+        }
+        let storage = matrix.storage();
+        let mut new_col_ptrs = Vec::with_capacity(n_free + 1);
+        new_col_ptrs.push(0usize);
+        let mut new_row_indices = Vec::new();
+        let mut new_values = Vec::new();
+        for j in 0..full_dim {
+            if full_to_free[j].is_some() {
+                for idx in matrix.col_ptrs()[j]..matrix.col_ptrs()[j + 1] {
+                    let r = matrix.row_indices()[idx];
+                    if let Some(fr) = full_to_free[r] {
+                        new_row_indices.push(fr);
+                        new_values.push(matrix.values()[idx]);
+                    }
+                }
+                new_col_ptrs.push(new_row_indices.len());
+            }
+        }
+        CscMatrix::try_new(
+            n_free,
+            n_free,
+            storage,
+            matrix.device(),
+            new_col_ptrs,
+            new_row_indices,
+            new_values,
+        )
     }
 }
 

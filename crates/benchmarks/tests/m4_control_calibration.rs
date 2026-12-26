@@ -181,6 +181,8 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -191,6 +193,9 @@ fn build_uniaxial_plate(e: f64, nu: f64, traction: f64) -> CaseIR {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
     case.validate().expect("valid uniaxial plate CaseIR");
     case

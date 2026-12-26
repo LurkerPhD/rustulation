@@ -35,7 +35,10 @@ use crate::mutation::{
     MutationPreview, SnapshotDiff,
 };
 use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
-use crate::solver_runner::{run_sol101, Sol101RunResult, SolverCache, SubcaseSolveConfig};
+use crate::solver_runner::{
+    run_sol101, run_sol103, run_sol105, Sol101RunResult, Sol103Config, Sol103RunResult,
+    Sol105Config, Sol105RunResult, SolverCache, SubcaseSolveConfig,
+};
 
 /// Residency state of a snapshot node in `SnapshotTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1254,6 +1257,61 @@ impl ControlSession {
         cancel: Option<&CancellationToken>,
     ) -> KernelResult<Arc<Sol101RunResult>> {
         self.solve_sol101_with_configs(subcase_ids, None, cancel)
+    }
+
+    /// Executes `SOL 103` (Real Normal Modes) on the active snapshot.
+    pub fn solve_sol103(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        config: Option<&Sol103Config>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol103RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let node = self.tree.get(cur_id).expect("resident").clone();
+        let case = node.case.as_deref().expect("resident CaseIR");
+        let default_cancel = CancellationToken::new();
+        let cancel_ref = cancel.unwrap_or(&default_cancel);
+        let default_cfg = Sol103Config::default();
+        let cfg = config.unwrap_or(&default_cfg);
+        let res = run_sol103(
+            case,
+            node.versions,
+            subcase_ids,
+            cfg,
+            self.budget.max_threads.max(1),
+            cancel_ref,
+            self.event_sink.as_deref(),
+        )?;
+        Ok(Arc::new(res))
+    }
+
+    /// Executes `SOL 105` (Linear Buckling) on the active snapshot.
+    pub fn solve_sol105(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        config: Option<&Sol105Config>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol105RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let node = self.tree.get(cur_id).expect("resident").clone();
+        let case = node.case.as_deref().expect("resident CaseIR");
+        let default_cancel = CancellationToken::new();
+        let cancel_ref = cancel.unwrap_or(&default_cancel);
+        let default_cfg = Sol105Config::default();
+        let cfg = config.unwrap_or(&default_cfg);
+        let res = run_sol105(
+            case,
+            node.versions,
+            subcase_ids,
+            cfg,
+            &self.solver_cache,
+            self.budget.max_threads.max(1),
+            cancel_ref,
+            self.event_sink.as_deref(),
+        )?;
+        Ok(Arc::new(res))
     }
 
     /// Transactionally solves SOL 101 on the active snapshot with optional per-subcase candidate

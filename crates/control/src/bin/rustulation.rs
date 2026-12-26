@@ -13,6 +13,7 @@ use control::{
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, LossyDowngradeConfirmation};
 use kernel::session::Budget;
+use kits::variational::SolutionType;
 use plugin_io::SqliteSessionStore;
 
 fn main() -> ExitCode {
@@ -205,61 +206,186 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     // Deck execution path (.bdf / .inp / CaseIR .json)
     let (case, _import_report) =
         import_deck_path(&path, format_override, &import_opts).map_err(|e| e.to_string())?;
+    let sol_type = case.sol_type;
     let mut session = ControlSession::new(case)
         .map_err(|e| e.to_string())?
         .with_budget(Budget {
             max_threads: threads,
             ..Default::default()
         });
-    let result = session
-        .solve_sol101(subcase_filter.as_deref(), None)
-        .map_err(|e| e.to_string())?;
 
-    if json_out {
-        let sc_summaries: Vec<_> = result
-            .subcases
-            .values()
-            .map(|sc| {
-                serde_json::json!({
-                    "subcase_id": sc.subcase_id,
-                    "max_displacement": sc.max_displacement,
-                    "max_displacement_ext_node": sc.max_displacement_ext_node,
-                    "max_von_mises": sc.max_von_mises,
-                    "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
-                    "equilibrium_force_error": sc.equilibrium.force_error,
-                    "equilibrium_moment_error": sc.equilibrium.moment_error,
-                    "backward_error": sc.backward_error,
-                    "symbolic_reused": sc.symbolic_reused,
-                    "factorization_reused": sc.factorization_reused,
-                })
-            })
-            .collect();
-        let payload = serde_json::json!({
-            "model": path.display().to_string(),
-            "elapsed_ms": result.elapsed_ms,
-            "subcases": sc_summaries,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "Solved '{}' in {:.2} ms ({} subcase(s))",
-            path.display(),
-            result.elapsed_ms,
-            result.subcases.len()
-        );
-        for sc in result.subcases.values() {
-            println!(
-                "  Subcase {}: max|u|={:.6e} (node {:?}), max_vm={:.6e} (elem {:?}), eq_F={:.3e}, berr={:.3e}",
-                sc.subcase_id,
-                sc.max_displacement,
-                sc.max_displacement_ext_node,
-                sc.max_von_mises,
-                sc.max_von_mises_ext_elem,
-                sc.equilibrium.force_error,
-                sc.backward_error
+    match sol_type {
+        SolutionType::Static101 => {
+            let result = session
+                .solve_sol101(subcase_filter.as_deref(), None)
+                .map_err(|e| e.to_string())?;
+
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "max_displacement": sc.max_displacement,
+                            "max_displacement_ext_node": sc.max_displacement_ext_node,
+                            "max_von_mises": sc.max_von_mises,
+                            "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
+                            "equilibrium_force_error": sc.equilibrium.force_error,
+                            "equilibrium_moment_error": sc.equilibrium.moment_error,
+                            "backward_error": sc.backward_error,
+                            "symbolic_reused": sc.symbolic_reused,
+                            "factorization_reused": sc.factorization_reused,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 101",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    println!(
+                        "  Subcase {}: max|u|={:.6e} (node {:?}), max_vm={:.6e} (elem {:?}), eq_F={:.3e}, berr={:.3e}",
+                        sc.subcase_id,
+                        sc.max_displacement,
+                        sc.max_displacement_ext_node,
+                        sc.max_von_mises,
+                        sc.max_von_mises_ext_elem,
+                        sc.equilibrium.force_error,
+                        sc.backward_error
+                    );
+                }
+            }
+        }
+        SolutionType::NormalModes103 => {
+            let result = session
+                .solve_sol103(subcase_filter.as_deref(), None, None)
+                .map_err(|e| e.to_string())?;
+
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "coupled_mass": sc.coupled_mass,
+                            "num_modes": sc.modes.len(),
+                            "frequencies_hz": sc.frequencies_hz(),
+                            "eigenvalues": sc.eigenvalues(),
+                            "max_eigen_residual": sc.max_eigen_residual,
+                            "max_orthogonality_error": sc.eigen_stats.max_orthogonality_error,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 103",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 103 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    let freqs: Vec<String> = sc
+                        .modes
+                        .iter()
+                        .take(10)
+                        .map(|m| format!("{:.6e}", m.frequency_hz))
+                        .collect();
+                    println!(
+                        "  Subcase {}: {} mode(s), max_res={:.3e}, orth_err={:.3e}, f_hz=[{}]",
+                        sc.subcase_id,
+                        sc.modes.len(),
+                        sc.max_eigen_residual,
+                        sc.eigen_stats.max_orthogonality_error,
+                        freqs.join(", ")
+                    );
+                }
+            }
+        }
+        SolutionType::LinearBuckling105 => {
+            let result = session
+                .solve_sol105(subcase_filter.as_deref(), None, None)
+                .map_err(|e| e.to_string())?;
+
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "preload_subcase_id": sc.preload_subcase_id,
+                            "num_modes": sc.modes.len(),
+                            "buckling_factors": sc.buckling_factors(),
+                            "max_eigen_residual": sc.max_eigen_residual,
+                            "max_orthogonality_error": sc.eigen_stats.max_orthogonality_error,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 105",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 105 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    let lams: Vec<String> = sc
+                        .modes
+                        .iter()
+                        .take(10)
+                        .map(|m| format!("{:.6e}", m.eigenvalue))
+                        .collect();
+                    println!(
+                        "  Subcase {} (preload {}): {} mode(s), max_res={:.3e}, orth_err={:.3e}, lambda=[{}]",
+                        sc.subcase_id,
+                        sc.preload_subcase_id,
+                        sc.modes.len(),
+                        sc.max_eigen_residual,
+                        sc.eigen_stats.max_orthogonality_error,
+                        lams.join(", ")
+                    );
+                }
+            }
+        }
+        SolutionType::NonlinearStatic106 => {
+            return Err(
+                "SOL 106 (Nonlinear Static) is not supported by linear CLI `rustulation run`; use Python `rustulation.sol_106` (Fail-Closed)"
+                    .to_string(),
             );
         }
     }

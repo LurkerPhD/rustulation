@@ -1666,4 +1666,118 @@ def test_p1_python_batch_constitutive_1000_gps_single_call():
     )
 
 
+def test_whitebox_sol103_cantilever_modes_and_mass_assembly():
+    """Wave 7: Python white-box SOL 103 (`sol_103.py` + `assemble_mass`)."""
+    import math
+    import rustulation as rl
+
+    l = 2.0
+    e_mod = 2.1e11
+    rho = 7850.0
+    area = 2.5e-3
+    i_val = 0.05**4 / 12.0
+    n_elem = 12
+    dx = l / n_elem
+    lines = [
+        "SOL 103",
+        "CEND",
+        "SPC = 1",
+        "METHOD = 1",
+        "BEGIN BULK",
+        "EIGRL, 1, , , 4",
+        f"MAT1, 1, {e_mod:.6E}, , 0.3, {rho:.6E}",
+        f"PBAR, 1, 1, {area:.8E}, {i_val:.8E}, {i_val:.8E}, {1.5 * i_val:.8E}",
+        "SPC1, 1, 123456, 1",
+    ]
+    for i in range(n_elem + 1):
+        gid = i + 1
+        lines.append(f"GRID, {gid}, , {i * dx:.8f}, 0.0, 0.0")
+        if i > 0:
+            lines.append(f"CBAR, {i}, 1, {i}, {gid}, 0.0, 1.0, 0.0")
+    lines.append("ENDDATA")
+    case, rep = rl.import_bdf_str("\n".join(lines) + "\n")
+    assert rep.is_lossless
+
+    sess = rl.Session.from_case(case, max_threads=2)
+    out = rl.run_sol_103(sess, coupled_mass=True, include_mass_matrix=True)
+    assert out.mass_matrix is not None
+    assert out.mass_matrix.nrows == (n_elem + 1) * 6
+    assert out.mass_matrix.nnz > 0
+
+    sc = out.result.first_subcase()
+    assert sc.coupled_mass is True
+    assert sc.num_modes == 4
+    assert sc.max_eigen_residual < 1e-9
+
+    f1_exact = (1.87510407**2 / (2.0 * math.pi * l * l)) * math.sqrt(e_mod * i_val / (rho * area))
+    f1_got = sc.frequencies_hz()[0]
+    assert abs(f1_got - f1_exact) / f1_exact < 2e-3
+
+    mode1 = sc.mode(1)
+    phi_field = mode1.mode_shape()
+    arr = phi_field.as_numpy()
+    assert arr.shape == (n_elem + 1, 3)
+    assert not arr.flags.writeable
+    assert np.allclose(arr[0], 0.0, atol=1e-14)
+    assert np.linalg.norm(arr[-1]) > 0.0
+
+
+def test_whitebox_sol105_euler_column_buckling_and_geom_stiff():
+    """Wave 7: Python white-box SOL 105 (`sol_105.py` + `assemble_geometric_stiffness`)."""
+    import math
+    import rustulation as rl
+
+    l = 4.0
+    e_mod = 2.0e11
+    area = 1.0e-3
+    i1 = 1.0e-6
+    i2 = 4.0e-6
+    p_ref = 1000.0
+    n_elem = 10
+    dx = l / n_elem
+    lines = [
+        "SOL 105",
+        "CEND",
+        "SPC = 1",
+        "SUBCASE 1",
+        "  LOAD = 1",
+        "SUBCASE 2",
+        "  STATSUB = 1",
+        "  METHOD = 1",
+        "BEGIN BULK",
+        "EIGRL, 1, , , 2",
+        f"MAT1, 1, {e_mod:.6E}, , 0.3",
+        f"PBAR, 1, 1, {area:.6E}, {i1:.6E}, {i2:.6E}, 2.0E-6",
+        "SPC1, 1, 123456, 1",
+        f"FORCE, 1, {n_elem + 1}, 0, 1.0, -{p_ref:.4f}, 0.0, 0.0",
+    ]
+    for i in range(n_elem + 1):
+        gid = i + 1
+        lines.append(f"GRID, {gid}, , {i * dx:.6f}, 0.0, 0.0")
+        if i > 0:
+            lines.append(f"CBAR, {i}, 1, {i}, {gid}, 0.0, 1.0, 0.0")
+    lines.append("ENDDATA")
+    case, rep = rl.import_bdf_str("\n".join(lines) + "\n")
+    assert rep.is_lossless
+
+    sess = rl.Session.from_case(case, max_threads=2)
+    out = rl.run_sol_105(sess, include_geom_stiffness=True)
+    assert 2 in out.geom_stiffness_matrices
+    assert out.geom_stiffness_matrices[2].nnz > 0
+
+    sc = out.result.first_subcase()
+    assert sc.preload_subcase_id == 1
+    assert sc.num_modes == 2
+    assert sc.max_eigen_residual < 1e-9
+
+    p_cr_exact = math.pi**2 * e_mod * i1 / (4.0 * l * l)
+    p_cr_got = sc.buckling_factors()[0] * p_ref
+    assert abs(p_cr_got - p_cr_exact) / p_cr_exact < 2e-4
+
+    buck_mode1 = sc.mode(1).mode_shape().as_numpy()
+    assert buck_mode1.shape == (n_elem + 1, 3)
+    assert abs(buck_mode1[-1, 1]) > 0.0
+
+
+
 

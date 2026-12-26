@@ -10,7 +10,8 @@ use control::{
     build_builtin_case, validate_subcase_solve_config, BatchCandidate, BuiltinModelSpec,
     ConstraintMethod, ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget,
     LinearSolverChoice, ModelMutation, PortableExecutor, PrecondChoice, Sol101RunResult,
-    SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
+    Sol103Config, Sol105Config, SubcaseResult, SubcaseSolveConfig, WorkflowSpec,
+    WorkflowValidator,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
@@ -26,13 +27,14 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::deck_io::PyCaseModel;
+use crate::eigen_py::{PySol103Result, PySol105Result};
 use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_to_py};
 use crate::field_buffer::PyFieldBuffer;
 use crate::sol106::{
     build_builtin_drucker_prager_case, run_sol106_composite_kernel, PySol106Result,
     PySol106Stepper,
 };
-use crate::whitebox::{assemble_linear_system_from_case, PyPhysicalSystem};
+use crate::whitebox::{assemble_linear_system_from_case, PyCscMatrix, PyPhysicalSystem};
 
 /// Zero-copy result wrapper for a single solved SOL 101 subcase.
 #[pyclass(name = "SubcaseResult")]
@@ -125,6 +127,11 @@ impl PySubcaseResult {
             self.inner.attempt_id,
             self.inner.effective_config.clone(),
         )
+    }
+
+    /// Full physical-space nodal displacement vector matching `DofLayout`.
+    fn u_full(&self) -> Vec<f64> {
+        self.inner.u_full.to_vec()
     }
 
     fn reaction(&self) -> PyFieldBuffer {
@@ -682,6 +689,185 @@ impl PySession {
             inner: res,
             include_smoothed: smooth_stress,
         })
+    }
+
+    /// Executes `SOL 103` (Real Normal Modes: `K φ = λ M φ`) on the active snapshot,
+    /// releasing the Python GIL during assembly and Block Shift-Invert Lanczos extraction.
+    #[pyo3(signature = (
+        subcases=None,
+        num_modes=None,
+        v1_hz=None,
+        v2_hz=None,
+        shift=None,
+        coupled_mass=None,
+        tol=1e-9,
+        enable_local_rotation=true,
+        enable_auto_spc=None,
+        auto_spc_tol=1e-12,
+        deterministic=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol103(
+        &mut self,
+        py: Python<'_>,
+        subcases: Option<Vec<u32>>,
+        num_modes: Option<usize>,
+        v1_hz: Option<f64>,
+        v2_hz: Option<f64>,
+        shift: Option<f64>,
+        coupled_mass: Option<bool>,
+        tol: f64,
+        enable_local_rotation: bool,
+        enable_auto_spc: Option<bool>,
+        auto_spc_tol: f64,
+        deterministic: bool,
+    ) -> PyResult<PySol103Result> {
+        let cfg = Sol103Config {
+            num_modes,
+            v1_hz,
+            v2_hz,
+            shift,
+            coupled_mass,
+            tol,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            deterministic,
+        };
+        let res = py
+            .detach(|| self.inner.solve_sol103(subcases.as_deref(), Some(&cfg), None))
+            .map_err(diag_to_pyerr)?;
+        Ok(PySol103Result { inner: res })
+    }
+
+    /// Executes `SOL 105` (Linear Buckling: `(K + λ K_g) φ = 0`) on the active snapshot,
+    /// releasing the Python GIL during static preload, `K_g` assembly, and eigensolve.
+    #[pyo3(signature = (
+        subcases=None,
+        num_modes=None,
+        v1=None,
+        v2=None,
+        shift=None,
+        tol=1e-9,
+        enable_local_rotation=true,
+        enable_auto_spc=None,
+        auto_spc_tol=1e-12,
+        deterministic=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol105(
+        &mut self,
+        py: Python<'_>,
+        subcases: Option<Vec<u32>>,
+        num_modes: Option<usize>,
+        v1: Option<f64>,
+        v2: Option<f64>,
+        shift: Option<f64>,
+        tol: f64,
+        enable_local_rotation: bool,
+        enable_auto_spc: Option<bool>,
+        auto_spc_tol: f64,
+        deterministic: bool,
+    ) -> PyResult<PySol105Result> {
+        let cfg = Sol105Config {
+            num_modes,
+            v1,
+            v2,
+            shift,
+            tol,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            deterministic,
+        };
+        let res = py
+            .detach(|| self.inner.solve_sol105(subcases.as_deref(), Some(&cfg), None))
+            .map_err(diag_to_pyerr)?;
+        Ok(PySol105Result { inner: res })
+    }
+
+    /// Assembles the global physical-space mass matrix `M` (`CscMatrix`), releasing the Python GIL.
+    #[pyo3(signature = (subcase_id=None, coupled=None, storage="SymmetricLower"))]
+    fn assemble_mass(
+        &self,
+        py: Python<'_>,
+        subcase_id: Option<u32>,
+        coupled: Option<bool>,
+        storage: &str,
+    ) -> PyResult<PyCscMatrix> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
+        let versions = self.inner.tree().current().versions;
+        let mat_storage = parse_storage_arg(storage)?;
+        let eff_coupled = coupled.unwrap_or(case.coupled_mass);
+        let mat = py
+            .detach(move || -> kernel::telemetry::KernelResult<kernel::data_plane::CscMatrix> {
+                let cset_id = resolve_subcase_cset_id(&case, subcase_id);
+                let cset = cset_id.and_then(|cid| case.constraint_sets.get(&cid));
+                let layout = FemAssembler::build_dof_layout_for_case(&case, cset)?;
+                let assembler = FemAssembler::new(FemAssemblyConfig {
+                    storage: mat_storage,
+                    deterministic: true,
+                    subcase_id: subcase_id.unwrap_or(1),
+                });
+                assembler.assemble_mass(&case, &layout, eff_coupled)
+            })
+            .map_err(diag_to_pyerr)?;
+        Ok(PyCscMatrix::from_arc(
+            Arc::new(mat),
+            Some(versions.pattern.id),
+            Some(versions.numeric.id),
+        ))
+    }
+
+    /// Assembles the global physical-space geometric stiffness matrix `K_g(u_static)` (`CscMatrix`),
+    /// releasing the Python GIL.
+    #[pyo3(signature = (u_static, subcase_id=None, temp_load_set_id=None, temp_init_set_id=None, storage="SymmetricLower"))]
+    fn assemble_geometric_stiffness(
+        &self,
+        py: Python<'_>,
+        u_static: Vec<f64>,
+        subcase_id: Option<u32>,
+        temp_load_set_id: Option<u32>,
+        temp_init_set_id: Option<u32>,
+        storage: &str,
+    ) -> PyResult<PyCscMatrix> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
+        let versions = self.inner.tree().current().versions;
+        let mat_storage = parse_storage_arg(storage)?;
+        let mat = py
+            .detach(move || -> kernel::telemetry::KernelResult<kernel::data_plane::CscMatrix> {
+                let cset_id = resolve_subcase_cset_id(&case, subcase_id);
+                let cset = cset_id.and_then(|cid| case.constraint_sets.get(&cid));
+                let layout = FemAssembler::build_dof_layout_for_case(&case, cset)?;
+                let mut assembler = FemAssembler::new(FemAssemblyConfig {
+                    storage: mat_storage,
+                    deterministic: true,
+                    subcase_id: subcase_id.unwrap_or(1),
+                });
+                for (&mat_id, spec) in &case.materials {
+                    if let Ok(model) = constitutive_model_from_spec(spec) {
+                        assembler.register_material(mat_id, model);
+                    }
+                }
+                let (eff_tload, eff_tinit) = if temp_load_set_id.is_some() {
+                    (temp_load_set_id, temp_init_set_id)
+                } else {
+                    resolve_subcase_thermal_ids(&case, subcase_id)
+                };
+                assembler.assemble_geometric_stiffness_with_thermal(
+                    &case,
+                    &layout,
+                    &u_static,
+                    eff_tload,
+                    eff_tinit,
+                )
+            })
+            .map_err(diag_to_pyerr)?;
+        Ok(PyCscMatrix::from_arc(
+            Arc::new(mat),
+            Some(versions.pattern.id),
+            Some(versions.numeric.id),
+        ))
     }
 
     /// Returns the most recently accepted SOL 101 result on the active snapshot, if any.
@@ -1621,4 +1807,45 @@ fn build_subcase_solve_config(
         enable_scaling,
         enable_reordering,
     })
+}
+
+fn parse_storage_arg(storage: &str) -> PyResult<MatrixStorage> {
+    match storage.trim().to_ascii_lowercase().as_str() {
+        "general" => Ok(MatrixStorage::General),
+        "symmetriclower" | "symmetric_lower" | "lower" => Ok(MatrixStorage::SymmetricLower),
+        "symmetricupper" | "symmetric_upper" | "upper" => Ok(MatrixStorage::SymmetricUpper),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown MatrixStorage '{other}' (expected 'General', 'SymmetricLower', or 'SymmetricUpper')"
+        ))),
+    }
+}
+
+fn resolve_subcase_cset_id(case: &kits::variational::CaseIR, subcase_id: Option<u32>) -> Option<u32> {
+    match &case.analysis {
+        AnalysisSequence::IndependentCases(cases) => match subcase_id {
+            Some(id) => cases.iter().find(|c| c.id == id).and_then(|c| c.constraint_set_id),
+            None => cases.first().and_then(|c| c.constraint_set_id),
+        },
+        AnalysisSequence::SequentialSteps(steps) => match subcase_id {
+            Some(id) => steps.iter().find(|s| s.id == id).and_then(|s| s.constraint_set_id),
+            None => steps.first().and_then(|s| s.constraint_set_id),
+        },
+    }
+}
+
+fn resolve_subcase_thermal_ids(
+    case: &kits::variational::CaseIR,
+    subcase_id: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    match &case.analysis {
+        AnalysisSequence::IndependentCases(cases) => {
+            let lc = match subcase_id {
+                Some(id) => cases.iter().find(|c| c.id == id),
+                None => cases.first(),
+            };
+            lc.map(|c| (c.temp_load_set_id, c.temp_init_set_id))
+                .unwrap_or((None, None))
+        }
+        AnalysisSequence::SequentialSteps(_) => (None, None),
+    }
 }

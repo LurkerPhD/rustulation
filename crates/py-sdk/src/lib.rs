@@ -3,6 +3,7 @@
 //! SOL 101 / SOL 106 (Drucker-Prager composite & single-step), and M6 Portable workflow freeze/replay.
 
 mod deck_io;
+mod eigen_py;
 mod errors;
 mod field_buffer;
 mod session;
@@ -14,6 +15,9 @@ use pyo3::prelude::*;
 use crate::deck_io::{
     export_bdf, export_inp, import_bdf, import_bdf_str, import_inp, import_inp_str, PyCaseModel,
     PyExportReport, PyImportReport,
+};
+use crate::eigen_py::{
+    PyEigenMode, PySol103Result, PySol103SubcaseResult, PySol105Result, PySol105SubcaseResult,
 };
 use crate::errors::register_exceptions;
 use crate::field_buffer::PyFieldBuffer;
@@ -67,6 +71,11 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySession>()?;
     m.add_class::<PySol101Result>()?;
     m.add_class::<PySubcaseResult>()?;
+    m.add_class::<PyEigenMode>()?;
+    m.add_class::<PySol103SubcaseResult>()?;
+    m.add_class::<PySol103Result>()?;
+    m.add_class::<PySol105SubcaseResult>()?;
+    m.add_class::<PySol105Result>()?;
     m.add_class::<PySol106Result>()?;
     m.add_class::<PySol106Stepper>()?;
     m.add_class::<PySol106Anchor>()?;

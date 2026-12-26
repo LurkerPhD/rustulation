@@ -1435,6 +1435,9 @@ fn build_abaqus_case_ir(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     case.validate()?;

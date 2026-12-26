@@ -73,6 +73,11 @@ ExportReport = _ext.ExportReport
 Session = _ext.Session
 Sol101Result = _ext.Sol101Result
 SubcaseResult = _ext.SubcaseResult
+EigenMode = _ext.EigenMode
+Sol103SubcaseResult = _ext.Sol103SubcaseResult
+Sol103Result = _ext.Sol103Result
+Sol105SubcaseResult = _ext.Sol105SubcaseResult
+Sol105Result = _ext.Sol105Result
 Sol106Result = _ext.Sol106Result
 Sol106Stepper = _ext.Sol106Stepper
 Sol106Anchor = _ext.Sol106Anchor
@@ -103,8 +108,10 @@ BudgetExhaustedError = _ext.BudgetExhaustedError
 VersionMismatchError = _ext.VersionMismatchError
 
 # Python white-box modules & tracer
-from . import ops, sol_101, sol_106, trace  # noqa: E402
+from . import ops, sol_101, sol_103, sol_105, sol_106, trace  # noqa: E402
 from .sol_101 import Sol101Output, WhiteboxSol101Result, run_sol_101  # noqa: E402
+from .sol_103 import Sol103Output, run_sol_103  # noqa: E402
+from .sol_105 import Sol105Output, run_sol_105  # noqa: E402
 from .sol_106 import Sol106StepOutput, run_sol_106  # noqa: E402
 from .trace import (  # noqa: E402
     ExecutionTier,
@@ -133,11 +140,18 @@ __all__ = [
     "Session",
     "Sol101Result",
     "SubcaseResult",
+    "EigenMode",
+    "Sol103SubcaseResult",
+    "Sol103Result",
+    "Sol105SubcaseResult",
+    "Sol105Result",
     "WhiteboxSol101Result",
     "Sol106Result",
     "Sol106Stepper",
     "Sol106Anchor",
     "Sol101Output",
+    "Sol103Output",
+    "Sol105Output",
     "Sol106StepOutput",
     "version",
     "import_bdf",
@@ -170,7 +184,11 @@ __all__ = [
     "ops",
     "trace",
     "sol_101",
+    "sol_103",
+    "sol_105",
     "sol_106",
     "run_sol_101",
+    "run_sol_103",
+    "run_sol_105",
     "run_sol_106",
 ]

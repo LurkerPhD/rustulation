@@ -461,6 +461,8 @@ fn build_patch_shell_case(
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -471,6 +473,9 @@ fn build_patch_shell_case(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
     (case, xy_2d, interior_nodes)
 }
@@ -762,6 +767,8 @@ fn build_ss_square_plate_case(
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -772,6 +779,9 @@ fn build_ss_square_plate_case(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
     (case, center_node)
 }
@@ -997,6 +1007,8 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             },
             IndependentLoadCase {
                 id: 2,
@@ -1005,6 +1017,8 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
                 constraint_set_id: Some(1),
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             },
         ]),
         metadata: BTreeMap::new(),
@@ -1016,6 +1030,9 @@ fn cantilever_plate_tip_shear_and_tip_moment_sign_deflection_equilibrium() {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     let run = solve_case_default(&case);

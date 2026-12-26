@@ -212,6 +212,9 @@ pub enum SectionSpec {
         /// Mid-surface normal offset `ZOFFS` along element `+e3` (default `0.0`).
         #[serde(default)]
         z_offset: f64,
+        /// Non-structural mass per unit area (`PSHELL` `NSM`, default `0.0`).
+        #[serde(default)]
+        nsm: f64,
     },
     /// Multi-ply composite laminate shell (`PCOMP` / `PCOMPG`) via Classical Lamination Theory.
     CompositeShell {
@@ -323,6 +326,7 @@ impl SectionSpec {
             z2: None,
             k6rot: 100.0,
             z_offset: 0.0,
+            nsm: 0.0,
         }
     }
 
@@ -340,6 +344,7 @@ impl SectionSpec {
             z2: None,
             k6rot: 100.0,
             z_offset: 0.0,
+            nsm: 0.0,
         }
     }
 
@@ -727,6 +732,51 @@ pub enum StepInheritance {
     Clear,
 }
 
+/// Structural solution sequence kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SolutionType {
+    /// Linear Static (`SOL 101` / `SOL 1` / `SESTATIC`).
+    #[default]
+    Static101,
+    /// Real Normal Modes (`SOL 103` / `SOL 3` / `SEMODES`).
+    NormalModes103,
+    /// Linear Buckling (`SOL 105` / `SOL 5` / `SEBUCKL`).
+    LinearBuckling105,
+    /// Nonlinear Static (`SOL 106` / `NLSTATIC`).
+    NonlinearStatic106,
+}
+
+/// Eigenvector normalization convention (`EIGRL` / `EIGR` / `EIGB` `NORM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum EigenNormSpec {
+    /// Mass-normalized (`φ^T M φ = 1` for `SOL 103`; `φ^T K φ = 1` for `SOL 105`).
+    #[default]
+    Mass,
+    /// Maximum-component normalized (`max_i |φ_i| = 1`).
+    Max,
+}
+
+/// Real eigenvalue extraction specification (`EIGRL`, `EIGR`, `EIGB`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EigenMethodSpec {
+    pub id: u32,
+    /// Lower frequency bound in Hz (`SOL 103`) or lower buckling load factor bound (`SOL 105`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1: Option<f64>,
+    /// Upper frequency bound in Hz (`SOL 103`) or upper buckling load factor bound (`SOL 105`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<f64>,
+    /// Number of roots desired (`ND`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nd: Option<usize>,
+    /// Eigenvector normalization convention (`Mass` or `Max`).
+    #[serde(default)]
+    pub norm: EigenNormSpec,
+    /// `true` for `EIGB` (buckling eigenvalue bounds); `false` for `EIGRL`/`EIGR`.
+    #[serde(default)]
+    pub is_buckling: bool,
+}
+
 /// Independent load case expanding from a common base state (e.g. NASTRAN `SUBCASE`).
 ///
 /// Independent load cases NEVER inherit converged state history from each other.
@@ -740,6 +790,12 @@ pub struct IndependentLoadCase {
     pub temp_load_set_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_init_set_id: Option<u32>,
+    /// Selected eigenvalue extraction method ID (`Case Control METHOD = sid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_id: Option<u32>,
+    /// Selected static preload subcase ID (`Case Control STATSUB = sid` for `SOL 105`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statsub_id: Option<u32>,
 }
 
 /// History-dependent sequential analysis step (e.g. Abaqus `*STEP` / `SOL 106`).
@@ -800,6 +856,15 @@ pub struct CaseIR {
     /// Named static thermal load sets (`TEMP`, `TEMPD`, `TEMPP1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub thermal_load_sets: BTreeMap<u32, ThermalLoadSet>,
+    /// Solution sequence type (`SOL 101` / `103` / `105` / `106`; default `Static101`).
+    #[serde(default)]
+    pub sol_type: SolutionType,
+    /// Real eigenvalue extraction methods (`EIGRL`, `EIGR`, `EIGB`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub eigen_methods: BTreeMap<u32, EigenMethodSpec>,
+    /// Coupled (consistent) mass matrix flag (`PARAM,COUPMASS,1` / `> 0`; default `false` = lumped).
+    #[serde(default)]
+    pub coupled_mass: bool,
 }
 
 impl CaseIR {
@@ -956,6 +1021,7 @@ impl CaseIR {
                 coupling_material_id,
                 k6rot,
                 z_offset,
+                nsm,
                 ..
             } = prop.section
             {
@@ -964,6 +1030,13 @@ impl CaseIR {
                         DOMAIN_VARIATIONAL,
                         DomainErrorCode::InvalidMaterialParams,
                         format!("Shell Property {:?} has invalid thickness {}", prop.id, thickness),
+                    ));
+                }
+                if !nsm.is_finite() || nsm < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Shell Property {:?} has invalid nsm {}", prop.id, nsm),
                     ));
                 }
                 if !bending_inertia_ratio.is_finite() || bending_inertia_ratio < 0.0 {
@@ -1255,9 +1328,60 @@ impl CaseIR {
             }
         }
 
+        for (&mid, em) in &self.eigen_methods {
+            if let Some(v1) = em.v1 {
+                if !v1.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("EigenMethodSpec {mid} has non-finite v1"),
+                    ));
+                }
+            }
+            if let Some(v2) = em.v2 {
+                if !v2.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("EigenMethodSpec {mid} has non-finite v2"),
+                    ));
+                }
+            }
+            if let (Some(v1), Some(v2)) = (em.v1, em.v2) {
+                if v1 > v2 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("EigenMethodSpec {mid} has v1 ({v1}) > v2 ({v2})"),
+                    ));
+                }
+            }
+        }
+
         match &self.analysis {
             AnalysisSequence::IndependentCases(cases) => {
                 for lc in cases {
+                    if let Some(mid) = lc.method_id {
+                        if !self.eigen_methods.contains_key(&mid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!("Load case {} references missing method_id {}", lc.id, mid),
+                            ));
+                        }
+                    }
+                    if let Some(ssid) = lc.statsub_id {
+                        if !cases.iter().any(|c| c.id == ssid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing statsub_id {}",
+                                    lc.id, ssid
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(lid) = lc.load_set_id {
                         if !self.load_sets.contains_key(&lid) {
                             return Err(domain_error(
@@ -1441,6 +1565,9 @@ mod tests {
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
+            sol_type: SolutionType::Static101,
+            eigen_methods: BTreeMap::new(),
+            coupled_mass: false,
         };
         assert!(good_case.validate().is_ok());
 

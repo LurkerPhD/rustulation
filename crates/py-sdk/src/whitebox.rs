@@ -496,6 +496,8 @@ fn resolve_single_subcase(
                 constraint_set_id: s.constraint_set_id,
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             })
             .collect(),
     };

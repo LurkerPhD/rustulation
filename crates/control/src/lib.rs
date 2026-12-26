@@ -40,10 +40,11 @@ pub use snapshot::{
     SnapshotStorageState, SnapshotTree,
 };
 pub use solver_runner::{
-    build_default_plugin_registry, run_sol101, validate_subcase_solve_config,
-    verify_subcase_physics, ConstraintMethod, LinearSolverChoice, NumericCacheKey, PrecondChoice,
-    Sol101RunResult, SolverCache, SolverCacheStats, SubcaseResult, SubcaseSolveConfig,
-    SymbolicCacheKey,
+    build_default_plugin_registry, run_sol101, run_sol103, run_sol105,
+    validate_subcase_solve_config, verify_subcase_physics, ConstraintMethod, LinearSolverChoice,
+    NumericCacheKey, PrecondChoice, RecoveredEigenMode, Sol101RunResult, Sol103Config,
+    Sol103RunResult, Sol103SubcaseResult, Sol105Config, Sol105RunResult, Sol105SubcaseResult,
+    SolverCache, SolverCacheStats, SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
 };
 pub use workflow::{
     build_builtin_case, BuiltinModelSpec, ExecutionTier, PortableExecutor, SourceLocation,

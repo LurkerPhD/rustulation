@@ -241,6 +241,8 @@ fn p0_1_self_equilibrating_load_broken_constraint_caught_by_raw_cu_minus_g_gate(
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -251,6 +253,9 @@ fn p0_1_self_equilibrating_load_broken_constraint_caught_by_raw_cu_minus_g_gate(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     let mut session = ControlSession::new(case.clone()).expect("session");
@@ -463,6 +468,8 @@ fn p0_1_non_rigid_mpc_passes_verification_with_exact_cross_validation() {
             constraint_set_id: Some(1),
             temp_load_set_id: None,
             temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -473,6 +480,9 @@ fn p0_1_non_rigid_mpc_passes_verification_with_exact_cross_validation() {
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
+        sol_type: kits::variational::SolutionType::Static101,
+        eigen_methods: BTreeMap::new(),
+        coupled_mass: false,
     };
 
     let mut s_elim = ControlSession::new(case.clone()).expect("session elim");

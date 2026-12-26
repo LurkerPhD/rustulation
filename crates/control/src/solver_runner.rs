@@ -19,20 +19,22 @@ use kits::continuum::Stress;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::variational::{
     compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
-    ConstraintRowKind, ConstraintSet, DofKind, DofLayout, EquilibriumMetrics, ExternalIdMap,
-    IndependentLoadCase, MaterialId, NodeId, PropertyId, RecoveryStack, ResultKey, ResultSink,
-    SectionSpec, SystemPass, SystemSolution, UndoPayload, UndoToken,
+    ConstraintRowKind, ConstraintSet, DofKind, DofLayout, EigenMethodSpec, EigenNormSpec,
+    EquilibriumMetrics, ExternalIdMap, IndependentLoadCase, MaterialId, NodeId, PropertyId,
+    RecoveryStack, ResultKey, ResultSink, SectionSpec, SystemPass, SystemSolution, UndoPayload,
+    UndoToken,
 };
 use plugin_fem::{ExtraNeumannLoads, FemAssembler, FemAssemblyConfig};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
 use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
-    AutoSpcPass, EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
-    FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
+    AutoSpcPass, EigenConfig, EigenNormalization, EigenStats, EigenWindow,
+    EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass, FaerLltConfig,
+    FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
     JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver, KrystPcgConfig, KrystPcgSolver,
     LagrangeConstraintPass, LocalFrameRotationPass, OxiblasMinresConfig, OxiblasMinresSolver,
-    PenaltyConstraintPass, ReorderingPass, SpcEliminationPass, SOLVER_FAER_LLT_ID,
-    SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
+    PenaltyConstraintPass, ReorderingPass, ShiftInvertLanczosSolver, SpcEliminationPass,
+    SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
 };
 use kits::variational::solver::{
     IdentityPreconditioner, IterativeLinearSolver, NumericFactor, Preconditioner,
@@ -591,6 +593,8 @@ fn resolve_subcases_to_run(
                 constraint_set_id: s.constraint_set_id,
                 temp_load_set_id: None,
                 temp_init_set_id: None,
+method_id: None,
+statsub_id: None,
             })
             .collect(),
     };
@@ -1913,4 +1917,793 @@ fn build_reduced_nodal_blocks(
         }
     }
     blocks
+}
+
+// ============================================================================
+// SOL 103 (Real Normal Modes) & SOL 105 (Linear Buckling) Drivers
+// ============================================================================
+
+/// Configuration overrides for `run_sol103` (Normal Modes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol103Config {
+    /// Optional override for number of modes `ND` (otherwise uses `EIGRL`/`EIGR` or default `10`).
+    pub num_modes: Option<usize>,
+    /// Optional lower frequency bound in Hz (overrides `EIGRL`/`EIGR` `V1`).
+    pub v1_hz: Option<f64>,
+    /// Optional upper frequency bound in Hz (overrides `EIGRL`/`EIGR` `V2`).
+    pub v2_hz: Option<f64>,
+    /// Optional explicit spectral shift `σ` (default `None` = scale-aware automatic shift).
+    pub shift: Option<f64>,
+    /// Optional coupled/consistent mass override (`None` inherits `CaseIR.coupled_mass`).
+    pub coupled_mass: Option<bool>,
+    /// Per-mode residual convergence tolerance (default `1e-9`).
+    pub tol: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol103Config {
+    fn default() -> Self {
+        Self {
+            num_modes: None,
+            v1_hz: None,
+            v2_hz: None,
+            shift: None,
+            coupled_mass: None,
+            tol: 1e-6,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Configuration overrides for `run_sol105` (Linear Buckling).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol105Config {
+    /// Optional override for number of buckling modes `ND` (otherwise uses `EIGB`/`EIGRL` or default `5`).
+    pub num_modes: Option<usize>,
+    /// Optional lower buckling load factor bound (overrides `EIGB`/`EIGRL` `V1`).
+    pub v1: Option<f64>,
+    /// Optional upper buckling load factor bound (overrides `EIGB`/`EIGRL` `V2`).
+    pub v2: Option<f64>,
+    /// Optional explicit spectral shift `σ` (default `None` = automatic).
+    pub shift: Option<f64>,
+    /// Per-mode residual convergence tolerance (default `1e-9`).
+    pub tol: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol105Config {
+    fn default() -> Self {
+        Self {
+            num_modes: None,
+            v1: None,
+            v2: None,
+            shift: None,
+            tol: 1e-6,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Single full-space recovered eigenmode (for both `SOL 103` and `SOL 105`).
+#[derive(Debug, Clone)]
+pub struct RecoveredEigenMode {
+    pub mode_number: usize,
+    /// Generalized eigenvalue `λ` (`ω²` for `SOL 103`, critical buckling load factor for `SOL 105`).
+    pub eigenvalue: f64,
+    /// Natural frequency `f = sqrt(max(λ, 0)) / (2π)` in Hz (`0.0` for `SOL 105`).
+    pub frequency_hz: f64,
+    /// Generalized mass `φ^T M φ` (`SOL 103`) or stiffness norm `φ^T K φ` (`SOL 105`).
+    pub generalized_mass: f64,
+    /// Per-mode normalized residual `||K_red φ_red - λ B_red φ_red||`.
+    pub residual: f64,
+    /// Wilkinson/Tisseur generalized backward error.
+    pub backward_error: f64,
+    /// Full physical-space mode shape matching `dof_layout`.
+    pub phi_full: Arc<[f64]>,
+    /// Nodal translational mode shape buffer (`LocationKind::Node`, shape `[num_nodes, 3]`).
+    pub mode_shape_field: FieldBuffer,
+}
+
+/// Full results for a single solved `SOL 103` Normal Modes subcase.
+#[derive(Debug, Clone)]
+pub struct Sol103SubcaseResult {
+    pub subcase_id: u32,
+    pub dof_layout: DofLayout,
+    pub external_ids: ExternalIdMap,
+    pub coupled_mass: bool,
+    pub modes: Vec<RecoveredEigenMode>,
+    pub eigen_stats: EigenStats,
+    pub max_eigen_residual: f64,
+}
+
+impl Sol103SubcaseResult {
+    pub fn frequencies_hz(&self) -> Vec<f64> {
+        self.modes.iter().map(|m| m.frequency_hz).collect()
+    }
+
+    pub fn eigenvalues(&self) -> Vec<f64> {
+        self.modes.iter().map(|m| m.eigenvalue).collect()
+    }
+}
+
+/// Aggregated results for a `SOL 103` Normal Modes run across one or more subcases.
+#[derive(Debug, Clone)]
+pub struct Sol103RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, Sol103SubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol103RunResult {
+    pub fn first_subcase(&self) -> Option<&Sol103SubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Full results for a single solved `SOL 105` Linear Buckling subcase.
+#[derive(Debug, Clone)]
+pub struct Sol105SubcaseResult {
+    pub subcase_id: u32,
+    pub preload_subcase_id: u32,
+    pub dof_layout: DofLayout,
+    pub external_ids: ExternalIdMap,
+    pub preload_result: SubcaseResult,
+    pub modes: Vec<RecoveredEigenMode>,
+    pub eigen_stats: EigenStats,
+    pub max_eigen_residual: f64,
+}
+
+impl Sol105SubcaseResult {
+    pub fn buckling_factors(&self) -> Vec<f64> {
+        self.modes.iter().map(|m| m.eigenvalue).collect()
+    }
+}
+
+/// Aggregated results for a `SOL 105` Linear Buckling run across one or more buckling subcases.
+#[derive(Debug, Clone)]
+pub struct Sol105RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, Sol105SubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol105RunResult {
+    pub fn first_subcase(&self) -> Option<&Sol105SubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Builds a `FemAssembler` with all valid continuum constitutive models registered.
+fn build_fem_assembler(
+    case: &CaseIR,
+    storage: MatrixStorage,
+    deterministic: bool,
+    subcase_id: u32,
+) -> KernelResult<FemAssembler> {
+    let mut assembler = FemAssembler::new(FemAssemblyConfig {
+        storage,
+        deterministic,
+        subcase_id,
+    });
+    for (&mat_id, spec) in &case.materials {
+        match constitutive_model_from_spec(spec) {
+            Ok(model) => {
+                assembler.register_material(mat_id, model);
+            }
+            Err(err) => {
+                if material_used_by_continuum(case, mat_id) {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(assembler)
+}
+
+/// Applies the exact reduced-space algebraic transform pipeline (`LocalFrameRotationPass` ->
+/// homogeneous `SpcEliminationPass` / `EliminationConstraintPass` -> optional `AutoSpcPass`)
+/// simultaneously to BOTH `K` and a secondary symmetric matrix `B` (`M` or `K_g`), returning
+/// `(reduced_k, reduced_b, recovery_stack)`.
+///
+/// All constraint RHS values are zeroed (`g = 0`) so `stack.recover(phi_red)` always produces
+/// exact homogeneous eigenmode shapes `φ_full = Z φ_red` satisfying `C φ_loc = 0`.
+#[allow(clippy::too_many_arguments)]
+fn reduce_eigen_pair(
+    case: &CaseIR,
+    physical: &kits::variational::PhysicalSystem,
+    cset: Option<&ConstraintSet>,
+    secondary: &CscMatrix,
+    enable_local_rotation: bool,
+    enable_auto_spc: bool,
+    auto_spc_tol: f64,
+) -> KernelResult<(kits::variational::ReducedSystem, CscMatrix, RecoveryStack)> {
+    let mut reduced_k = physical.into_initial_reduced();
+    let mut reduced_b = secondary.clone();
+    let mut stack = RecoveryStack::new();
+
+    // 1. Local CD coordinate frame rotation (K' = T^T K T, B' = T^T B T)
+    if enable_local_rotation && !case.mesh.node_frames.is_empty() {
+        let rot = LocalFrameRotationPass::from_mesh(&case.mesh, &physical.dof_layout)?;
+        if !rot.is_empty() {
+            let rot_arc = Arc::new(rot);
+            let (next_k, tok) = rot_arc.forward(reduced_k)?;
+            reduced_b = rot_arc.transform_matrix(&reduced_b)?;
+            reduced_k = next_k;
+            stack.push(rot_arc as Arc<dyn SystemPass>, tok);
+        }
+    }
+
+    // 2. Homogeneous constraint elimination (SPC / MPC / RBE2 / RBE3)
+    let is_pure_spc = cset
+        .map(|cs| {
+            cs.rows
+                .iter()
+                .all(|r| r.kind == ConstraintRowKind::Support && r.terms.len() == 1)
+        })
+        .unwrap_or(true);
+
+    let mut spc_tok: Option<UndoToken> = None;
+    let mut mpc_tok: Option<UndoToken> = None;
+
+    if is_pure_spc {
+        let prescribed_zero: Vec<(usize, f64)> = match cset {
+            Some(cs) => {
+                let raw_spc = SpcEliminationPass::from_constraint_set(cs, &physical.dof_layout)?;
+                raw_spc.prescribed().iter().map(|&(d, _)| (d, 0.0)).collect()
+            }
+            None => Vec::new(),
+        };
+        let pass = Arc::new(SpcEliminationPass::try_new(prescribed_zero)?);
+        let (next_k, tok) = pass.forward(reduced_k)?;
+        reduced_b = pass.transform_matrix(&reduced_b, &tok)?;
+        reduced_k = next_k;
+        spc_tok = Some(tok.clone());
+        stack.push(pass, tok);
+    } else {
+        let zero_sup = physical
+            .constraints_support
+            .as_ref()
+            .map(|(c, g)| (c.clone(), vec![0.0; g.len()]));
+        let zero_mpc = physical
+            .constraints_mpc
+            .as_ref()
+            .map(|(c, g)| (c.clone(), vec![0.0; g.len()]));
+        let pass = Arc::new(EliminationConstraintPass::try_new(zero_sup, zero_mpc)?);
+        let (next_k, tok) = pass.forward(reduced_k)?;
+        reduced_b = pass.transform_matrix(&reduced_b, &tok)?;
+        reduced_k = next_k;
+        mpc_tok = Some(tok.clone());
+        stack.push(pass, tok);
+    }
+
+    // 3. Optional AutoSpcPass (restricts both K_red and B_red to kept DOFs)
+    if enable_auto_spc {
+        let reduced_to_full: Option<Vec<usize>> = if let Some(ref tok) = spc_tok {
+            match &tok.payload {
+                UndoPayload::DofElimination { free_to_full, .. } => Some(free_to_full.clone()),
+                _ => None,
+            }
+        } else if let Some(ref tok) = mpc_tok {
+            EliminationConstraintPass::master_to_full_dofs(tok)
+        } else {
+            None
+        };
+        let nodal_blocks = reduced_to_full
+            .as_deref()
+            .map(|r2f| build_reduced_nodal_blocks(&physical.dof_layout, r2f))
+            .unwrap_or_default();
+        let ratio_tol = case.auto_spc_eps.unwrap_or(auto_spc_tol.max(1e-8));
+        let mut pass_obj = AutoSpcPass::try_new(auto_spc_tol)?;
+        if !nodal_blocks.is_empty() {
+            pass_obj = pass_obj.with_nodal_blocks(nodal_blocks, ratio_tol);
+        }
+        let pass = Arc::new(pass_obj);
+        let (next_k, tok) = pass.forward(reduced_k)?;
+        reduced_b = pass.transform_matrix(&reduced_b, &tok)?;
+        reduced_k = next_k;
+        stack.push(pass, tok);
+    }
+
+    Ok((reduced_k, reduced_b, stack))
+}
+
+fn resolve_eigen_method<'a>(
+    case: &'a CaseIR,
+    lc: &IndependentLoadCase,
+) -> Option<&'a EigenMethodSpec> {
+    lc.method_id
+        .and_then(|id| case.eigen_methods.get(&id))
+        .or_else(|| case.eigen_methods.values().next())
+}
+
+fn map_norm_spec(norm: EigenNormSpec) -> EigenNormalization {
+    match norm {
+        EigenNormSpec::Mass => EigenNormalization::MassNormalized,
+        EigenNormSpec::Max => EigenNormalization::MaxNormalized,
+    }
+}
+
+/// Executes `SOL 103` (Real Normal Modes) across requested subcases (or all subcases if `None`).
+pub fn run_sol103(
+    case: &CaseIR,
+    versions: VersionChain,
+    subcase_ids: Option<&[u32]>,
+    config: &Sol103Config,
+    thread_budget: usize,
+    cancel: &CancellationToken,
+    event_sink: Option<&dyn EventSink>,
+) -> KernelResult<Sol103RunResult> {
+    let start = Instant::now();
+    cancel.check()?;
+    case.validate()?;
+
+    let load_cases = resolve_subcases_to_run(case, subcase_ids)?;
+    let coupled_mass = config.coupled_mass.unwrap_or(case.coupled_mass);
+    let eff_auto_spc = config
+        .enable_auto_spc
+        .unwrap_or_else(|| case.auto_spc == Some(true));
+    let eff_auto_spc_tol = config.auto_spc_tol;
+    let eff_threads = thread_budget.max(1);
+    let deterministic = config.deterministic || eff_threads <= 1;
+
+    let mut subcases = BTreeMap::new();
+    let mut seq = 1u64;
+
+    for lc in load_cases {
+        cancel.check()?;
+        let sc_start = Instant::now();
+
+        let assembler = build_fem_assembler(
+            case,
+            MatrixStorage::SymmetricLower,
+            deterministic,
+            lc.id,
+        )?;
+        let physical = assembler.assemble_physical_system_with_thermal(
+            case,
+            None,
+            &ExtraNeumannLoads::default(),
+            lc.constraint_set_id,
+            None,
+            None,
+            versions,
+        )?;
+        let mass_full = assembler.assemble_mass(case, &physical.dof_layout, coupled_mass)?;
+        let cset = lc
+            .constraint_set_id
+            .and_then(|cid| case.constraint_sets.get(&cid));
+
+        let (reduced_k, reduced_m, stack) = reduce_eigen_pair(
+            case,
+            &physical,
+            cset,
+            &mass_full,
+            config.enable_local_rotation,
+            eff_auto_spc,
+            eff_auto_spc_tol,
+        )?;
+
+        if reduced_k.active_dof_count == 0 {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::NUMERICAL_FAILURE,
+                format!("SOL 103 subcase {} has 0 free DOFs after constraints", lc.id),
+            ));
+        }
+
+        let method = resolve_eigen_method(case, &lc);
+        let v1_raw = config.v1_hz.or_else(|| method.and_then(|m| m.v1));
+        let v2_raw = config.v2_hz.or_else(|| method.and_then(|m| m.v2));
+        // NASTRAN EIGRL/EIGR commonly uses V1 <= 0 (e.g. -0.1) to retain 0 Hz rigid-body modes.
+        let min_hz = v1_raw.and_then(|v| if v <= 0.0 { None } else { Some(v) });
+        let max_hz = v2_raw.map(|v| v.max(0.0));
+        let window = if min_hz.is_some() || max_hz.is_some() {
+            EigenWindow::FrequencyHz { min_hz, max_hz }
+        } else {
+            EigenWindow::Unbounded
+        };
+
+        let requested_nd = config
+            .num_modes
+            .or_else(|| method.and_then(|m| m.nd))
+            .or_else(|| if max_hz.is_some() { None } else { Some(10) });
+        let clamped_nd = requested_nd.map(|nd| nd.min(reduced_k.active_dof_count).max(1));
+
+        let norm = method
+            .map(|m| map_norm_spec(m.norm))
+            .unwrap_or(EigenNormalization::MassNormalized);
+
+        let mut eigen_cfg = EigenConfig::normal_modes(clamped_nd.unwrap_or(10))
+            .with_num_modes(clamped_nd)
+            .with_window(window)
+            .with_normalization(norm)
+            .with_tol(config.tol);
+        eigen_cfg.shift = config.shift;
+        eigen_cfg.deterministic = deterministic;
+        eigen_cfg.thread_budget = eff_threads;
+
+        let solver = ShiftInvertLanczosSolver::new();
+        let sol = solver.solve_modes(&reduced_k.matrix, &reduced_m, &eigen_cfg)?;
+
+        let mut recovered_modes = Vec::with_capacity(sol.modes.len());
+        for (idx, m) in sol.modes.into_iter().enumerate() {
+            let rec = stack.recover(SystemSolution {
+                versions: reduced_k.versions,
+                subcase_id: reduced_k.subcase_id,
+                u: m.eigenvector,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+            let (field, _, _) = build_nodal_vector_field(
+                &format!("mode_{}", idx + 1),
+                case,
+                &physical.dof_layout,
+                &rec.u,
+                &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+            )?;
+            recovered_modes.push(RecoveredEigenMode {
+                mode_number: idx + 1,
+                eigenvalue: m.eigenvalue,
+                frequency_hz: m.frequency_hz,
+                generalized_mass: m.generalized_norm,
+                residual: m.residual,
+                backward_error: m.backward_error,
+                phi_full: Arc::from(rec.u),
+                mode_shape_field: field,
+            });
+        }
+
+        let max_eigen_residual = sol.stats.max_residual;
+        if let Some(sink) = event_sink {
+            let now_ms = sc_start.elapsed().as_millis() as u64;
+            sink.emit(Event {
+                seq,
+                timestamp_ms: now_ms,
+                source: "control.sol103".to_string(),
+                kind: EventKind::Metric {
+                    name: "eigen.max_residual".to_string(),
+                    value: max_eigen_residual,
+                    unit: None,
+                    tags: BTreeMap::from([("subcase".to_string(), lc.id.to_string())]),
+                },
+            });
+            seq += 1;
+        }
+
+        subcases.insert(
+            lc.id,
+            Sol103SubcaseResult {
+                subcase_id: lc.id,
+                dof_layout: physical.dof_layout,
+                external_ids: case.mesh.external_ids.clone(),
+                coupled_mass,
+                modes: recovered_modes,
+                eigen_stats: sol.stats,
+                max_eigen_residual,
+            },
+        );
+    }
+
+    Ok(Sol103RunResult {
+        versions,
+        subcases,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Maps a displacement vector `u_src` from `src_layout` onto `dst_layout` by `DofKey`.
+fn remap_dof_vector(
+    u_src: &[f64],
+    src_layout: &DofLayout,
+    dst_layout: &DofLayout,
+) -> Vec<f64> {
+    if src_layout == dst_layout {
+        return u_src.to_vec();
+    }
+    let mut out = vec![0.0_f64; dst_layout.num_dofs()];
+    for (src_idx, &val) in u_src.iter().enumerate() {
+        if val != 0.0 {
+            if let Some(key) = src_layout.key(src_idx) {
+                if let Some(dst_idx) = dst_layout.local_index(key.owner, key.kind) {
+                    out[dst_idx] = val;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Executes `SOL 105` (Linear Buckling) across buckling subcases (resolving `STATSUB` or
+/// implicit static preload subcases cleanly).
+#[allow(clippy::too_many_arguments)]
+pub fn run_sol105(
+    case: &CaseIR,
+    versions: VersionChain,
+    subcase_ids: Option<&[u32]>,
+    config: &Sol105Config,
+    cache: &SolverCache,
+    thread_budget: usize,
+    cancel: &CancellationToken,
+    event_sink: Option<&dyn EventSink>,
+) -> KernelResult<Sol105RunResult> {
+    let start = Instant::now();
+    cancel.check()?;
+    case.validate()?;
+
+    let all_cases = resolve_subcases_to_run(case, None)?;
+    let eff_threads = thread_budget.max(1);
+    let deterministic = config.deterministic || eff_threads <= 1;
+
+    // Identify target buckling subcases:
+    // - If caller passed explicit subcase_ids, solve those as buckling subcases.
+    // - Otherwise, select subcases with `method_id.is_some()` (excluding pure static preload
+    //   subcases that only have LOAD/TEMP when other subcases have METHOD).
+    let buckling_cases: Vec<IndependentLoadCase> = match subcase_ids {
+        Some(ids) => resolve_subcases_to_run(case, Some(ids))?,
+        None => {
+            let explicit_buck: Vec<IndependentLoadCase> = all_cases
+                .iter()
+                .filter(|lc| {
+                    lc.method_id.is_some()
+                        && (lc.statsub_id.is_some()
+                            || (lc.load_set_id.is_none() && lc.temp_load_set_id.is_none()))
+                })
+                .cloned()
+                .collect();
+            if !explicit_buck.is_empty() {
+                explicit_buck
+            } else {
+                let any_method: Vec<IndependentLoadCase> = all_cases
+                    .iter()
+                    .filter(|lc| lc.method_id.is_some())
+                    .cloned()
+                    .collect();
+                if !any_method.is_empty() {
+                    any_method
+                } else {
+                    vec![all_cases.last().expect("non-empty").clone()]
+                }
+            }
+        }
+    };
+
+    let eff_auto_spc = config
+        .enable_auto_spc
+        .unwrap_or_else(|| case.auto_spc == Some(true));
+    let eff_auto_spc_tol = config.auto_spc_tol;
+
+    let static_cfg = SubcaseSolveConfig {
+        deterministic,
+        enable_local_rotation: config.enable_local_rotation,
+        enable_auto_spc: eff_auto_spc,
+        auto_spc_tol: eff_auto_spc_tol,
+        ..SubcaseSolveConfig::default()
+    };
+
+    // Cache static preload results by preload subcase ID (handles shared STATSUB cleanly).
+    let mut preload_cache: BTreeMap<u32, (IndependentLoadCase, SubcaseResult)> = BTreeMap::new();
+    let mut subcases = BTreeMap::new();
+    let mut seq = 1u64;
+
+    for buck_lc in buckling_cases {
+        cancel.check()?;
+        let sc_start = Instant::now();
+
+        // Resolve preload subcase: explicit STATSUB -> else first static subcase with LOAD/TEMP
+        // -> else first non-method subcase -> else self.
+        let preload_lc = if let Some(ssid) = buck_lc.statsub_id {
+            all_cases
+                .iter()
+                .find(|c| c.id == ssid)
+                .cloned()
+                .ok_or_else(|| {
+                    control_error(
+                        control_error_code::ENTITY_NOT_FOUND,
+                        format!(
+                            "SOL 105 subcase {} references missing STATSUB {}",
+                            buck_lc.id, ssid
+                        ),
+                    )
+                })?
+        } else {
+            all_cases
+                .iter()
+                .find(|c| {
+                    c.id != buck_lc.id
+                        && (c.load_set_id.is_some() || c.temp_load_set_id.is_some())
+                })
+                .or_else(|| {
+                    all_cases
+                        .iter()
+                        .find(|c| c.id != buck_lc.id && c.method_id.is_none())
+                })
+                .cloned()
+                .unwrap_or_else(|| buck_lc.clone())
+        };
+
+        let preload_id = preload_lc.id;
+        if !preload_cache.contains_key(&preload_id) {
+            let static_run = run_sol101(
+                case,
+                versions,
+                Some(&[preload_id]),
+                &BTreeMap::new(),
+                &static_cfg,
+                cache,
+                eff_threads,
+                cancel,
+                event_sink,
+            )?;
+            let preload_res = static_run
+                .subcases
+                .get(&preload_id)
+                .cloned()
+                .ok_or_else(|| {
+                    control_error(
+                        control_error_code::ENTITY_NOT_FOUND,
+                        format!("SOL 105 preload subcase {preload_id} produced no result"),
+                    )
+                })?;
+            preload_cache.insert(preload_id, (preload_lc.clone(), preload_res));
+        }
+        let (resolved_preload_lc, preload_res) = preload_cache[&preload_id].clone();
+
+        // Assemble buckling elastic stiffness K and geometric stiffness K_g(u_static) on buck_lc's layout.
+        let assembler = build_fem_assembler(
+            case,
+            MatrixStorage::SymmetricLower,
+            deterministic,
+            buck_lc.id,
+        )?;
+        let physical = assembler.assemble_physical_system_with_thermal(
+            case,
+            None,
+            &ExtraNeumannLoads::default(),
+            buck_lc.constraint_set_id,
+            None,
+            None,
+            versions,
+        )?;
+        let u_static_mapped = remap_dof_vector(
+            &preload_res.u_full,
+            &preload_res.dof_layout,
+            &physical.dof_layout,
+        );
+        let k_g_full = assembler.assemble_geometric_stiffness_with_thermal(
+            case,
+            &physical.dof_layout,
+            &u_static_mapped,
+            resolved_preload_lc.temp_load_set_id,
+            resolved_preload_lc.temp_init_set_id,
+        )?;
+
+        let cset = buck_lc
+            .constraint_set_id
+            .and_then(|cid| case.constraint_sets.get(&cid));
+        let (reduced_k, reduced_kg, stack) = reduce_eigen_pair(
+            case,
+            &physical,
+            cset,
+            &k_g_full,
+            config.enable_local_rotation,
+            eff_auto_spc,
+            eff_auto_spc_tol,
+        )?;
+
+        if reduced_k.active_dof_count == 0 {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::NUMERICAL_FAILURE,
+                format!("SOL 105 subcase {} has 0 free DOFs after constraints", buck_lc.id),
+            ));
+        }
+
+        let method = resolve_eigen_method(case, &buck_lc);
+        let v1 = config.v1.or_else(|| method.and_then(|m| m.v1));
+        let v2 = config.v2.or_else(|| method.and_then(|m| m.v2));
+        let window = if v1.is_some() || v2.is_some() {
+            EigenWindow::Eigenvalue { min: v1, max: v2 }
+        } else {
+            EigenWindow::Unbounded
+        };
+
+        let requested_nd = config
+            .num_modes
+            .or_else(|| method.and_then(|m| m.nd))
+            .or_else(|| if v2.is_some() { None } else { Some(5) });
+        let clamped_nd = requested_nd.map(|nd| nd.min(reduced_k.active_dof_count).max(1));
+
+        let norm = method
+            .map(|m| map_norm_spec(m.norm))
+            .unwrap_or(EigenNormalization::MaxNormalized);
+
+        let mut eigen_cfg = EigenConfig::linear_buckling(clamped_nd.unwrap_or(5))
+            .with_num_modes(clamped_nd)
+            .with_window(window)
+            .with_normalization(norm)
+            .with_tol(config.tol);
+        eigen_cfg.shift = config.shift;
+        eigen_cfg.deterministic = deterministic;
+        eigen_cfg.thread_budget = eff_threads;
+
+        let solver = ShiftInvertLanczosSolver::new();
+        let sol = solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?;
+
+        let mut recovered_modes = Vec::with_capacity(sol.modes.len());
+        for (idx, m) in sol.modes.into_iter().enumerate() {
+            let rec = stack.recover(SystemSolution {
+                versions: reduced_k.versions,
+                subcase_id: reduced_k.subcase_id,
+                u: m.eigenvector,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+            let (field, _, _) = build_nodal_vector_field(
+                &format!("buckling_mode_{}", idx + 1),
+                case,
+                &physical.dof_layout,
+                &rec.u,
+                &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+            )?;
+            recovered_modes.push(RecoveredEigenMode {
+                mode_number: idx + 1,
+                eigenvalue: m.eigenvalue,
+                frequency_hz: 0.0,
+                generalized_mass: m.generalized_norm,
+                residual: m.residual,
+                backward_error: m.backward_error,
+                phi_full: Arc::from(rec.u),
+                mode_shape_field: field,
+            });
+        }
+
+        let max_eigen_residual = sol.stats.max_residual;
+        if let Some(sink) = event_sink {
+            let now_ms = sc_start.elapsed().as_millis() as u64;
+            sink.emit(Event {
+                seq,
+                timestamp_ms: now_ms,
+                source: "control.sol105".to_string(),
+                kind: EventKind::Metric {
+                    name: "buckling.max_residual".to_string(),
+                    value: max_eigen_residual,
+                    unit: None,
+                    tags: BTreeMap::from([("subcase".to_string(), buck_lc.id.to_string())]),
+                },
+            });
+            seq += 1;
+        }
+
+        subcases.insert(
+            buck_lc.id,
+            Sol105SubcaseResult {
+                subcase_id: buck_lc.id,
+                preload_subcase_id: preload_id,
+                dof_layout: physical.dof_layout,
+                external_ids: case.mesh.external_ids.clone(),
+                preload_result: preload_res,
+                modes: recovered_modes,
+                eigen_stats: sol.stats,
+                max_eigen_residual,
+            },
+        );
+    }
+
+    Ok(Sol105RunResult {
+        versions,
+        subcases,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
 }
