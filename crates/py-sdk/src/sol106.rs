@@ -9,7 +9,7 @@ use std::sync::Arc;
 use kernel::data_plane::{CscMatrix, FieldBuffer, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::session::CancellationToken;
-use kernel::telemetry::KernelResult;
+use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::continuum::ConstitutiveModel;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::variational::builtin::generate_quad4_grid;
@@ -25,6 +25,7 @@ use plugin_materials::{
     DruckerPrager, Elastic, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
     ELASTIC_PLUGIN_ID,
 };
+use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
     step_increment, step_iteration, CutbackConfig, FaerLltConfig, FaerLltSolver, FaerLuConfig,
     FaerLuSolver, IncrementalNonlinearDriver, IterationOutcome, IterationState, LineSearchConfig,
@@ -36,6 +37,120 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{diag_to_pyerr, serialize_to_py};
 use crate::field_buffer::PyFieldBuffer;
+
+/// Computes deterministic 128-bit FNV-1a hex fingerprint for canonical byte slices.
+fn fnv1a_128_hex(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+/// Computes deterministic `(model_version_hash, material_version)` fingerprints for a `CaseIR`.
+pub fn compute_case_anchor_versions(case: &CaseIR) -> (String, String) {
+    let model_bytes = serde_json::to_vec(case).unwrap_or_default();
+    let mat_bytes = serde_json::to_vec(&case.materials).unwrap_or_default();
+    (
+        format!("model_{}", fnv1a_128_hex(&model_bytes)),
+        format!("mat_{}", fnv1a_128_hex(&mat_bytes)),
+    )
+}
+
+/// Path-aware converged nonlinear anchor exposed to Python (`Sol106Anchor`).
+#[pyclass(name = "Sol106Anchor")]
+#[derive(Clone)]
+pub struct PySol106Anchor {
+    pub(crate) inner: NonlinearAnchor<FemMaterialState>,
+}
+
+impl PySol106Anchor {
+    pub fn from_kernel(inner: NonlinearAnchor<FemMaterialState>) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PySol106Anchor {
+    #[getter]
+    fn anchor_id(&self) -> u64 {
+        self.inner.anchor_id
+    }
+
+    #[getter]
+    fn model_version_hash(&self) -> String {
+        self.inner.model_version_hash.clone()
+    }
+
+    #[getter]
+    fn material_version(&self) -> String {
+        self.inner.material_version.clone()
+    }
+
+    #[getter]
+    fn step_index(&self) -> usize {
+        self.inner.step_index
+    }
+
+    #[getter]
+    fn load_factor(&self) -> f64 {
+        self.inner.load_factor
+    }
+
+    #[getter]
+    fn path_cursor(&self) -> Vec<f64> {
+        self.inner.path_cursor.clone()
+    }
+
+    #[getter]
+    fn estimated_bytes(&self) -> usize {
+        self.inner.estimated_bytes
+    }
+
+    #[pyo3(signature = (model_version_hash, material_version, expected_path_prefix, path_tol=1e-12))]
+    fn is_compatible_with(
+        &self,
+        model_version_hash: &str,
+        material_version: &str,
+        expected_path_prefix: Vec<f64>,
+        path_tol: f64,
+    ) -> bool {
+        self.inner.is_compatible_with_tol(
+            model_version_hash,
+            material_version,
+            &expected_path_prefix,
+            path_tol,
+        )
+    }
+
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let payload = serde_json::json!({
+            "anchor_id": self.inner.anchor_id,
+            "model_version_hash": self.inner.model_version_hash,
+            "material_version": self.inner.material_version,
+            "step_index": self.inner.step_index,
+            "load_factor": self.inner.load_factor,
+            "path_cursor": self.inner.path_cursor,
+            "estimated_bytes": self.inner.estimated_bytes,
+            "num_dofs": self.inner.displacement.len(),
+        });
+        serialize_to_py(py, &payload)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Sol106Anchor(id={}, step_index={}, load_factor={:.4}, path_len={}, bytes={})",
+            self.inner.anchor_id,
+            self.inner.step_index,
+            self.inner.load_factor,
+            self.inner.path_cursor.len(),
+            self.inner.estimated_bytes
+        )
+    }
+}
 
 /// Builds a built-in 2D `Quad4` Drucker-Prager elastoplastic specimen (plane strain or plane stress)
 /// ready for SOL 106 loading-unloading analysis.
@@ -461,6 +576,15 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
     ) -> KernelResult<Self::CommittedState> {
         Ok(trial.trial_state)
     }
+
+    fn estimate_state_bytes(&self, committed: &Self::CommittedState) -> usize {
+        committed
+            .blocks
+            .iter()
+            .map(|b| b.data.len() * std::mem::size_of::<f64>() + std::mem::size_of_val(b))
+            .sum::<usize>()
+            + std::mem::size_of::<FemMaterialState>()
+    }
 }
 
 /// Recovered physical fields at a converged SOL 106 state.
@@ -505,6 +629,8 @@ pub struct PySol106Result {
     pub thread_budget: usize,
     pub fields: RecoveredSol106Fields,
     pub increments: Vec<Sol106IncrementSummary>,
+    pub anchors: Vec<NonlinearAnchor<FemMaterialState>>,
+    pub path_cursor: Vec<f64>,
 }
 
 #[pymethods]
@@ -537,6 +663,28 @@ impl PySol106Result {
     #[getter]
     fn thread_budget(&self) -> usize {
         self.thread_budget
+    }
+
+    #[getter]
+    fn retained_anchor_count(&self) -> usize {
+        self.anchors.len()
+    }
+
+    #[getter]
+    fn path_cursor(&self) -> Vec<f64> {
+        self.path_cursor.clone()
+    }
+
+    fn anchors(&self) -> Vec<PySol106Anchor> {
+        self.anchors
+            .iter()
+            .cloned()
+            .map(PySol106Anchor::from_kernel)
+            .collect()
+    }
+
+    fn last_anchor(&self) -> Option<PySol106Anchor> {
+        self.anchors.last().cloned().map(PySol106Anchor::from_kernel)
     }
 
     #[getter]
@@ -589,9 +737,10 @@ impl PySol106Result {
 
     fn __repr__(&self) -> String {
         format!(
-            "Sol106Result(final_load_factor={:.4}, increments={}, total_iterations={}, total_cutbacks={}, max_kappa={:.4e})",
+            "Sol106Result(final_load_factor={:.4}, increments={}, retained_anchors={}, total_iterations={}, total_cutbacks={}, max_kappa={:.4e})",
             self.final_load_factor,
             self.increments.len(),
+            self.anchors.len(),
             self.total_iterations,
             self.total_cutbacks,
             self.fields.max_kappa
@@ -599,9 +748,10 @@ impl PySol106Result {
     }
 }
 
-/// Executes the composite Rust SOL 106 driver (`IncrementalNonlinearDriver::run_incremental`).
+/// Pure-Rust GIL-free composite SOL 106 driver emitting streaming commit-time summaries
+/// and memory-bounded path-aware anchors (zero history replay, zero per-step displacement retention).
 #[allow(clippy::too_many_arguments)]
-pub fn run_sol106_composite(
+pub fn run_sol106_composite_kernel(
     case: &CaseIR,
     load_targets: &[f64],
     method: &str,
@@ -619,10 +769,12 @@ pub fn run_sol106_composite(
     deterministic: bool,
     thread_budget: usize,
     use_bbar: bool,
-) -> PyResult<PySol106Result> {
+    max_anchors: usize,
+) -> KernelResult<PySol106Result> {
     let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
-    let (storage, linear_solver) = build_sol106_linear_solver(solver, deterministic, eff_threads)?;
-    let newton = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
+    let (storage, linear_solver) =
+        build_sol106_linear_solver_kernel(solver, deterministic, eff_threads)?;
+    let newton = build_newton_config_kernel(method, rel_tol, abs_tol, max_iters, line_search)?;
     let cutback = CutbackConfig {
         initial_step_size,
         min_step_size,
@@ -631,16 +783,45 @@ pub fn run_sol106_composite(
         max_cutbacks,
         ..CutbackConfig::default()
     };
-    let driver = IncrementalNonlinearDriver::new(newton, cutback).map_err(diag_to_pyerr)?;
-    let evaluator = FemNonlinearEvaluator::build(case, subcase_id, storage, deterministic, use_bbar)
-        .map_err(diag_to_pyerr)?;
-    let initial_committed = evaluator.initial_committed_state().map_err(diag_to_pyerr)?;
+    let (model_version_hash, material_version) = compute_case_anchor_versions(case);
+    let driver = IncrementalNonlinearDriver::new(newton, cutback)?
+        .with_retention(AnchorRetentionPolicy {
+            max_anchors,
+            max_anchor_bytes: None,
+            retain_all_step_displacements: false,
+        })
+        .with_compatibility(model_version_hash, material_version);
+
+    let evaluator =
+        FemNonlinearEvaluator::build(case, subcase_id, storage, deterministic, use_bbar)?;
+    let initial_committed = evaluator.initial_committed_state()?;
     let initial_u = vec![0.0; evaluator.num_dofs()];
     let cancel = CancellationToken::new();
 
+    // Stream lightweight per-increment summaries right at commit time (no history replay!).
+    let mut summaries = Vec::new();
+    let mut on_commit =
+        |summary: &IncrementSummary, u_conv: &[f64], committed: &FemMaterialState| -> KernelResult<()> {
+            let flds = evaluator.recover_fields(committed, u_conv, summary.load_factor)?;
+            summaries.push(Sol106IncrementSummary {
+                step_id: summary.step_index,
+                load_factor: summary.load_factor,
+                step_size: summary.step_size,
+                iterations: summary.iterations,
+                factorizations: summary.factorizations,
+                line_search_backtracks: summary.line_search_backtracks,
+                final_residual: summary.residual_norm,
+                final_rel_residual: summary.rel_residual,
+                max_displacement: flds.max_displacement,
+                max_kappa: flds.max_kappa,
+                mean_stress: flds.mean_stress,
+            });
+            Ok(())
+        };
+
     let inc_res = driver
-        .run_incremental(
-            initial_committed.clone(),
+        .run_incremental_with_anchors(
+            initial_committed,
             &initial_u,
             0.0,
             load_targets,
@@ -648,44 +829,15 @@ pub fn run_sol106_composite(
             linear_solver.as_ref(),
             Some(&cancel),
             None,
+            Some(&mut on_commit),
         )
-        .map_err(diag_to_pyerr)?;
+        .map_err(|failure| failure.error)?;
 
-    // Replay committed increment summaries so each recorded increment reports exact displacement/kappa/stress.
-    let mut running_committed = initial_committed;
-    let mut summaries = Vec::with_capacity(inc_res.increments.len());
-    for rec in &inc_res.increments {
-        let eval = evaluator
-            .evaluate_trial(&running_committed, &rec.converged_u, rec.load_factor, false)
-            .map_err(diag_to_pyerr)?;
-        running_committed = evaluator
-            .commit_trial(&running_committed, &rec.converged_u, rec.load_factor, eval.trial)
-            .map_err(diag_to_pyerr)?;
-        let flds = evaluator
-            .recover_fields(&running_committed, &rec.converged_u, rec.load_factor)
-            .map_err(diag_to_pyerr)?;
-        summaries.push(Sol106IncrementSummary {
-            step_id: rec.step_id,
-            load_factor: rec.load_factor,
-            step_size: rec.step_size,
-            iterations: rec.stats.iterations,
-            factorizations: rec.stats.factorizations,
-            line_search_backtracks: rec.stats.line_search_backtracks,
-            final_residual: rec.stats.final_residual,
-            final_rel_residual: rec.stats.final_rel_residual,
-            max_displacement: flds.max_displacement,
-            max_kappa: flds.max_kappa,
-            mean_stress: flds.mean_stress,
-        });
-    }
-
-    let final_fields = evaluator
-        .recover_fields(
-            &inc_res.committed_state,
-            &inc_res.final_u,
-            inc_res.final_load_factor,
-        )
-        .map_err(diag_to_pyerr)?;
+    let final_fields = evaluator.recover_fields(
+        &inc_res.committed_state,
+        &inc_res.final_u,
+        inc_res.final_load_factor,
+    )?;
 
     Ok(PySol106Result {
         final_load_factor: inc_res.final_load_factor,
@@ -696,6 +848,8 @@ pub fn run_sol106_composite(
         thread_budget: eff_threads,
         fields: final_fields,
         increments: summaries,
+        anchors: inc_res.anchors,
+        path_cursor: inc_res.path_cursor,
     })
 }
 
@@ -703,6 +857,8 @@ pub fn run_sol106_composite(
 #[pyclass(name = "Sol106Stepper")]
 pub struct PySol106Stepper {
     evaluator: FemNonlinearEvaluator,
+    model_version_hash: String,
+    material_version: String,
     newton_config: NewtonConfig,
     solver_name: String,
     deterministic: bool,
@@ -711,6 +867,7 @@ pub struct PySol106Stepper {
     u_committed: Vec<f64>,
     current_load_factor: f64,
     step_id: usize,
+    path_cursor: Vec<f64>,
     active_iter_state: Option<IterationState<FemTrialHandle>>,
     cached_fields: RecoveredSol106Fields,
 }
@@ -734,6 +891,7 @@ impl PySol106Stepper {
         let (storage, _solver_check) =
             build_sol106_linear_solver(solver, deterministic, eff_threads)?;
         let newton_config = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
+        let (model_version_hash, material_version) = compute_case_anchor_versions(case);
         let evaluator =
             FemNonlinearEvaluator::build(case, subcase_id, storage, deterministic, use_bbar)
                 .map_err(diag_to_pyerr)?;
@@ -745,6 +903,8 @@ impl PySol106Stepper {
 
         Ok(Self {
             evaluator,
+            model_version_hash,
+            material_version,
             newton_config,
             solver_name: solver.to_string(),
             deterministic,
@@ -753,6 +913,7 @@ impl PySol106Stepper {
             u_committed,
             current_load_factor: 0.0,
             step_id: 0,
+            path_cursor: Vec::new(),
             active_iter_state: None,
             cached_fields,
         })
@@ -769,6 +930,21 @@ impl PySol106Stepper {
     #[getter]
     fn step_id(&self) -> usize {
         self.step_id
+    }
+
+    #[getter]
+    fn model_version_hash(&self) -> String {
+        self.model_version_hash.clone()
+    }
+
+    #[getter]
+    fn material_version(&self) -> String {
+        self.material_version.clone()
+    }
+
+    #[getter]
+    fn path_cursor(&self) -> Vec<f64> {
+        self.path_cursor.clone()
     }
 
     #[getter]
@@ -812,6 +988,7 @@ impl PySol106Stepper {
 
     /// Executes a single load increment to `target_load_factor` from the current committed state.
     ///
+    /// Releases the Python GIL via `py.detach` during Rust Newton solve, commit, and field recovery.
     /// If converged and `commit=True`, atomically commits the trial material state & displacement.
     /// If not converged, leaves committed state completely untouched so the caller can cut back!
     #[pyo3(signature = (target_load_factor, commit=true))]
@@ -821,78 +998,82 @@ impl PySol106Stepper {
         target_load_factor: f64,
         commit: bool,
     ) -> PyResult<Py<PyAny>> {
-        let (_, linear_solver) =
-            build_sol106_linear_solver(&self.solver_name, self.deterministic, self.thread_budget)?;
-        let cancel = CancellationToken::new();
-        let attempt_id = self.step_id + 1;
-        let outcome = step_increment(
-            &self.newton_config,
-            attempt_id,
-            &self.committed_state,
-            &self.u_committed,
-            target_load_factor,
-            &self.evaluator,
-            linear_solver.as_ref(),
-            Some(&cancel),
-            None,
-        )
-        .map_err(diag_to_pyerr)?;
+        let payload: serde_json::Value = py
+            .detach(|| -> KernelResult<serde_json::Value> {
+                let (_, linear_solver) = build_sol106_linear_solver_kernel(
+                    &self.solver_name,
+                    self.deterministic,
+                    self.thread_budget,
+                )?;
+                let cancel = CancellationToken::new();
+                let attempt_id = self.step_id + 1;
+                let outcome = step_increment(
+                    &self.newton_config,
+                    attempt_id,
+                    &self.committed_state,
+                    &self.u_committed,
+                    target_load_factor,
+                    &self.evaluator,
+                    linear_solver.as_ref(),
+                    Some(&cancel),
+                    None,
+                )?;
 
-        match outcome {
-            StepOutcome::Converged {
-                u_converged,
-                trial,
-                stats,
-                ..
-            } => {
-                if commit {
-                    self.committed_state = self
-                        .evaluator
-                        .commit_trial(&self.committed_state, &u_converged, target_load_factor, trial)
-                        .map_err(diag_to_pyerr)?;
-                    self.u_committed = u_converged;
-                    self.current_load_factor = target_load_factor;
-                    self.step_id = attempt_id;
-                    self.cached_fields = self
-                        .evaluator
-                        .recover_fields(
-                            &self.committed_state,
-                            &self.u_committed,
-                            self.current_load_factor,
-                        )
-                        .map_err(diag_to_pyerr)?;
+                match outcome {
+                    StepOutcome::Converged {
+                        u_converged,
+                        trial,
+                        stats,
+                        ..
+                    } => {
+                        if commit {
+                            self.committed_state = self.evaluator.commit_trial(
+                                &self.committed_state,
+                                &u_converged,
+                                target_load_factor,
+                                trial,
+                            )?;
+                            self.u_committed = u_converged;
+                            self.current_load_factor = target_load_factor;
+                            self.step_id = attempt_id;
+                            self.path_cursor.push(target_load_factor);
+                            self.cached_fields = self.evaluator.recover_fields(
+                                &self.committed_state,
+                                &self.u_committed,
+                                self.current_load_factor,
+                            )?;
+                        }
+                        Ok(serde_json::json!({
+                            "converged": true,
+                            "committed": commit,
+                            "step_id": self.step_id,
+                            "load_factor": target_load_factor,
+                            "iterations": stats.iterations,
+                            "factorizations": stats.factorizations,
+                            "line_search_backtracks": stats.line_search_backtracks,
+                            "final_residual": stats.final_residual,
+                            "final_rel_residual": stats.final_rel_residual,
+                            "max_displacement": self.cached_fields.max_displacement,
+                            "max_kappa": self.cached_fields.max_kappa,
+                            "mean_stress": self.cached_fields.mean_stress,
+                            "equilibrium_force_error": self.cached_fields.equilibrium.force_error,
+                        }))
+                    }
+                    StepOutcome::NotConverged { reason, stats } => Ok(serde_json::json!({
+                        "converged": false,
+                        "committed": false,
+                        "step_id": self.step_id,
+                        "load_factor": target_load_factor,
+                        "iterations": stats.iterations,
+                        "final_residual": stats.final_residual,
+                        "final_rel_residual": stats.final_rel_residual,
+                        "reason": reason.message,
+                    })),
                 }
-                let payload = serde_json::json!({
-                    "converged": true,
-                    "committed": commit,
-                    "step_id": self.step_id,
-                    "load_factor": target_load_factor,
-                    "iterations": stats.iterations,
-                    "factorizations": stats.factorizations,
-                    "line_search_backtracks": stats.line_search_backtracks,
-                    "final_residual": stats.final_residual,
-                    "final_rel_residual": stats.final_rel_residual,
-                    "max_displacement": self.cached_fields.max_displacement,
-                    "max_kappa": self.cached_fields.max_kappa,
-                    "mean_stress": self.cached_fields.mean_stress,
-                    "equilibrium_force_error": self.cached_fields.equilibrium.force_error,
-                });
-                serialize_to_py(py, &payload)
-            }
-            StepOutcome::NotConverged { reason, stats } => {
-                let payload = serde_json::json!({
-                    "converged": false,
-                    "committed": false,
-                    "step_id": self.step_id,
-                    "load_factor": target_load_factor,
-                    "iterations": stats.iterations,
-                    "final_residual": stats.final_residual,
-                    "final_rel_residual": stats.final_rel_residual,
-                    "reason": reason.message,
-                });
-                serialize_to_py(py, &payload)
-            }
-        }
+            })
+            .map_err(diag_to_pyerr)?;
+
+        serialize_to_py(py, &payload)
     }
 
     /// Initializes a single-iteration Newton session targeting `target_load_factor`.
@@ -908,23 +1089,33 @@ impl PySol106Stepper {
         Ok(())
     }
 
-    /// Advances the active increment by exactly ONE Newton iteration (`plugin_solvers::step_iteration`).
+    /// Advances the active increment by exactly ONE Newton iteration (`plugin_solvers::step_iteration`),
+    /// releasing the Python GIL during Rust assembly and linear solve.
     fn step_iteration(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let state = self.active_iter_state.as_mut().ok_or_else(|| {
-            PyValueError::new_err("No active increment; call begin_increment(target_load_factor) first")
-        })?;
-        let (_, linear_solver) =
-            build_sol106_linear_solver(&self.solver_name, self.deterministic, self.thread_budget)?;
-        let cancel = CancellationToken::new();
-        let outcome = step_iteration(
-            state,
-            &self.evaluator,
-            &self.committed_state,
-            linear_solver.as_ref(),
-            Some(&cancel),
-            None,
-        )
-        .map_err(diag_to_pyerr)?;
+        if self.active_iter_state.is_none() {
+            return Err(PyValueError::new_err(
+                "No active increment; call begin_increment(target_load_factor) first",
+            ));
+        }
+        let outcome = py
+            .detach(|| -> KernelResult<IterationOutcome> {
+                let state = self.active_iter_state.as_mut().expect("checked is_some");
+                let (_, linear_solver) = build_sol106_linear_solver_kernel(
+                    &self.solver_name,
+                    self.deterministic,
+                    self.thread_budget,
+                )?;
+                let cancel = CancellationToken::new();
+                step_iteration(
+                    state,
+                    &self.evaluator,
+                    &self.committed_state,
+                    linear_solver.as_ref(),
+                    Some(&cancel),
+                    None,
+                )
+            })
+            .map_err(diag_to_pyerr)?;
 
         let payload = match outcome {
             IterationOutcome::Converged {
@@ -961,7 +1152,7 @@ impl PySol106Stepper {
     }
 
     /// Atomically commits the converged active increment into `committed_state`.
-    fn commit_current_increment(&mut self) -> PyResult<usize> {
+    fn commit_current_increment(&mut self, py: Python<'_>) -> PyResult<usize> {
         let mut state = self.active_iter_state.take().ok_or_else(|| {
             PyValueError::new_err("No active increment to commit")
         })?;
@@ -969,21 +1160,25 @@ impl PySol106Stepper {
         let (u_conv, trial, _) = state.take_converged_trial().ok_or_else(|| {
             PyValueError::new_err("Active increment has not converged; cannot commit trial state")
         })?;
-        self.committed_state = self
-            .evaluator
-            .commit_trial(&self.committed_state, &u_conv, target_lambda, trial)
-            .map_err(diag_to_pyerr)?;
-        self.u_committed = u_conv;
-        self.current_load_factor = target_lambda;
-        self.step_id += 1;
-        self.cached_fields = self
-            .evaluator
-            .recover_fields(
+        py.detach(|| -> KernelResult<()> {
+            self.committed_state = self.evaluator.commit_trial(
+                &self.committed_state,
+                &u_conv,
+                target_lambda,
+                trial,
+            )?;
+            self.u_committed = u_conv;
+            self.current_load_factor = target_lambda;
+            self.step_id += 1;
+            self.path_cursor.push(target_lambda);
+            self.cached_fields = self.evaluator.recover_fields(
                 &self.committed_state,
                 &self.u_committed,
                 self.current_load_factor,
-            )
-            .map_err(diag_to_pyerr)?;
+            )?;
+            Ok(())
+        })
+        .map_err(diag_to_pyerr)?;
         Ok(self.step_id)
     }
 
@@ -992,10 +1187,93 @@ impl PySol106Stepper {
         self.active_iter_state = None;
     }
 
+    /// Captures a path-aware converged `Sol106Anchor` carrying model/material fingerprints
+    /// and the full committed `path_cursor` up to the current step (P1-5).
+    fn capture_anchor(&self) -> PySol106Anchor {
+        let state_bytes = self.evaluator.estimate_state_bytes(&self.committed_state);
+        PySol106Anchor::from_kernel(NonlinearAnchor::new(
+            &self.model_version_hash,
+            &self.material_version,
+            self.step_id,
+            self.path_cursor.clone(),
+            self.current_load_factor,
+            self.u_committed.clone(),
+            self.committed_state.clone(),
+            state_bytes,
+        ))
+    }
+
+    /// Checks whether `anchor` is compatible with this stepper's model, material, and
+    /// expected loading path history.
+    #[pyo3(signature = (anchor, expected_path_prefix=None, path_tol=1e-12))]
+    fn is_anchor_compatible(
+        &self,
+        anchor: &PySol106Anchor,
+        expected_path_prefix: Option<Vec<f64>>,
+        path_tol: f64,
+    ) -> bool {
+        let expected_path = match &expected_path_prefix {
+            Some(p) => p.as_slice(),
+            None if self.path_cursor.is_empty() => anchor.inner.path_cursor.as_slice(),
+            None => self.path_cursor.as_slice(),
+        };
+        anchor.inner.is_compatible_with_tol(
+            &self.model_version_hash,
+            &self.material_version,
+            expected_path,
+            path_tol,
+        )
+    }
+
+    /// Restores a previously captured `Sol106Anchor` onto this stepper ONLY after verifying
+    /// model hash, material version, and loading path compatibility (rejecting mismatched
+    /// materials or divergent loading paths such as `[0.5]` vs `[0.5, 1.0, 0.5]`).
+    #[pyo3(signature = (anchor, expected_path_prefix=None))]
+    fn restore_anchor(
+        &mut self,
+        py: Python<'_>,
+        anchor: &PySol106Anchor,
+        expected_path_prefix: Option<Vec<f64>>,
+    ) -> PyResult<()> {
+        let expected_path = match &expected_path_prefix {
+            Some(p) => p.as_slice(),
+            None if self.path_cursor.is_empty() => anchor.inner.path_cursor.as_slice(),
+            None => self.path_cursor.as_slice(),
+        };
+        anchor
+            .inner
+            .verify_compatible(
+                &self.model_version_hash,
+                &self.material_version,
+                expected_path,
+            )
+            .map_err(diag_to_pyerr)?;
+
+        let anc = anchor.inner.clone();
+        py.detach(|| -> KernelResult<()> {
+            let fields = self.evaluator.recover_fields(
+                &anc.committed_state,
+                &anc.displacement,
+                anc.load_factor,
+            )?;
+            self.committed_state = anc.committed_state;
+            self.u_committed = anc.displacement;
+            self.current_load_factor = anc.load_factor;
+            self.step_id = anc.step_index;
+            self.path_cursor = anc.path_cursor;
+            self.active_iter_state = None;
+            self.cached_fields = fields;
+            Ok(())
+        })
+        .map_err(diag_to_pyerr)
+    }
+
     /// Clones the committed stepper state for M5 branching/retry experiments.
     fn clone_state(&self) -> Self {
         Self {
             evaluator: self.evaluator.clone(),
+            model_version_hash: self.model_version_hash.clone(),
+            material_version: self.material_version.clone(),
             newton_config: self.newton_config.clone(),
             solver_name: self.solver_name.clone(),
             deterministic: self.deterministic,
@@ -1004,6 +1282,7 @@ impl PySol106Stepper {
             u_committed: self.u_committed.clone(),
             current_load_factor: self.current_load_factor,
             step_id: self.step_id,
+            path_cursor: self.path_cursor.clone(),
             active_iter_state: None,
             cached_fields: self.cached_fields.clone(),
         }
@@ -1013,6 +1292,9 @@ impl PySol106Stepper {
         let payload = serde_json::json!({
             "step_id": self.step_id,
             "load_factor": self.current_load_factor,
+            "path_cursor": self.path_cursor,
+            "model_version_hash": self.model_version_hash,
+            "material_version": self.material_version,
             "max_displacement": self.cached_fields.max_displacement,
             "max_kappa": self.cached_fields.max_kappa,
             "mean_stress": self.cached_fields.mean_stress,
@@ -1023,20 +1305,24 @@ impl PySol106Stepper {
     }
 }
 
-fn build_newton_config(
+fn build_newton_config_kernel(
     method: &str,
     rel_tol: f64,
     abs_tol: f64,
     max_iters: usize,
     line_search: bool,
-) -> PyResult<NewtonConfig> {
+) -> KernelResult<NewtonConfig> {
     let m = match method.trim().to_ascii_lowercase().as_str() {
         "full_newton" | "newton" | "full" => NewtonMethod::FullNewton,
         "modified_newton" | "modified" => NewtonMethod::ModifiedNewton,
         other => {
-            return Err(PyValueError::new_err(format!(
-                "Unknown nonlinear method '{other}' (expected 'full_newton' or 'modified_newton')"
-            )));
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::INVALID_ARGUMENT,
+                format!(
+                    "Unknown nonlinear method '{other}' (expected 'full_newton' or 'modified_newton')"
+                ),
+            ));
         }
     };
     let mut cfg = NewtonConfig {
@@ -1054,8 +1340,24 @@ fn build_newton_config(
     if m == NewtonMethod::ModifiedNewton && max_iters == 25 {
         cfg.max_iters = 60;
     }
-    cfg.validate().map_err(diag_to_pyerr)?;
+    cfg.validate()?;
     Ok(cfg)
+}
+
+fn build_newton_config(
+    method: &str,
+    rel_tol: f64,
+    abs_tol: f64,
+    max_iters: usize,
+    line_search: bool,
+) -> PyResult<NewtonConfig> {
+    build_newton_config_kernel(method, rel_tol, abs_tol, max_iters, line_search).map_err(|e| {
+        if e.code.as_str() == ErrorCode::INVALID_ARGUMENT && e.message.starts_with("Unknown") {
+            PyValueError::new_err(e.message)
+        } else {
+            diag_to_pyerr(e)
+        }
+    })
 }
 
 fn effective_sol106_thread_budget(thread_budget: usize, deterministic: bool) -> usize {
@@ -1066,11 +1368,11 @@ fn effective_sol106_thread_budget(thread_budget: usize, deterministic: bool) -> 
     }
 }
 
-fn build_sol106_linear_solver(
+fn build_sol106_linear_solver_kernel(
     solver: &str,
     deterministic: bool,
     thread_budget: usize,
-) -> PyResult<(MatrixStorage, Box<dyn LinearSolver>)> {
+) -> KernelResult<(MatrixStorage, Box<dyn LinearSolver>)> {
     let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
     match solver.trim().to_ascii_lowercase().as_str() {
         "faer_lu" | "lu" => {
@@ -1078,8 +1380,7 @@ fn build_sol106_linear_solver(
                 deterministic,
                 thread_budget: eff_threads,
                 ..FaerLuConfig::default()
-            })
-            .map_err(diag_to_pyerr)?;
+            })?;
             Ok((MatrixStorage::General, Box::new(s)))
         }
         "faer_llt" | "llt" => {
@@ -1087,14 +1388,31 @@ fn build_sol106_linear_solver(
                 deterministic,
                 thread_budget: eff_threads,
                 ..FaerLltConfig::default()
-            })
-            .map_err(diag_to_pyerr)?;
+            })?;
             Ok((MatrixStorage::SymmetricLower, Box::new(s)))
         }
-        other => Err(PyValueError::new_err(format!(
-            "Unsupported SOL 106 linear solver '{other}' (expected 'faer_lu' or 'faer_llt')"
-        ))),
+        other => Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::INVALID_ARGUMENT,
+            format!(
+                "Unsupported SOL 106 linear solver '{other}' (expected 'faer_lu' or 'faer_llt')"
+            ),
+        )),
     }
+}
+
+fn build_sol106_linear_solver(
+    solver: &str,
+    deterministic: bool,
+    thread_budget: usize,
+) -> PyResult<(MatrixStorage, Box<dyn LinearSolver>)> {
+    build_sol106_linear_solver_kernel(solver, deterministic, thread_budget).map_err(|e| {
+        if e.code.as_str() == ErrorCode::INVALID_ARGUMENT && e.message.starts_with("Unsupported") {
+            PyValueError::new_err(e.message)
+        } else {
+            diag_to_pyerr(e)
+        }
+    })
 }
 
 fn resolve_nonlinear_load_case(

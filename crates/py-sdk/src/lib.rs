@@ -20,7 +20,7 @@ use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
     PySol101Result, PySubcaseResult,
 };
-use crate::sol106::{PySol106Result, PySol106Stepper};
+use crate::sol106::{PySol106Anchor, PySol106Result, PySol106Stepper};
 
 /// Returns the Rustulation `py-sdk` version string.
 #[pyfunction]
@@ -53,6 +53,7 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySubcaseResult>()?;
     m.add_class::<PySol106Result>()?;
     m.add_class::<PySol106Stepper>()?;
+    m.add_class::<PySol106Anchor>()?;
 
     Ok(())
 }

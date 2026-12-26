@@ -18,7 +18,8 @@
 //!   (`IterResidual`, `StepConverged`, `CutbackTriggered`, `StepFailed`) and provides
 //!   `estimate_convergence_orders` implementing $p_k = \log(r_{k+1}/r_k) / \log(r_k/r_{k-1})$.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kernel::data_plane::{CscMatrix, SparsityPattern};
@@ -143,6 +144,11 @@ pub trait NonlinearEvaluator: Send + Sync {
         load_factor: f64,
         trial: Self::TrialHandle,
     ) -> KernelResult<Self::CommittedState>;
+
+    /// Estimates heap bytes owned by `committed` for bounded anchor memory accounting.
+    fn estimate_state_bytes(&self, _committed: &Self::CommittedState) -> usize {
+        std::mem::size_of::<Self::CommittedState>()
+    }
 }
 
 /// Newton tangent update strategy.
@@ -1178,12 +1184,287 @@ pub fn step_increment<E: NonlinearEvaluator>(
     }
 }
 
+static NEXT_ANCHOR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Lightweight streaming summary emitted at commit time for each converged load increment (P1-5).
+///
+/// Unlike storing full `converged_u` per step, this stays O(1) per increment regardless of DOF count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IncrementSummary {
+    pub step_index: usize,
+    pub load_factor: f64,
+    pub step_size: f64,
+    pub iterations: usize,
+    pub factorizations: usize,
+    pub line_search_backtracks: usize,
+    pub residual_norm: f64,
+    pub rel_residual: f64,
+    pub max_abs_u: f64,
+    pub converged: bool,
+    pub cutbacks: usize,
+}
+
+/// Bounded memory retention policy for `IncrementalNonlinearDriver` (P1-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorRetentionPolicy {
+    /// Maximum number of recent converged anchors retained (default `3`).
+    pub max_anchors: usize,
+    /// Optional total byte budget across retained anchors (oldest anchors evicted when exceeded).
+    pub max_anchor_bytes: Option<usize>,
+    /// Whether `IncrementRecord::converged_u` retains full displacement vectors for every step.
+    /// Defaults to `false` to prevent O(N_steps * N_dofs) memory growth on large models.
+    pub retain_all_step_displacements: bool,
+}
+
+impl Default for AnchorRetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_anchors: 3,
+            max_anchor_bytes: None,
+            retain_all_step_displacements: false,
+        }
+    }
+}
+
+/// Model & material version fingerprints governing nonlinear anchor compatibility (P1-5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorCompatibility {
+    pub model_version_hash: String,
+    pub material_version: String,
+}
+
+/// Path-aware converged nonlinear state anchor (P1-5).
+///
+/// Retains the full `path_cursor` (all committed load factors up to `step_index`) alongside
+/// `model_version_hash` and `material_version` so resuming a path-dependent elastoplastic
+/// analysis rejects incompatible model/material edits or divergent loading histories
+/// (e.g. monotonic `[0.5]` vs load-unload `[0.5, 1.0, 0.5]`).
+#[derive(Debug, Clone)]
+pub struct NonlinearAnchor<C> {
+    pub anchor_id: u64,
+    pub model_version_hash: String,
+    pub material_version: String,
+    pub step_index: usize,
+    pub path_cursor: Vec<f64>,
+    pub load_factor: f64,
+    pub displacement: Vec<f64>,
+    pub committed_state: C,
+    pub estimated_bytes: usize,
+}
+
+impl<C> NonlinearAnchor<C> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model_version_hash: impl Into<String>,
+        material_version: impl Into<String>,
+        step_index: usize,
+        path_cursor: Vec<f64>,
+        load_factor: f64,
+        displacement: Vec<f64>,
+        committed_state: C,
+        state_bytes: usize,
+    ) -> Self {
+        let model_version_hash = model_version_hash.into();
+        let material_version = material_version.into();
+        let estimated_bytes = displacement.len() * std::mem::size_of::<f64>()
+            + path_cursor.len() * std::mem::size_of::<f64>()
+            + model_version_hash.len()
+            + material_version.len()
+            + state_bytes;
+        Self {
+            anchor_id: NEXT_ANCHOR_ID.fetch_add(1, Ordering::Relaxed),
+            model_version_hash,
+            material_version,
+            step_index,
+            path_cursor,
+            load_factor,
+            displacement,
+            committed_state,
+            estimated_bytes,
+        }
+    }
+
+    /// Returns `true` iff model hash, material version, and committed `path_cursor` match
+    /// the expected values (using default path tolerance `1e-12`).
+    pub fn is_compatible_with(
+        &self,
+        expected_model_version_hash: &str,
+        expected_material_version: &str,
+        expected_path_prefix: &[f64],
+    ) -> bool {
+        self.is_compatible_with_tol(
+            expected_model_version_hash,
+            expected_material_version,
+            expected_path_prefix,
+            1e-12,
+        )
+    }
+
+    /// Returns `true` iff model hash, material version, and committed `path_cursor` match
+    /// within `path_tol`.
+    pub fn is_compatible_with_tol(
+        &self,
+        expected_model_version_hash: &str,
+        expected_material_version: &str,
+        expected_path_prefix: &[f64],
+        path_tol: f64,
+    ) -> bool {
+        if self.model_version_hash != expected_model_version_hash {
+            return false;
+        }
+        if self.material_version != expected_material_version {
+            return false;
+        }
+        if self.path_cursor.len() != expected_path_prefix.len() {
+            return false;
+        }
+        self.path_cursor
+            .iter()
+            .zip(expected_path_prefix.iter())
+            .all(|(a, b)| (a - b).abs() <= path_tol)
+    }
+
+    /// Validates compatibility and returns a structured `VERSION_MISMATCH` diagnostic on failure.
+    pub fn verify_compatible(
+        &self,
+        expected_model_version_hash: &str,
+        expected_material_version: &str,
+        expected_path_prefix: &[f64],
+    ) -> KernelResult<()> {
+        if self.material_version != expected_material_version {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::VERSION_MISMATCH,
+                format!(
+                    "Incompatible nonlinear anchor #{}: material_version '{}' != expected '{}'",
+                    self.anchor_id, self.material_version, expected_material_version
+                ),
+            )
+            .with_context_str("mismatch_kind", "material_version")
+            .with_context_u64("anchor_id", self.anchor_id)
+            .with_context_str("anchor_material_version", &self.material_version)
+            .with_context_str("expected_material_version", expected_material_version));
+        }
+        if self.model_version_hash != expected_model_version_hash {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::VERSION_MISMATCH,
+                format!(
+                    "Incompatible nonlinear anchor #{}: model_version_hash '{}' != expected '{}'",
+                    self.anchor_id, self.model_version_hash, expected_model_version_hash
+                ),
+            )
+            .with_context_str("mismatch_kind", "model_version_hash")
+            .with_context_u64("anchor_id", self.anchor_id)
+            .with_context_str("anchor_model_version_hash", &self.model_version_hash)
+            .with_context_str("expected_model_version_hash", expected_model_version_hash));
+        }
+        if self.path_cursor.len() != expected_path_prefix.len()
+            || !self
+                .path_cursor
+                .iter()
+                .zip(expected_path_prefix.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-12)
+        {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::VERSION_MISMATCH,
+                format!(
+                    "Incompatible nonlinear anchor #{}: path_cursor {:?} != expected {:?}",
+                    self.anchor_id, self.path_cursor, expected_path_prefix
+                ),
+            )
+            .with_context_str("mismatch_kind", "path_cursor")
+            .with_context_u64("anchor_id", self.anchor_id)
+            .with_context("anchor_path_cursor", serde_json::json!(self.path_cursor))
+            .with_context(
+                "expected_path_prefix",
+                serde_json::json!(expected_path_prefix),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded ring buffer of converged nonlinear anchors enforcing count and optional byte caps.
+#[derive(Debug, Clone)]
+struct AnchorRing<C> {
+    policy: AnchorRetentionPolicy,
+    entries: VecDeque<NonlinearAnchor<C>>,
+    total_bytes: usize,
+}
+
+impl<C> AnchorRing<C> {
+    fn new(policy: AnchorRetentionPolicy) -> Self {
+        Self {
+            policy,
+            entries: VecDeque::with_capacity(policy.max_anchors.min(16)),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, anchor: NonlinearAnchor<C>) {
+        if self.policy.max_anchors == 0 {
+            return;
+        }
+        if let Some(max_bytes) = self.policy.max_anchor_bytes {
+            if anchor.estimated_bytes > max_bytes {
+                // Single anchor exceeds configured byte budget; evict stale anchors and do not overflow.
+                self.entries.clear();
+                self.total_bytes = 0;
+                return;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(anchor.estimated_bytes);
+        self.entries.push_back(anchor);
+
+        while self.entries.len() > self.policy.max_anchors {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+            }
+        }
+        if let Some(max_bytes) = self.policy.max_anchor_bytes {
+            while self.total_bytes > max_bytes && !self.entries.is_empty() {
+                if let Some(evicted) = self.entries.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+                }
+            }
+        }
+    }
+
+    fn latest(&self) -> Option<&NonlinearAnchor<C>> {
+        self.entries.back()
+    }
+
+    fn into_vec(self) -> Vec<NonlinearAnchor<C>> {
+        self.entries.into_iter().collect()
+    }
+}
+
+/// Failure outcome returned by `run_incremental_with_anchors` / `resume_from_anchor`,
+/// preserving streaming summaries and the bounded retained anchors (including the last
+/// valid converged anchor before failure) for inspection and safe solver resume.
+#[derive(Debug, Clone)]
+pub struct IncrementalFailure<C> {
+    pub error: DiagnosticError,
+    pub summaries: Vec<IncrementSummary>,
+    pub anchors: Vec<NonlinearAnchor<C>>,
+    pub last_valid_anchor: Option<NonlinearAnchor<C>>,
+    pub path_cursor: Vec<f64>,
+    pub total_cutbacks: usize,
+    pub total_iterations: usize,
+    pub total_factorizations: usize,
+    pub total_duration_ms: f64,
+}
+
 /// Record of a single committed increment in `IncrementalResult`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncrementRecord {
     pub step_id: usize,
     pub load_factor: f64,
     pub step_size: f64,
+    /// Populated only when `AnchorRetentionPolicy::retain_all_step_displacements == true`;
+    /// empty by default to keep memory bounded on large models.
     pub converged_u: Vec<f64>,
     pub stats: StepStats,
 }
@@ -1195,10 +1476,23 @@ pub struct IncrementalResult<C> {
     pub final_u: Vec<f64>,
     pub final_load_factor: f64,
     pub increments: Vec<IncrementRecord>,
+    /// Lightweight streaming summaries computed at commit time for every converged increment.
+    pub summaries: Vec<IncrementSummary>,
+    /// Bounded recent converged state anchors retained per `AnchorRetentionPolicy`.
+    pub anchors: Vec<NonlinearAnchor<C>>,
+    /// Ordered sequence of all committed load factors reached across the run.
+    pub path_cursor: Vec<f64>,
     pub total_cutbacks: usize,
     pub total_iterations: usize,
     pub total_factorizations: usize,
     pub total_duration_ms: f64,
+}
+
+impl<C> IncrementalResult<C> {
+    /// Returns the most recently retained converged anchor, if any.
+    pub fn last_anchor(&self) -> Option<&NonlinearAnchor<C>> {
+        self.anchors.last()
+    }
 }
 
 /// Composite adaptive incremental load-stepping & cutback driver for SOL 106 (M5/M6).
@@ -1206,17 +1500,44 @@ pub struct IncrementalResult<C> {
 /// Supports monotonic (`&[1.0]`) and arbitrary multi-segment loading-unloading-reloading
 /// paths (e.g. `&[1.0, 0.0, 1.2]`), automatically halving step size on non-convergence or
 /// constitutive failure (`ReturnMappingDiverged`) while keeping `committed` state untouched.
+///
+/// Emits lightweight streaming `IncrementSummary` records at commit time and retains a
+/// memory-bounded ring of path-aware `NonlinearAnchor`s for failure inspection and resume.
 #[derive(Debug, Clone, Default)]
 pub struct IncrementalNonlinearDriver {
     pub newton: NewtonConfig,
     pub cutback: CutbackConfig,
+    pub retention: AnchorRetentionPolicy,
+    pub compatibility: AnchorCompatibility,
 }
 
 impl IncrementalNonlinearDriver {
     pub fn new(newton: NewtonConfig, cutback: CutbackConfig) -> KernelResult<Self> {
         newton.validate()?;
         cutback.validate()?;
-        Ok(Self { newton, cutback })
+        Ok(Self {
+            newton,
+            cutback,
+            retention: AnchorRetentionPolicy::default(),
+            compatibility: AnchorCompatibility::default(),
+        })
+    }
+
+    pub fn with_retention(mut self, retention: AnchorRetentionPolicy) -> Self {
+        self.retention = retention;
+        self
+    }
+
+    pub fn with_compatibility(
+        mut self,
+        model_version_hash: impl Into<String>,
+        material_version: impl Into<String>,
+    ) -> Self {
+        self.compatibility = AnchorCompatibility {
+            model_version_hash: model_version_hash.into(),
+            material_version: material_version.into(),
+        };
+        self
     }
 
     /// Runs the full incremental nonlinear analysis along `load_targets` starting from
@@ -1224,6 +1545,7 @@ impl IncrementalNonlinearDriver {
     ///
     /// On error or cooperative cancellation, `initial_committed` is untouched and the
     /// returned error includes structured context (step, load_factor, cutbacks).
+    #[allow(clippy::too_many_arguments)]
     pub fn run_incremental<E: NonlinearEvaluator>(
         &self,
         initial_committed: E::CommittedState,
@@ -1235,20 +1557,154 @@ impl IncrementalNonlinearDriver {
         cancel: Option<&CancellationToken>,
         event_sink: Option<&dyn EventSink>,
     ) -> KernelResult<IncrementalResult<E::CommittedState>> {
-        self.newton.validate()?;
-        self.cutback.validate()?;
+        self.run_incremental_with_anchors(
+            initial_committed,
+            initial_u,
+            initial_load_factor,
+            load_targets,
+            evaluator,
+            linear_solver,
+            cancel,
+            event_sink,
+            None,
+        )
+        .map_err(|failure| failure.error)
+    }
+
+    /// Runs the incremental nonlinear analysis with optional streaming commit observer,
+    /// returning `Err(IncrementalFailure)` with the last valid converged anchor on failure.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn run_incremental_with_anchors<E: NonlinearEvaluator>(
+        &self,
+        initial_committed: E::CommittedState,
+        initial_u: &[f64],
+        initial_load_factor: f64,
+        load_targets: &[f64],
+        evaluator: &E,
+        linear_solver: &dyn LinearSolver,
+        cancel: Option<&CancellationToken>,
+        event_sink: Option<&dyn EventSink>,
+        on_commit: Option<
+            &mut dyn FnMut(&IncrementSummary, &[f64], &E::CommittedState) -> KernelResult<()>,
+        >,
+    ) -> Result<IncrementalResult<E::CommittedState>, IncrementalFailure<E::CommittedState>> {
+        self.run_incremental_inner(
+            initial_committed,
+            initial_u,
+            initial_load_factor,
+            0,
+            Vec::new(),
+            None,
+            load_targets,
+            evaluator,
+            linear_solver,
+            cancel,
+            event_sink,
+            on_commit,
+        )
+    }
+
+    /// Validates `anchor` against `(expected_model_version_hash, expected_material_version, expected_path_prefix)`
+    /// and resumes stepping along `remaining_load_targets` using this driver's solver/method/cutback settings.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn resume_from_anchor<E: NonlinearEvaluator>(
+        &self,
+        anchor: &NonlinearAnchor<E::CommittedState>,
+        expected_model_version_hash: &str,
+        expected_material_version: &str,
+        expected_path_prefix: &[f64],
+        remaining_load_targets: &[f64],
+        evaluator: &E,
+        linear_solver: &dyn LinearSolver,
+        cancel: Option<&CancellationToken>,
+        event_sink: Option<&dyn EventSink>,
+        on_commit: Option<
+            &mut dyn FnMut(&IncrementSummary, &[f64], &E::CommittedState) -> KernelResult<()>,
+        >,
+    ) -> Result<IncrementalResult<E::CommittedState>, IncrementalFailure<E::CommittedState>> {
+        if let Err(err) = anchor.verify_compatible(
+            expected_model_version_hash,
+            expected_material_version,
+            expected_path_prefix,
+        ) {
+            return Err(IncrementalFailure {
+                error: err,
+                summaries: Vec::new(),
+                anchors: Vec::new(),
+                last_valid_anchor: Some(anchor.clone()),
+                path_cursor: anchor.path_cursor.clone(),
+                total_cutbacks: 0,
+                total_iterations: 0,
+                total_factorizations: 0,
+                total_duration_ms: 0.0,
+            });
+        }
+
+        self.run_incremental_inner(
+            anchor.committed_state.clone(),
+            &anchor.displacement,
+            anchor.load_factor,
+            anchor.step_index,
+            anchor.path_cursor.clone(),
+            Some(anchor.clone()),
+            remaining_load_targets,
+            evaluator,
+            linear_solver,
+            cancel,
+            event_sink,
+            on_commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_incremental_inner<E: NonlinearEvaluator>(
+        &self,
+        initial_committed: E::CommittedState,
+        initial_u: &[f64],
+        initial_load_factor: f64,
+        initial_step_index: usize,
+        initial_path_cursor: Vec<f64>,
+        seed_anchor: Option<NonlinearAnchor<E::CommittedState>>,
+        load_targets: &[f64],
+        evaluator: &E,
+        linear_solver: &dyn LinearSolver,
+        cancel: Option<&CancellationToken>,
+        event_sink: Option<&dyn EventSink>,
+        mut on_commit: Option<
+            &mut dyn FnMut(&IncrementSummary, &[f64], &E::CommittedState) -> KernelResult<()>,
+        >,
+    ) -> Result<IncrementalResult<E::CommittedState>, IncrementalFailure<E::CommittedState>> {
+        let run_start = Instant::now();
+        let make_early_failure = |error: DiagnosticError| IncrementalFailure {
+            error,
+            summaries: Vec::new(),
+            anchors: seed_anchor.iter().cloned().collect(),
+            last_valid_anchor: seed_anchor.clone(),
+            path_cursor: initial_path_cursor.clone(),
+            total_cutbacks: 0,
+            total_iterations: 0,
+            total_factorizations: 0,
+            total_duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,
+        };
+
+        if let Err(e) = self.newton.validate() {
+            return Err(make_early_failure(e));
+        }
+        if let Err(e) = self.cutback.validate() {
+            return Err(make_early_failure(e));
+        }
         if !initial_load_factor.is_finite()
             || load_targets.iter().any(|v| !v.is_finite())
             || initial_u.iter().any(|v| !v.is_finite())
         {
-            return Err(domain_error(
+            return Err(make_early_failure(domain_error(
                 DOMAIN_VARIATIONAL,
                 DomainErrorCode::NonFiniteValue,
                 "Non-finite initial load factor, target load factor, or displacement",
-            ));
+            )));
         }
         if initial_u.len() != evaluator.num_dofs() {
-            return Err(domain_error(
+            return Err(make_early_failure(domain_error(
                 DOMAIN_VARIATIONAL,
                 DomainErrorCode::InvalidTopology,
                 format!(
@@ -1256,10 +1712,9 @@ impl IncrementalNonlinearDriver {
                     initial_u.len(),
                     evaluator.num_dofs()
                 ),
-            ));
+            )));
         }
 
-        let run_start = Instant::now();
         let solver_id = self.newton.solver_id();
 
         let mut committed = initial_committed;
@@ -1267,16 +1722,49 @@ impl IncrementalNonlinearDriver {
         let mut current_lambda = initial_load_factor;
 
         let mut increments = Vec::new();
+        let mut summaries = Vec::new();
+        let mut path_cursor = initial_path_cursor;
+        let mut anchor_ring = AnchorRing::new(self.retention);
+        let mut last_valid_anchor: Option<NonlinearAnchor<E::CommittedState>> = seed_anchor.clone();
+        if let Some(seed) = seed_anchor {
+            anchor_ring.push(seed);
+        }
+
         let mut total_cutbacks = 0usize;
+        let mut step_cutbacks = 0usize;
         let mut total_iterations = 0usize;
         let mut total_factorizations = 0usize;
-        let mut step_id = 0usize;
+        let mut step_id = initial_step_index;
         let mut seq = 0u64;
 
         // Reuse symbolic factorization across increments whenever tangent sparsity pattern is unchanged.
         let mut sym_versions = VersionChain::new();
         let mut cached_pattern: Option<SparsityPattern> = None;
         let mut cached_symbolic: Option<Box<dyn SymbolicFactor>> = None;
+
+        macro_rules! abort_with_failure {
+            ($err:expr) => {{
+                let mut err_with_anchor = $err;
+                if let Some(ref anc) = last_valid_anchor {
+                    err_with_anchor = err_with_anchor
+                        .with_context_u64("last_valid_anchor_id", anc.anchor_id)
+                        .with_context_usize("last_valid_anchor_step_index", anc.step_index)
+                        .with_context_f64("last_valid_anchor_load_factor", anc.load_factor);
+                }
+                let anchors_vec = anchor_ring.into_vec();
+                return Err(IncrementalFailure {
+                    error: err_with_anchor,
+                    summaries,
+                    anchors: anchors_vec,
+                    last_valid_anchor,
+                    path_cursor,
+                    total_cutbacks,
+                    total_iterations,
+                    total_factorizations,
+                    total_duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,
+                });
+            }};
+        }
 
         for &target in load_targets {
             let mut dt = self.cutback.initial_step_size;
@@ -1291,7 +1779,7 @@ impl IncrementalNonlinearDriver {
                             solver_id,
                             EventKind::Failure { error: err.clone() },
                         );
-                        return Err(err);
+                        abort_with_failure!(err);
                     }
                 }
                 let elapsed_ms = run_start.elapsed().as_millis() as u64;
@@ -1303,7 +1791,7 @@ impl IncrementalNonlinearDriver {
                         solver_id,
                         EventKind::Failure { error: err.clone() },
                     );
-                    return Err(err);
+                    abort_with_failure!(err);
                 }
 
                 let remaining = target - current_lambda;
@@ -1316,17 +1804,20 @@ impl IncrementalNonlinearDriver {
                 };
 
                 let attempt_step_id = step_id + 1;
-                let mut iter_state = IterationState::new(
+                let iter_state_res = IterationState::new(
                     self.newton.clone(),
                     attempt_step_id,
                     next_lambda,
                     u_committed.clone(),
-                )?
-                .with_reused_symbolic(
-                    sym_versions,
-                    cached_pattern.take(),
-                    cached_symbolic.take(),
                 );
+                let mut iter_state = match iter_state_res {
+                    Ok(st) => st.with_reused_symbolic(
+                        sym_versions,
+                        cached_pattern.take(),
+                        cached_symbolic.take(),
+                    ),
+                    Err(e) => abort_with_failure!(e),
+                };
 
                 let attempt_outcome: StepOutcome<E::TrialHandle> = loop {
                     match step_iteration(
@@ -1339,14 +1830,15 @@ impl IncrementalNonlinearDriver {
                     ) {
                         Ok(IterationOutcome::Converged { .. }) => {
                             let stats = iter_state.stats();
-                            let (u_conv, trial, physical_system) =
-                                iter_state.take_converged_trial().ok_or_else(|| {
-                                    DiagnosticError::new(
-                                        ErrorDomain::PLUGIN,
-                                        ErrorCode::NUMERICAL_FAILURE,
-                                        "Missing converged trial handle",
-                                    )
-                                })?;
+                            let Some((u_conv, trial, physical_system)) =
+                                iter_state.take_converged_trial()
+                            else {
+                                abort_with_failure!(DiagnosticError::new(
+                                    ErrorDomain::PLUGIN,
+                                    ErrorCode::NUMERICAL_FAILURE,
+                                    "Missing converged trial handle",
+                                ));
+                            };
                             break StepOutcome::Converged {
                                 u_converged: u_conv,
                                 trial,
@@ -1371,7 +1863,7 @@ impl IncrementalNonlinearDriver {
                                     error: hard_err.clone(),
                                 },
                             );
-                            return Err(hard_err);
+                            abort_with_failure!(hard_err);
                         }
                     }
                 };
@@ -1389,14 +1881,61 @@ impl IncrementalNonlinearDriver {
                         ..
                     } => {
                         // Atomic M5 commit ONLY after full step convergence (§4.1)!
-                        committed =
-                            evaluator.commit_trial(&committed, &u_converged, next_lambda, trial)?;
+                        committed = match evaluator.commit_trial(
+                            &committed,
+                            &u_converged,
+                            next_lambda,
+                            trial,
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => abort_with_failure!(e),
+                        };
                         u_committed = u_converged.clone();
                         current_lambda = next_lambda;
                         step_id = attempt_step_id;
+                        path_cursor.push(current_lambda);
 
                         total_iterations += stats.iterations;
                         total_factorizations += stats.factorizations;
+
+                        let max_abs_u = u_committed
+                            .iter()
+                            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                        let summary = IncrementSummary {
+                            step_index: step_id,
+                            load_factor: current_lambda,
+                            step_size: step_mag,
+                            iterations: stats.iterations,
+                            factorizations: stats.factorizations,
+                            line_search_backtracks: stats.line_search_backtracks,
+                            residual_norm: stats.final_residual,
+                            rel_residual: stats.final_rel_residual,
+                            max_abs_u,
+                            converged: true,
+                            cutbacks: step_cutbacks,
+                        };
+                        step_cutbacks = 0;
+
+                        if let Some(cb) = on_commit.as_deref_mut() {
+                            if let Err(cb_err) = cb(&summary, &u_committed, &committed) {
+                                abort_with_failure!(cb_err);
+                            }
+                        }
+
+                        // Capture bounded path-aware anchor for this committed step.
+                        let state_bytes = evaluator.estimate_state_bytes(&committed);
+                        let anchor = NonlinearAnchor::new(
+                            &self.compatibility.model_version_hash,
+                            &self.compatibility.material_version,
+                            step_id,
+                            path_cursor.clone(),
+                            current_lambda,
+                            u_committed.clone(),
+                            committed.clone(),
+                            state_bytes,
+                        );
+                        last_valid_anchor = Some(anchor.clone());
+                        anchor_ring.push(anchor);
 
                         seq += 1;
                         emit_event(
@@ -1412,6 +1951,7 @@ impl IncrementalNonlinearDriver {
                                     "iterations": stats.iterations,
                                     "factorizations": stats.factorizations,
                                     "final_rel_residual": stats.final_rel_residual,
+                                    "max_abs_u": max_abs_u,
                                 }),
                             },
                         );
@@ -1431,11 +1971,16 @@ impl IncrementalNonlinearDriver {
                                 .min(self.cutback.max_step_size);
                         }
 
+                        summaries.push(summary);
                         increments.push(IncrementRecord {
                             step_id,
                             load_factor: current_lambda,
                             step_size: step_mag,
-                            converged_u: u_converged,
+                            converged_u: if self.retention.retain_all_step_displacements {
+                                u_converged
+                            } else {
+                                Vec::new()
+                            },
                             stats,
                         });
                     }
@@ -1444,6 +1989,7 @@ impl IncrementalNonlinearDriver {
                         total_iterations += stats.iterations;
                         total_factorizations += stats.factorizations;
                         total_cutbacks += 1;
+                        step_cutbacks += 1;
 
                         let next_dt = step_mag * self.cutback.cutback_factor;
                         seq += 1;
@@ -1465,7 +2011,9 @@ impl IncrementalNonlinearDriver {
                             },
                         );
 
-                        self.newton.budget.check_cutbacks(total_cutbacks)?;
+                        if let Err(budget_err) = self.newton.budget.check_cutbacks(total_cutbacks) {
+                            abort_with_failure!(budget_err);
+                        }
                         if total_cutbacks > self.cutback.max_cutbacks
                             || next_dt < self.cutback.min_step_size
                         {
@@ -1507,7 +2055,7 @@ impl IncrementalNonlinearDriver {
                                     error: fail_err.clone(),
                                 },
                             );
-                            return Err(fail_err);
+                            abort_with_failure!(fail_err);
                         }
 
                         dt = next_dt;
@@ -1516,11 +2064,15 @@ impl IncrementalNonlinearDriver {
             }
         }
 
+        let _ = anchor_ring.latest();
         Ok(IncrementalResult {
             committed_state: committed,
             final_u: u_committed,
             final_load_factor: current_lambda,
             increments,
+            summaries,
+            anchors: anchor_ring.into_vec(),
+            path_cursor,
             total_cutbacks,
             total_iterations,
             total_factorizations,

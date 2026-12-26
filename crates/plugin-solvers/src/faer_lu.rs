@@ -282,13 +282,42 @@ impl FaerLuNumericFactor {
         let rhs_mat = MatMut::from_column_major_slice_mut(out, n, 1);
         lu_ref.solve_in_place_with_conj(Conj::No, rhs_mat, self.par, stack);
 
-        if let Some((idx, &v)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        let (candidate_indices, total_non_finite) = collect_non_finite_candidates(out);
+        if let Some(&idx) = candidate_indices.first() {
+            let v = out[idx];
             let mut ctx = BTreeMap::new();
             ctx.insert(
                 "pivot_kind".to_string(),
                 serde_json::Value::String("numerical_zero_pivot_or_overflow".to_string()),
             );
             ctx.insert("output_value".to_string(), serde_json::json!(v.to_string()));
+            ctx.insert(
+                "diagnostic_source".to_string(),
+                serde_json::Value::String("faer_lu_solve_backsub".to_string()),
+            );
+            ctx.insert(
+                "index_space".to_string(),
+                serde_json::Value::String("solver_active_space".to_string()),
+            );
+            ctx.insert(
+                "localization_confidence".to_string(),
+                serde_json::Value::String("low_backsub_propagation".to_string()),
+            );
+            ctx.insert(
+                "candidate_indices".to_string(),
+                serde_json::json!(candidate_indices),
+            );
+            ctx.insert(
+                "total_non_finite_count".to_string(),
+                serde_json::json!(total_non_finite),
+            );
+            ctx.insert(
+                "localization_note".to_string(),
+                serde_json::Value::String(
+                    "Non-finite entries observed during triangular back-substitution in solver active space; indices may reflect downstream propagation rather than a unique root zero pivot or original GRID."
+                        .to_string(),
+                ),
+            );
             return Err(RuntimeNumericalDiagnostic::ZeroPivot {
                 backend: SOLVER_FAER_LU_ID.to_string(),
                 pivot_index: idx,
@@ -403,10 +432,32 @@ impl FaerLuNumericFactor {
         let mut max_berr = 0.0_f64;
         for col_idx in 0..nrhs {
             let col_slice = &work[col_idx * n..(col_idx + 1) * n];
-            if let Some((row_idx, &v)) = col_slice.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            let (candidate_indices, total_non_finite) = collect_non_finite_candidates(col_slice);
+            if let Some(&row_idx) = candidate_indices.first() {
+                let v = col_slice[row_idx];
                 let mut ctx = BTreeMap::new();
                 ctx.insert("column".to_string(), serde_json::json!(col_idx));
                 ctx.insert("output_value".to_string(), serde_json::json!(v.to_string()));
+                ctx.insert(
+                    "diagnostic_source".to_string(),
+                    serde_json::Value::String("faer_lu_solve_backsub".to_string()),
+                );
+                ctx.insert(
+                    "index_space".to_string(),
+                    serde_json::Value::String("solver_active_space".to_string()),
+                );
+                ctx.insert(
+                    "localization_confidence".to_string(),
+                    serde_json::Value::String("low_backsub_propagation".to_string()),
+                );
+                ctx.insert(
+                    "candidate_indices".to_string(),
+                    serde_json::json!(candidate_indices),
+                );
+                ctx.insert(
+                    "total_non_finite_count".to_string(),
+                    serde_json::json!(total_non_finite),
+                );
                 return Err(RuntimeNumericalDiagnostic::ZeroPivot {
                     backend: SOLVER_FAER_LU_ID.to_string(),
                     pivot_index: row_idx,
@@ -859,6 +910,24 @@ fn validate_pattern_for_lu(pattern: &SparsityPattern) -> KernelResult<()> {
     Ok(())
 }
 
+/// Maximum number of non-finite solver-space candidate indices recorded in diagnostics.
+const MAX_DIAGNOSTIC_CANDIDATES: usize = 8;
+
+/// Collects up to `MAX_DIAGNOSTIC_CANDIDATES` non-finite indices along with the total count.
+fn collect_non_finite_candidates(values: &[f64]) -> (Vec<usize>, usize) {
+    let mut candidates = Vec::new();
+    let mut total = 0usize;
+    for (idx, v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            total += 1;
+            if candidates.len() < MAX_DIAGNOSTIC_CANDIDATES {
+                candidates.push(idx);
+            }
+        }
+    }
+    (candidates, total)
+}
+
 fn map_faer_lu_error(err: LuError, symbolic: &SymbolicLu<usize>) -> DiagnosticError {
     match err {
         LuError::SymbolicSingular { index } => {
@@ -880,6 +949,22 @@ fn map_faer_lu_error(err: LuError, symbolic: &SymbolicLu<usize>) -> DiagnosticEr
             );
             ctx.insert("permuted_col".to_string(), serde_json::json!(index));
             ctx.insert("original_col".to_string(), serde_json::json!(orig_col));
+            ctx.insert(
+                "diagnostic_source".to_string(),
+                serde_json::Value::String("faer_lu_symbolic_analysis".to_string()),
+            );
+            ctx.insert(
+                "index_space".to_string(),
+                serde_json::Value::String("solver_active_space".to_string()),
+            );
+            ctx.insert(
+                "localization_confidence".to_string(),
+                serde_json::Value::String("high_direct_pivot".to_string()),
+            );
+            ctx.insert(
+                "candidate_indices".to_string(),
+                serde_json::json!([orig_col]),
+            );
             RuntimeNumericalDiagnostic::ZeroPivot {
                 backend: SOLVER_FAER_LU_ID.to_string(),
                 pivot_index: orig_col,
@@ -911,6 +996,9 @@ fn verify_lu_numerical_nonsingularity(
 
     // Deterministic non-constant probe RHS to expose exact zero U-pivots (`NaN`/`Inf`)
     // and numerical rank deficiency (`probe_berr > residual_tol`).
+    // NOTE: `faer 0.24` keeps `NumericLu`'s internal U factor private, so probe back-substitution
+    // is used and explicitly labeled with `diagnostic_source = "faer_lu_probe_backsub"` and
+    // bounded localization confidence rather than claiming a unique original GRID or direct U-pivot.
     let probe_rhs: Vec<f64> = (0..n)
         .map(|i| {
             let mag = ((i % 7) as f64) + 1.0;
@@ -931,13 +1019,42 @@ fn verify_lu_numerical_nonsingularity(
     let rhs_mat = MatMut::from_column_major_slice_mut(&mut probe_sol, n, 1);
     lu_ref.solve_in_place_with_conj(Conj::No, rhs_mat, par, stack);
 
-    if let Some((idx, &val)) = probe_sol.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    let (candidate_indices, total_non_finite) = collect_non_finite_candidates(&probe_sol);
+    if let Some(&idx) = candidate_indices.first() {
+        let val = probe_sol[idx];
         let mut ctx = BTreeMap::new();
         ctx.insert(
             "pivot_kind".to_string(),
             serde_json::Value::String("numerical_zero_u_pivot".to_string()),
         );
         ctx.insert("probe_value".to_string(), serde_json::json!(val.to_string()));
+        ctx.insert(
+            "diagnostic_source".to_string(),
+            serde_json::Value::String("faer_lu_probe_backsub".to_string()),
+        );
+        ctx.insert(
+            "index_space".to_string(),
+            serde_json::Value::String("solver_active_space".to_string()),
+        );
+        ctx.insert(
+            "localization_confidence".to_string(),
+            serde_json::Value::String("low_backsub_propagation".to_string()),
+        );
+        ctx.insert(
+            "candidate_indices".to_string(),
+            serde_json::json!(candidate_indices),
+        );
+        ctx.insert(
+            "total_non_finite_count".to_string(),
+            serde_json::json!(total_non_finite),
+        );
+        ctx.insert(
+            "localization_note".to_string(),
+            serde_json::Value::String(
+                "Detected via probe back-substitution because faer NumericLu does not expose U-diagonal directly; candidate indices are in solver active space and may include back-substitution propagation rather than a single root pivot or original GRID."
+                    .to_string(),
+            ),
+        );
         return Err(RuntimeNumericalDiagnostic::ZeroPivot {
             backend: SOLVER_FAER_LU_ID.to_string(),
             pivot_index: idx,
@@ -956,6 +1073,26 @@ fn verify_lu_numerical_nonsingularity(
         );
         ctx.insert("probe_backward_error".to_string(), serde_json::json!(probe_berr));
         ctx.insert("tolerance".to_string(), serde_json::json!(residual_tol));
+        ctx.insert(
+            "diagnostic_source".to_string(),
+            serde_json::Value::String("faer_lu_probe_backsub".to_string()),
+        );
+        ctx.insert(
+            "index_space".to_string(),
+            serde_json::Value::String("solver_active_space".to_string()),
+        );
+        ctx.insert(
+            "localization_confidence".to_string(),
+            serde_json::Value::String("unknown".to_string()),
+        );
+        ctx.insert("candidate_indices".to_string(), serde_json::json!([]));
+        ctx.insert(
+            "localization_note".to_string(),
+            serde_json::Value::String(
+                "Elevated probe backward error indicates numerical singularity or severe ill-conditioning; no specific pivot index or original GRID can be localized from probe residual alone."
+                    .to_string(),
+            ),
+        );
         return Err(RuntimeNumericalDiagnostic::SingularFactorSuspected {
             backend: SOLVER_FAER_LU_ID.to_string(),
             index: 0,

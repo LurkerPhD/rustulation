@@ -862,3 +862,267 @@ def test_p1_6_sol106_inherits_session_thread_budget():
     assert step_det["converged"] is True
     assert stepper_det.max_displacement == pytest.approx(stepper_par.max_displacement, rel=1e-10)
 
+
+# ---------------------------------------------------------------------------
+# 11. P1-7B: Structured Python exception attributes (no regex parsing needed!)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_7_structured_python_exception_attributes():
+    # (a) CapabilityMismatchError exposes .code, .domain, .message, .context, .causes, .suggestions
+    s = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    with pytest.raises(CapabilityMismatchError) as cap_exc:
+        s.solve_sol101(subcases=[10], constraint="lagrange", solver="faer_llt")
+    err = cap_exc.value
+    assert err.code == "CAPABILITY_MISMATCH"
+    assert isinstance(err.domain, str) and len(err.domain) > 0
+    assert isinstance(err.message, str) and len(err.message) > 0
+    assert isinstance(err.context, dict)
+    assert isinstance(err.causes, list)
+    assert isinstance(err.suggestions, list)
+
+    # (b) NumericalFailureError on exact rank-deficient system exposes evidence-bounded faer_lu provenance!
+    singular_bdf = "\n".join(
+        [
+            "SOL 101",
+            "CEND",
+            "SUBCASE 1",
+            "  SPC = 1",
+            "  MPC = 2",
+            "  LOAD = 1",
+            "BEGIN BULK",
+            "GRID,1,,0.0,0.0,0.0",
+            "GRID,2,,1.0,0.0,0.0",
+            "GRID,3,,0.0,1.0,0.0",
+            "CTRIA3,1,1,1,2,3",
+            "PSHELL,1,1,1.0",
+            "MAT1,1,1024.0,,0.0",
+            "SPC1,1,2,1,2,3",
+            "MPC,2,3,1,1.0,1,1,-1.0",
+            "FORCE,1,2,,10.0,1.0,0.0,0.0",
+            "ENDDATA",
+        ]
+    )
+    case_sing, _ = rsl.import_bdf_str(singular_bdf)
+    s_sing = Session.from_case(case_sing)
+    with pytest.raises(rsl.NumericalFailureError) as num_exc:
+        s_sing.solve_sol101(
+            subcases=[1],
+            constraint="elimination",
+            solver="faer_lu",
+            enable_auto_spc=False,
+        )
+    nerr = num_exc.value
+    assert nerr.code == "NUMERICAL_FAILURE"
+    assert isinstance(nerr.domain, str) and len(nerr.domain) > 0
+    assert isinstance(nerr.message, str) and len(nerr.message) > 0
+    assert isinstance(nerr.context, dict)
+    assert isinstance(nerr.causes, list)
+    assert nerr.diagnostic_source == "faer_lu_probe_backsub"
+    assert nerr.index_space == "solver_active_space"
+    assert nerr.localization_confidence == "low_backsub_propagation"
+    assert isinstance(nerr.candidate_indices, list)
+    assert 1 <= len(nerr.candidate_indices) <= 8
+    assert nerr.context["diagnostic_source"] == "faer_lu_probe_backsub"
+    assert nerr.context["index_space"] == "solver_active_space"
+
+    # (c) ConvergenceFailureError (subclass of NumericalFailureError) on cutback exhaustion!
+    s_nl = Session.from_builtin_drucker_prager(
+        length=1.0,
+        nx=2,
+        ny=2,
+        e=10000.0,
+        nu=0.3,
+        cohesion=20.0,
+        phi_deg=30.0,
+        psi_deg=30.0,
+        hardening=500.0,
+        traction=-150.0,
+        plane_strain=True,
+    )
+    with pytest.raises(rsl.ConvergenceFailureError) as conv_exc:
+        s_nl.solve_sol106(
+            [1.0],
+            method="full_newton",
+            solver="faer_lu",
+            max_iters=1,
+            line_search=False,
+            initial_step_size=1.0,
+            min_step_size=0.9,
+            max_cutbacks=0,
+        )
+    cerr = conv_exc.value
+    assert isinstance(cerr, rsl.NumericalFailureError)
+    assert cerr.code == "NUMERICAL_FAILURE"
+    assert isinstance(cerr.context, dict)
+    assert cerr.context["total_cutbacks"] >= 1
+    assert isinstance(cerr.causes, list) and len(cerr.causes) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 12. P1-5: SOL 106 bounded anchors, path-dependence ([0.5] vs [0.5, 1.0, 0.5]),
+#     and incompatible material/path rejection
+# ---------------------------------------------------------------------------
+
+
+def test_p1_5_sol106_path_aware_anchors_and_bounded_retention():
+    session = Session.from_builtin_drucker_prager(
+        length=1.0,
+        nx=2,
+        ny=2,
+        e=10000.0,
+        nu=0.3,
+        cohesion=20.0,
+        phi_deg=30.0,
+        psi_deg=30.0,
+        hardening=500.0,
+        traction=-150.0,
+        plane_strain=True,
+    )
+
+    # (a) Composite SOL 106 retains bounded anchors (max_anchors=2) over >= 8 increments!
+    comp = session.solve_sol106(
+        [1.0, 0.0],
+        method="full_newton",
+        solver="faer_lu",
+        initial_step_size=0.25,
+        max_step_size=0.25,
+        max_anchors=2,
+    )
+    assert len(comp.increments()) >= 8
+    assert comp.retained_anchor_count == 2
+    anchors = comp.anchors()
+    assert len(anchors) == 2
+    last_anc = comp.last_anchor()
+    assert last_anc is not None
+    assert last_anc.path_cursor == comp.path_cursor
+    assert last_anc.estimated_bytes > 0
+
+    # (b) Path-dependence test: [0.5] vs [0.5, 1.0, 0.5] have identical load_factor=0.5
+    #     but different plastic states and MUST NOT be cross-restored!
+    stepper_mono = session.create_sol106_stepper(method="full_newton", solver="faer_lu")
+    assert stepper_mono.step_increment(0.5, commit=True)["converged"] is True
+    assert stepper_mono.path_cursor == [pytest.approx(0.5)]
+    anchor_mono = stepper_mono.capture_anchor()
+    assert anchor_mono.step_index == 1
+    assert anchor_mono.load_factor == pytest.approx(0.5)
+    assert anchor_mono.path_cursor == [pytest.approx(0.5)]
+    assert anchor_mono.estimated_bytes > 0
+
+    stepper_unload = session.create_sol106_stepper(method="full_newton", solver="faer_lu")
+    assert stepper_unload.step_increment(0.5, commit=True)["converged"] is True
+    assert stepper_unload.step_increment(1.0, commit=True)["converged"] is True
+    assert stepper_unload.step_increment(0.5, commit=True)["converged"] is True
+    assert stepper_unload.path_cursor == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(0.5)]
+    anchor_unload = stepper_unload.capture_anchor()
+    assert stepper_unload.max_kappa > stepper_mono.max_kappa + 1e-4
+
+    # Direct compatibility checks on anchor_mono vs [0.5] and [0.5, 1.0, 0.5]
+    assert anchor_mono.is_compatible_with(
+        stepper_mono.model_version_hash, stepper_mono.material_version, [0.5]
+    )
+    assert not anchor_mono.is_compatible_with(
+        stepper_mono.model_version_hash, stepper_mono.material_version, [0.5, 1.0, 0.5]
+    )
+
+    # Cross-path restore MUST be rejected with structured VersionMismatchError!
+    assert not stepper_unload.is_anchor_compatible(anchor_mono)
+    with pytest.raises(rsl.VersionMismatchError) as path_exc1:
+        stepper_unload.restore_anchor(anchor_mono)
+    assert path_exc1.value.code == "VERSION_MISMATCH"
+    assert path_exc1.value.context["mismatch_kind"] == "path_cursor"
+
+    assert not stepper_mono.is_anchor_compatible(anchor_unload)
+    with pytest.raises(rsl.VersionMismatchError) as path_exc2:
+        stepper_mono.restore_anchor(anchor_unload)
+    assert path_exc2.value.code == "VERSION_MISMATCH"
+    assert path_exc2.value.context["mismatch_kind"] == "path_cursor"
+
+    # (c) Incompatible material version MUST be rejected!
+    session_diff_mat = Session.from_builtin_drucker_prager(
+        length=1.0,
+        nx=2,
+        ny=2,
+        e=10000.0,
+        nu=0.3,
+        cohesion=35.0,  # Different cohesion!
+        phi_deg=30.0,
+        psi_deg=30.0,
+        hardening=500.0,
+        traction=-150.0,
+        plane_strain=True,
+    )
+    stepper_diff_mat = session_diff_mat.create_sol106_stepper(method="full_newton", solver="faer_lu")
+    assert not stepper_diff_mat.is_anchor_compatible(anchor_mono)
+    with pytest.raises(rsl.VersionMismatchError) as mat_exc:
+        stepper_diff_mat.restore_anchor(anchor_mono)
+    assert mat_exc.value.code == "VERSION_MISMATCH"
+    assert mat_exc.value.context["mismatch_kind"] == "material_version"
+
+    # (d) Compatible resume onto a fresh stepper using a DIFFERENT Newton method succeeds!
+    stepper_resume = session.create_sol106_stepper(
+        method="modified_newton", solver="faer_lu", line_search=True
+    )
+    stepper_resume.restore_anchor(anchor_unload, expected_path_prefix=[0.5, 1.0, 0.5])
+    assert stepper_resume.step_id == anchor_unload.step_index
+    assert stepper_resume.current_load_factor == pytest.approx(0.5)
+    assert stepper_resume.path_cursor == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(0.5)]
+    assert stepper_resume.max_kappa == pytest.approx(stepper_unload.max_kappa, rel=1e-12)
+
+    # Continue unloading from 0.5 -> 0.0 on both steppers and verify exact physical agreement!
+    r_res = stepper_resume.step_increment(0.0, commit=True)
+    r_ref = stepper_unload.step_increment(0.0, commit=True)
+    assert r_res["converged"] is True and r_ref["converged"] is True
+    assert stepper_resume.max_displacement == pytest.approx(stepper_unload.max_displacement, rel=1e-8)
+    assert stepper_resume.max_kappa == pytest.approx(stepper_unload.max_kappa, rel=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# 13. GIL release (`py.detach`) on heavy compute calls
+# ---------------------------------------------------------------------------
+
+
+def test_gil_released_during_heavy_rust_compute(tmp_path: Path):
+    import threading
+    import time
+
+    stop = threading.Event()
+    ticks = 0
+
+    def heartbeat():
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+            time.sleep(0.001)
+
+    t = threading.Thread(target=heartbeat, daemon=True)
+    t.start()
+    try:
+        s101 = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+        s101.solve_sol101(subcases=[10], solver="faer_llt")
+        s101.smooth_stresses(subcase_id=10, method="average")
+        s101.export_vtu(str(tmp_path / "gil_vtu"), subcase_id=10)
+
+        s106 = Session.from_builtin_drucker_prager(
+            length=1.0,
+            nx=2,
+            ny=2,
+            e=10000.0,
+            nu=0.3,
+            cohesion=20.0,
+            phi_deg=30.0,
+            psi_deg=30.0,
+            hardening=500.0,
+            traction=-150.0,
+            plane_strain=True,
+        )
+        s106.solve_sol106([1.0, 0.0], initial_step_size=0.25)
+        stepper = s106.create_sol106_stepper()
+        assert stepper.step_increment(0.5, commit=True)["converged"] is True
+    finally:
+        stop.set()
+        t.join(timeout=2.0)
+
+    assert ticks > 0
+
+

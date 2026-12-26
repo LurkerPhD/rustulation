@@ -66,6 +66,7 @@ Sol101Result = _ext.Sol101Result
 SubcaseResult = _ext.SubcaseResult
 Sol106Result = _ext.Sol106Result
 Sol106Stepper = _ext.Sol106Stepper
+Sol106Anchor = _ext.Sol106Anchor
 
 # Native functions
 version = _ext.version
@@ -86,6 +87,10 @@ UnsupportedPhysicsError = _ext.UnsupportedPhysicsError
 CapabilityMismatchError = _ext.CapabilityMismatchError
 EvaluationContextMismatchError = _ext.EvaluationContextMismatchError
 NonPortableWorkflowError = _ext.NonPortableWorkflowError
+NumericalFailureError = _ext.NumericalFailureError
+ConvergenceFailureError = _ext.ConvergenceFailureError
+BudgetExhaustedError = _ext.BudgetExhaustedError
+VersionMismatchError = _ext.VersionMismatchError
 
 # Python white-box modules & tracer
 from . import ops, sol_101, sol_106, trace  # noqa: E402
@@ -111,6 +116,7 @@ __all__ = [
     "SubcaseResult",
     "Sol106Result",
     "Sol106Stepper",
+    "Sol106Anchor",
     "Sol101Output",
     "Sol106StepOutput",
     "version",
@@ -129,6 +135,10 @@ __all__ = [
     "CapabilityMismatchError",
     "EvaluationContextMismatchError",
     "NonPortableWorkflowError",
+    "NumericalFailureError",
+    "ConvergenceFailureError",
+    "BudgetExhaustedError",
+    "VersionMismatchError",
     "ExecutionTier",
     "SourceLocation",
     "TracedValue",

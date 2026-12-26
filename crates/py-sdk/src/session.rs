@@ -30,7 +30,8 @@ use crate::deck_io::PyCaseModel;
 use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_to_py};
 use crate::field_buffer::PyFieldBuffer;
 use crate::sol106::{
-    build_builtin_drucker_prager_case, run_sol106_composite, PySol106Result, PySol106Stepper,
+    build_builtin_drucker_prager_case, run_sol106_composite_kernel, PySol106Result,
+    PySol106Stepper,
 };
 
 /// Zero-copy result wrapper for a single solved SOL 101 subcase.
@@ -584,6 +585,7 @@ impl PySession {
     #[allow(clippy::too_many_arguments)]
     fn solve_sol101(
         &mut self,
+        py: Python<'_>,
         subcases: Option<Vec<u32>>,
         constraint: Option<&str>,
         penalty_alpha: f64,
@@ -638,9 +640,14 @@ impl PySession {
             None
         };
 
-        let res = self
-            .inner
-            .solve_sol101_with_configs(subcases.as_deref(), override_configs.as_ref(), None)
+        let res = py
+            .detach(|| {
+                self.inner.solve_sol101_with_configs(
+                    subcases.as_deref(),
+                    override_configs.as_ref(),
+                    None,
+                )
+            })
             .map_err(diag_to_pyerr)?;
         Ok(PySol101Result {
             inner: res,
@@ -668,14 +675,16 @@ impl PySession {
 
     /// Explicitly runs nodal stress smoothing (`"spr"` or `"average"`, default `per_property_group=True`)
     /// on the active snapshot's solved subcase, returning `{property_id_or_0: FieldBuffer}`.
+    /// Releases the Python GIL during Rust assembly, internal force recovery, and patch smoothing.
     #[pyo3(signature = (subcase_id=None, method="spr", per_property_group=true))]
     fn smooth_stresses(
         &self,
+        py: Python<'_>,
         subcase_id: Option<u32>,
         method: &str,
         per_property_group: bool,
     ) -> PyResult<BTreeMap<u32, PyFieldBuffer>> {
-        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
         let last = self
             .inner
             .tree()
@@ -693,6 +702,10 @@ impl PySession {
                 .first_subcase()
                 .ok_or_else(|| PyValueError::new_err("No solved subcases available"))?,
         };
+        let sc_subcase_id = sc.subcase_id;
+        let sc_attempt_id = sc.attempt_id;
+        let sc_effective_config = sc.effective_config.clone();
+        let sc_u_full = sc.u_full.clone();
 
         let sm_method = match method.trim().to_ascii_lowercase().as_str() {
             "spr" | "superconvergent_patch_recovery" => SmoothingMethod::SuperconvergentPatchRecovery,
@@ -704,47 +717,51 @@ impl PySession {
             }
         };
 
-        let mut assembler = FemAssembler::new(FemAssemblyConfig {
-            storage: MatrixStorage::SymmetricLower,
-            deterministic: true,
-            subcase_id: sc.subcase_id,
-        });
-        for (&mat_id, spec) in &case.materials {
-            let elastic = Arc::new(Elastic::from_spec(spec).map_err(diag_to_pyerr)?);
-            assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
-        }
-        let physical = assembler
-            .assemble_linear_subcase(case, sc.subcase_id, VersionChain::new())
+        let smoothed_bufs = py
+            .detach(|| -> kernel::telemetry::KernelResult<Vec<(u32, kernel::data_plane::FieldBuffer)>> {
+                let mut assembler = FemAssembler::new(FemAssemblyConfig {
+                    storage: MatrixStorage::SymmetricLower,
+                    deterministic: true,
+                    subcase_id: sc_subcase_id,
+                });
+                for (&mat_id, spec) in &case.materials {
+                    let elastic = Arc::new(Elastic::from_spec(spec)?);
+                    assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+                }
+                let physical =
+                    assembler.assemble_linear_subcase(&case, sc_subcase_id, VersionChain::new())?;
+                let recovery = assembler.compute_internal_forces(&case, &physical, &sc_u_full)?;
+                let smoothed = smooth_nodal_stresses(
+                    &case,
+                    &recovery,
+                    &SmoothingConfig {
+                        method: sm_method,
+                        per_property_group,
+                    },
+                )?;
+
+                let mut out = Vec::with_capacity(smoothed.groups.len());
+                for grp in smoothed.groups {
+                    let key = grp.property_id.map(|p| p.0).unwrap_or(0);
+                    let name = match grp.property_id {
+                        Some(p) => format!("smoothed_stress_prop_{}", p.0),
+                        None => "smoothed_stress_global".to_string(),
+                    };
+                    let buf = grp.to_field_buffer(name, case.mesh.units_tag.clone())?;
+                    out.push((key, buf));
+                }
+                Ok(out)
+            })
             .map_err(diag_to_pyerr)?;
-        let recovery = assembler
-            .compute_internal_forces(case, &physical, &sc.u_full)
-            .map_err(diag_to_pyerr)?;
-        let smoothed = smooth_nodal_stresses(
-            case,
-            &recovery,
-            &SmoothingConfig {
-                method: sm_method,
-                per_property_group,
-            },
-        )
-        .map_err(diag_to_pyerr)?;
 
         let mut out = BTreeMap::new();
-        for grp in smoothed.groups {
-            let key = grp.property_id.map(|p| p.0).unwrap_or(0);
-            let name = match grp.property_id {
-                Some(p) => format!("smoothed_stress_prop_{}", p.0),
-                None => "smoothed_stress_global".to_string(),
-            };
-            let buf = grp
-                .to_field_buffer(name, case.mesh.units_tag.clone())
-                .map_err(diag_to_pyerr)?;
+        for (key, buf) in smoothed_bufs {
             out.insert(
                 key,
                 PyFieldBuffer::from_kernel_with_provenance(
                     buf,
-                    sc.attempt_id,
-                    sc.effective_config.clone(),
+                    sc_attempt_id,
+                    sc_effective_config.clone(),
                 ),
             );
         }
@@ -752,7 +769,8 @@ impl PySession {
     }
 
     /// Executes composite SOL 106 (`IncrementalNonlinearDriver` with Drucker-Prager elastoplasticity,
-    /// Full/Modified Newton, Backtracking LineSearch, and Adaptive Cutback).
+    /// Full/Modified Newton, Backtracking LineSearch, Adaptive Cutback, streaming commit summaries,
+    /// and bounded path-aware anchors). Releases the Python GIL via `py.detach`.
     #[pyo3(signature = (
         load_targets,
         method="full_newton",
@@ -768,11 +786,13 @@ impl PySession {
         max_cutbacks=12,
         subcase_id=None,
         deterministic=false,
-        use_bbar=false
+        use_bbar=false,
+        max_anchors=3
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve_sol106(
         &self,
+        py: Python<'_>,
         load_targets: Vec<f64>,
         method: &str,
         solver: &str,
@@ -788,28 +808,33 @@ impl PySession {
         subcase_id: Option<u32>,
         deterministic: bool,
         use_bbar: bool,
+        max_anchors: usize,
     ) -> PyResult<PySol106Result> {
-        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
         let thread_budget = self.inner.budget().max_threads.max(1);
-        run_sol106_composite(
-            case,
-            &load_targets,
-            method,
-            solver,
-            rel_tol,
-            abs_tol,
-            max_iters,
-            line_search,
-            initial_step_size,
-            min_step_size,
-            max_step_size,
-            cutback_factor,
-            max_cutbacks,
-            subcase_id,
-            deterministic,
-            thread_budget,
-            use_bbar,
-        )
+        py.detach(|| {
+            run_sol106_composite_kernel(
+                &case,
+                &load_targets,
+                method,
+                solver,
+                rel_tol,
+                abs_tol,
+                max_iters,
+                line_search,
+                initial_step_size,
+                min_step_size,
+                max_step_size,
+                cutback_factor,
+                max_cutbacks,
+                subcase_id,
+                deterministic,
+                thread_budget,
+                use_bbar,
+                max_anchors,
+            )
+        })
+        .map_err(diag_to_pyerr)
     }
 
     /// Creates an interactive `Sol106Stepper` for white-box single-increment and single-iteration
@@ -1123,15 +1148,16 @@ impl PySession {
             ..self.inner.budget().clone()
         };
         let cancel = CancellationToken::with_budget(&budget);
-        let table = self
-            .inner
-            .batch_evaluate(
-                SnapshotId(base_snapshot),
-                cands,
-                gt.as_ref(),
-                &budget,
-                &cancel,
-            )
+        let table = py
+            .detach(|| {
+                self.inner.batch_evaluate(
+                    SnapshotId(base_snapshot),
+                    cands,
+                    gt.as_ref(),
+                    &budget,
+                    &cancel,
+                )
+            })
             .map_err(diag_to_pyerr)?;
 
         let payload = serde_json::json!({
@@ -1149,6 +1175,7 @@ impl PySession {
     }
 
     /// Exports solved SOL 101 fields (plus optional Python custom `FieldBuffer`s) to Binary Base64 VTU/PVD.
+    /// Releases the Python GIL via `py.detach` during Base64 encoding and disk I/O.
     #[pyo3(signature = (
         output_dir,
         subcase_id=None,
@@ -1167,7 +1194,7 @@ impl PySession {
         include_smoothed: bool,
         extra_fields: Option<Vec<Py<PyFieldBuffer>>>,
     ) -> PyResult<Py<PyAny>> {
-        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let mesh = self.inner.current_case().map_err(diag_to_pyerr)?.mesh.clone();
         let last = self
             .inner
             .tree()
@@ -1178,53 +1205,62 @@ impl PySession {
                 PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
             })?;
 
-        let mut cfg = VtuPvdConfig::new(output_dir);
-        cfg.per_property_group_smoothing = include_smoothed;
-        let mut sink = VtuPvdSink::new(case.mesh.clone(), cfg).map_err(diag_to_pyerr)?;
-
-        let target_subcases: Vec<&SubcaseResult> = match subcase_id {
+        let target_subcases: Vec<SubcaseResult> = match subcase_id {
             Some(id) => {
                 let sc = last.subcases.get(&id).ok_or_else(|| {
                     PyValueError::new_err(format!("Subcase {id} not found in active SOL 101 result"))
                 })?;
-                vec![sc]
+                vec![sc.clone()]
             }
-            None => last.subcases.values().collect(),
+            None => last.subcases.values().cloned().collect(),
         };
 
+        let mut extra_kernel_fields = Vec::new();
         let mut extra_names = Vec::new();
         if let Some(extras) = &extra_fields {
             for extra in extras {
-                extra_names.push(extra.borrow(py).kernel_ref().meta().name.clone());
+                let kref = extra.borrow(py).kernel_ref().clone();
+                extra_names.push(kref.meta().name.clone());
+                extra_kernel_fields.push(kref);
             }
         }
 
-        for sc in &target_subcases {
-            write_subcase_to_vtu_sink(sc, branch_id, step_id, include_smoothed, &mut sink)
-                .map_err(diag_to_pyerr)?;
-            if let Some(extras) = &extra_fields {
-                for extra in extras {
-                    let borrowed = extra.borrow(py);
-                    let key = ResultKey {
-                        branch_id: branch_id.to_string(),
-                        subcase_id: sc.subcase_id,
-                        step_id,
-                        location: borrowed.kernel_ref().meta().location.clone(),
-                    };
-                    sink.write_field(&key, borrowed.kernel_ref())
-                        .map_err(diag_to_pyerr)?;
+        let (pvd_path_str, vtu_files, entry_count) = py
+            .detach(|| -> kernel::telemetry::KernelResult<(String, Vec<String>, usize)> {
+                let mut cfg = VtuPvdConfig::new(output_dir);
+                cfg.per_property_group_smoothing = include_smoothed;
+                let mut sink = VtuPvdSink::new(mesh, cfg)?;
+
+                for sc in &target_subcases {
+                    write_subcase_to_vtu_sink(sc, branch_id, step_id, include_smoothed, &mut sink)?;
+                    for extra in &extra_kernel_fields {
+                        let key = ResultKey {
+                            branch_id: branch_id.to_string(),
+                            subcase_id: sc.subcase_id,
+                            step_id,
+                            location: extra.meta().location.clone(),
+                        };
+                        sink.write_field(&key, extra)?;
+                    }
                 }
-            }
-        }
-        sink.flush().map_err(diag_to_pyerr)?;
+                sink.flush()?;
 
-        let entries = sink.written_entries();
-        let pvd_path = sink.pvd_path();
+                let entries = sink.written_entries();
+                let pvd_path = sink.pvd_path().display().to_string();
+                let vtu_files: Vec<String> = entries
+                    .iter()
+                    .map(|e| e.full_path.display().to_string())
+                    .collect();
+                let count = entries.len();
+                Ok((pvd_path, vtu_files, count))
+            })
+            .map_err(diag_to_pyerr)?;
+
         let payload = serde_json::json!({
             "output_dir": output_dir,
-            "pvd_path": pvd_path.display().to_string(),
-            "vtu_files": entries.iter().map(|e| e.full_path.display().to_string()).collect::<Vec<_>>(),
-            "entry_count": entries.len(),
+            "pvd_path": pvd_path_str,
+            "vtu_files": vtu_files,
+            "entry_count": entry_count,
             "include_smoothed": include_smoothed,
             "extra_field_names": extra_names,
         });
@@ -1336,8 +1372,8 @@ pub fn replay_portable_workflow_fn(
         .or(inferred_base);
 
     let executor = PortableExecutor::new();
-    let report = executor
-        .execute(&wf, eff_base.as_deref(), None)
+    let report = py
+        .detach(|| executor.execute(&wf, eff_base.as_deref(), None))
         .map_err(diag_to_pyerr)?;
 
     let mut subcase_summaries = Vec::new();
