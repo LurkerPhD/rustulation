@@ -24,3 +24,5 @@ __pycache__/
 *.pvd
 *.h5
 *.xdmf
+
+docs/ignore

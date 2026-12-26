@@ -1,31 +1,33 @@
 # 仿真锈（Rustulation）架构与核心协议设计书
 
-> 版本：v1.0（需求与架构讨论定稿版，待总览签字）  
+> 版本：v1.1（定稿：M0/M1 冻结，M2–M6 渐进冻结）
 > 定位：面向外部 AI Agent 亲和的**微内核、插件化、可组合、可回滚**现代 CAE 数值计算框架
 
 ---
 
 ## 1. 项目愿景与核心定位
 
+**冻结范围**：本版确定 M0/M1 的依赖边界、静态插件描述、稀疏存储、能力模型、版本失效规则、自由度归属和物理量恢复骨架，以及第 7 节的路线与门禁。先用 `Quad4 + Elastic + SPC Elimination + faer_llt` 跑通 SOL 101。M2–M6 的条款给出设计约束和验收目标，各阶段开工前再冻结本阶段接口、数据格式和测试样例，用该阶段端到端结果验证。文中的目标能力不代表当前实现进度。
+
 **仿真锈（Rustulation）** 是一个采用 Rust 编写的高性能**微内核 CAE 求解框架**，融合了三类成熟架构之长：
-- **PyTorch 式前端与二次开发体验**：白盒 Python 求解序列（`sol_101`、`sol_106` 全貌可读可改）、Eager 步进 + Symbolic Trace 构图、零拷贝 NumPy 视图与 Python 自定义算子挂钩；
+- **PyTorch 式前端与二次开发体验**：白盒 Python 求解序列（`sol_101`、`sol_106` 全貌可读可改）、Eager 步进、受限 Symbolic Trace 构图、只读零拷贝 NumPy 视图与 Python 自定义算子挂钩；
 - **LLVM 式系统级 Pass 引擎**：全局代数系统（刚度矩阵前后处理）采用双向 `SystemPass (Forward + RecoveryStack)` + `AnalysisManager / PreservedAnalyses` 缓存复用 + `VerifierPass`；
-- **面向外层 Agent 的完备支撑能力**：框架本身不内置 LLM 或自然语言交互逻辑，而是在底层提供完备的确定性支撑原语（命名实体寻址、模型摘要目录、强类型模型变更与影响预览、Git 式快照树回滚、对标评估与批量并行试算），使外层 Agent 能够可靠地实现**自然语言控模型**、**调模型对标**与**参数/设计优化**。
+- **面向外层 Agent 的完备支撑能力**：框架本身不内置 LLM 或自然语言交互逻辑，而是在底层提供可验证的控制原语（命名实体寻址、模型摘要目录、强类型模型变更与影响预览、Git 式快照树回滚、对标评估与批量并行试算），使外层 Agent 能够可靠地实现**自然语言控模型**、**调模型对标**与**参数/设计优化**。
 
 ### 六条不可违背的架构铁律
 
-1. **编译期依赖防火墙**：`kernel` 严禁包含任何物理/力学概念，严禁依赖任何第三方求解器、网格库、图形库、TUI/Web 或 CPython；所有具体三方库全部藏在对应 `plugin-*` / `deck` crate（受 Cargo feature 隔离）。
+1. **编译期依赖防火墙**：`kernel` 严禁包含任何物理/力学概念，严禁依赖任何第三方求解器、网格库、图形库、TUI/Web 或 CPython；具体领域与平台依赖分别隔离在 `plugin-*`、`deck`、`py-sdk` 等适配层。
 2. **控制面与数据面严格分离**：
    - 控制面（插件清单、能力契约、冻结 `WorkflowSpec`、Event 流、诊断、控制面指令）统一用 **JSON + JSON Schema**（**不引入 YAML**，不造第二套补丁 DSL）；
    - 数据面（网格、场变量、稀疏矩阵、状态数组）统一用**零拷贝自描述平坦缓冲区**（`FieldBuffer` / `CscMatrix`），热循环零序列化。
-3. **能力契约协商（Capability Negotiation）**：同生态位插件替换（如罚函数 vs 拉格朗日乘子）必须在执行前校验矩阵性质、自由度变化与求解器兼容性，冲突时直接给出可机读替代方案。
-4. **面向数据（Arena + SoA 分桶）与零 `Rc<RefCell>`**：全库统一 `f64`，网格单元与高斯点按 `(CellType, MatId)` 分桶并以 SoA（Structure-of-Arrays）连续存储，天然 `Send + Sync`，同时满足 CPU SIMD 向量化、写时复制（CoW）快照、未来 MPI 与 GPU 合并访存。
+3. **能力契约协商（Capability Negotiation）**：同生态位插件替换（如罚函数 vs 拉格朗日乘子）执行前检查结构前提、自由度变化及求解器和预条件器兼容性，冲突时给出可机读替代方案。数值秩亏由运行时诊断。
+4. **面向数据（Arena + SoA 分桶）与零 `Rc<RefCell>`**：实数计算统一 `f64`，网格单元与高斯点按 `(CellType, MatId)` 分桶并以 SoA（Structure-of-Arrays）连续存储，并行共享对象须满足 `Send + Sync`，同时满足 CPU SIMD 向量化、写时复制（CoW）快照、未来 MPI 与 GPU 合并访存。
 5. **不重造工业求解器轮子**：线性/迭代/特征值求解器一律复用成熟第三方库，通过薄适配器藏在内部协议之后。
-6. **物理验证集作为唯一验收门禁**：每个里程碑必须通过 Patch Test、解析解收敛阶、静力平衡自检与同生态位替换矩阵测试。
+6. **协议、数学、物理、工程四类分层门禁**：按第 7 节逐阶段启用，已启用项目持续回归。M0 验证骨架，M1 起必须用实际物理闭环验证。
 
 ---
 
-## 2. Cargo Workspace 结构与编译期依赖防火墙
+## 2. Cargo Workspace 目标结构与编译期依赖防火墙
 
 ```text
 rustulation/
@@ -48,53 +50,81 @@ rustulation/
 ```
 
 ### 编译期单向依赖规则
-`kernel` ← `kits` ← `{deck, plugin-fem, plugin-materials, plugin-solvers, plugin-io, plugin-tui}` ← `control` ← `{py-sdk, mcp, benchmarks}`  
+`kernel` ← `kits` ← `{deck, plugin-fem, plugin-materials, plugin-solvers, plugin-io, plugin-tui}` ← `control` ← `{py-sdk, mcp, benchmarks}`
+
+箭头指向被依赖层，允许直接使用更低层。M1 的 `benchmarks` 可直接组合数值插件和 `kits`，无需提前实现 `control`。
 > 注：`crates/deck` 零依赖任何求解器/本构/FEM 插件，可直接作为独立 CAE 格式互转与模型体检软件（`rdeck`）编译发版。
 
 ---
 
 ## 3. L1 微内核协议（`crates/kernel`）
 
-### 3.1 插件注册、DI 与 Capability Dispatcher（`kernel::plugin`）
-- 每个插件注册 `PluginDescriptor { id, slot, version, param_schema, provides, requires, description }`；
-- 类似 PyTorch `Dispatcher` + 静态预检：当 `constraint.lagrange` 产出 `MatrixProperty::SymmetricIndefinite` 而用户/Agent 选了仅支持 `[SPD]` 的 `solver.pcg` 或 `solver.faer_llt` 时，分解前立刻拦截并返回 `CAPABILITY_MISMATCH` + 合法替代插件列表（如 `solver.faer_ldlt`、`solver.faer_lu`、`solver.minres`）。
+### 3.1 插件注册与能力协商（`kernel::plugin`）
 
-### 3.2 双通道数据面与设备抽象（`kernel::data_plane`）
-- **`DeviceKind` 设备标签**：`FieldBuffer` 与 `CscMatrix` 均显式携带 `device: DeviceKind`（`Cpu | Cuda(usize) | Wgpu(usize)`，v0.1 仅实现 `Cpu`），通过显式 `to_device(...)` 传输，**严禁静默隐式 CPU↔GPU 拷贝**；`Dispatcher` 在执行前校验算子输入设备一致。
-- **`FieldBuffer`**：自描述元数据（`name`, `dtype`, `shape`, `device`, `location: Node | ElementCenter | ElementCorner | GaussPoint | Global`, `units`, `property_group?`）+ 零拷贝共享缓冲句柄（CPU 侧基于 `Arc<[f64]>` / `Arc<[usize]>` 实现 CoW 快照与零拷贝导出至 NumPy / Arrow / HDF5）。
-- **`CscMatrix` / `CsrMatrix`**：纯原始三数组（`col_ptrs`, `row_indices`, `values`）+ 显式元数据 `device`、`storage: SymmetricUpper | SymmetricLower | General` 与 `property: Spd | SymmetricIndefinite | Unsymmetric`。
+v0.1 采用编译期链接、启动期静态注册。`PluginDescriptor` 声明 `id / slot / version / protocol_version`、参数 Schema、`provides / requires`、说明、`deterministic`、读写槽位集、通信副作用、线程安全等级及生命周期（进程、会话或单次调用）。注册时检查协议版本和重复标识。可变会话状态不能在分支间隐式共享。
 
-### 3.3 通用 Pass、AnalysisCache 与 DagGraph（`kernel::pass` & `kernel::dag`）
-- **借鉴 LLVM New Pass Manager**：提供与物理无关的 `Pass` trait、`AnalysisCache`、`PreservedSet` 和 `VerifierPass` 钩子；
-- **DagGraph（工作流执行与符号追踪）**：
-  - 不再引入 YAML 也不引入 `AlterPatch` DSL；
-  - 正常运行时支持 **Eager 逐算子执行**（白盒 Python 代码直接控制流程）；
-  - 当需要全图静态预检、无依赖算子自动 `rayon` 并行、或冻结成 `workflow.json` 供无 Python 集群重放时，对同一份白盒 Python 函数执行 **Symbolic Trace** 录制出纯 Rust `DagGraph` IR。
+能力协商分三步。`kernel` 只解释通用属性和约束，领域插件在变换后更新属性。
 
-### 3.4 会话引擎、Git 式快照树与预算熔断（`kernel::session`）
-- **Git 式 `SnapshotTree`**：每个关键检查点（如 `base_model_snapshot`、每个收敛载荷步、每次模型变更）生成唯一 `SnapshotId`，附带可读 `message`；未改动的网格与大数组通过 `Arc` 零拷贝共享。
-- **支持细粒度步进与分叉**：`step_op` / `step_iter` / `step_increment` / `fork(snapshot_id, overrides)` / `rollback(snapshot_id)` / `race_parallel(branches, budget)`。
-- **强制计算预算熔断（`Budget`）**：每次会话带安全默认预算（`max_wall_ms`, `max_memory_mb`, `max_iters`, `max_cutbacks`, `divergence_streak_limit`），防止 Agent 调参跑死或 OOM。
-- **线程预算协调**：并发试算 $B$ 条分支时，在 $N$ 核机器上自动给单分支分配 $\lfloor N/B \rfloor$ 线程，防止嵌套 `rayon` 线程超订。
+1. **静态结构前提**。独立描述 `Symmetry`、`ExpectedDefiniteness`、`NeedsPivoting` 和 `PrecondRequirement`，均允许 `Unknown`。预期正定性只表达算法前提。静态模型不设 `Rank` 字段。
+2. **运行前校验**。检查实际维数、布局、设备、存储、预条件器及后端能力。未知属性不能充当已验证的保证。拒绝已知冲突，返回 `CAPABILITY_MISMATCH` 和当前可用的兼容组合。对称拉格朗日鞍点系统拒绝 PCG/LLT，默认直接法为带部分选主元的 `solver.faer_lu`。只有显式验证支持 $2\times2$ 块选主元的后端才可声明通用对称不定分解能力。`solver.minres` 要求算子对称，预条件器为 SPD（无预条件时取恒等）。
+3. **运行时诊断**。由数值分解报告零主元、秩亏迹象、非正定等失败，迭代法报告失效或停滞。记录后端、主元或迭代位置及可恢复的原始实体映射。零主元本身不能证明原矩阵秩亏。
 
-### 3.5 结构化事件总线与因果诊断（`kernel::telemetry`）
-- 唯一事实源：所有进度、迭代残差、静力平衡自检、耗时分布、快照分叉和失败根因均通过 `EventSink` 发射强类型事件（可落盘 `events.jsonl` + `summary.json`，也可实时推给 `TuiPlugin` 或未来 Web/3D 渲染器）。
-- **`DiagnosticError`**：携带 `FailureCause`（`CapabilityMismatch`, `UnsupportedAlterCard`, `NegativeJacobian`, `ZeroPivot`, `NonPositiveDefinite`, `ReturnMappingDiverged`, `BudgetExhausted`）、精确原外部定位（`external_node_id`, `external_elem_id`, `dof`）及可机读修复建议。
+### 3.2 数据面与设备（`kernel::data_plane`）
 
-### 3.6 两层正交并行与 3 条 MPI 纪律（`kernel::comm`）
-1. **任务级自动并行**：DAG 无依赖算子并发 + Agent 批量参数/分支试算并行；
-2. **数据级 SPMD 通信协议（`CommBackend` + `PartitionedIndexMap`）**：
-   - v0.1 严格守住 **3 条分布纪律**：① `CommBackend` 贯穿所有算子；② `DofLayout` 底层区分 `owned` 与 `ghost` 自由度；③ 所有全局归约（残差范数、能量范数、极值、收敛判断）**一律强制走 `comm.all_reduce_*`**；
-   - v0.1 使用 `SerialComm` + 内存模拟多分区（`MockMultiRank`）单测验证 Halo 同步；v0.2/v0.3 开启 `feature = "mpi"` 接入真实 `rsmpi` + 区域分解 + 分布式求解器，上层零改动。
+- `FieldBuffer` 携带 `name / dtype / shape / device / LocationTag(String) / units` 和共享句柄。CPU 以 `Arc<[f64]>` 或索引缓冲区持有数据。外部视图只读且保持底层所有权，受控写入执行 CoW 并更新关联版本。
+- `DeviceKind` 预留 `Cpu | Cuda(usize) | Wgpu(usize)`，v0.1 仅实现 CPU。所有缓冲区和矩阵显式标注设备，调用 `to_device(...)` 才允许传输。调度前校验设备一致性。
+
+| 矩阵 | 压缩指针及长度 | 内层索引 | 数值 |
+|---|---|---|---|
+| `CscMatrix` | `col_ptrs`，`ncols + 1` | `row_indices` | `values` |
+| `CsrMatrix` | `row_ptrs`，`nrows + 1` | `col_indices` | `values` |
+
+两者均记录 `nrows / ncols / device / storage`。CPU 内部指针和索引采用零基 `usize`，后端转换必须检查溢出。指针从 0 开始，单调不减，末项为 `nnz`，与索引和数值数组长度一致。冻结前累加合并重复项，段内索引严格递增且不越界。`General` 存储所有显式项，`SymmetricUpper / SymmetricLower` 只允许方阵并唯一存储指定半边，对角只计一次。存储约定不推导正定性。当半边对称存储输入仅接受 `General` 的后端（如 `faer_lu`）时，必须通过显式 `ExpandSymmetryPass`（或适配器显式展开）转为 `General` 并同步缓存版本，严禁隐式猜测或静默丢弃对称半边。
+
+### 3.3 Pass、版本链与调度（`kernel::pass`、`kernel::dag`）
+
+框架托管不可变版本链 `TopologyVersion → DofLayoutVersion → PatternVersion → NumericVersion → SolverConfigVersion`。版本关联父版本，分叉后不同修改不得复用同一标识。框架从最早受影响的层向下游传播失效，`PreservedAnalyses` 只能缩小可复用集合。`VerifierPass` 检查声明和实际变化，未声明影响的写操作按保守策略失效。
+
+| 输入变化 | 最早失效位置 | 复用规则 |
+|---|---|---|
+| 网格连通性变化 | `TopologyVersion` | 重建布局及后续分析 |
+| 激活自由度或消元映射变化 | `DofLayoutVersion` | 重建布局，重新验证模式和排序 |
+| 变换后非零结构或排序变化 | `PatternVersion` | 重新做符号分析与数值分解 |
+| 模式不变，刚度、切线或约束系数变化 | `NumericVersion` | 符号分析可复用，数值分解失效 |
+| 后端、主元策略等配置变化 | `SolverConfigVersion` | 失效受影响的求解器缓存，改变排序时回溯到模式层 |
+| 只有右端项变化 | 独立更新 RHS 与恢复数据 | 可共用数值分解，重新求解和恢复 |
+
+`NumericVersion` 标识变换后的系数矩阵，包含约束集、自由度映射及影响矩阵的 Pass 参数。同一后端与配置下，多 `SUBCASE` 仅在 `NumericVersion` 一致时共用数值分解。符号缓存还须匹配模式、排序、后端和分析选项。各工况独立保存右端项及 `UndoToken`。热重算与冷启动遵循同一有效性判断。
+
+`DagGraph` 从数据依赖、读写冲突和通信副作用建边，只有互不冲突且满足线程安全契约的节点可并行。执行等级见第 6 节。M0/M1 只需顺序执行核心算子。
+
+### 3.4 会话、快照与预算（`kernel::session`，M4）
+
+- `SnapshotTree` 为基础模型、已收敛步和已提交变更生成带父节点、版本及说明的 `SnapshotId`。支持 `fork / rollback / race_parallel` 及 `step_op / step_iter / step_increment`。按实际分配对共享缓冲区去重计费，CoW 新副本单独计费。`Retention` 控制保留窗口，`Pinned` 锚点免驱逐。预算不足时先驱逐可重建缓存，再按策略落盘或释放未固定快照。无法恢复时显式报错，不回退到其他版本。
+- `Budget` 包含 `max_wall_ms / max_memory_mb / max_iters / max_cutbacks / divergence_streak_limit`。v0.1 **仅协作式取消**。在算子、迭代、组装批次边界检查 `CancellationToken`，超限停止调度，丢弃未提交状态并报告 `BudgetExhausted`。第三方单次分解内部不可抢占，不承诺硬时限或 OOM 隔离，不引入子进程沙盒。
+- 有效线程预算 $N\ge1$，空批次直接返回。对 $B>0$，活跃分支数 $A=\min(B,N)$，每个分支最多 $\max(1,\lfloor N/A\rfloor)$ 个线程，其余排队。分支、DAG、Rayon 与后端线程池共享此预算。8 核 16 分支最多同时运行 8 条，每条 1 线程。
+
+### 3.5 事件与诊断（`kernel::telemetry`）
+
+`EventSink` 传递进度、指标、耗时、分支和失败事件，供 `events.jsonl`、`summary.json`、TUI 或外部订阅者消费。`DiagnosticError` 仅定义开放的 `ErrorDomain + Code`、上下文、因果链和机读建议。物理位置、外部编号与领域失败码由 `kits` 和适配器提供。
+
+### 3.6 并行、通信与复现（`kernel::comm`）
+
+- `CommBackend` 贯穿算子，`PartitionedIndexMap` 区分 `owned` 与 `ghost`，全局范数、极值与收敛判断统一走 `comm.all_reduce_*`，避免重复计入 ghost。v0.1 使用 `SerialComm` 与 `MockMultiRank` 验证 Halo 和归约。
+- 同一 `CommBackend` 上的集合通信节点按所有分区一致的顺序建立显式串行 DAG 依赖边，禁止按各分区就绪顺序独立发起。v0.1 不做 sub-communicator 调度。真实 MPI 与区域分解留待后续版本。
+- 默认多线程按数值容差回归，不承诺逐位一致。`deterministic = true` 只供单线程调试与回归，固定遍历和归约顺序并限制后端线程数。逐位对照限定在相同输入、构建、平台及支持确定性执行的插件组合内。
 
 ---
 
 ## 4. L2 领域协议套件（`crates/kits`）
 
+`kits` 定义 `Node / ElementCenter / ElementCorner / GaussPoint / Global` 等位置标签和属性分组，维护 `NegativeJacobian / ReturnMappingDiverged` 等领域码及 `external_node_id / external_elem_id / dof` 定位。`deck` 负责卡片和原文件行号诊断。
+
 ### 4.1 连续介质力学协议（`kits::continuum`）
 - **符号约定（全框架唯一）**：应力/应变采用**连续介质力学惯例（拉为正，压为负）**，孔隙水压力压为正；岩土本构在插件内部显式转换。
 - **张量原语**：统一 3D 对称 6 分量 $[xx, yy, zz, xy, yz, zx]$，编译期拆分为两个独立新类型 `Stress([f64; 6])` 与 `EngineeringStrain([f64; 6])`（工程剪应变 $\gamma_{ij}=2\varepsilon_{ij}$）。平面应变自动保留真实 $\sigma_{33}$。内置稳健特征值分解、不变量与经数值差分校验的导数。
-- **本构协议（`ConstitutiveModel`）**：提供面向 **SoA 分桶切片**的批量评估接口 `evaluate_batch`（按 `(CellType, MatId)` 连续分桶，避免 CPU 缓存抖动与未来 GPU Warp 分化），严格分离 `committed` 与 `trial` 状态，天然支持不收敛时无损回滚与自动减步。
+- **本构协议（`ConstitutiveModel`）**：提供面向 **SoA 分桶切片**的批量评估接口 `evaluate_batch`（按 `(CellType, MatId)` 连续分桶，避免 CPU 缓存抖动与未来 GPU Warp 分化），M1 使用无历史变量的弹性模型。
+- **M5 状态事务**。固定增量起点的 `committed`。同一增量内每次 Newton 与 LineSearch 都从该起点和当前候选总增量重新计算 `trial`，禁止在上一次试探的历史变量上累加。拒绝候选时丢弃其试探状态。只有整步收敛才原子提交位移、载荷步和全部材料点状态并生成快照。发散、取消或 Cutback 保持起点不变，减步后从该起点重试。
 
 ### 4.2 变分与 CAE 核心协议（`kits::variational`）
 - **规范 `CaseIR` 与 `MeshIR`**：
@@ -103,17 +133,21 @@ rustulation/
   - 节点局部坐标系 `node_frames`（支持 `.bdf` `CORD2R/C/S` 与 `CP/CD`）；
   - 保留双向原始编号映射 **`ExternalIdMap`**（报错与对标直接报原 `.bdf`/`.inp` 真实编号）；
   - 保留语义名与别名（自动提取 HyperMesh `$ HMNAME` / ANSA `$ ANSA_NAME` 等注释标签）。
-- **异构 `DofLayout`**：按激活单元、约束与物理场贡献动态激活每个节点的 `DofKind` 掩码（`Tx/Ty/Tz`, `Rx/Ry/Rz`, `Temp/Pore/Phase`, `Multiplier`, `Enriched`），实体节点保持 3 DOF，壳/梁节点自动 6 DOF，绝不全局浪费内存。
-- **一般线性约束协议**：统一将 `SPC`、`MPC`、`RBE2`、`RBE3`、周期性边界抽象为 $Cu = g$。
-- **LLVM 式双向代数系统（`AlgebraicSystem` + `SystemPass`）**：
-  - 明确区分 **`Builder/Triplet` 态**（允许 `TopologyMutatingPass` 改拓扑）与 **`Frozen CSC` 态**（仅允许 `ValueOnlyPass` 原地改数值，保护 `SparsityPattern` 缓存）；
-  - 每个 `SystemPass` 成对实现 `forward(sys) -> UndoToken` 与 `backward(sol, token)`，自动维护 `RecoveryStack`；求解完调用 `sys.recover(sol)` 按严格逆序还原全空间物理位移、支反力与乘子力；
-  - 每个 Pass 显式声明 `PreservedAnalyses`（如 `SparsityPattern | Ordering | SymbolicFactor | MatrixSymmetry`），非线性迭代与多 `SUBCASE` 最大化复用符号分解；
-  - 典型 Pass：`LocalFrameRotationPass`、`AutoSpcPass`、`ConstraintPass (Elimination/Penalty/Lagrange)`、`StaticCondensationPass`、`EquilibrationScalingPass`、`ReorderingPass`、`VerifyMatrixPass`；
-  - **严格边界**：Pass 只作用于全局 `AlgebraicSystem`，**绝不下沉到单元刚度组装内部**（单元循环保持算子融合以保护内存带宽）。
+- `IndependentLoadCase` 从共同基础状态独立展开，工况之间不继承结果。`SequentialStep` 以指定前步的收敛状态为起点，载荷与约束分别声明 `Inherit | Replace | Clear`。导入时解析各步有效集合，禁止把独立 `SUBCASE` 直接串成继承历史的 `STEP`。
+- **异构自由度**。`DofOwner` 分为 `Node(NodeId)`、`Constraint(ConstraintId)`、`Element(ElemId)`。`DofLayout` 按贡献激活 `DofKind`，平面实体通常为 Tx/Ty，三维实体为 Tx/Ty/Tz，壳、梁或刚性连接按需激活转角。乘子归属约束，单元内部自由度归属单元。布局记录分区所有权、局部顺序和全局映射。
+- **一般线性约束**。将 SPC、MPC、RBE2、RBE3 与周期性边界表示为 $Cu=g$。将支座行记为 $C_s$，内部约束行记为 $C_m$。
+
+### 4.3 全空间、求解空间与恢复
+
+- `PhysicalSystem` 保留原始自由度、坐标系、外载及未变换的刚度或等价内力重算入口。`ReducedSystem` 承载经 Pass 消元、增广、缩放和重排后的求解系统。`Builder/Triplet` 允许拓扑变换，`Frozen CSC` 只允许受控数值更新。两者遵循第 3.3 节的失效规则。
+- `SystemPass.forward(sys) -> UndoToken` 记录逆变换所需的版本、自由度映射、坐标变换、缩放、置换、规定值和乘子索引等。`RecoveryStack` 按严格逆序调用 `backward(sol, token)` 还原全空间位移和可用乘子。禁止跨版本、跨工况误用令牌。非零规定值 $u_c=g$ 消元时求解 $K_{ff}u_f=f_f-K_{fc}g$，恢复时填回 $u_c$。
+- **反力约定**。取 $f_{\rm int}-f_{\rm ext}+C^T\lambda=0$。乘子是约束方程的对偶量，约束作用在结构上的力为 $-C^T\lambda$。在原始空间计算 $r=f_{\rm int}(u)-f_{\rm ext}$。线弹性使用原始 $Ku$ 或等价单元内力，非线性按收敛的已提交状态重算，不推进历史。内部约束力 $q_m=-C_m^T\lambda_m$，支座反力 $R_s=r-q_m$ 在支承方向上提取。无显式乘子时按原约束方程和残差恢复约束力，无法唯一分摊时报告诊断。罚函数取 $\lambda=\alpha(Cu-g)$。禁止用已消元或缩放的矩阵回算支反力，禁止将内部力或乘子重复加入外力平衡。
+
+- 典型 Pass：`LocalFrameRotationPass`、`AutoSpcPass`、`ConstraintPass (Elimination/Penalty/Lagrange)`、`StaticCondensationPass`、`EquilibrationScalingPass`、`ReorderingPass`、`VerifyMatrixPass`；
+- **严格边界**：Pass 只作用于全局 `AlgebraicSystem`，**绝不下沉到单元刚度组装内部**（单元循环保持算子融合以保护内存带宽）。
 - **三段式 `LinearSolver` + 正交 `Preconditioner` + `LinearOperator` 无矩阵抽象**：
-  - 直接法与组装型求解器遵循三段式接口：`analyze(&SparsityPattern)` → `factorize(&CscMatrix)` → `solve(rhs)` / `solve_multi(rhs_cols)`，支持多 `SUBCASE` 一次分解解多工况与未来模态/伴随复用；
-  - 迭代求解器与预条件器拆成两个独立槽位，支持自由组合；同时迭代求解器面向抽象的 **`LinearOperator`（提供 $y = Ax$）** 设计，`CscMatrix` 实现该协议，为未来 **GPU 无矩阵 FEM（Matrix-Free）** 突破 3D 显存墙留好原生插槽。
+  - 直接法与组装型求解器遵循三段式接口：`analyze(&SparsityPattern)` → `factorize(&CscMatrix)` → `solve(rhs)` / `solve_multi(rhs_cols)`，仅对符合第 3.3 节复用条件的多 `SUBCASE` 共享分解；
+  - 迭代求解器与预条件器拆成两个独立槽位，按第 3.1 节验证组合；同时迭代求解器面向抽象的 **`LinearOperator`（提供 $y = Ax$）** 设计，`CscMatrix` 实现该协议，为未来 **GPU 无矩阵 FEM（Matrix-Free）** 突破 3D 显存墙留好原生插槽。
 
 ---
 
@@ -122,18 +156,20 @@ rustulation/
 ### 5.1 独立双向 CAE 卡片转换子系统（`crates/deck` / 独立 CLI `rdeck`）
 本项目不做前处理，直接面向市场主流商业求解器输入卡片；通过星型 `CaseIR` 对称实现 **`DeckImporter`（读入）+ `DeckExporter`（反转写出）**，使 `crates/deck` 既是「仿真锈」的标准前置转换层，又能**独立编译发版为跨格式 CAE 模型互转与网格体检工具**（如 `rdeck convert model.bdf -o model.inp`、`rdeck inspect model.bdf`），并支撑把内置算例一键导出为 `.bdf`/`.inp` 供商业软件自动化对标：
 - **Tier 1（首批 Rust 原生双向支持）**：
-  - **NASTRAN `.bdf` / `.dat`**（支持 Free / Small 8字符 / Large 16字符定宽、省略 `E` 的科学计数法如 `1.25-5`、续行、`INCLUDE`、无序声明、`$ HMNAME` 语义注释提取；**遇到原版 NASTRAN `ALTER` 卡片直接报错 `UnsupportedAlterCard`，绝不静默忽略**）；
-  - **Abaqus `.inp`**（`*NODE`/`*ELEMENT`/`*NSET`/`*ELSET`/`*SURFACE`/`*MATERIAL`/`*BOUNDARY`/`*EQUATION`/`*STEP`）。
-- **Tier 2（后续按同一 `DeckImporter/DeckExporter` 协议补齐）**：ANSYS `.cdb`、LS-DYNA `.k`、Gmsh `.msh`；测试辅助保留轻量 `BuiltinGenerator`。
-- **绝不静默丢数据（双向透明报告）**：
-  - 读入强制产出 `ImportReport`（已识别卡片统计、不支持卡片及行号、网格质量与负雅可比预检）；
-  - 写出强制产出 `ExportReport`（显式标明无损映射、跨软件等效近似降级项、目标格式不支持跳过项）；
+  - **NASTRAN `.bdf` / `.dat`（M3 核心子集）**（支持 Free / Small 8字符 / Large 16字符定宽、省略 `E` 的科学计数法如 `1.25-5`、续行、`INCLUDE`、无序声明、`$ HMNAME` 语义注释提取；**遇到原版 NASTRAN `ALTER` 卡片直接报错 `UnsupportedAlterCard`，绝不静默忽略**）；
+  - **Abaqus `.inp`（M6 双向）**（`*NODE`/`*ELEMENT`/`*NSET`/`*ELSET`/`*SURFACE`/`*MATERIAL`/`*ELASTIC`/`*SOLID SECTION`/`*BOUNDARY`/`*EQUATION`/`*STEP`/`*STATIC`/`*CLOAD`/`*END STEP`）。
+- **Tier 2（后续按同一 `DeckImporter/DeckExporter` 协议补齐）**：ANSYS `.cdb`、LS-DYNA `.k`、Gmsh `.msh`。测试用的轻量参数化网格构造器（`BuiltinGenerator`）归属 `crates/kits`（或 `benchmarks` 测试固件），不耦合在 `crates/deck` 内，确保 M1 零依赖 M3 的外部文件转换器。
+- **双向报告**。`ImportReport` 记录识别统计、来源行号、网格质量及负雅可比检查，`ExportReport` 列明目标实体和信息损失。逐项标记 `Exact / Equivalent / Approximate / Unsupported`，近似项须说明假设及影响。`Unsupported` 按语义分流。
+  - `UnsupportedPhysics` 涵盖影响刚度、质量、载荷、约束、本构、分析历史或无法证明无物理影响的内容。默认 **Fail-Closed**，阻止求解及等价性声明。`ALTER` 保留专用错误 `UnsupportedAlterCard`。仅可在用户逐项明确确认可描述的降级后求解降级模型，并保留记录，结果不得标为无损。
+  - `IgnoredNonPhysical` 限于确认只影响输出、显示或注释的内容（如 `TITLE`、`ECHO`），告警后可继续。
+- **独立验证**。源格式与目标格式分别求解，逐工况比对实际生效的载荷、约束、位移与反力。至少一侧使用独立基准或独立求解路径，同一转换器自读自写的往返结果只验证读写一致性。
+
 - **核心 IR 纯净性原则**：`CaseIR` 保持格式无关与求解器无关；原格式专属的审计/注释透传信息统一放进求解器完全忽略的可选元数据扩展槽，绝不反向污染求解协议。
 - **单位制原则**：严格原值透传，不做隐式单位换算，仅附加元数据标签。
 
 ### 5.2 插件化输出与监控体系（`crates/plugin-io` & `crates/plugin-tui`）
 **彻底淘汰 `.f06` 文本墙**，所有输出与视图均为可插拔 `ResultSink` / `EventSink`：
-- **场结果导出（`ResultSink`，按 `(branch_id, step_id, location)` 统一协议）**：
+- **场结果导出（`ResultSink`，按 `(branch_id, subcase_id, step_id, location)` 统一协议）**：
   - **v0.1 标配**：纯 Rust 零 C 依赖的 **Binary Base64 VTU + PVD**、**CSV 对标表**、零落盘 **`MemoryProbe`**；
   - **平级高阶插件（v0.1 尾声 / v0.2，feature `hdf5`）**：**HDF5 + XDMF**（静态网格只存一次 + 保留 `external_ids` + 分支/分步/按载体分层 Schema + 无损 Checkpoint），供 ParaView、PyVista 及未来任意高阶 3D/Web 后处理渲染器直接消费。
 - **力学后处理硬口径**：
@@ -149,9 +185,17 @@ rustulation/
 ## 6. 白盒 Python 前端与外部控制面底层支撑
 
 ### 6.1 白盒 Python 编排与二次开发（`crates/py-sdk`）
-标准求解序列（`sol_101`、`sol_106` 等）直接以**白盒 Python 函数全貌**提供，人类工程师或外部 Agent 可直接阅读、复制、改写流程（如自由增删平滑算子、调整 SystemPass 顺序、替换约束与求解器），并支持：
-- **Eager 模式 + Symbolic Trace 模式**（同一份白盒 Python 函数，按需录制为静态 DAG 并行或冻结为 `workflow.json`）；
-- **零拷贝 NumPy 视图 + Python 自定义算子挂钩**（粗/中粒度后处理、滤波、优化器无缝接入；百万级逐点内循环仍留在 Rust 或批量向量化中执行）。
+`sol_101`、`sol_106` 提供可读写的 Python 编排。更换算子、约束或 Pass 顺序后重新校验能力、读写依赖与恢复契约。执行等级显式区分如下。
+
+| 等级 | 支持范围 | 边界 |
+|---|---|---|
+| Eager（M3 起） | 任意 Python 控制流、回调与逐算子执行 | 依赖 Python，不能据此承诺离线重放 |
+| Traceable（M6） | 静态无环图及已注册的复合算子 | 遇到依赖运行时值的 Python 分支或循环时报出节点与源位置，禁止只录制某次路径 |
+| Portable（M6） | 所有节点均有版本兼容的纯 Rust 注册实现 | 校验参数、设备、版本与依赖后冻结为 `workflow.json`。不可移植回调须阻止冻结并定位节点 |
+
+M5 将 Newton、LineSearch、Cutback 的运行时控制流封装在可追踪复合算子内部，同时暴露单步入口。M6 用无 Python 环境验证重放，包括触发不同迭代次数与减步的输入。v0.1 无需通用控制流 IR。
+
+`FieldBuffer` 向 NumPy 只导出只读、持有原缓冲区生命周期的零拷贝视图。写操作必须经受控接口执行 CoW 并通知框架更新版本。已有视图继续指向原版本，不能借可写别名绕过事务。
 
 ### 6.2 细粒度底层控制面与精准反馈协议（`crates/control` → `py-sdk` & 可选 `mcp`）
 外层 Agent 本身**不属于本项目职责**；本项目只负责在 `crates/control` 中提供完备、确定、细粒度的底层控制 API、回滚机制与精准结构化反馈，供任意外部调用方（外层 Agent、优化器、GUI、自动化脚本）安全接入：
@@ -160,44 +204,80 @@ rustulation/
 2. **低 Token 模型目录查询（`model.catalog()`）**：导入模型后直接产出精简结构化目录（各命名边界/载荷/材料的作用节点数、空间包围盒、当前参数与合力方向），外层 Agent 无需读取海量坐标即可精准定位目标实体。
 3. **声明式强类型模型变更 + 影响预览 + 事务回退（`ModelMutation` + `preview_mutation`）**：
    - 外层 Agent 将决策翻译为强类型 `ModelMutation`（如更新某命名边界的 DOF/数值、缩放某载荷集、替换某区域材料）；
-   - `preview_mutation` 返回精确变更 Diff、影响范围、是否使 `SparsityPattern` 失效及欠约束预警；执行后自动落入 `SnapshotTree`（附变更说明），支持任意版本一键回滚。
+   - `preview_mutation` 返回精确变更 Diff、影响范围、是否使 `SparsityPattern` 失效及欠约束预警；执行后自动落入 `SnapshotTree`（附变更说明），可回滚到仍保留或可从持久化恢复的版本。
 4. **对标评估与快照差异对比（`evaluate_target` + `diff_snapshots`）**：
-   - 导入实验测点或 NASTRAN/Abaqus 参考结果（按 `ExternalIdMap` 自动对齐），输出总误差（RMSE / MaxRelErr）及偏差最大 Top-K 点位与偏差方向；
+   - `evaluate_target` 用 `ExternalIdMap` 对齐实验测点或参考结果，强制匹配 `(units_tag, coord_frame, subcase/step, location, component_order, smoothing_mode)`，分区平滑还需匹配属性组。缺失、歧义或不匹配时返回具体差异，禁止直接评分。按可比物理量分别输出 RMSE、MaxRelErr、最大偏差 Top-K 及方向，零参考量按第 7 节处理；
    - `diff_snapshots(snap_a, snap_b)` 输出两次快照间的关键指标增量与极值迁移，供外层 Agent 量化评估每次修改效果。
 5. **基础快照热重算 + 批量并行试算（`fork` + `batch_evaluate`）**：
-   - 从 `base_model_snapshot` 直接热覆盖参数并跳过读盘/建网/符号分解；
-   - 一次提交 $K$ 组候选参数按线程预算并行跑完，零落盘返回 `TrialTable`（同时服务 Python 优化脚本与 MCP 热会话）。
+   - 从 `base_model_snapshot` 分叉，按第 3.3 节逐层验证后跳过仍有效的读盘、建网或符号分析；
+   - 一次提交 $K$ 组候选参数按线程预算并行跑完，默认在内存中返回 `TrialTable`，显式配置的快照落盘策略独立生效（同时服务 Python 优化脚本与 MCP 热会话）。
 
 ---
 
-## 7. 分阶段路线图与硬性物理验收标准
+## 7. 分阶段路线图与分层验收标准
 
 ### 总体分期（单元族、SOL 族与硬件加速）
 - **v0.1**：2D/3D 实体单元（`Tri3/Quad4/Quad8/Tet4/Tet10/Hex8/Hex20` + B-bar 防自锁，按 `(CellType, MatId)` 分桶与 SoA 状态排布）+ `RBE2/MPC`；**`SOL 101`（线性静力+多 Subcase）+ `SOL 106`（材料非线性静力）**；独立双向 `crates/deck`（`.bdf` ↔ `.inp` 互转与 `rdeck` CLI）；纯 CPU 跑通 `faer` 直接法 + 第三方 Krylov/预条件适配器；`VTU/PVD` + `TuiPlugin`；`control` 细粒度控制/回滚/对标引擎 + `py-sdk` 白盒 Python 前端（全库守住 `DeviceKind` / SoA / `LinearOperator` / 3 条 MPI 纪律）。
 - **v0.2**：**`SOL 103`（正则模态特征值）** + 壳单元（`CQUAD4/CTRIA3` MITC4）与梁杆单元（`CROD/CBAR/CBEAM`，过 MacNeal-Harder 基准）+ 几何非线性大变形 + `Hdf5XdmfSink` + 薄 `crates/mcp` Server + 真实分布式 `feature = "mpi"` + **首批 GPU 线性求解器适配器**（如 `cuDSS` / `cuSPARSE` / `PETSc-GPU`，按 feature 隔离）。
 - **v0.3**：接触非线性 / 瞬态动力学（`SOL 109/129`）/ 岩土多场耦合（Biot `u-p`、`MohrCoulomb`/`DuncanChang`/`CamClay`）与断裂（XFEM / 相场法）+ 伴随法灵敏度分析 + **GPU Matrix-Free 算子 / 显式粒子法 GPU 后端**。
 
-### v0.1 实施阶段与验收门禁
+### 7.1 v0.1 逐阶段交付与冻结
 
-- **Phase 0（归档与骨架）**：
-  - 在当前 `master` 打 `legacy-2020` tag 并建 `archive/legacy-2020` 分支完整归档旧代码；
-  - 清理主干并建立完整 Cargo Workspace 与 `.gitignore`；
-  - **验收**：`cargo check --workspace` 全绿，核验 `kernel` 与 `kits` 依赖纯净。
-- **Phase 1（微内核 + 领域协议：`kernel` + `kits`）**：
-  - 交付 Plugin DI/Capability、`DataBag`/`CscMatrix`、`Pass`/`AnalysisCache`/`PreservedSet`、`DagGraph`、`SnapshotTree`、`EventSink`、`Budget`、`CommBackend`（含 `MockMultiRank`）；
-  - 交付 `kits::continuum`（6 分量张量、特征值与导数）与 `kits::variational`（`CaseIR`、`MeshIR`、异构 `DofLayout`、`AlgebraicSystem` + `RecoveryStack`、生态位 Trait）；
-  - **验收**：张量不变量与解析导数同中心差分误差 $< 10^{-8}$；独立验证 Capability 冲突拦截、DAG 自动并行、快照 CoW 分叉回滚、多分区 Halo 归约。
-- **Phase 2（`SOL 101` 线性静力全闭环 + 双向 `deck` + 求解器 + TUI/VTU）**：
-  - 交付 `crates/deck`（`.bdf` 含 `ALTER` 报错与 `$ HMNAME` 提取、`.inp`、双向 `DeckImporter/DeckExporter` 与 `rdeck` CLI）、`plugin-fem`（2D/3D 实体 + B-bar + `RBE2/MPC` + 按属性分区平滑）、`plugin-materials`（`Elastic`）、`plugin-solvers`（`Elimination/Penalty/Lagrange` + `AutoSpc/Equilibration/Verify` Pass + `faer` + 第三方 Krylov）、`plugin-io`（VTU/PVD/CSV/MemoryProbe）、`plugin-tui`（`ratatui` 看板）；
-  - **物理验收（`benchmarks`）**：
-    1. 扭曲 2D/3D 单元 **Patch Test** 误差 $< 10^{-12}$ 且静力平衡残差 $< 10^{-11}$；
-    2. **悬臂梁 & 圆孔板 Kirsch 解析解**加密网格验证 $L^2$/能量范数收敛阶；
-    3. **同生态位替换矩阵**：`Elimination`/`Penalty`/`Lagrange` × `faer(LLT/LDLT/LU)`/第三方迭代合法组合结果一致，`Lagrange + PCG/LLT` 精准拦截；
-    4. 真实 `.bdf`（含多 `SUBCASE`、`MPC`/`RBE2`、`CORD2R`）端到端导入求解，且含 `ALTER` 的 `.bdf` 精准报错；验证 `.bdf ↔ CaseIR ↔ .inp` 双向互转与 Round-Trip 求解结果一致。
-- **Phase 3（`SOL 106` 非线性弹塑性 + 细粒度控制面/回滚/对标 + Python 白盒前端）**：
-  - 交付 `DruckerPrager`（隐式返回映射 + 一致切线刚度）、`FullNewton`/`ModifiedNewton` + `LineSearch` + 自动减步 `Cutback`；
-  - 交付 `crates/control`（`EntityRegistry`、`ModelCatalog`、`ModelMutation` + `preview_mutation`、`diff_snapshots`、`evaluate_target`、`batch_evaluate`）与 `crates/py-sdk`（白盒 `sol_101`/`sol_106`、Eager + Trace、零拷贝 NumPy 与自定义算子）；
-  - **验收（`benchmarks`）**：
-    1. 一致切线刚度数值差分误差 $< 10^{-7}$，单轴/三轴加卸载验证 Newton 二次收敛与平面应变 $\sigma_{33}$；
-    2. **细粒度模型操控与回滚闭环**：按命名实体修改边界条件 → `preview_mutation` Diff 校验 → 重算 → `diff_snapshots` 对比应力变化 → 一键回滚；
-    3. **对标调参 + 发散自愈闭环**：基于 `base_model_snapshot` 热重算与 `batch_evaluate` 反演标定未知材料参数 $E, \nu$ 收敛至目标误差 $< 10^{-4}$；故意触发发散 → 精准诊断反馈 → `SnapshotTree` 分叉并行救援收敛。
+| 阶段 | 本阶段接口与交付 | 退出条件（持续回归前序门禁） |
+|---|---|---|
+| M0 | Workspace、最小 `kernel / kits`、注册与版本骨架、CSC/CSR 校验、`DofOwner` | `cargo check --workspace`、依赖防火墙、非法稀疏输入和版本失效测试。保留既有历史归档 |
+| M1 | 内置 Quad4、Elastic、SPC 消元、`faer_llt`、物理与求解空间分离 | SOL 101 完成组装、求解、位移与反力恢复，解析拉伸、畸变补片和静力平衡通过 |
+| M2 | Tet4/Hex8、RBE2/MPC、三种约束、`faer_lu`、第三方 Krylov、预条件器、AutoSpc 及恢复栈 | 非零支座位移、局部坐标系、MPC、缩放和重排组合恢复。验证零主元、重复约束、非法求解组合及罚函数独立门槛 |
+| M3 | BDF 核心子集、多 SUBCASE、VTU/PVD、CSV、MemoryProbe、事件输出及 Python Eager | 真实 BDF 含 CORD2R、MPC/RBE2 和多工况，验证 ALTER 拦截、只读视图、双弹簧与冷启动对照 |
+| M4 | `control`、命名与目录、变更预览、快照治理、批量试算、预算和对标 | 修改边界后热重算、差异对比与回滚，分支隔离、驱逐、取消、错配拒绝与参数反演 |
+| M5 | SOL 106、DruckerPrager、Full/Modified Newton、LineSearch、Cutback、Python 复合算子与步进 | 单轴和三轴加卸载、平面应变 $\sigma_{33}$、切线及局部收敛阶（M5 弹塑性验证限定均匀应力/应变路径；若新增非均匀弹塑性弯曲/压痕算例，则将 `Quad4/Hex8` 的 B-bar 前置到 M5）。失败减步与直接小步基线一致，验证分支重试 |
+| M6 | Tri3、Quad8/Tet10/Hex20、适用单元的 B-bar、分区平滑、双向 INP 与 `rdeck`、Traceable/Portable、TUI | 跨格式独立等价验证、网格加密、无 Python 重放及回调拒绝、DAG 通信顺序、MockMultiRank Halo 和归约验证 |
+
+### 7.2 门禁与数学定义
+
+- **协议**检查依赖方向、版本兼容、属性协商、数据布局与诊断。**数学**检查张量、稀疏运算、残差、变换恢复和本构导数。**物理**检查解析解、平衡、网格收敛和路径响应。**工程**检查回滚、复现、取消、内存和性能。每个新增算例记录输入、参考解、误差定义、容差及适用条件。
+- 下列公式固定比较口径。新增算例参数、网格和阈值为**建议基线**，须在对应里程碑以独立参考解校验后固化到测试数据，不能按单次实测结果放宽。不同单位的量分开评分，出现非有限值直接失败。
+
+#### M1 解析解、补片与平衡
+
+1. 取单位厚度平面应力正方形，边长 $L$，左边 $u_x=0$，左下角 $u_y=0$，右边施加均布拉应力 $t$，其余自由。对各向同性线弹性材料，校验 $u_x=tx/E$、$u_y=-\nu ty/E$、$\sigma_{xx}=t$，左边合反力为 $-tL$。必须包含自由未知量。
+2. 补片在 $2\times2$ Quad4 网格上将中心节点移动 $(0.1L,-0.05L)$，验证正雅可比。边界施加非零仿射场 $u^*=Ax+b$，内部自由，覆盖正应变与纯剪切。对节点位移和积分点应力分别计算 $e_q=\max_i\|q_i-q_i^*\|_2/\max(\max_i\|q_i^*\|_2,q_0)$，$q_0>0$ 为预先指定的同量纲参考尺度。良态直接法补片目标 $e_q<10^{-12}$，M2 起扩展到 3D。
+3. 在统一全局坐标系取固定矩心 $O$。令 $F_i$ 为全部外力和恢复的支座反力，$m_i=(x_i-O)\times F_i+M_i$ 含外加力偶与支承力矩。分别计算
+
+$$
+e_F=\frac{\|\sum_i F_i\|_2}{\max(F_0,\sum_i\|F_i\|_2)},\qquad
+e_M=\frac{\|\sum_i m_i\|_2}{\max(F_0L_0,\sum_i(\|(x_i-O)\times F_i\|_2+\|M_i\|_2))}.
+$$
+
+$F_0,L_0>0$ 为算例预设的特征力、长度，零载荷时使用同一尺度。补片目标 $\max(e_F,e_M)<10^{-11}$。线性求解另报变换系统后向误差 $\|Ax-b\|_\infty/(\|A\|_\infty\|x\|_\infty+\|b\|_\infty)$，分母为零且残差为零时记零。混合量纲系统先按预设尺度无量纲化。
+
+#### M2–M4 约束、缓存和反演
+
+- **精确约束**分别比较 Elimination 与 Lagrange 的全空间位移、支反力和 $Cu-g$，良态小模型按 L1。独立考核物理平衡与线性后向误差。求解器对照使用相同约束算法和同一组尺度。
+- **罚函数**固定约束行尺度，令 $v(\alpha)=\|Cu_\alpha-g\|_\infty$。在非零约束反力且舍入误差未主导的区间，验证 $\log_{10}(v(\alpha)/v(10\alpha))$ 接近 1。建议以 $K=C=f=1,g=0$、$\alpha=10^3,10^4,10^5$ 为基线，斜率在 $[0.95,1.05]$，$v(10^4)\le10^{-4}$。另用 $K=I_2,C=[1,0]$ 验证条件数 $1+\alpha$ 超过算例阈值时告警。
+- **缓存**用刚度 1 和 2 的三节点串联弹簧，中间节点承受单位力。固定左端、右端分别得到中间位移 1 和 0.5。M3 独立工况、M4 热变更与快照分叉均须与冷启动一致，另验证仅改变线性外载时复用分解。
+- **参数反演**采用已知 $E^*,\nu^*$ 的合成测量，至少包含轴向与横向独立响应。对参数和观测无量纲化，先验证局部灵敏度矩阵两列线性独立且条件数在算例限值内。参数误差 $\max(|E/E^*-1|,|\nu-\nu^*|)$ 与归一化观测 RMSE 分别要求小于 $10^{-4}$。不可辨识时单独报告，不用低观测误差替代参数验证。
+
+#### M5–M6 导数、Newton 与网格收敛
+
+- **张量与一致切线**在无量纲坐标上取 $h_i=\epsilon_{\rm mach}^{1/3}\max(1,|x_i|)$，用中心差分逐列构造 $D_h$，检查 $\|D-D_h\|_F/\max(1,\|D_h\|_F)$。光滑张量不变量导数目标 $<10^{-8}$，一致切线目标 $<10^{-7}$。正负扰动从同一已提交状态出发。重特征值处单独验证不变量或子空间，屈服角点与分支切换用单侧检验。
+- **Newton**仅在光滑解附近、切线一致且非奇异、线性求解足够准确、接受完整步长的 Full Newton 上验证二次收敛。对连续三次严格下降且高于舍入噪声的无量纲残差 $r_k$，估算 $p_k=\log(r_{k+1}/r_k)/\log(r_k/r_{k-1})$，建议在预设局部区间验证 $p_k\ge1.8$。样本不足单列，Modified Newton 及减步段不套用该门槛。
+- **Kirsch 与悬臂梁**固定有限域和解析边界。Kirsch 取孔半径 $a$、外半径 $5a$ 的四分之一圆环，孔壁自由、切边对称、外弧施加解析牵引，并采用**极坐标结构化曲边等参加密**（保证 Serendipity `Quad8` 在曲边网格上保持渐近平行四边形性质与 $O(h^3)$ 理论阶）。梁算例采用与所选二维弹性解析解一致的端部边界。对形状规则且几何误差受控的网格取 $h,h/2,h/4,h/8$，计算位移 $L^2$ 误差和能量误差 $(\int_\Omega \Delta\varepsilon^T D\Delta\varepsilon\,d\Omega)^{1/2}$。用 $\log_2(e_h/e_{h/2})$ 取最后两段的较小值，光滑解的一次单元建议分别至少 1.8 和 0.9，二次单元至少 2.7 和 1.8。
+
+### 7.3 Golden 考题验证集与三级容差规范（`crates/benchmarks/golden/`）
+
+Golden 等级描述参考数据可比性，四类门禁描述验证内容。M1 先用内置模型和独立解析断言，M3 接入文件算例，M4 起通过 `crates/control::evaluate_target` 共用对标口径，保留独立解析基准。每题保存 `model.bdf` 或 `.inp`、`golden.json`、来源版本、复用许可、参考上下文与固定容差。下列来源为候选，逐例核验后入库。
+
+- **公开开源考题来源（按阶段精选抽样入库）**：
+  - **`SteveDoyle2/pyNastran`**（`models/` 与 `bdf/test/`）：真实 `.bdf` 语法边界 + 自带 `.f06`/`.op2` 参考结果（`SOL 101`）；
+  - **`MystranSolver/MYSTRAN_Validation`**：标准 `.bdf`/`.dat` + 基线输出（`SOL 101`/`103`/`105`、`RBE2`/`MPC`/`CORD2R`）；
+  - **`nasa/NASTRAN-95`**（`inp/` + `demoout/`）：130+ 原版 NASA NASTRAN 演示与测试题及官方输出；
+  - **`smdogroup/tacs`**（`examples/`）：航空加筋板与 CRM 机翼盒段 `.bdf`（v0.2 壳/梁与优化压测）；
+  - **`dnvgl/ExtFEMIO`**：`.bdf` 卡片语法边界最小测试集；
+  - **`Dhondtguido/CalculiX`**（`test/`）：600+ 标准 `.inp` + `.dat.ref`（同时验证 `.inp`、`SOL 106` 弹塑性及 `.bdf ↔ .inp` 互转）；
+  - **NAFEMS 公开基准题**：按公开几何/载荷自建干净 `.bdf`（`LE1`/`LE10`/`LE11`/Lamé/Kirsch，避免复制受版权保护商业网格）。
+- **本地私有商业算例挂载（不入 git）**：通过环境变量 `RUSTULATION_GOLDEN_DIR` 自动加载本机商业 NASTRAN `tpl` 或私有工程 `.bdf` + 提取的 `golden.json`，保持公开仓库版权纯净。
+- **三级分层容差**。每个字段预设同量纲的正绝对容差 $a$ 和相对容差 $r$，逐项要求 $|q-q^*|\le a+r|q^*|$。零参考量按绝对容差评分，单列最大绝对偏差，MaxRelErr 仅统计高于预设参考下限的项，无有效项时标记不适用。
+  - **L1 数学精确层**。良态精确基准的无量纲误差目标 $<10^{-11}$，补片按第 7.2 节更严格的专项指标。跨格式只在无损且公式相同的可比字段上使用 L1。
+  - **L2 同公式求解器对照层**。相同单元公式和积分阶次下，按外部编号及完整上下文对标 MYSTRAN / CalculiX 位移和反力，按字段选定 $10^{-6}$ 至 $10^{-4}$ 的相对容差。
+  - **L3 NAFEMS / 商业工程参考层**。按题目与文献明确的输出口径确定工程容差（通常 $1\%$ 至 $5\%$），另验网格加密趋势。不得用该层放宽精确约束、求解残差或物理平衡门槛。
