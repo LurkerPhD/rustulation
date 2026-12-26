@@ -15,16 +15,22 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from bdf_gate import (  # noqa: E402
     GOLDEN_STATUS_EXACT,
+    GOLDEN_STATUS_L3_ENGINEERING,
     GOLDEN_STATUS_MISMATCH,
+    GOLDEN_STATUS_NO_DISP_IN_REF,
+    GOLDEN_STATUS_NO_EIGEN_IN_REF,
     GOLDEN_STATUS_NO_REF,
     GOLDEN_STATUS_PARTIAL_COVERAGE,
     GOLDEN_STATUS_UNMATCHED,
     classify_golden_check,
     compare_against_baseline,
     compare_displacement_tables,
+    compare_eigenvalues,
     make_no_ref_check,
     parse_f06_displacements,
     parse_f06_displacements_text,
+    parse_f06_eigenvalues,
+    parse_f06_eigenvalues_text,
     parse_fortran_float,
     parse_op2_oug_bytes,
 )
@@ -417,9 +423,12 @@ def test_clean_passing_baseline_with_non_rigid_mpc_and_negative_tests() -> None:
     assert gate["gate_passed"] is True
     assert gate["golden_summary"] == {
         GOLDEN_STATUS_EXACT: 2,
+        GOLDEN_STATUS_L3_ENGINEERING: 0,
         GOLDEN_STATUS_PARTIAL_COVERAGE: 0,
         GOLDEN_STATUS_MISMATCH: 0,
         GOLDEN_STATUS_UNMATCHED: 0,
+        GOLDEN_STATUS_NO_DISP_IN_REF: 0,
+        GOLDEN_STATUS_NO_EIGEN_IN_REF: 0,
         GOLDEN_STATUS_NO_REF: 1,
     }
     assert gate["negative_tests"] == {
@@ -452,3 +461,282 @@ def test_real_corpus_3digit_f06_parses_all_8_nodes_if_present() -> None:
     assert parsed[1][3][1][1] == pytest.approx(5.0e-70, rel=1e-12)
     assert parsed[1][4][1][0] == pytest.approx(-2.004574e-105, rel=1e-12)
     assert math.isfinite(parsed[1][8][1][2])
+
+
+# ---------------------------------------------------------------------------
+# 6. F06 Real Eigenvalue Parsing (MYSTRAN & MSC SOL 103 / SOL 105)
+# ---------------------------------------------------------------------------
+
+SYNTHETIC_MYSTRAN_MODAL_F06 = """\
+ECHO: SUBCASE 99
+                                            R E A L   E I G E N V A L U E S
+    MODE  EXTRACTION      EIGENVALUE           RADIANS              CYCLES            GENERALIZED         GENERALIZED
+   NUMBER   ORDER                                                                        MASS              STIFFNESS
+
+        1       1       -2.808731-105*       5.299746E-53        8.434808-106        1.000000E+00       -2.808731-105
+        2       2        1.881872E-11        4.338055E-06        6.904230E-07        1.000000E+00        1.881872E-11
+        3       3        1.379829E+05        3.714605E+02        5.911978E+01        1.000000E+00        1.379829E+05
+        4       4        8.892320E+05        9.429910E+02        1.500817E+02        1.000000E+00        8.892320E+05
+
+ *INFORMATION: ASTERISK INDICATES        1 NEGATIVE EIGENVALUES.
+ >> LINK  5 END
+"""
+
+SYNTHETIC_MSC_MULTISUBCASE_BUCKLING_F06 = """\
+1    MSC.NASTRAN JOB                                                        PAGE    16
+0                                                                           SUBCASE 3
+                                              R E A L   E I G E N V A L U E S
+   MODE    EXTRACTION      EIGENVALUE            RADIANS             CYCLES            GENERALIZED         GENERALIZED
+    NO.       ORDER                                                                       MASS              STIFFNESS
+        1         1        3.253166E+07        5.703653E+03        9.077646E+02        2.942814E-03        9.573463E+04
+        2         2       -5.242295E+07        7.240369E+03        1.152341E+03       -9.260720E-03        4.854743E+05
+1    MSC.NASTRAN JOB                                                        PAGE    26
+0                                                                           SUBCASE 4
+                                              R E A L   E I G E N V A L U E S
+   MODE    EXTRACTION      EIGENVALUE            RADIANS             CYCLES            GENERALIZED         GENERALIZED
+    NO.       ORDER                                                                       MASS              STIFFNESS
+        1         1        1.084389E+07        3.293006E+03        5.240982E+02        1.000000E+00        1.084389E+07
+"""
+
+SYNTHETIC_MYSTRAN_BUCKLING_F06 = """\
+ OUTPUT FOR SUBCASE        2
+
+
+                                            R E A L   E I G E N V A L U E S
+                                      (subcase       2 buckling load factors)
+
+                                         MODE  EXTRACTION      EIGENVALUE
+                                        NUMBER   ORDER
+
+                                             1       1        1.714351E-03
+                                             2       2        1.714351E-03
+
+ >> LINK  4 END
+ OUTPUT FOR SUBCASE        4
+
+
+                                            R E A L   E I G E N V A L U E S
+                                      (subcase       4 buckling load factors)
+
+                                         MODE  EXTRACTION      EIGENVALUE
+                                        NUMBER   ORDER
+
+                                             1       1        5.714503-104
+
+ >> LINK  4 END
+"""
+
+
+def test_parse_f06_eigenvalues_mystran_modal_omitted_e_and_negative_asterisk(
+    tmp_path: Path,
+) -> None:
+    f06_file = tmp_path / "modal.F06"
+    f06_file.write_text(SYNTHETIC_MYSTRAN_MODAL_F06, encoding="latin-1")
+
+    parsed = parse_f06_eigenvalues(f06_file)
+    # ECHO: SUBCASE 99 must be ignored; defaults to subcase 1
+    assert list(parsed.keys()) == [1]
+    rows = parsed[1]
+    assert len(rows) == 4
+
+    # Mode 1 has trailing '*' and 3-digit omitted-E exponents
+    assert rows[0][0] == 1
+    assert rows[0][1] == pytest.approx(-2.808731e-105, rel=1e-12)
+    assert rows[0][2] == pytest.approx(5.299746e-53, rel=1e-12)
+    assert rows[0][3] == pytest.approx(8.434808e-106, rel=1e-12)
+
+    assert rows[1][0] == 2
+    assert rows[1][3] == pytest.approx(6.904230e-07, rel=1e-12)
+    assert rows[2][0] == 3
+    assert rows[2][3] == pytest.approx(59.11978, rel=1e-12)
+    assert rows[3][0] == 4
+    assert rows[3][3] == pytest.approx(150.0817, rel=1e-12)
+
+
+def test_parse_f06_eigenvalues_msc_and_mystran_multisubcase_sol105() -> None:
+    msc = parse_f06_eigenvalues_text(SYNTHETIC_MSC_MULTISUBCASE_BUCKLING_F06)
+    assert sorted(msc.keys()) == [3, 4]
+    assert len(msc[3]) == 2
+    assert msc[3][0][1] == pytest.approx(3.253166e7, rel=1e-12)
+    assert msc[3][1][1] == pytest.approx(-5.242295e7, rel=1e-12)
+    assert msc[3][1][3] == pytest.approx(1.152341e3, rel=1e-12)
+    assert len(msc[4]) == 1
+    assert msc[4][0][1] == pytest.approx(1.084389e7, rel=1e-12)
+
+    mystran = parse_f06_eigenvalues_text(SYNTHETIC_MYSTRAN_BUCKLING_F06)
+    assert sorted(mystran.keys()) == [2, 4]
+    assert len(mystran[2]) == 2
+    assert mystran[2][0] == (1, pytest.approx(1.714351e-3, rel=1e-12), None, None)
+    assert mystran[4][0][0] == 1
+    assert mystran[4][0][1] == pytest.approx(5.714503e-104, rel=1e-12)
+    assert mystran[4][0][2] is None
+    assert mystran[4][0][3] is None
+
+
+def test_parse_f06_eigenvalues_multipage_continuation() -> None:
+    text = """\
+0                                                                           SUBCASE 1
+                                              R E A L   E I G E N V A L U E S
+   MODE    EXTRACTION      EIGENVALUE            RADIANS             CYCLES            GENERALIZED         GENERALIZED
+    NO.       ORDER                                                                       MASS              STIFFNESS
+        1         1        1.000000E+02        1.000000E+01        1.591549E+00        1.000000E+00        1.000000E+02
+        2         2        4.000000E+02        2.000000E+01        3.183099E+00        1.000000E+00        4.000000E+02
+1    MSC.NASTRAN JOB                                                        PAGE     2
+0                                                                           SUBCASE 1
+                                              R E A L   E I G E N V A L U E S
+   MODE    EXTRACTION      EIGENVALUE            RADIANS             CYCLES            GENERALIZED         GENERALIZED
+    NO.       ORDER                                                                       MASS              STIFFNESS
+        3         3        9.000000E+02        3.000000E+01        4.774648E+00        1.000000E+00        9.000000E+02
+"""
+    parsed = parse_f06_eigenvalues_text(text)
+    assert list(parsed.keys()) == [1]
+    assert [r[0] for r in parsed[1]] == [1, 2, 3]
+    assert parsed[1][2][3] == pytest.approx(4.774648, rel=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 7. Eigenvalue Comparison & NO_DISP_IN_REF / NO_EIGEN_IN_REF Distinction
+# ---------------------------------------------------------------------------
+
+def test_compare_eigenvalues_exact_and_rigid_body_zero_modes() -> None:
+    ref = parse_f06_eigenvalues_text(SYNTHETIC_MYSTRAN_MODAL_F06)
+    # Modes 1 & 2 are rigid-body zero modes (|ref_hz| < 1e-3); computed ~0.0 and 5e-4 Hz <= 1e-2 Hz
+    computed = {1: [0.0, 5.0e-4, 59.11978, 150.0817]}
+    res = compare_eigenvalues(computed, ref, quantity="cycles_hz", ref_path="modal.F06")
+    assert res["status"] == GOLDEN_STATUS_EXACT
+    assert res["golden_status"] == GOLDEN_STATUS_EXACT
+    assert res["matched_modes"] == 4
+    assert res["expected_ref_modes"] == 4
+    assert res["rigid_body_modes_checked"] == 2
+    assert res["max_rigid_body_abs_err"] == pytest.approx(abs(5.0e-4 - 6.904230e-07), rel=1e-6)
+    assert res["max_rel_err"] <= 1e-4
+    assert classify_golden_check(res) == GOLDEN_STATUS_EXACT
+
+    # Rigid-body zero mode drifting to 0.05 Hz (> 1e-2 Hz) must fail as MISMATCH
+    computed_bad_rb = {1: [0.05, 0.0, 59.11978, 150.0817]}
+    res_bad_rb = compare_eigenvalues(computed_bad_rb, ref, quantity="cycles_hz", ref_path="modal.F06")
+    assert res_bad_rb["status"] == GOLDEN_STATUS_MISMATCH
+    assert res_bad_rb["golden_status"] == "rigid_body_mismatch"
+    assert classify_golden_check(res_bad_rb) == GOLDEN_STATUS_MISMATCH
+
+
+def test_compare_eigenvalues_l3_engineering_mismatch_partial_and_no_eigen() -> None:
+    ref = {
+        1: [
+            (1, 100.0, 10.0, 10.0),
+            (2, 400.0, 20.0, 20.0),
+            (3, 900.0, 30.0, 30.0),
+        ]
+    }
+
+    # 2% relative error -> L3_ENGINEERING
+    res_l3 = compare_eigenvalues({1: [10.0, 20.4, 30.0]}, ref, quantity="cycles_hz")
+    assert res_l3["status"] == GOLDEN_STATUS_L3_ENGINEERING
+    assert res_l3["max_rel_err"] == pytest.approx(0.02, rel=1e-12)
+    assert classify_golden_check(res_l3) == GOLDEN_STATUS_L3_ENGINEERING
+
+    # 8% relative error -> MISMATCH
+    res_mis = compare_eigenvalues({1: [10.0, 21.6, 30.0]}, ref, quantity="cycles_hz")
+    assert res_mis["status"] == GOLDEN_STATUS_MISMATCH
+    assert res_mis["max_rel_err"] == pytest.approx(0.08, rel=1e-12)
+    assert classify_golden_check(res_mis) == GOLDEN_STATUS_MISMATCH
+
+    # Only 2 of 3 modes computed -> PARTIAL_COVERAGE (rejected by regression gate!)
+    res_part = compare_eigenvalues({1: [10.0, 20.0]}, ref, quantity="cycles_hz")
+    assert res_part["status"] == GOLDEN_STATUS_PARTIAL_COVERAGE
+    assert res_part["matched_modes"] == 2
+    assert res_part["expected_ref_modes"] == 3
+    assert classify_golden_check(res_part) == GOLDEN_STATUS_PARTIAL_COVERAGE
+
+    base = [{"id": "modal_partial", "status": "FAIL_CLOSED_UNSUPPORTED_PHYSICS"}]
+    cur = [{"id": "modal_partial", "status": "PASS_SOLVE", "golden_check": res_part}]
+    gate = compare_against_baseline(cur, {"results": base})
+    assert gate["gate_passed"] is False
+    assert any(f["reason"] == "golden_partial_coverage" for f in gate["absolute_quality_failures"])
+
+    # Empty reference F06 -> NO_EIGEN_IN_REF (not UNMATCHED)
+    res_no_eig = compare_eigenvalues({1: [10.0, 20.0, 30.0]}, {}, quantity="cycles_hz")
+    assert res_no_eig["status"] == GOLDEN_STATUS_NO_EIGEN_IN_REF
+    assert classify_golden_check(res_no_eig) == GOLDEN_STATUS_NO_EIGEN_IN_REF
+
+    # Missing subcase when reference has subcase 1 -> UNMATCHED (no silent fallback)
+    res_miss_sc = compare_eigenvalues(
+        {2: [10.0, 20.0, 30.0]}, ref, quantity="cycles_hz", requested_subcases=[2]
+    )
+    assert res_miss_sc["status"] == GOLDEN_STATUS_UNMATCHED
+    assert res_miss_sc["golden_status"] == "missing_subcase"
+    assert res_miss_sc["missing_subcases"] == [2]
+
+    # Explicit preload_subcase_map resolves older MYSTRAN SOL 105 `(subcase 1 buckling load factors)`
+    buck_ref = {1: [(1, 102.8085, None, None), (2, 925.3381, None, None)]}
+    res_buck = compare_eigenvalues(
+        {2: [102.808466, 925.33806]},
+        buck_ref,
+        quantity="eigenvalue",
+        requested_subcases=[2],
+        preload_subcase_map={2: 1},
+    )
+    assert res_buck["status"] == GOLDEN_STATUS_EXACT
+    assert res_buck["matched_via_preload_subcase"] == {2: 1}
+
+
+def test_no_disp_in_ref_distinguished_from_genuine_unmatched() -> None:
+    computed = {1: {1: [0.0, 0.0, 0.0], 2: [1.0e-3, 0.0, 0.0]}}
+    # Empty reference displacement table (e.g. ESE-only OP2 or MYSTRAN error F06) -> NO_DISP_IN_REF
+    res_empty = compare_displacement_tables(
+        computed, {}, requested_subcases=[1], model_nodes=2, ref_kind="op2", ref_path="cantilever_ese.op2"
+    )
+    assert res_empty["status"] == GOLDEN_STATUS_NO_DISP_IN_REF
+    assert res_empty["golden_status"] == "no_disp_table"
+    assert classify_golden_check(res_empty) == GOLDEN_STATUS_NO_DISP_IN_REF
+
+    # Reference with subcase 1 when subcase 2 is requested -> genuine UNMATCHED
+    ref_sc1 = {1: {1: [0.0, 0.0, 0.0], 2: [1.0e-3, 0.0, 0.0]}}
+    res_unm = compare_displacement_tables(
+        {2: computed[1]}, ref_sc1, requested_subcases=[2], model_nodes=2
+    )
+    assert res_unm["status"] == GOLDEN_STATUS_UNMATCHED
+    assert classify_golden_check(res_unm) == GOLDEN_STATUS_UNMATCHED
+
+    # A PASS_SOLVE deck with NO_DISP_IN_REF does NOT fail absolute quality gate
+    base = [{"id": "cantilever_ese", "status": "FAIL_CLOSED_UNSUPPORTED_PHYSICS"}]
+    cur = [{
+        "id": "cantilever_ese",
+        "status": "PASS_SOLVE",
+        "max_backward_error": 1e-16,
+        "max_eq_force_error": 1e-15,
+        "max_eq_moment_error": 1e-15,
+        "golden_check": res_empty,
+    }]
+    gate = compare_against_baseline(cur, {"results": base})
+    assert gate["gate_passed"] is True
+    assert gate["golden_summary"][GOLDEN_STATUS_NO_DISP_IN_REF] == 1
+
+
+def test_real_corpus_eigenvalue_f06s_if_present() -> None:
+    mystran_buck = (
+        SCRIPTS_DIR.parent
+        / "docs/ignore/open_bdf_corpus/repos/MYSTRAN_Validation/reference_mystran/vic/2/"
+        "NAS B30 beam thermal stress.F06"
+    )
+    mystran_modal = (
+        SCRIPTS_DIR.parent
+        / "docs/ignore/open_bdf_corpus/repos/MYSTRAN_Validation/reference_mystran/Benchmark/"
+        "EB-BAR-FF-LANCZOS-MODE-2-DPB.F06"
+    )
+    if not mystran_buck.is_file() or not mystran_modal.is_file():
+        pytest.skip("Local private corpus not present")
+
+    buck = parse_f06_eigenvalues(mystran_buck)
+    assert list(buck.keys()) == [2]
+    assert len(buck[2]) == 2
+    assert buck[2][0][1] == pytest.approx(1.714351e-3, rel=1e-12)
+    assert buck[2][0][3] is None
+
+    modal = parse_f06_eigenvalues(mystran_modal)
+    assert list(modal.keys()) == [1]
+    assert len(modal[1]) == 5
+    # Mode 1 has MYSTRAN negative-eigenvalue trailing '*'
+    assert modal[1][0][1] == pytest.approx(-2.808731e-11, rel=1e-12)
+    assert modal[1][0][3] == pytest.approx(8.434808e-7, rel=1e-12)
+    assert modal[1][2][3] == pytest.approx(59.11978, rel=1e-12)

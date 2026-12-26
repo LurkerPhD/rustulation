@@ -2,11 +2,13 @@
 """Canonical pure-Python (stdlib-only) BDF golden parser & zero-regression gate.
 
 Implements:
-- Fortran float & F06 displacement table parsing (including omitted-`E` 3-digit
-  exponents such as `7.517151-106`, `-2.004574-105`, `1.234+102`).
+- Fortran float & F06 displacement and real eigenvalue table parsing (including
+  omitted-`E` 3-digit exponents such as `7.517151-106`, `-2.004574-105`,
+  `1.234+102`, and MYSTRAN negative-eigenvalue `*` markers).
 - Multi-subcase OP2 OUGV1/OUG1 displacement table parsing.
-- Strict per-subcase & node-coverage golden comparison with explicit category
-  reporting (`EXACT`, `PARTIAL_COVERAGE`, `MISMATCH`, `UNMATCHED`, `NO_REF`)
+- Strict per-subcase & node/mode-coverage golden comparison with explicit
+  category reporting (`EXACT`, `L3_ENGINEERING`, `PARTIAL_COVERAGE`,
+  `MISMATCH`, `UNMATCHED`, `NO_DISP_IN_REF`, `NO_EIGEN_IN_REF`, `NO_REF`)
   and no silent fallback when a requested subcase is missing.
 - Absolute quality gate on every `PASS_SOLVE` deck (both existing and newly
   unlocked), lost-reference / coverage-drop detection, and mode-aware expected
@@ -26,16 +28,22 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 GOLDEN_STATUS_EXACT = "EXACT"
+GOLDEN_STATUS_L3_ENGINEERING = "L3_ENGINEERING"
 GOLDEN_STATUS_PARTIAL_COVERAGE = "PARTIAL_COVERAGE"
 GOLDEN_STATUS_MISMATCH = "MISMATCH"
 GOLDEN_STATUS_UNMATCHED = "UNMATCHED"
+GOLDEN_STATUS_NO_DISP_IN_REF = "NO_DISP_IN_REF"
+GOLDEN_STATUS_NO_EIGEN_IN_REF = "NO_EIGEN_IN_REF"
 GOLDEN_STATUS_NO_REF = "NO_REF"
 
 GOLDEN_CATEGORIES: tuple[str, ...] = (
     GOLDEN_STATUS_EXACT,
+    GOLDEN_STATUS_L3_ENGINEERING,
     GOLDEN_STATUS_PARTIAL_COVERAGE,
     GOLDEN_STATUS_MISMATCH,
     GOLDEN_STATUS_UNMATCHED,
+    GOLDEN_STATUS_NO_DISP_IN_REF,
+    GOLDEN_STATUS_NO_EIGEN_IN_REF,
     GOLDEN_STATUS_NO_REF,
 )
 
@@ -46,6 +54,10 @@ DEFAULT_EQ_ABS_TOL = 1e-6
 DEFAULT_EQ_REL_FACTOR = 10.0
 DEFAULT_GOLDEN_ABS_TOL = 1e-4
 DEFAULT_GOLDEN_REL_FACTOR = 5.0
+DEFAULT_EIGEN_EXACT_TOL = 1e-4
+DEFAULT_EIGEN_L3_TOL = 0.05
+DEFAULT_RIGID_BODY_REF_TOL_HZ = 1e-3
+DEFAULT_RIGID_BODY_ABS_TOL_HZ = 1e-2
 
 # ---------------------------------------------------------------------------
 # Fortran Float & F06 / OP2 Displacement Parsers
@@ -72,6 +84,22 @@ _DISP_END_TOKENS = (
     "S T R E S S",
     "F O R C E S",
     "L O A D",
+)
+
+_EIGEN_HEADER_RE = re.compile(r"R\s+E\s+A\s+L\s+E\s+I\s+G\s+E\s+N\s+V\s+A\s+L\s+U\s+E\s+S")
+_BUCKLING_SUBCASE_RE = re.compile(r"\(\s*subcase\s+(\d+)\s+buckling\b", re.IGNORECASE)
+_EIGEN_7_ROW_RE = re.compile(
+    rf"^\s*(\d+)\s+(\d+)\s+{_FORTRAN_FLOAT_PAT}\*?\s+"
+    rf"{_FORTRAN_FLOAT_PAT}\s+{_FORTRAN_FLOAT_PAT}\s+"
+    rf"{_FORTRAN_FLOAT_PAT}\s+{_FORTRAN_FLOAT_PAT}\s*$"
+)
+_EIGEN_6_ROW_RE = re.compile(
+    rf"^\s*(\d+)\s+{_FORTRAN_FLOAT_PAT}\*?\s+"
+    rf"{_FORTRAN_FLOAT_PAT}\s+{_FORTRAN_FLOAT_PAT}\s+"
+    rf"{_FORTRAN_FLOAT_PAT}\s+{_FORTRAN_FLOAT_PAT}\s*$"
+)
+_EIGEN_3_ROW_RE = re.compile(
+    rf"^\s*(\d+)\s+(\d+)\s+{_FORTRAN_FLOAT_PAT}\*?\s*$"
 )
 
 
@@ -129,6 +157,101 @@ def parse_f06_displacements(
     path = Path(f06_path)
     text = path.read_text(encoding="latin-1", errors="replace")
     return parse_f06_displacements_text(text)
+
+
+def parse_f06_eigenvalues_text(
+    text: str,
+) -> dict[int, list[tuple[int, float, float | None, float | None]]]:
+    """Parse MYSTRAN, MSC/NX Nastran, NASTRAN-95, or CoFE F06 `REAL EIGENVALUES` tables.
+
+    Returns a mapping `subcase_id -> [(mode_no, eigenvalue, radians, cycles_hz), ...]`.
+    For MYSTRAN 3-column SOL 105 buckling tables (which omit RADIANS and CYCLES),
+    `radians` and `cycles_hz` are `None`. Handles Fortran 3-digit omitted-`E`
+    exponents, MYSTRAN negative-eigenvalue `*` markers, multi-page table
+    continuations, and multi-subcase SOL 105 outputs.
+    """
+    results: dict[int, list[tuple[int, float, float | None, float | None]]] = {}
+    cur_sc = 1
+    in_eigen = False
+    block: list[tuple[int, float, float | None, float | None]] = []
+
+    def flush_block() -> None:
+        nonlocal block
+        if not block:
+            return
+        prev = results.get(cur_sc)
+        if not prev:
+            results[cur_sc] = list(block)
+        elif block[0][0] > prev[-1][0]:
+            # Multi-page continuation of the same subcase eigenvalue table
+            prev.extend(block)
+        else:
+            # Post-augmentation replacement table starting back at mode 1
+            results[cur_sc] = list(block)
+        block = []
+
+    for line in text.splitlines():
+        if line.lstrip().startswith("ECHO:"):
+            continue
+        if in_eigen:
+            m_buck_sc = _BUCKLING_SUBCASE_RE.search(line)
+            if m_buck_sc and not block:
+                cur_sc = int(m_buck_sc.group(1))
+                continue
+            m7 = _EIGEN_7_ROW_RE.match(line)
+            if m7:
+                block.append((
+                    int(m7.group(1)),
+                    parse_fortran_float(m7.group(3)),
+                    parse_fortran_float(m7.group(4)),
+                    parse_fortran_float(m7.group(5)),
+                ))
+                continue
+            m6 = _EIGEN_6_ROW_RE.match(line)
+            if m6:
+                block.append((
+                    int(m6.group(1)),
+                    parse_fortran_float(m6.group(2)),
+                    parse_fortran_float(m6.group(3)),
+                    parse_fortran_float(m6.group(4)),
+                ))
+                continue
+            m3 = _EIGEN_3_ROW_RE.match(line)
+            if m3:
+                block.append((
+                    int(m3.group(1)),
+                    parse_fortran_float(m3.group(3)),
+                    None,
+                    None,
+                ))
+                continue
+            if block and line.strip():
+                flush_block()
+                in_eigen = False
+                # Fall through so a new SUBCASE or header on this line is processed
+
+        m_sc = _SUBCASE_RE.search(line)
+        if m_sc and "SUBCASE" in line:
+            flush_block()
+            in_eigen = False
+            cur_sc = int(m_sc.group(1))
+            continue
+        if _EIGEN_HEADER_RE.search(line):
+            flush_block()
+            in_eigen = True
+            continue
+
+    flush_block()
+    return {sc: rows for sc, rows in results.items() if rows}
+
+
+def parse_f06_eigenvalues(
+    f06_path: Path | str,
+) -> dict[int, list[tuple[int, float, float | None, float | None]]]:
+    """Parse MYSTRAN, MSC/NX Nastran, NASTRAN-95, or CoFE F06/out eigenvalue tables."""
+    path = Path(f06_path)
+    text = path.read_text(encoding="latin-1", errors="replace")
+    return parse_f06_eigenvalues_text(text)
 
 
 def _is_git_lfs_pointer(raw: bytes) -> bool:
@@ -280,7 +403,7 @@ def compare_displacement_tables(
             "mode": mode,
             "ref_kind": ref_kind,
             "ref_path": ref_path,
-            "status": GOLDEN_STATUS_UNMATCHED,
+            "status": GOLDEN_STATUS_NO_DISP_IN_REF,
             "golden_status": "no_disp_table",
             "requested_subcases": req_scs,
             "matched_subcases": [],
@@ -438,12 +561,283 @@ def compare_displacement_tables(
     return out
 
 
+def compare_eigenvalues(
+    computed_by_subcase: Mapping[int, Sequence[float]],
+    reference_by_subcase: Mapping[int, Sequence[tuple[int, float, float | None, float | None]]],
+    *,
+    quantity: str = "cycles_hz",
+    requested_subcases: Sequence[int] | None = None,
+    preload_subcase_map: Mapping[int, int] | None = None,
+    exact_tol: float = DEFAULT_EIGEN_EXACT_TOL,
+    l3_tol: float = DEFAULT_EIGEN_L3_TOL,
+    rigid_body_ref_tol: float = DEFAULT_RIGID_BODY_REF_TOL_HZ,
+    rigid_body_abs_tol: float = DEFAULT_RIGID_BODY_ABS_TOL_HZ,
+    ref_kind: str = "f06",
+    ref_path: str = "",
+    mode: str = "eigen_mode_by_mode",
+) -> dict[str, Any]:
+    """Compare computed SOL 103 frequencies (Hz) or SOL 105 buckling factors mode-by-mode.
+
+    - `quantity="cycles_hz"` compares against column 4 (`cycles_hz`) of parsed F06 tuples;
+      rigid-body zero modes (`|ref_hz| < rigid_body_ref_tol`, default `1e-3 Hz`) are
+      compared by absolute error (`<= rigid_body_abs_tol`, default `1e-2 Hz`), while
+      elastic modes are compared by relative error `|val - ref| / max(|ref|, 1e-12)`.
+    - `quantity="eigenvalue"` compares against column 2 (`eigenvalue`) of parsed F06 tuples
+      (e.g. SOL 105 buckling load factors) by relative error `|val - ref| / max(|ref|, 1e-12)`.
+    - Never silently falls back to subcase 1 when a requested subcase is missing. For SOL 105
+      decks where older MYSTRAN tagged the buckling table with the preload subcase ID, pass
+      an explicit `preload_subcase_map={buckling_sc: preload_sc}`.
+    - Classifies every result explicitly into `EXACT` (`<= exact_tol`), `L3_ENGINEERING`
+      (`<= l3_tol`), `MISMATCH`, `PARTIAL_COVERAGE`, `NO_EIGEN_IN_REF`, or `UNMATCHED`.
+    """
+    if quantity not in ("cycles_hz", "eigenvalue"):
+        raise ValueError(
+            f"Unsupported eigenvalue quantity {quantity!r}; expected 'cycles_hz' or 'eigenvalue'"
+        )
+
+    req_scs = (
+        sorted({int(sc) for sc in requested_subcases})
+        if requested_subcases is not None
+        else sorted(int(sc) for sc in computed_by_subcase.keys())
+    )
+    if not req_scs:
+        return {
+            "mode": mode,
+            "quantity": quantity,
+            "ref_kind": ref_kind,
+            "ref_path": ref_path,
+            "status": GOLDEN_STATUS_UNMATCHED,
+            "golden_status": "no_requested_subcases",
+            "requested_subcases": [],
+            "matched_subcases": [],
+            "missing_subcases": [],
+            "matched_modes": 0,
+            "expected_ref_modes": 0,
+            "computed_modes": 0,
+        }
+
+    if not reference_by_subcase:
+        return {
+            "mode": mode,
+            "quantity": quantity,
+            "ref_kind": ref_kind,
+            "ref_path": ref_path,
+            "status": GOLDEN_STATUS_NO_EIGEN_IN_REF,
+            "golden_status": "no_eigen_table",
+            "requested_subcases": req_scs,
+            "matched_subcases": [],
+            "missing_subcases": list(req_scs),
+            "matched_modes": 0,
+            "expected_ref_modes": 0,
+            "computed_modes": sum(len(computed_by_subcase.get(sc, ())) for sc in req_scs),
+        }
+
+    # Resolve subcases strictly: exact match first, then explicit preload_subcase_map if supplied
+    resolved_ref_sc: dict[int, int] = {}
+    used_ref_scs: set[int] = set()
+    matched_via_preload: dict[int, int] = {}
+    missing_ref_subcases: list[int] = []
+
+    for sc in req_scs:
+        if sc in reference_by_subcase:
+            resolved_ref_sc[sc] = sc
+            used_ref_scs.add(sc)
+
+    for sc in req_scs:
+        if sc in resolved_ref_sc:
+            continue
+        pre_sc = preload_subcase_map.get(sc) if preload_subcase_map else None
+        if (
+            pre_sc is not None
+            and pre_sc in reference_by_subcase
+            and pre_sc not in used_ref_scs
+        ):
+            resolved_ref_sc[sc] = pre_sc
+            used_ref_scs.add(pre_sc)
+            matched_via_preload[sc] = pre_sc
+        else:
+            missing_ref_subcases.append(sc)
+
+    if missing_ref_subcases:
+        matched_scs = [sc for sc in req_scs if sc in resolved_ref_sc]
+        expected_ref = sum(len(reference_by_subcase[resolved_ref_sc[sc]]) for sc in matched_scs)
+        return {
+            "mode": mode,
+            "quantity": quantity,
+            "ref_kind": ref_kind,
+            "ref_path": ref_path,
+            "status": GOLDEN_STATUS_UNMATCHED,
+            "golden_status": "missing_subcase",
+            "requested_subcases": req_scs,
+            "matched_subcases": matched_scs,
+            "missing_subcases": missing_ref_subcases,
+            "matched_modes": 0,
+            "expected_ref_modes": expected_ref,
+            "computed_modes": sum(len(computed_by_subcase.get(sc, ())) for sc in req_scs),
+        }
+
+    missing_comp_subcases = [sc for sc in req_scs if sc not in computed_by_subcase]
+    if missing_comp_subcases:
+        expected_ref = sum(len(reference_by_subcase[resolved_ref_sc[sc]]) for sc in req_scs)
+        return {
+            "mode": mode,
+            "quantity": quantity,
+            "ref_kind": ref_kind,
+            "ref_path": ref_path,
+            "status": GOLDEN_STATUS_UNMATCHED,
+            "golden_status": "missing_computed_subcase",
+            "requested_subcases": req_scs,
+            "matched_subcases": [sc for sc in req_scs if sc in computed_by_subcase],
+            "missing_subcases": missing_comp_subcases,
+            "matched_modes": 0,
+            "expected_ref_modes": expected_ref,
+            "computed_modes": sum(len(computed_by_subcase.get(sc, ())) for sc in req_scs),
+        }
+
+    max_abs = 0.0
+    max_rel = 0.0
+    max_rb_abs = 0.0
+    rigid_body_modes_checked = 0
+    rigid_body_failed = False
+    matched_modes = 0
+    expected_ref_modes = 0
+    computed_modes = 0
+    non_finite = False
+    worst_mode: dict[str, Any] | None = None
+    worst_score = -1.0
+
+    for sc_id in req_scs:
+        ref_sc_id = resolved_ref_sc[sc_id]
+        comp_vals = [float(x) for x in computed_by_subcase[sc_id]]
+        ref_rows = list(reference_by_subcase[ref_sc_id])
+        raw_ref_vals = [
+            row[3] if quantity == "cycles_hz" else row[1]
+            for row in ref_rows
+        ]
+        if any(v is None for v in raw_ref_vals):
+            return {
+                "mode": mode,
+                "quantity": quantity,
+                "ref_kind": ref_kind,
+                "ref_path": ref_path,
+                "status": GOLDEN_STATUS_NO_EIGEN_IN_REF,
+                "golden_status": "missing_cycles_column",
+                "requested_subcases": req_scs,
+                "matched_subcases": [],
+                "missing_subcases": list(req_scs),
+                "matched_modes": 0,
+                "expected_ref_modes": 0,
+                "computed_modes": sum(len(computed_by_subcase.get(sc, ())) for sc in req_scs),
+            }
+        ref_vals = [float(v) for v in raw_ref_vals if v is not None]
+        computed_modes += len(comp_vals)
+        expected_ref_modes += len(ref_vals)
+        n_pair = min(len(comp_vals), len(ref_vals))
+        matched_modes += n_pair
+
+        for k in range(n_pair):
+            c_val = comp_vals[k]
+            r_val = ref_vals[k]
+            mode_no = int(ref_rows[k][0])
+            if not (math.isfinite(c_val) and math.isfinite(r_val)):
+                non_finite = True
+                continue
+            abs_err = abs(c_val - r_val)
+            if abs_err > max_abs:
+                max_abs = abs_err
+            if quantity == "cycles_hz" and abs(r_val) < rigid_body_ref_tol:
+                rigid_body_modes_checked += 1
+                if abs_err > max_rb_abs:
+                    max_rb_abs = abs_err
+                if abs_err > rigid_body_abs_tol:
+                    rigid_body_failed = True
+                rb_norm = abs_err / max(rigid_body_abs_tol, 1e-12)
+                if rb_norm > worst_score and worst_mode is None:
+                    worst_score = rb_norm
+                    worst_mode = {
+                        "subcase_id": sc_id,
+                        "mode_no": mode_no,
+                        "computed": c_val,
+                        "reference": r_val,
+                        "abs_err": abs_err,
+                        "rel_err": None,
+                        "is_rigid_body": True,
+                    }
+            else:
+                rel_err = abs_err / max(abs(r_val), 1e-12)
+                if rel_err > max_rel:
+                    max_rel = rel_err
+                if rel_err > worst_score:
+                    worst_score = rel_err
+                    worst_mode = {
+                        "subcase_id": sc_id,
+                        "mode_no": mode_no,
+                        "computed": c_val,
+                        "reference": r_val,
+                        "abs_err": abs_err,
+                        "rel_err": rel_err,
+                        "is_rigid_body": False,
+                    }
+
+    if expected_ref_modes == 0:
+        status = GOLDEN_STATUS_NO_EIGEN_IN_REF
+        golden_status = "no_eigen_table"
+    elif non_finite:
+        status = GOLDEN_STATUS_MISMATCH
+        golden_status = "non_finite"
+        max_rel = float("nan")
+    elif matched_modes < expected_ref_modes:
+        status = GOLDEN_STATUS_PARTIAL_COVERAGE
+        golden_status = "partial_coverage"
+    elif rigid_body_failed:
+        status = GOLDEN_STATUS_MISMATCH
+        golden_status = "rigid_body_mismatch"
+    elif max_rel > l3_tol:
+        status = GOLDEN_STATUS_MISMATCH
+        golden_status = "mismatch"
+    elif max_rel > exact_tol:
+        status = GOLDEN_STATUS_L3_ENGINEERING
+        golden_status = "l3_engineering"
+    else:
+        status = GOLDEN_STATUS_EXACT
+        golden_status = GOLDEN_STATUS_EXACT
+
+    out: dict[str, Any] = {
+        "mode": mode,
+        "quantity": quantity,
+        "ref_kind": ref_kind,
+        "ref_path": ref_path,
+        "status": status,
+        "golden_status": golden_status,
+        "requested_subcases": req_scs,
+        "matched_subcases": list(req_scs),
+        "missing_subcases": [],
+        "matched_modes": matched_modes,
+        "expected_ref_modes": expected_ref_modes,
+        "computed_modes": computed_modes,
+        "missing_modes": max(expected_ref_modes - matched_modes, 0),
+        "coverage_ratio": (
+            matched_modes / expected_ref_modes if expected_ref_modes > 0 else 0.0
+        ),
+        "rigid_body_modes_checked": rigid_body_modes_checked,
+        "max_rigid_body_abs_err": max_rb_abs,
+        "max_abs_err": max_abs,
+        "max_rel_err": max_rel if math.isfinite(max_rel) else None,
+    }
+    if matched_via_preload:
+        out["matched_via_preload_subcase"] = matched_via_preload
+    if worst_mode is not None:
+        out["worst_mode"] = worst_mode
+    return out
+
+
 def classify_golden_check(
     golden_check: Mapping[str, Any] | None,
     *,
     golden_abs_tol: float = DEFAULT_GOLDEN_ABS_TOL,
+    eigen_l3_tol: float = DEFAULT_EIGEN_L3_TOL,
 ) -> str:
-    """Categorize any `golden_check` dict/None into the 5 canonical categories."""
+    """Categorize any `golden_check` dict/None into the canonical golden categories."""
     if not golden_check:
         return GOLDEN_STATUS_NO_REF
 
@@ -453,30 +847,62 @@ def classify_golden_check(
     if raw_status == GOLDEN_STATUS_NO_REF or raw_gstatus == GOLDEN_STATUS_NO_REF:
         return GOLDEN_STATUS_NO_REF
 
+    if raw_status == GOLDEN_STATUS_NO_DISP_IN_REF or raw_gstatus in (
+        "no_disp_table",
+        GOLDEN_STATUS_NO_DISP_IN_REF,
+    ):
+        return GOLDEN_STATUS_NO_DISP_IN_REF
+
+    if raw_status == GOLDEN_STATUS_NO_EIGEN_IN_REF or raw_gstatus in (
+        "no_eigen_table",
+        "missing_cycles_column",
+        "op2_eigen_not_supported",
+        GOLDEN_STATUS_NO_EIGEN_IN_REF,
+    ):
+        return GOLDEN_STATUS_NO_EIGEN_IN_REF
+
     if raw_gstatus in (
         "missing_subcase",
         "missing_computed_subcase",
-        "no_disp_table",
         "zero_matched_nodes",
         "no_requested_subcases",
+        "check_error",
     ):
         return GOLDEN_STATUS_UNMATCHED
 
     if raw_status in (
         GOLDEN_STATUS_UNMATCHED,
-        "NO_DISP_TABLE",
         "CHECK_ERROR",
         "missing_subcase",
     ):
         return GOLDEN_STATUS_UNMATCHED
 
+    if raw_status == "NO_DISP_TABLE":
+        return GOLDEN_STATUS_NO_DISP_IN_REF
+
     if raw_status == GOLDEN_STATUS_PARTIAL_COVERAGE or raw_gstatus == "partial_coverage":
         return GOLDEN_STATUS_PARTIAL_COVERAGE
 
-    if raw_status == GOLDEN_STATUS_MISMATCH or raw_gstatus in ("mismatch", "non_finite"):
+    if raw_status == GOLDEN_STATUS_MISMATCH or raw_gstatus in (
+        "mismatch",
+        "non_finite",
+        "rigid_body_mismatch",
+    ):
         return GOLDEN_STATUS_MISMATCH
 
-    # Check node coverage invariants if fields are present
+    # Check mode coverage invariants if eigenvalue fields are present
+    is_eigen = (
+        golden_check.get("mode") == "eigen_mode_by_mode"
+        or "expected_ref_modes" in golden_check
+    )
+    if is_eigen:
+        matched_m = golden_check.get("matched_modes")
+        expected_m = golden_check.get("expected_ref_modes")
+        if matched_m is not None and expected_m is not None and int(expected_m) > 0:
+            if int(matched_m) < int(expected_m):
+                return GOLDEN_STATUS_PARTIAL_COVERAGE
+
+    # Check node coverage invariants if displacement fields are present
     matched = golden_check.get("matched_nodes")
     expected = golden_check.get("required_nodes")
     if expected is None:
@@ -487,12 +913,22 @@ def classify_golden_check(
         if int(matched) < int(expected):
             return GOLDEN_STATUS_PARTIAL_COVERAGE
 
+    if raw_status == GOLDEN_STATUS_L3_ENGINEERING or raw_gstatus == "l3_engineering":
+        return GOLDEN_STATUS_L3_ENGINEERING
+
     # Check numeric max_rel_err if present
     if "max_rel_err" in golden_check:
         val = golden_check["max_rel_err"]
         if val is None or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
             return GOLDEN_STATUS_MISMATCH
-        if float(val) > golden_abs_tol:
+        fval = float(val)
+        if is_eigen:
+            if fval > eigen_l3_tol:
+                return GOLDEN_STATUS_MISMATCH
+            if fval > golden_abs_tol:
+                return GOLDEN_STATUS_L3_ENGINEERING
+            return GOLDEN_STATUS_EXACT
+        if fval > golden_abs_tol:
             return GOLDEN_STATUS_MISMATCH
         return GOLDEN_STATUS_EXACT
 
@@ -510,12 +946,25 @@ def _has_active_golden_check(record: Mapping[str, Any]) -> bool:
     gc = record.get("golden_check")
     if not isinstance(gc, Mapping) or not gc:
         return False
-    if gc.get("status") == GOLDEN_STATUS_NO_REF or gc.get("golden_status") == GOLDEN_STATUS_NO_REF:
+    if gc.get("status") in (
+        GOLDEN_STATUS_NO_REF,
+        GOLDEN_STATUS_NO_DISP_IN_REF,
+        GOLDEN_STATUS_NO_EIGEN_IN_REF,
+    ) or gc.get("golden_status") in (
+        GOLDEN_STATUS_NO_REF,
+        GOLDEN_STATUS_NO_DISP_IN_REF,
+        GOLDEN_STATUS_NO_EIGEN_IN_REF,
+        "no_disp_table",
+        "no_eigen_table",
+        "missing_cycles_column",
+        "op2_eigen_not_supported",
+    ):
         return False
     if "max_rel_err" in gc and gc["max_rel_err"] is not None:
         return True
     if gc.get("status") in (
         GOLDEN_STATUS_EXACT,
+        GOLDEN_STATUS_L3_ENGINEERING,
         GOLDEN_STATUS_PARTIAL_COVERAGE,
         GOLDEN_STATUS_MISMATCH,
     ):
@@ -557,7 +1006,9 @@ def evaluate_pass_solve_quality(
     max_eq_force_error_tol: float = DEFAULT_MAX_EQ_FORCE_ERROR_TOL,
     max_eq_moment_error_tol: float = DEFAULT_MAX_EQ_MOMENT_ERROR_TOL,
     golden_abs_tol: float = DEFAULT_GOLDEN_ABS_TOL,
+    eigen_l3_tol: float = DEFAULT_EIGEN_L3_TOL,
     allow_non_rigid_mpc_moment: bool = True,
+    allow_l3_engineering: bool = True,
 ) -> list[dict[str, Any]]:
     """Run absolute quality checks on a single `PASS_SOLVE` deck record."""
     failures: list[dict[str, Any]] = []
@@ -569,6 +1020,8 @@ def evaluate_pass_solve_quality(
         "max_backward_error",
         "max_eq_force_error",
         "max_eq_moment_error",
+        "max_eigen_residual",
+        "max_orthogonality_error",
     ):
         if metric in record and record[metric] is not None:
             if not _check_finite_number(record[metric]):
@@ -590,6 +1043,8 @@ def evaluate_pass_solve_quality(
                 "backward_error",
                 "equilibrium_force_error",
                 "equilibrium_moment_error",
+                "max_eigen_residual",
+                "max_orthogonality_error",
             ):
                 if sc_metric in sc and sc[sc_metric] is not None:
                     if not _check_finite_number(sc[sc_metric]):
@@ -640,10 +1095,22 @@ def evaluate_pass_solve_quality(
                 "tolerance": max_eq_moment_error_tol,
             })
 
-    # 5. Golden reference check: if present (not NO_REF), MUST be EXACT
+    # 5. Golden reference check: if reference table is present, must pass tolerance
     gc = record.get("golden_check")
-    category = classify_golden_check(gc, golden_abs_tol=golden_abs_tol)
-    if category != GOLDEN_STATUS_NO_REF and category != GOLDEN_STATUS_EXACT:
+    category = classify_golden_check(
+        gc,
+        golden_abs_tol=golden_abs_tol,
+        eigen_l3_tol=eigen_l3_tol,
+    )
+    allowed_categories = {
+        GOLDEN_STATUS_NO_REF,
+        GOLDEN_STATUS_NO_DISP_IN_REF,
+        GOLDEN_STATUS_NO_EIGEN_IN_REF,
+        GOLDEN_STATUS_EXACT,
+    }
+    if allow_l3_engineering:
+        allowed_categories.add(GOLDEN_STATUS_L3_ENGINEERING)
+    if category not in allowed_categories:
         detail: dict[str, Any] = {
             "id": did,
             "reason": f"golden_{category.lower()}",
@@ -661,6 +1128,10 @@ def evaluate_pass_solve_quality(
                 detail["matched_nodes"] = gc["matched_nodes"]
             if "expected_ref_nodes" in gc:
                 detail["expected_ref_nodes"] = gc["expected_ref_nodes"]
+            if "matched_modes" in gc:
+                detail["matched_modes"] = gc["matched_modes"]
+            if "expected_ref_modes" in gc:
+                detail["expected_ref_modes"] = gc["expected_ref_modes"]
             if "missing_subcases" in gc and gc["missing_subcases"]:
                 detail["missing_subcases"] = gc["missing_subcases"]
             if "ref_path" in gc:
@@ -840,6 +1311,19 @@ def compare_against_baseline(
                         "reason": "golden_node_coverage_dropped",
                         "baseline_matched_nodes": int(base_matched),
                         "current_matched_nodes": int(cur_matched),
+                    })
+                base_matched_modes = bg.get("matched_modes")
+                cur_matched_modes = cg.get("matched_modes")
+                if (
+                    base_matched_modes is not None
+                    and cur_matched_modes is not None
+                    and int(cur_matched_modes) < int(base_matched_modes)
+                ):
+                    lost_references.append({
+                        "id": did,
+                        "reason": "golden_mode_coverage_dropped",
+                        "baseline_matched_modes": int(base_matched_modes),
+                        "current_matched_modes": int(cur_matched_modes),
                     })
 
                 # Relative golden displacement error regression check
