@@ -1,0 +1,9 @@
+[package]
+name = "plugin-fem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernel = { workspace = true }
+kits = { workspace = true }
