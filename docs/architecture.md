@@ -324,3 +324,13 @@ Golden 等级描述参考数据可比性，四类门禁描述验证内容。M1 �
 1. **P0（安全阻断与可信回归门禁清零）**：先封堵静默错解（`Lagrange + AutoSPC` 组合阻断与原始 $Cu-g$/物理平衡校核，注意区分刚体约束与非刚体通用 MPC）、事务性尝试/配置隔离、回归门禁漏检（三位无 `E` 指数 F06 解析、新旧算例绝对质量门槛、全量 ID 集与参考覆盖校验）及 `SOL 106` 线程预算继承，再推进本地合法 BDF 语料库路线 **`BDF-0…BDF-7`**（避免与 §7.1 既定 `M0–M6` 混淆）：`BDF-1` 壳弯曲 → `BDF-2` 一维杆梁 → `BDF-3` `RBE3`/弹簧/棱柱/质量 → `BDF-4` 复材 → `BDF-5/6` `SOL 103/105` → `BDF-7` 热载荷。
 2. **P1（白盒原语 + 渐进架构泛化）**：先落共享 `Arc<MeshIR>`、提交点流式摘要与兼容锚点、结构化异常诊断，以及 Python 细粒度原语 + 零拷贝 `CscMatrix` + `py.detach` + Batch 回调适配器；再按真实扩展需求渐进落地 `StateBag`、`OpInvocation` 与 `kits::algebra`（不打包塞进单次 SOL 101 拆解）。
 3. **P2（公式与高频扩展）**：补齐轻量 `ExprIR`、`step_chunk` 批步进协议（为显式动力学/瞬态/MPM 铺路）与同槽位 C-ABI 动态插件加载器。
+
+### 8.5 单一真相源 SOL 统一收口铁律（既有与未来全部 SOL 强制遵守）
+
+所有已实现及未来新增的求解序列（`SOL 101 / 103 / 105 / 106` 及后续 `SOL 108 / 109 / 111 / 112 / ...`）严禁在 Rust 与 Python 侧各自维护重复编排胶水，必须统一遵守以下单一真相源契约：
+
+1. **唯一细粒度算子库（`OperatorRegistry`）**：所有数值步骤（`fem.assemble_linear`、`fem.assemble_mass`、`fem.assemble_geometric_stiffness`、`pass.apply`、`pass.recover`、`solver.linear`、`solver.eigen`、`solver.nonlinear_step`、`fem.recover_fields`、`io.smooth`、`io.export` 等）均注册为 `OperatorRegistry` 算子，共享同一套 `StateBag`、`SolverCache` 与事务性 `attempt_id`。
+2. **唯一白盒流程定义（`sol_<nnn>.py`）**：每个 SOL 在 `crates/py-sdk/python/rustulation/sol_<nnn>.py` 中只有唯一一套细粒度白盒序列（移除 `mode="composite"` 分叉）：
+   - **Eager 模式**：逐行调用同一套注册算子（结果原子提交回 `Session` 快照、自动复用 `SolverCache`、允许插入自定义 Python `custom_passes` / `post_ops`）；
+   - **Trace 模式**：同一份源码不改逻辑，直接生成由细粒度 `OpInvocation`（含 `ForEachSubcase` 子图与受控非线性循环算子）构成的纯数据 `sol_<nnn>.workflow.json`。
+3. **唯一无 Python 执行引擎（`PortableExecutor`）与同步门禁**：仓库在 `crates/control/workflows/sol_<nnn>.workflow.json` 中内嵌由 `sol_<nnn>.py` 冻结生成的标准图；Rust CLI（`rustulation run`）与无 Python 集群直接由 `PortableExecutor` 执行标准图。CI 强制执行同步测试：实时 trace `sol_<nnn>.py` 并与内嵌 JSON 做规范等价比对，任何未同步漂移直接红灯拦截。
