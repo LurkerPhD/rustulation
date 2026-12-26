@@ -487,6 +487,109 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
         }
+        SolutionType::DirectTransient109 => {
+            let result = report
+                .last_sol109
+                .ok_or_else(|| "SOL 109 workflow produced no Sol109RunResult".to_string())?;
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "total_steps_executed": sc.total_steps_executed,
+                            "num_recorded_steps": sc.steps.len(),
+                            "factorizations": sc.factorizations,
+                            "peak_displacement": sc.peak_displacement,
+                            "peak_time": sc.peak_time,
+                            "peak_displacement_ext_node": sc.peak_displacement_ext_node,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 109",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 109 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    println!(
+                        "  Subcase {}: {} step(s) ({} fact), peak|u|={:.6e} @ t={:.6e} s (node {:?})",
+                        sc.subcase_id,
+                        sc.total_steps_executed,
+                        sc.factorizations,
+                        sc.peak_displacement,
+                        sc.peak_time,
+                        sc.peak_displacement_ext_node
+                    );
+                }
+            }
+        }
+        SolutionType::ModalTransient112 => {
+            let result = report
+                .last_sol112
+                .ok_or_else(|| "SOL 112 workflow produced no Sol112RunResult".to_string())?;
+            if json_out {
+                let sc_summaries: Vec<_> = result
+                    .subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "num_modes_used": sc.num_modes_used,
+                            "modal_frequencies_hz": sc.modal_frequencies_hz,
+                            "total_steps_executed": sc.total_steps_executed,
+                            "num_recorded_steps": sc.steps.len(),
+                            "peak_displacement": sc.peak_displacement,
+                            "peak_time": sc.peak_time,
+                            "peak_displacement_ext_node": sc.peak_displacement_ext_node,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "model": path.display().to_string(),
+                    "sol_type": "SOL 112",
+                    "elapsed_ms": result.elapsed_ms,
+                    "subcases": sc_summaries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Solved SOL 112 '{}' in {:.2} ms ({} subcase(s))",
+                    path.display(),
+                    result.elapsed_ms,
+                    result.subcases.len()
+                );
+                for sc in result.subcases.values() {
+                    println!(
+                        "  Subcase {}: {} mode(s), {} step(s), peak|u|={:.6e} @ t={:.6e} s (node {:?})",
+                        sc.subcase_id,
+                        sc.num_modes_used.unwrap_or(0),
+                        sc.total_steps_executed,
+                        sc.peak_displacement,
+                        sc.peak_time,
+                        sc.peak_displacement_ext_node
+                    );
+                }
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

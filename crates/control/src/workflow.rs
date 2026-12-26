@@ -30,14 +30,15 @@ use crate::sol106::{build_builtin_drucker_prager_case, Sol106RunResult};
 use crate::sol_ops::{
     register_builtin_sol_operators, resolve_subcase_iterations, ActiveSubcaseArtifact,
     AttemptIdArtifact, BaseDirArtifact, Sol101ResultArtifact, Sol103ResultArtifact,
-    Sol105ResultArtifact, Sol106ResultArtifact, Sol108ResultArtifact, Sol111ResultArtifact,
-    SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID, SLOT_SOL101_RESULT, SLOT_SOL103_RESULT,
-    SLOT_SOL105_RESULT, SLOT_SOL106_RESULT, SLOT_SOL108_RESULT, SLOT_SOL111_RESULT,
+    Sol105ResultArtifact, Sol106ResultArtifact, Sol108ResultArtifact, Sol109ResultArtifact,
+    Sol111ResultArtifact, Sol112ResultArtifact, SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID,
+    SLOT_SOL101_RESULT, SLOT_SOL103_RESULT, SLOT_SOL105_RESULT, SLOT_SOL106_RESULT,
+    SLOT_SOL108_RESULT, SLOT_SOL109_RESULT, SLOT_SOL111_RESULT, SLOT_SOL112_RESULT,
     SLOT_WORKFLOW_BASE_DIR,
 };
 use crate::solver_runner::{
-    Sol101RunResult, Sol103RunResult, Sol105RunResult, Sol108RunResult, Sol111RunResult,
-    SubcaseSolveConfig,
+    Sol101RunResult, Sol103RunResult, Sol105RunResult, Sol108RunResult, Sol109RunResult,
+    Sol111RunResult, Sol112RunResult, SubcaseSolveConfig,
 };
 use crate::state_bag::StateBag;
 
@@ -53,6 +54,10 @@ pub const SOL_106_WORKFLOW_JSON: &str = include_str!("../workflows/sol_106.workf
 pub const SOL_108_WORKFLOW_JSON: &str = include_str!("../workflows/sol_108.workflow.json");
 /// Canonical frozen workflow JSON for `SOL 111` (Modal Frequency Response) embedded via `include_str!` (§8.5).
 pub const SOL_111_WORKFLOW_JSON: &str = include_str!("../workflows/sol_111.workflow.json");
+/// Canonical frozen workflow JSON for `SOL 109` (Direct Transient Response) embedded via `include_str!` (§8.5).
+pub const SOL_109_WORKFLOW_JSON: &str = include_str!("../workflows/sol_109.workflow.json");
+/// Canonical frozen workflow JSON for `SOL 112` (Modal Transient Response) embedded via `include_str!` (§8.5).
+pub const SOL_112_WORKFLOW_JSON: &str = include_str!("../workflows/sol_112.workflow.json");
 
 /// Returns the frozen canonical `WorkflowSpec` for any implemented `SolutionType` (§8.5).
 pub fn builtin_sol_workflow(sol: SolutionType) -> WorkflowSpec {
@@ -61,7 +66,9 @@ pub fn builtin_sol_workflow(sol: SolutionType) -> WorkflowSpec {
     static W105: OnceLock<WorkflowSpec> = OnceLock::new();
     static W106: OnceLock<WorkflowSpec> = OnceLock::new();
     static W108: OnceLock<WorkflowSpec> = OnceLock::new();
+    static W109: OnceLock<WorkflowSpec> = OnceLock::new();
     static W111: OnceLock<WorkflowSpec> = OnceLock::new();
+    static W112: OnceLock<WorkflowSpec> = OnceLock::new();
 
     match sol {
         SolutionType::Static101 => W101
@@ -98,6 +105,18 @@ pub fn builtin_sol_workflow(sol: SolutionType) -> WorkflowSpec {
             .get_or_init(|| {
                 WorkflowSpec::from_json(SOL_111_WORKFLOW_JSON)
                     .expect("embedded sol_111.workflow.json must be valid")
+            })
+            .clone(),
+        SolutionType::DirectTransient109 => W109
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_109_WORKFLOW_JSON)
+                    .expect("embedded sol_109.workflow.json must be valid")
+            })
+            .clone(),
+        SolutionType::ModalTransient112 => W112
+            .get_or_init(|| {
+                WorkflowSpec::from_json(SOL_112_WORKFLOW_JSON)
+                    .expect("embedded sol_112.workflow.json must be valid")
             })
             .clone(),
     }
@@ -1003,7 +1022,9 @@ pub struct WorkflowRunReport {
     pub last_sol105: Option<Arc<Sol105RunResult>>,
     pub last_sol106: Option<Arc<Sol106RunResult>>,
     pub last_sol108: Option<Arc<Sol108RunResult>>,
+    pub last_sol109: Option<Arc<Sol109RunResult>>,
     pub last_sol111: Option<Arc<Sol111RunResult>>,
+    pub last_sol112: Option<Arc<Sol112RunResult>>,
     pub target_evaluations: Vec<TargetEvalReport>,
     pub probe: MemoryProbeSink,
     /// Structured JSON outputs produced by dynamic `WorkflowNodeKind::OpInvocation` nodes, keyed by `node.id`.
@@ -1212,8 +1233,14 @@ impl PortableExecutor {
         let last_sol108 = state_bag
             .get::<Sol108ResultArtifact>(SLOT_SOL108_RESULT)
             .map(|a| Arc::clone(&a.0));
+        let last_sol109 = state_bag
+            .get::<Sol109ResultArtifact>(SLOT_SOL109_RESULT)
+            .map(|a| Arc::clone(&a.0));
         let last_sol111 = state_bag
             .get::<Sol111ResultArtifact>(SLOT_SOL111_RESULT)
+            .map(|a| Arc::clone(&a.0));
+        let last_sol112 = state_bag
+            .get::<Sol112ResultArtifact>(SLOT_SOL112_RESULT)
             .map(|a| Arc::clone(&a.0));
 
         let final_snapshot = session_ref
@@ -1236,7 +1263,9 @@ impl PortableExecutor {
             last_sol105,
             last_sol106,
             last_sol108,
+            last_sol109,
             last_sol111,
+            last_sol112,
             target_evaluations,
             probe,
             op_outputs,
@@ -1728,6 +1757,8 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                     dload_set_id: None,
                     sdamping_set_id: None,
                     loadset_id: None,
+                    tstep_set_id: None,
+                    nlparm_set_id: None,
                 }]),
                 metadata: BTreeMap::new(),
                 auto_spc: None,
@@ -1752,6 +1783,10 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 param_g: 0.0,
                 param_w3: 0.0,
                 param_w4: 0.0,
+                tsteps: BTreeMap::new(),
+                tload1s: Vec::new(),
+                tload2s: Vec::new(),
+                nlparms: BTreeMap::new(),
             };
             case.validate()?;
             Ok(case)

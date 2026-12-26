@@ -502,6 +502,8 @@ statsub_id: None,
                 dload_set_id: None,
                 sdamping_set_id: None,
                 loadset_id: None,
+                tstep_set_id: None,
+                nlparm_set_id: None,
             })
             .collect(),
     };

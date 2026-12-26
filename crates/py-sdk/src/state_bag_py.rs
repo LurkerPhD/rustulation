@@ -7,7 +7,8 @@ use std::sync::Arc;
 use control::{
     AlgebraicSystemArtifact, LinearSolutionArtifact, MatrixArtifact, SmoothedStressArtifact,
     Sol101ResultArtifact, Sol103ResultArtifact, Sol105ResultArtifact, Sol106ResultArtifact,
-    Sol108ResultArtifact, Sol111ResultArtifact, StateBag,
+    Sol108ResultArtifact, Sol109ResultArtifact, Sol111ResultArtifact, Sol112ResultArtifact,
+    StateBag,
 };
 use kernel::data_plane::{FieldBuffer, LocationTag};
 use pyo3::exceptions::PyKeyError;
@@ -19,6 +20,7 @@ use crate::field_buffer::{extract_f64_values_and_shape, PyFieldBuffer};
 use crate::freq_py::{PySol108Result, PySol111Result};
 use crate::session::PySol101Result;
 use crate::sol106::PySol106Result;
+use crate::transient_py::{PySol109Result, PySol112Result};
 use crate::whitebox::{PyAlgebraicSystem, PyCscMatrix};
 
 /// Mutable `StateBag` carrying strongly typed Rust artifacts between fine-grained
@@ -218,6 +220,34 @@ impl PyStateBag {
                 PyKeyError::new_err(format!("No Sol111ResultArtifact in StateBag slot '{slot}'"))
             })?;
         Ok(PySol111Result {
+            inner: Arc::clone(&art.0),
+        })
+    }
+
+    /// Extracts committed `Sol109Result` from `slot`.
+    #[pyo3(signature = (slot="sol109.result"))]
+    fn get_sol109_result(&self, slot: &str) -> PyResult<PySol109Result> {
+        let art = self
+            .inner
+            .get::<Sol109ResultArtifact>(slot)
+            .ok_or_else(|| {
+                PyKeyError::new_err(format!("No Sol109ResultArtifact in StateBag slot '{slot}'"))
+            })?;
+        Ok(PySol109Result {
+            inner: Arc::clone(&art.0),
+        })
+    }
+
+    /// Extracts committed `Sol112Result` from `slot`.
+    #[pyo3(signature = (slot="sol112.result"))]
+    fn get_sol112_result(&self, slot: &str) -> PyResult<PySol112Result> {
+        let art = self
+            .inner
+            .get::<Sol112ResultArtifact>(slot)
+            .ok_or_else(|| {
+                PyKeyError::new_err(format!("No Sol112ResultArtifact in StateBag slot '{slot}'"))
+            })?;
+        Ok(PySol112Result {
             inner: Arc::clone(&art.0),
         })
     }

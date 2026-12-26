@@ -85,6 +85,10 @@ FreqResponsePoint = _ext.FreqResponsePoint
 FreqResponseSubcaseResult = _ext.FreqResponseSubcaseResult
 Sol108Result = _ext.Sol108Result
 Sol111Result = _ext.Sol111Result
+TransientStepPoint = _ext.TransientStepPoint
+TransientSubcaseResult = _ext.TransientSubcaseResult
+Sol109Result = _ext.Sol109Result
+Sol112Result = _ext.Sol112Result
 StateBag = _ext.StateBag
 Expr = _ext.Expr
 ExplicitStepper = _ext.ExplicitStepper
@@ -125,13 +129,15 @@ BudgetExhaustedError = _ext.BudgetExhaustedError
 VersionMismatchError = _ext.VersionMismatchError
 
 # Python white-box modules & tracer
-from . import ops, sol_101, sol_103, sol_105, sol_106, sol_108, sol_111, trace  # noqa: E402
+from . import ops, sol_101, sol_103, sol_105, sol_106, sol_108, sol_109, sol_111, sol_112, trace  # noqa: E402
 from .sol_101 import Sol101Output, run_sol_101, trace_canonical_sol_101  # noqa: E402
 from .sol_103 import Sol103Output, run_sol_103, trace_canonical_sol_103  # noqa: E402
 from .sol_105 import Sol105Output, run_sol_105, trace_canonical_sol_105  # noqa: E402
 from .sol_106 import Sol106StepOutput, run_sol_106, trace_canonical_sol_106  # noqa: E402
 from .sol_108 import Sol108Output, run_sol_108, trace_canonical_sol_108  # noqa: E402
+from .sol_109 import Sol109Output, run_sol_109, trace_canonical_sol_109  # noqa: E402
 from .sol_111 import Sol111Output, run_sol_111, trace_canonical_sol_111  # noqa: E402
+from .sol_112 import Sol112Output, run_sol_112, trace_canonical_sol_112  # noqa: E402
 from .trace import (  # noqa: E402
     ExecutionTier,
     SourceLocation,
@@ -170,7 +176,11 @@ __all__ = [
     "FreqResponsePoint",
     "FreqResponseSubcaseResult",
     "Sol108Result",
+    "Sol109Result",
     "Sol111Result",
+    "Sol112Result",
+    "TransientStepPoint",
+    "TransientSubcaseResult",
     "StateBag",
     "Expr",
     "ExplicitStepper",
@@ -186,7 +196,9 @@ __all__ = [
     "Sol105Output",
     "Sol106StepOutput",
     "Sol108Output",
+    "Sol109Output",
     "Sol111Output",
+    "Sol112Output",
     "version",
     "import_bdf",
     "import_bdf_str",
@@ -223,17 +235,23 @@ __all__ = [
     "sol_105",
     "sol_106",
     "sol_108",
+    "sol_109",
     "sol_111",
+    "sol_112",
     "run_sol_101",
     "run_sol_103",
     "run_sol_105",
     "run_sol_106",
     "run_sol_108",
+    "run_sol_109",
     "run_sol_111",
+    "run_sol_112",
     "trace_canonical_sol_101",
     "trace_canonical_sol_103",
     "trace_canonical_sol_105",
     "trace_canonical_sol_106",
     "trace_canonical_sol_108",
+    "trace_canonical_sol_109",
     "trace_canonical_sol_111",
+    "trace_canonical_sol_112",
 ]

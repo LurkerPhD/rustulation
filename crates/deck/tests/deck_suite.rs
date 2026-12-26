@@ -1086,7 +1086,7 @@ ENDDATA
 
 #[test]
 fn abaqus_unsupported_physics_fail_closed_and_inp_to_bdf_roundtrip() {
-    let inp_with_plastic = "\
+    let inp_with_hyperelastic = "\
 *NODE
 1, 0., 0., 0.
 2, 1., 0., 0.
@@ -1097,8 +1097,8 @@ fn abaqus_unsupported_physics_fail_closed_and_inp_to_bdf_roundtrip() {
 *MATERIAL, NAME=M1
 *ELASTIC
 2.0e5, 0.3
-*PLASTIC
-250.0, 0.0
+*HYPERELASTIC, NEO HOOKE
+100.0, 0.01
 *SOLID SECTION, ELSET=E1, MATERIAL=M1
 *STEP
 *STATIC
@@ -1108,21 +1108,21 @@ fn abaqus_unsupported_physics_fail_closed_and_inp_to_bdf_roundtrip() {
 2, 1, 50.0
 *END STEP
 ";
-    // Default Fail-Closed blocks *PLASTIC
+    // Default Fail-Closed blocks *HYPERELASTIC
     let err = AbaqusImporter
-        .import_str(inp_with_plastic, &ImportOptions::default())
+        .import_str(inp_with_hyperelastic, &ImportOptions::default())
         .unwrap_err();
     assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
 
     // Confirmed downgrade unlocks degraded CaseIR and exports cleanly to .bdf
     let opts = ImportOptions {
         downgrade_confirmations: vec![LossyDowngradeConfirmation::new(
-            "*PLASTIC",
+            "*HYPERELASTIC",
             "Linear elastic envelope check",
         )],
         ..Default::default()
     };
-    let (case, imp_rep) = AbaqusImporter.import_str(inp_with_plastic, &opts).unwrap();
+    let (case, imp_rep) = AbaqusImporter.import_str(inp_with_hyperelastic, &opts).unwrap();
     assert!(!imp_rep.lossless);
     assert!(imp_rep.can_solve());
     assert_eq!(

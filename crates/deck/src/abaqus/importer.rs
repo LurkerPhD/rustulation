@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
-    ConstraintTerm, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
-    LinearConstraintRow, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
-    PhysicalGroup, PropertyId, PropertySpec, SectionSpec, SequentialStep, Solid3DFormulation,
-    StepInheritance, SurfaceTraction,
+    ConstraintTerm, DofKind, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap,
+    FrameId, FrameKind, GroupId, IndependentLoadCase, Line2ElementAux, LinearConstraintRow,
+    LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup,
+    PropertyId, PropertySpec, SectionSpec, SequentialStep, Solid3DFormulation, SolutionType,
+    StepInheritance, SurfaceTraction, ThermalLoadSet,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
@@ -19,6 +20,7 @@ use crate::report::{ImportReport, ReportItem};
 use crate::topology::{abaqus_to_vtk_perm, apply_permutation};
 
 const ELASTIC_PLUGIN_ID: &str = "mat.elastic";
+const J2_PLASTIC_PLUGIN_ID: &str = "material.j2_plastic";
 
 /// Abaqus `.inp` bidirectional importer (Tier 1).
 #[derive(Debug, Default, Clone, Copy)]
@@ -59,6 +61,50 @@ enum Abaqus2DMode {
     PlaneStress,
     PlaneStrain,
     Solid3D,
+    Beam1D,
+    Rod1D,
+}
+
+#[derive(Debug, Clone)]
+struct RawBeamSection {
+    elset: String,
+    material: String,
+    area: f64,
+    iy: f64,
+    iz: f64,
+    j: f64,
+    n1: [f64; 3],
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawMpc {
+    mpc_type: String,
+    targets: Vec<String>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawTempSpec {
+    target: String,
+    temp: f64,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StepProcedure {
+    Static,
+    Frequency {
+        nd: Option<usize>,
+        v1_hz: Option<f64>,
+        v2_hz: Option<f64>,
+    },
+    Buckle {
+        nd: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -151,9 +197,11 @@ enum OpMode {
 #[derive(Debug, Clone)]
 struct RawStep {
     name: String,
+    procedure: StepProcedure,
     boundary_ops: Vec<(OpMode, Vec<RawBoundarySpec>)>,
     cload_ops: Vec<(OpMode, Vec<RawCloadSpec>)>,
     dload_ops: Vec<(OpMode, Vec<RawDloadSpec>)>,
+    temp_ops: Vec<(OpMode, Vec<RawTempSpec>)>,
 }
 
 fn build_abaqus_case_ir(
@@ -174,12 +222,16 @@ fn build_abaqus_case_ir(
     let mut raw_elset_display: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_surfaces: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
     let mut raw_surface_display: BTreeMap<String, String> = BTreeMap::new();
-    let mut raw_materials: BTreeMap<String, (String, BTreeMap<String, f64>)> = BTreeMap::new();
+    let mut raw_materials: BTreeMap<String, (String, String, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut raw_sections: Vec<RawSolidSection> = Vec::new();
+    let mut raw_beam_sections: Vec<RawBeamSection> = Vec::new();
     let mut raw_transforms: Vec<RawTransform> = Vec::new();
     let mut raw_equations: Vec<RawEquation> = Vec::new();
+    let mut raw_mpcs: Vec<RawMpc> = Vec::new();
     let mut base_boundaries: Vec<RawBoundarySpec> = Vec::new();
+    let mut init_temps: Vec<RawTempSpec> = Vec::new();
     let mut raw_steps: Vec<RawStep> = Vec::new();
+    let mut has_plastic_material = false;
 
     let mut current_material: Option<String> = None;
     let mut in_step = false;
@@ -402,19 +454,34 @@ fn build_abaqus_case_ir(
                     .to_ascii_uppercase();
                 if surf_type == "ELEMENT" {
                     let mut pairs = Vec::new();
+                    let mut unsupported_surf_label: Option<String> = None;
                     for dl in &block.data_lines {
                         let fields = split_csv_fields(&dl.text);
                         if fields.len() >= 2 {
                             let target = fields[0].to_string();
-                            let face_idx = parse_abaqus_face_label(fields[1], dl, "*SURFACE")?;
-                            pairs.push((target, face_idx));
+                            match parse_abaqus_face_label_opt(fields[1], dl, "*SURFACE")? {
+                                Some(face_idx) => pairs.push((target, face_idx)),
+                                None => {
+                                    unsupported_surf_label = Some(fields[1].to_string());
+                                }
+                            }
                         }
                     }
-                    raw_surfaces.entry(key).or_default().extend(pairs);
-                    report.record(
-                        ReportItem::exact("*SURFACE", Some(name), "Element face surface")
+                    if let Some(lbl) = unsupported_surf_label {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*SURFACE({lbl})"),
+                                format!("Unsupported *SURFACE face label `{lbl}` (Fail-Closed)"),
+                            )
                             .with_source(block.file.clone(), Some(block.line)),
-                    );
+                        );
+                    } else {
+                        raw_surfaces.entry(key).or_default().extend(pairs);
+                        report.record(
+                            ReportItem::exact("*SURFACE", Some(name), "Element face surface")
+                                .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
                 } else {
                     report.record(
                         ReportItem::equivalent(
@@ -441,7 +508,7 @@ fn build_abaqus_case_ir(
                 let key = name.to_ascii_uppercase();
                 raw_materials
                     .entry(key.clone())
-                    .or_insert_with(|| (name.clone(), BTreeMap::new()));
+                    .or_insert_with(|| (name.clone(), ELASTIC_PLUGIN_ID.to_string(), BTreeMap::new()));
                 current_material = Some(key);
                 report.record(
                     ReportItem::exact("*MATERIAL", Some(name), "Material declaration")
@@ -458,7 +525,7 @@ fn build_abaqus_case_ir(
                     )
                 })?;
                 if let Some(type_val) = block.param("TYPE") {
-                    if !type_val.eq_ignore_ascii_case("ISOTROPIC") {
+                    if !type_val.eq_ignore_ascii_case("ISOTROPIC") && !type_val.eq_ignore_ascii_case("ISO") {
                         report.record(
                             ReportItem::unsupported_physics(
                                 format!("*ELASTIC,TYPE={type_val}"),
@@ -468,6 +535,16 @@ fn build_abaqus_case_ir(
                         );
                         continue;
                     }
+                }
+                if block.data_lines.len() > 1 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*ELASTIC(TEMP_DEP)",
+                            "Temperature-dependent multi-row *ELASTIC table unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
                 }
                 let dl = block.data_lines.first().ok_or_else(|| {
                     DeckError::parse_error(
@@ -488,7 +565,7 @@ fn build_abaqus_case_ir(
                 }
                 let e = parse_f64(fields[0], dl, "*ELASTIC")?;
                 let nu = parse_f64(fields[1], dl, "*ELASTIC")?;
-                let (_, params) = raw_materials.get_mut(&mat_key).unwrap();
+                let (_, _, params) = raw_materials.get_mut(&mat_key).unwrap();
                 params.insert("E".to_string(), e);
                 params.insert("nu".to_string(), nu);
                 params.insert("G".to_string(), e / (2.0 * (1.0 + nu)));
@@ -514,7 +591,7 @@ fn build_abaqus_case_ir(
                             raw_materials
                                 .get_mut(&mat_key)
                                 .unwrap()
-                                .1
+                                .2
                                 .insert("rho".to_string(), rho);
                         }
                     }
@@ -523,6 +600,291 @@ fn build_abaqus_case_ir(
                     ReportItem::exact("*DENSITY", Some(mat_key), "Material mass density")
                         .with_source(block.file.clone(), Some(block.line)),
                 );
+            }
+            "*EXPANSION" => {
+                let mat_key = current_material.clone().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*EXPANSION"),
+                        "*EXPANSION appeared without preceding *MATERIAL",
+                    )
+                })?;
+                if let Some(ty) = block.param("TYPE") {
+                    if !ty.eq_ignore_ascii_case("ISO") && !ty.eq_ignore_ascii_case("ISOTROPIC") {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*EXPANSION,TYPE={ty}"),
+                                format!("Non-isotropic *EXPANSION TYPE={ty} unsupported (Fail-Closed)"),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                        continue;
+                    }
+                }
+                if block.data_lines.len() > 1 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*EXPANSION(TEMP_DEP)",
+                            "Temperature-dependent multi-row *EXPANSION table unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let tref = if let Some(zero_str) = block.param("ZERO") {
+                    let norm = zero_str.trim().replace(['D', 'd'], "e");
+                    norm.parse::<f64>().map_err(|_| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*EXPANSION"),
+                            format!("invalid ZERO=`{zero_str}`"),
+                        )
+                    })?
+                } else {
+                    0.0
+                };
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            let alpha = parse_f64(f0, dl, "*EXPANSION")?;
+                            let (_, _, params) = raw_materials.get_mut(&mat_key).unwrap();
+                            params.insert("alpha".to_string(), alpha);
+                            params.insert("tref".to_string(), tref);
+                        }
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*EXPANSION",
+                        Some(mat_key),
+                        "Isotropic thermal expansion coefficient",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*PLASTIC" => {
+                let mat_key = current_material.clone().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*PLASTIC"),
+                        "*PLASTIC appeared without preceding *MATERIAL",
+                    )
+                })?;
+                if let Some(hard) = block.param("HARDENING") {
+                    if !hard.eq_ignore_ascii_case("ISOTROPIC") {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*PLASTIC,HARDENING={hard}"),
+                                format!(
+                                    "*PLASTIC HARDENING={hard} is unsupported (only ISOTROPIC von Mises supported, Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                        continue;
+                    }
+                }
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                let mut temp_dep = false;
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                        let sy = parse_f64(fields[0], dl, "*PLASTIC")?;
+                        let ep = parse_f64(fields[1], dl, "*PLASTIC")?;
+                        if fields.len() >= 3 && !fields[2].is_empty() {
+                            temp_dep = true;
+                        }
+                        pts.push((sy, ep));
+                    }
+                }
+                if temp_dep || pts.is_empty() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*PLASTIC",
+                            "Temperature-dependent or empty *PLASTIC table unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let sy0 = pts[0].0;
+                let hardening_opt = if pts.len() == 1 {
+                    Some(0.0)
+                } else {
+                    let (s1, e1) = pts[1];
+                    let (s0, e0) = pts[0];
+                    if e1 <= e0 {
+                        None
+                    } else {
+                        let slope = (s1 - s0) / (e1 - e0);
+                        let is_linear = pts.iter().all(|&(si, ei)| {
+                            let pred = s0 + slope * (ei - e0);
+                            (si - pred).abs() <= 1e-3 * s0.abs().max(1.0)
+                        });
+                        if is_linear && slope >= 0.0 {
+                            Some(slope)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match hardening_opt {
+                    Some(h) if sy0 > 0.0 => {
+                        let (_, plugin_id, params) = raw_materials.get_mut(&mat_key).unwrap();
+                        *plugin_id = J2_PLASTIC_PLUGIN_ID.to_string();
+                        params.insert("sigma_y".to_string(), sy0);
+                        params.insert("H".to_string(), h);
+                        has_plastic_material = true;
+                        report.record(
+                            ReportItem::exact(
+                                "*PLASTIC",
+                                Some(mat_key),
+                                "Associative von Mises (J2) linear isotropic hardening plasticity",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    _ => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                "*PLASTIC(NONLINEAR_HARDENING)",
+                                "Piecewise-nonlinear or softening *PLASTIC curve unsupported (Fail-Closed)",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
+            }
+            "*INITIAL CONDITIONS" => {
+                let ty = block
+                    .param("TYPE")
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if ty == "TEMPERATURE" {
+                    for dl in &block.data_lines {
+                        let fields = split_csv_fields(&dl.text);
+                        if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                            let temp = parse_f64(fields[1], dl, "*INITIAL CONDITIONS")?;
+                            init_temps.push(RawTempSpec {
+                                target: fields[0].to_string(),
+                                temp,
+                                file: dl.file.clone(),
+                                line: dl.line,
+                            });
+                        }
+                    }
+                    report.record(
+                        ReportItem::exact(
+                            "*INITIAL CONDITIONS,TYPE=TEMPERATURE",
+                            None,
+                            "Initial nodal reference temperature field",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                } else {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            format!("*INITIAL CONDITIONS,TYPE={ty}"),
+                            format!("Unsupported *INITIAL CONDITIONS TYPE={ty} (Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                }
+            }
+            "*BEAM SECTION" => {
+                let elset = block
+                    .param("ELSET")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*BEAM SECTION"),
+                            "*BEAM SECTION missing ELSET=<name>",
+                        )
+                    })?
+                    .to_string();
+                let material = block
+                    .param("MATERIAL")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*BEAM SECTION"),
+                            "*BEAM SECTION missing MATERIAL=<name>",
+                        )
+                    })?
+                    .to_string();
+                let sec_type = block
+                    .param("SECTION")
+                    .unwrap_or("RECT")
+                    .to_ascii_uppercase();
+                match parse_abaqus_beam_section(block, &elset, &material, &sec_type)? {
+                    Some(bs) => {
+                        raw_beam_sections.push(bs);
+                        report.record(
+                            ReportItem::exact(
+                                "*BEAM SECTION",
+                                Some(elset),
+                                format!("1D beam section (SECTION={sec_type})"),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    None => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*BEAM SECTION,SECTION={sec_type}"),
+                                format!(
+                                    "Unsupported *BEAM SECTION profile `{sec_type}` (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
+            }
+            "*MPC" => {
+                let mut unsupported_mpc: Option<String> = None;
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() < 3 {
+                        continue;
+                    }
+                    let mpc_type = fields[0].to_ascii_uppercase();
+                    if matches!(mpc_type.as_str(), "PIN" | "TIE" | "BEAM" | "STRAIGHT" | "PLANE") {
+                        let targets = fields[1..]
+                            .iter()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (*s).to_string())
+                            .collect();
+                        raw_mpcs.push(RawMpc {
+                            mpc_type,
+                            targets,
+                            file: dl.file.clone(),
+                            line: dl.line,
+                        });
+                    } else {
+                        unsupported_mpc = Some(mpc_type);
+                    }
+                }
+                if let Some(mty) = unsupported_mpc {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            format!("*MPC({mty})"),
+                            format!("Unsupported *MPC type `{mty}` (Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                } else {
+                    report.record(
+                        ReportItem::exact("*MPC", None, "Linear/rigid multi-point constraint")
+                            .with_source(block.file.clone(), Some(block.line)),
+                    );
+                }
             }
             "*SOLID SECTION" => {
                 let elset = block
@@ -652,26 +1014,61 @@ fn build_abaqus_case_ir(
                 );
             }
             "*BOUNDARY" => {
-                let op = parse_op_mode(block)?;
-                let specs = parse_boundary_lines(block)?;
-                if in_step {
-                    if let Some(step) = raw_steps.last_mut() {
-                        step.boundary_ops.push((op, specs));
-                    }
-                } else {
-                    if op == OpMode::New {
-                        base_boundaries.clear();
-                    }
-                    base_boundaries.extend(specs);
+                // Finding I3: Fail-Closed on *BOUNDARY, FIXED (freezes previous-step deformed state).
+                if block.has_flag("FIXED") {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*BOUNDARY,FIXED",
+                            "*BOUNDARY, FIXED (freezing previous-step deformed displacement) is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
                 }
-                report.record(
-                    ReportItem::exact(
-                        "*BOUNDARY",
-                        Some(format!("OP={op:?}")),
-                        "Dirichlet boundary condition",
-                    )
-                    .with_source(block.file.clone(), Some(block.line)),
-                );
+                if block.param("AMPLITUDE").is_some() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*AMPLITUDE",
+                            "*BOUNDARY with AMPLITUDE is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let op = parse_op_mode(block)?;
+                match parse_boundary_lines(block)? {
+                    Ok(specs) => {
+                        if in_step {
+                            if let Some(step) = raw_steps.last_mut() {
+                                step.boundary_ops.push((op, specs));
+                            }
+                        } else {
+                            if op == OpMode::New {
+                                base_boundaries.clear();
+                            }
+                            base_boundaries.extend(specs);
+                        }
+                        report.record(
+                            ReportItem::exact(
+                                "*BOUNDARY",
+                                Some(format!("OP={op:?}")),
+                                "Dirichlet boundary condition",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    Err(unsupported_dof) => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*BOUNDARY,DOF={unsupported_dof}"),
+                                format!(
+                                    "Non-structural *BOUNDARY DOF {unsupported_dof} (thermal/fluid/acoustic) is unsupported (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
             }
             "*STEP" => {
                 if in_step {
@@ -682,16 +1079,19 @@ fn build_abaqus_case_ir(
                         "nested *STEP encountered before *END STEP",
                     ));
                 }
-                if let Some(nlgeom) = block.param("NLGEOM") {
-                    if nlgeom.eq_ignore_ascii_case("YES") {
-                        report.record(
-                            ReportItem::unsupported_physics(
-                                "*STEP,NLGEOM=YES",
-                                "Geometric nonlinearity (NLGEOM=YES) is unsupported in v0.1 (Fail-Closed)",
-                            )
-                            .with_source(block.file.clone(), Some(block.line)),
-                        );
-                    }
+                // Finding I1: Check bare flag `*STEP, NLGEOM` as well as `NLGEOM=YES` (allow only explicit `NLGEOM=NO`).
+                let is_nlgeom = block.has_flag("NLGEOM")
+                    && !block
+                        .param("NLGEOM")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("NO"));
+                if is_nlgeom {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*STEP,NLGEOM",
+                            "Geometric nonlinearity (*STEP, NLGEOM) is unsupported in v0.1 (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
                 }
                 let step_name = block
                     .param("NAME")
@@ -699,9 +1099,11 @@ fn build_abaqus_case_ir(
                     .unwrap_or_else(|| format!("STEP_{}", raw_steps.len() + 1));
                 raw_steps.push(RawStep {
                     name: step_name.clone(),
+                    procedure: StepProcedure::Static,
                     boundary_ops: Vec::new(),
                     cload_ops: Vec::new(),
                     dload_ops: Vec::new(),
+                    temp_ops: Vec::new(),
                 });
                 in_step = true;
                 report.record(
@@ -719,7 +1121,116 @@ fn build_abaqus_case_ir(
                         .with_source(block.file.clone(), Some(block.line)),
                 );
             }
+            "*FREQUENCY" => {
+                let mut nd: Option<usize> = None;
+                let mut v1_hz: Option<f64> = None;
+                let mut v2_hz: Option<f64> = None;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            let n = parse_i64(f0, dl, "*FREQUENCY")?;
+                            if n > 0 {
+                                nd = Some(n as usize);
+                            }
+                        }
+                    }
+                    if let Some(f1) = fields.get(1) {
+                        if !f1.is_empty() {
+                            v1_hz = Some(parse_f64(f1, dl, "*FREQUENCY")?);
+                        }
+                    }
+                    if let Some(f2) = fields.get(2) {
+                        if !f2.is_empty() {
+                            v2_hz = Some(parse_f64(f2, dl, "*FREQUENCY")?);
+                        }
+                    }
+                }
+                if let Some(step) = raw_steps.last_mut() {
+                    step.procedure = StepProcedure::Frequency { nd, v1_hz, v2_hz };
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*FREQUENCY",
+                        nd.map(|n| format!("SOL 103 ({n} modes)")),
+                        "Real normal modes eigenvalue extraction (*FREQUENCY -> SOL 103)",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*BUCKLE" => {
+                let mut nd: Option<usize> = None;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            let n = parse_i64(f0, dl, "*BUCKLE")?;
+                            if n > 0 {
+                                nd = Some(n as usize);
+                            }
+                        }
+                    }
+                }
+                if let Some(step) = raw_steps.last_mut() {
+                    step.procedure = StepProcedure::Buckle { nd };
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*BUCKLE",
+                        nd.map(|n| format!("SOL 105 ({n} modes)")),
+                        "Linear eigenvalue buckling analysis (*BUCKLE -> SOL 105)",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*TEMPERATURE" => {
+                if block.param("AMPLITUDE").is_some() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*AMPLITUDE",
+                            "*TEMPERATURE with AMPLITUDE is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let op = parse_op_mode(block)?;
+                let mut specs = Vec::new();
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                        let temp = parse_f64(fields[1], dl, "*TEMPERATURE")?;
+                        specs.push(RawTempSpec {
+                            target: fields[0].to_string(),
+                            temp,
+                            file: dl.file.clone(),
+                            line: dl.line,
+                        });
+                    }
+                }
+                if let Some(step) = raw_steps.last_mut() {
+                    step.temp_ops.push((op, specs));
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*TEMPERATURE",
+                        Some(format!("OP={op:?}")),
+                        "Prescribed nodal temperature load",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
             "*CLOAD" => {
+                if block.param("AMPLITUDE").is_some() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*AMPLITUDE",
+                            "*CLOAD with AMPLITUDE is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
                 let op = parse_op_mode(block)?;
                 let specs = parse_cload_lines(block)?;
                 if let Some(step) = raw_steps.last_mut() {
@@ -738,40 +1249,96 @@ fn build_abaqus_case_ir(
                 );
             }
             "*DLOAD" => {
-                let op = parse_op_mode(block)?;
-                let specs = parse_dload_lines(block, false)?;
-                if let Some(step) = raw_steps.last_mut() {
-                    step.dload_ops.push((op, specs));
-                } else {
-                    return Err(DeckError::parse_error(
-                        block.file.as_deref(),
-                        block.line,
-                        Some("*DLOAD"),
-                        "*DLOAD must appear inside a *STEP",
-                    ));
-                }
-                report.record(
-                    ReportItem::exact("*DLOAD", Some(format!("OP={op:?}")), "Distributed element/body load")
+                if block.param("AMPLITUDE").is_some() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*AMPLITUDE",
+                            "*DLOAD with AMPLITUDE is unsupported (Fail-Closed)",
+                        )
                         .with_source(block.file.clone(), Some(block.line)),
-                );
+                    );
+                    continue;
+                }
+                let op = parse_op_mode(block)?;
+                match parse_dload_lines(block, false)? {
+                    Ok(specs) => {
+                        if let Some(step) = raw_steps.last_mut() {
+                            step.dload_ops.push((op, specs));
+                        } else {
+                            return Err(DeckError::parse_error(
+                                block.file.as_deref(),
+                                block.line,
+                                Some("*DLOAD"),
+                                "*DLOAD must appear inside a *STEP",
+                            ));
+                        }
+                        report.record(
+                            ReportItem::exact(
+                                "*DLOAD",
+                                Some(format!("OP={op:?}")),
+                                "Distributed element/body load",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    Err(unsupported_lbl) => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*DLOAD({unsupported_lbl})"),
+                                format!(
+                                    "Unsupported *DLOAD load type `{unsupported_lbl}` (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
             }
             "*DSLOAD" => {
-                let op = parse_op_mode(block)?;
-                let specs = parse_dload_lines(block, true)?;
-                if let Some(step) = raw_steps.last_mut() {
-                    step.dload_ops.push((op, specs));
-                } else {
-                    return Err(DeckError::parse_error(
-                        block.file.as_deref(),
-                        block.line,
-                        Some("*DSLOAD"),
-                        "*DSLOAD must appear inside a *STEP",
-                    ));
-                }
-                report.record(
-                    ReportItem::exact("*DSLOAD", Some(format!("OP={op:?}")), "Distributed surface load")
+                if block.param("AMPLITUDE").is_some() {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*AMPLITUDE",
+                            "*DSLOAD with AMPLITUDE is unsupported (Fail-Closed)",
+                        )
                         .with_source(block.file.clone(), Some(block.line)),
-                );
+                    );
+                    continue;
+                }
+                let op = parse_op_mode(block)?;
+                match parse_dload_lines(block, true)? {
+                    Ok(specs) => {
+                        if let Some(step) = raw_steps.last_mut() {
+                            step.dload_ops.push((op, specs));
+                        } else {
+                            return Err(DeckError::parse_error(
+                                block.file.as_deref(),
+                                block.line,
+                                Some("*DSLOAD"),
+                                "*DSLOAD must appear inside a *STEP",
+                            ));
+                        }
+                        report.record(
+                            ReportItem::exact(
+                                "*DSLOAD",
+                                Some(format!("OP={op:?}")),
+                                "Distributed surface load",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    Err(unsupported_lbl) => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*DSLOAD({unsupported_lbl})"),
+                                format!(
+                                    "Unsupported *DSLOAD load type `{unsupported_lbl}` (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
             }
             "*END STEP" => {
                 if !in_step {
@@ -847,7 +1414,7 @@ fn build_abaqus_case_ir(
     // --- Resolve Materials ---
     let mut materials: BTreeMap<MaterialId, MaterialSpec> = BTreeMap::new();
     let mut mat_name_to_id: HashMap<String, MaterialId> = HashMap::new();
-    for (idx, (upper_key, (display_name, params))) in raw_materials.into_iter().enumerate() {
+    for (idx, (upper_key, (display_name, plugin_id, params))) in raw_materials.into_iter().enumerate() {
         let mid = MaterialId((idx + 1) as u32);
         external_ids.mat_int_to_ext.insert(mid, (idx + 1) as i64);
         external_ids.mat_ext_to_int.insert((idx + 1) as i64, mid);
@@ -857,7 +1424,7 @@ fn build_abaqus_case_ir(
             MaterialSpec {
                 id: mid,
                 name: display_name,
-                model_plugin_id: ELASTIC_PLUGIN_ID.to_string(),
+                model_plugin_id: plugin_id,
                 params,
                 aliases: Vec::new(),
             },
@@ -873,9 +1440,10 @@ fn build_abaqus_case_ir(
     let elem_mode_by_ext: HashMap<i64, Abaqus2DMode> =
         raw_elems.iter().map(|e| (e.eid, e.mode)).collect();
 
-    // --- Resolve *SOLID SECTION -> PropertySpec + element-to-property assignment ---
+    // --- Resolve *SOLID SECTION & *BEAM SECTION -> PropertySpec + element-to-property assignment ---
     let mut properties: BTreeMap<PropertyId, PropertySpec> = BTreeMap::new();
     let mut elem_ext_to_prop: HashMap<i64, PropertyId> = HashMap::new();
+    let mut elem_ext_to_beam_n1: HashMap<i64, [f64; 3]> = HashMap::new();
     let mut next_pid = 1u32;
 
     for sec in &raw_sections {
@@ -901,12 +1469,23 @@ fn build_abaqus_case_ir(
             .iter()
             .find_map(|eid| elem_mode_by_ext.get(eid).copied())
             .unwrap_or(Abaqus2DMode::Solid3D);
+        // Finding I2: Respect explicit `*SOLID SECTION` thickness for CPE4/CPE8 plane-strain elements!
         let section = match inferred_mode {
             Abaqus2DMode::PlaneStress => SectionSpec::Solid2DPlaneStress {
                 thickness: sec.thickness,
             },
-            Abaqus2DMode::PlaneStrain => SectionSpec::Solid2DPlaneStrain,
+            Abaqus2DMode::PlaneStrain => {
+                if (sec.thickness - 1.0).abs() <= 1e-15 {
+                    SectionSpec::Solid2DPlaneStrain
+                } else {
+                    SectionSpec::Solid2DPlaneStrainThick {
+                        thickness: sec.thickness,
+                    }
+                }
+            }
             Abaqus2DMode::Solid3D => SectionSpec::Solid3D,
+            Abaqus2DMode::Rod1D => SectionSpec::rod(sec.thickness, 0.0, 0.0, 0.0),
+            Abaqus2DMode::Beam1D => SectionSpec::Solid3D,
         };
         let pid = PropertyId(next_pid);
         next_pid += 1;
@@ -924,6 +1503,45 @@ fn build_abaqus_case_ir(
         );
         for &eid in elset_eids {
             elem_ext_to_prop.insert(eid, pid);
+        }
+    }
+
+    for bsec in &raw_beam_sections {
+        let mat_key = bsec.material.to_ascii_uppercase();
+        let mid = *mat_name_to_id.get(&mat_key).ok_or_else(|| {
+            DeckError::parse_error(
+                bsec.file.as_deref(),
+                bsec.line,
+                Some("*BEAM SECTION"),
+                format!("*BEAM SECTION references undefined material `{}`", bsec.material),
+            )
+        })?;
+        let es_key = bsec.elset.to_ascii_uppercase();
+        let elset_eids = resolved_elsets_ext.get(&es_key).ok_or_else(|| {
+            DeckError::parse_error(
+                bsec.file.as_deref(),
+                bsec.line,
+                Some("*BEAM SECTION"),
+                format!("*BEAM SECTION references undefined ELSET `{}`", bsec.elset),
+            )
+        })?;
+        let pid = PropertyId(next_pid);
+        next_pid += 1;
+        external_ids.prop_int_to_ext.insert(pid, pid.0 as i64);
+        external_ids.prop_ext_to_int.insert(pid.0 as i64, pid);
+        properties.insert(
+            pid,
+            PropertySpec {
+                id: pid,
+                name: bsec.elset.clone(),
+                material_id: mid,
+                section: SectionSpec::beam(bsec.area, bsec.iy, bsec.iz, bsec.j, 0.0, None, None, 0.0),
+                aliases: Vec::new(),
+            },
+        );
+        for &eid in elset_eids {
+            elem_ext_to_prop.insert(eid, pid);
+            elem_ext_to_beam_n1.insert(eid, bsec.n1);
         }
     }
 
@@ -977,7 +1595,33 @@ fn build_abaqus_case_ir(
                 ElementBlock::new(el.cell_type, pid)
                     .with_solid3d_formulation(el.solid3d_formulation)
             });
-        block.push_element(elem_id, &vtk_nodes)?;
+        if el.cell_type == CellType::Line2 {
+            let n1 = elem_ext_to_beam_n1
+                .get(&el.eid)
+                .copied()
+                .unwrap_or([0.0, 0.0, -1.0]);
+            // Ensure orientation vector is not parallel to element axis.
+            let p0 = coords[vtk_nodes[0].0];
+            let p1 = coords[vtk_nodes[1].0];
+            let axis = normalize3(sub3(p1, p0)).unwrap_or([1.0, 0.0, 0.0]);
+            let v_orient = if normalize3(cross3(axis, n1)).is_some() {
+                n1
+            } else if axis[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            block.push_line2_element(
+                elem_id,
+                [vtk_nodes[0], vtk_nodes[1]],
+                Line2ElementAux {
+                    v_orient,
+                    ..Line2ElementAux::default()
+                },
+            )?;
+        } else {
+            block.push_element(elem_id, &vtk_nodes)?;
+        }
         elem_lookup.insert(el.eid, (elem_id, el.cell_type, vtk_nodes, pid));
     }
 
@@ -1116,6 +1760,180 @@ fn build_abaqus_case_ir(
         }
     }
 
+    // --- Resolve *MPC rows (PIN, TIE, BEAM, STRAIGHT, PLANE) ---
+    let has_6dof_elems = properties.values().any(|p| p.section.is_beam() || p.section.is_shell());
+    for mpc in &raw_mpcs {
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for tgt in &mpc.targets {
+            let resolved = resolve_node_target(
+                tgt,
+                &resolved_nsets,
+                &mesh.external_ids,
+                mpc.file.as_deref(),
+                mpc.line,
+                "*MPC",
+            )?;
+            nodes.extend(resolved);
+        }
+        match mpc.mpc_type.as_str() {
+            "PIN" => {
+                if nodes.len() >= 2 {
+                    let (n1, n2) = (nodes[0], nodes[1]);
+                    for dof in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
+                        equation_rows.push(LinearConstraintRow {
+                            id: ConstraintId(next_constraint_row_id),
+                            kind: ConstraintRowKind::InternalMpc,
+                            terms: vec![
+                                ConstraintTerm { node: n1, dof, coeff: 1.0 },
+                                ConstraintTerm { node: n2, dof, coeff: -1.0 },
+                            ],
+                            rhs: 0.0,
+                            label: Some("MPC_PIN".to_string()),
+                        });
+                        next_constraint_row_id += 1;
+                    }
+                }
+            }
+            "TIE" => {
+                if nodes.len() >= 2 {
+                    let (n1, n2) = (nodes[0], nodes[1]);
+                    let dofs: &[DofKind] = if has_6dof_elems {
+                        &[DofKind::Tx, DofKind::Ty, DofKind::Tz, DofKind::Rx, DofKind::Ry, DofKind::Rz]
+                    } else {
+                        &[DofKind::Tx, DofKind::Ty, DofKind::Tz]
+                    };
+                    for &dof in dofs {
+                        equation_rows.push(LinearConstraintRow {
+                            id: ConstraintId(next_constraint_row_id),
+                            kind: ConstraintRowKind::InternalMpc,
+                            terms: vec![
+                                ConstraintTerm { node: n1, dof, coeff: 1.0 },
+                                ConstraintTerm { node: n2, dof, coeff: -1.0 },
+                            ],
+                            rhs: 0.0,
+                            label: Some("MPC_TIE".to_string()),
+                        });
+                        next_constraint_row_id += 1;
+                    }
+                }
+            }
+            "BEAM" => {
+                // Linearized inextensible rigid link along d = x_b - x_a: d · (u_b - u_a) = 0
+                if nodes.len() >= 2 {
+                    let (n1, n2) = (nodes[0], nodes[1]);
+                    let d = sub3(mesh.coords[n2.0], mesh.coords[n1.0]);
+                    if let Some(dir) = normalize3(d) {
+                        let mut terms = Vec::with_capacity(6);
+                        for (k, dof) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                            if dir[k].abs() > 1e-15 {
+                                terms.push(ConstraintTerm { node: n2, dof: *dof, coeff: dir[k] });
+                                terms.push(ConstraintTerm { node: n1, dof: *dof, coeff: -dir[k] });
+                            }
+                        }
+                        if !terms.is_empty() {
+                            equation_rows.push(LinearConstraintRow {
+                                id: ConstraintId(next_constraint_row_id),
+                                kind: ConstraintRowKind::InternalMpc,
+                                terms,
+                                rhs: 0.0,
+                                label: Some("MPC_BEAM".to_string()),
+                            });
+                            next_constraint_row_id += 1;
+                        }
+                    }
+                }
+            }
+            "STRAIGHT" => {
+                // Linearized collinearity: intermediate nodes stay on segment (n_first, n_last).
+                if nodes.len() >= 3 {
+                    let na = nodes[0];
+                    let nb = *nodes.last().unwrap();
+                    let pa = mesh.coords[na.0];
+                    let pb = mesh.coords[nb.0];
+                    let ab = sub3(pb, pa);
+                    let len = (ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]).sqrt();
+                    if let Some(e1) = normalize3(ab) {
+                        let trial = if e1[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                        let e2 = normalize3(cross3(e1, trial)).unwrap();
+                        let e3 = cross3(e1, e2);
+                        for &nk in &nodes[1..nodes.len() - 1] {
+                            let pk = mesh.coords[nk.0];
+                            let ak = sub3(pk, pa);
+                            let s = (ak[0] * e1[0] + ak[1] * e1[1] + ak[2] * e1[2]) / len.max(1e-15);
+                            for tvec in [e2, e3] {
+                                let mut terms = Vec::new();
+                                for (k, dof) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                                    if tvec[k].abs() > 1e-15 {
+                                        terms.push(ConstraintTerm { node: nk, dof: *dof, coeff: tvec[k] });
+                                        terms.push(ConstraintTerm { node: na, dof: *dof, coeff: -(1.0 - s) * tvec[k] });
+                                        terms.push(ConstraintTerm { node: nb, dof: *dof, coeff: -s * tvec[k] });
+                                    }
+                                }
+                                if !terms.is_empty() {
+                                    equation_rows.push(LinearConstraintRow {
+                                        id: ConstraintId(next_constraint_row_id),
+                                        kind: ConstraintRowKind::InternalMpc,
+                                        terms,
+                                        rhs: 0.0,
+                                        label: Some("MPC_STRAIGHT".to_string()),
+                                    });
+                                    next_constraint_row_id += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "PLANE" => {
+                // Linearized coplanarity: nodes[3..] remain on plane defined by nodes[0..3].
+                if nodes.len() >= 4 {
+                    let (n0, n1, n2) = (nodes[0], nodes[1], nodes[2]);
+                    let p0 = mesh.coords[n0.0];
+                    let p1 = mesh.coords[n1.0];
+                    let p2 = mesh.coords[n2.0];
+                    let v1 = sub3(p1, p0);
+                    let v2 = sub3(p2, p0);
+                    if let Some(normal) = normalize3(cross3(v1, v2)) {
+                        let d11 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
+                        let d12 = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2];
+                        let d22 = v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2];
+                        let det = d11 * d22 - d12 * d12;
+                        if det.abs() > 1e-24 {
+                            for &nk in &nodes[3..] {
+                                let pk = sub3(mesh.coords[nk.0], p0);
+                                let b1 = pk[0] * v1[0] + pk[1] * v1[1] + pk[2] * v1[2];
+                                let b2 = pk[0] * v2[0] + pk[1] * v2[1] + pk[2] * v2[2];
+                                let alpha = (d22 * b1 - d12 * b2) / det;
+                                let beta = (d11 * b2 - d12 * b1) / det;
+                                let gamma = 1.0 - alpha - beta;
+                                let mut terms = Vec::new();
+                                for (k, dof) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+                                    if normal[k].abs() > 1e-15 {
+                                        terms.push(ConstraintTerm { node: nk, dof: *dof, coeff: normal[k] });
+                                        terms.push(ConstraintTerm { node: n0, dof: *dof, coeff: -gamma * normal[k] });
+                                        terms.push(ConstraintTerm { node: n1, dof: *dof, coeff: -alpha * normal[k] });
+                                        terms.push(ConstraintTerm { node: n2, dof: *dof, coeff: -beta * normal[k] });
+                                    }
+                                }
+                                if !terms.is_empty() {
+                                    equation_rows.push(LinearConstraintRow {
+                                        id: ConstraintId(next_constraint_row_id),
+                                        kind: ConstraintRowKind::InternalMpc,
+                                        terms,
+                                        rhs: 0.0,
+                                        label: Some("MPC_PLANE".to_string()),
+                                    });
+                                    next_constraint_row_id += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // --- Resolve Sequential Steps with OP=MOD (Inherit) vs OP=NEW (Replace / Clear) ---
     let mut active_bcs: BTreeMap<(NodeId, DofKind), f64> = BTreeMap::new();
     apply_boundaries(
@@ -1128,23 +1946,64 @@ fn build_abaqus_case_ir(
     let mut active_cloads: BTreeMap<(NodeId, DofKind), f64> = BTreeMap::new();
     let mut active_tractions: Vec<SurfaceTraction> = Vec::new();
     let mut active_body_forces: Vec<BodyForce> = Vec::new();
+    let mut active_temps: BTreeMap<NodeId, f64> = BTreeMap::new();
 
     let mut constraint_sets: BTreeMap<u32, ConstraintSet> = BTreeMap::new();
     let mut load_sets: BTreeMap<u32, LoadSet> = BTreeMap::new();
+    let mut thermal_load_sets: BTreeMap<u32, ThermalLoadSet> = BTreeMap::new();
+    let mut eigen_methods: BTreeMap<u32, EigenMethodSpec> = BTreeMap::new();
     let mut seq_steps: Vec<SequentialStep> = Vec::new();
+    let mut step_procedures: Vec<StepProcedure> = Vec::new();
 
     let mut next_cset_id = 1u32;
     let mut next_lset_id = 1u32;
+    let mut next_tset_id = 1u32;
     let mut prev_cset_id: Option<u32> = None;
     let mut prev_lset_id: Option<u32> = None;
+    let mut prev_tset_id: Option<u32> = None;
+
+    // Resolve optional *INITIAL CONDITIONS, TYPE=TEMPERATURE into a ThermalLoadSet.
+    let temp_init_set_id: Option<u32> = if init_temps.is_empty() {
+        None
+    } else {
+        let mut init_map: BTreeMap<NodeId, f64> = BTreeMap::new();
+        for ts in &init_temps {
+            let nodes = resolve_node_target(
+                &ts.target,
+                &resolved_nsets,
+                &mesh.external_ids,
+                ts.file.as_deref(),
+                ts.line,
+                "*INITIAL CONDITIONS",
+            )?;
+            for nid in nodes {
+                init_map.insert(nid, ts.temp);
+            }
+        }
+        let tid = next_tset_id;
+        next_tset_id += 1;
+        thermal_load_sets.insert(
+            tid,
+            ThermalLoadSet {
+                id: tid,
+                name: "INIT_TEMP".to_string(),
+                default_temp: None,
+                nodal_temps: init_map,
+                shell_temp_gradients: BTreeMap::new(),
+            },
+        );
+        Some(tid)
+    };
 
     // Synthesize a single default step if the deck defines geometry/BCs without *STEP.
     let steps_to_process = if raw_steps.is_empty() {
         vec![RawStep {
             name: "STEP_1".to_string(),
+            procedure: StepProcedure::Static,
             boundary_ops: Vec::new(),
             cload_ops: Vec::new(),
             dload_ops: Vec::new(),
+            temp_ops: Vec::new(),
         }]
     } else {
         raw_steps
@@ -1382,10 +2241,10 @@ fn build_abaqus_case_ir(
             } else {
                 let lid = next_lset_id;
                 next_lset_id += 1;
-                let nodal_loads = active_cloads
-                    .iter()
-                    .map(|(&(node, dof), &value)| NodalLoad { node, dof, value })
-                    .collect();
+                // Finding I4: In Abaqus/CalculiX, `*CLOAD` on a node with `*TRANSFORM` is given
+                // in that node's local transformed frame (`e_r, e_theta, e_z` for TYPE=C, or local
+                // `e1, e2, e3` for TYPE=R). Rotate to global Cartesian coordinates for `CaseIR`!
+                let nodal_loads = build_global_cloads(&active_cloads, &mesh);
                 load_sets.insert(
                     lid,
                     LoadSet {
@@ -1406,6 +2265,50 @@ fn build_abaqus_case_ir(
             (policy, lid_opt)
         };
 
+        // --- Thermal loads (*TEMPERATURE with OP=MOD vs OP=NEW) ---
+        let temp_load_set_id = if raw_step.temp_ops.is_empty() {
+            prev_tset_id
+        } else {
+            for (op, specs) in &raw_step.temp_ops {
+                if *op == OpMode::New {
+                    active_temps.clear();
+                }
+                for ts in specs {
+                    let nodes = resolve_node_target(
+                        &ts.target,
+                        &resolved_nsets,
+                        &mesh.external_ids,
+                        ts.file.as_deref(),
+                        ts.line,
+                        "*TEMPERATURE",
+                    )?;
+                    for nid in nodes {
+                        active_temps.insert(nid, ts.temp);
+                    }
+                }
+            }
+            let tid_opt = if active_temps.is_empty() {
+                None
+            } else {
+                let tid = next_tset_id;
+                next_tset_id += 1;
+                thermal_load_sets.insert(
+                    tid,
+                    ThermalLoadSet {
+                        id: tid,
+                        name: format!("{}_TEMP", raw_step.name),
+                        default_temp: None,
+                        nodal_temps: active_temps.clone(),
+                        shell_temp_gradients: BTreeMap::new(),
+                    },
+                );
+                Some(tid)
+            };
+            prev_tset_id = tid_opt;
+            tid_opt
+        };
+
+        step_procedures.push(raw_step.procedure);
         seq_steps.push(SequentialStep {
             id: step_id,
             name: raw_step.name.clone(),
@@ -1414,8 +2317,119 @@ fn build_abaqus_case_ir(
             load_set_id,
             constraint_policy,
             constraint_set_id,
+            temp_load_set_id,
+            temp_init_set_id: if temp_load_set_id.is_some() {
+                temp_init_set_id
+            } else {
+                None
+            },
         });
     }
+
+    // Determine effective SolutionType & AnalysisSequence for *FREQUENCY (SOL 103),
+    // *BUCKLE (SOL 105), *PLASTIC (SOL 106), or default *STATIC (SOL 101).
+    let mut sol_type = SolutionType::Static101;
+    let mut coupled_mass = false;
+    let analysis = if let Some((idx, proc)) = step_procedures
+        .iter()
+        .enumerate()
+        .find(|(_, p)| matches!(p, StepProcedure::Frequency { .. } | StepProcedure::Buckle { .. }))
+    {
+        let st = &seq_steps[idx];
+        match *proc {
+            StepProcedure::Frequency { nd, v1_hz, v2_hz } => {
+                sol_type = SolutionType::NormalModes103;
+                coupled_mass = true;
+                eigen_methods.insert(
+                    1,
+                    EigenMethodSpec {
+                        id: 1,
+                        v1: v1_hz,
+                        v2: v2_hz,
+                        nd: nd.or(Some(10)),
+                        norm: EigenNormSpec::Mass,
+                        is_buckling: false,
+                    },
+                );
+                AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
+                    id: 1,
+                    name: st.name.clone(),
+                    load_set_id: None,
+                    constraint_set_id: st.constraint_set_id,
+                    temp_load_set_id: None,
+                    temp_init_set_id: None,
+                    method_id: Some(1),
+                    statsub_id: None,
+                    frequency_set_id: None,
+                    dload_set_id: None,
+                    sdamping_set_id: None,
+                    loadset_id: None,
+                    tstep_set_id: None,
+                    nlparm_set_id: None,
+                }])
+            }
+            StepProcedure::Buckle { nd } => {
+                sol_type = SolutionType::LinearBuckling105;
+                eigen_methods.insert(
+                    1,
+                    EigenMethodSpec {
+                        id: 1,
+                        v1: None,
+                        v2: None,
+                        nd: nd.or(Some(10)),
+                        norm: EigenNormSpec::Max,
+                        is_buckling: true,
+                    },
+                );
+                AnalysisSequence::IndependentCases(vec![
+                    IndependentLoadCase {
+                        id: 1,
+                        name: format!("{}_PRELOAD", st.name),
+                        load_set_id: st.load_set_id,
+                        constraint_set_id: st.constraint_set_id,
+                        temp_load_set_id: st.temp_load_set_id,
+                        temp_init_set_id: st.temp_init_set_id,
+                        method_id: None,
+                        statsub_id: None,
+                        frequency_set_id: None,
+                        dload_set_id: None,
+                        sdamping_set_id: None,
+                        loadset_id: None,
+                        tstep_set_id: None,
+                        nlparm_set_id: None,
+                    },
+                    IndependentLoadCase {
+                        id: 2,
+                        name: st.name.clone(),
+                        load_set_id: None,
+                        constraint_set_id: st.constraint_set_id,
+                        temp_load_set_id: None,
+                        temp_init_set_id: None,
+                        method_id: Some(1),
+                        statsub_id: Some(1),
+                        frequency_set_id: None,
+                        dload_set_id: None,
+                        sdamping_set_id: None,
+                        loadset_id: None,
+                        tstep_set_id: None,
+                        nlparm_set_id: None,
+                    },
+                ])
+            }
+            StepProcedure::Static => AnalysisSequence::SequentialSteps(seq_steps),
+        }
+    } else {
+        if has_plastic_material {
+            sol_type = SolutionType::NonlinearStatic106;
+        }
+        AnalysisSequence::SequentialSteps(seq_steps)
+    };
+
+    let auto_spc = if properties.values().any(|p| p.section.is_1d()) {
+        Some(true)
+    } else {
+        None
+    };
 
     let case = CaseIR {
         name: model_name,
@@ -1423,11 +2437,11 @@ fn build_abaqus_case_ir(
         materials,
         properties,
         load_sets,
-        thermal_load_sets: BTreeMap::new(),
+        thermal_load_sets,
         constraint_sets,
-        analysis: AnalysisSequence::SequentialSteps(seq_steps),
+        analysis,
         metadata,
-        auto_spc: None,
+        auto_spc,
         auto_spc_eps: None,
         springs: Vec::new(),
         bushings: Vec::new(),
@@ -1435,9 +2449,9 @@ fn build_abaqus_case_ir(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
-        eigen_methods: BTreeMap::new(),
-        coupled_mass: false,
+        sol_type,
+        eigen_methods,
+        coupled_mass,
         frequency_tables: BTreeMap::new(),
         table_d1s: BTreeMap::new(),
         darea_loads: Vec::new(),
@@ -1449,6 +2463,10 @@ fn build_abaqus_case_ir(
         param_g: 0.0,
         param_w3: 0.0,
         param_w4: 0.0,
+        tsteps: BTreeMap::new(),
+        tload1s: Vec::new(),
+        tload2s: Vec::new(),
+        nlparms: BTreeMap::new(),
     };
 
     case.validate()?;
@@ -1502,6 +2520,8 @@ fn map_abaqus_element_type(ty: &str) -> Option<(CellType, Abaqus2DMode, Solid3DF
         "C3D6" => Some((CellType::Wedge6, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
         "C3D15" => Some((CellType::Wedge15, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
         "C3D5" => Some((CellType::Pyramid5, Abaqus2DMode::Solid3D, Solid3DFormulation::Standard, true)),
+        "B31" => Some((CellType::Line2, Abaqus2DMode::Beam1D, Solid3DFormulation::Standard, true)),
+        "T3D2" => Some((CellType::Line2, Abaqus2DMode::Rod1D, Solid3DFormulation::Standard, true)),
         _ => None,
     }
 }
@@ -1614,8 +2634,24 @@ fn parse_set_entries(block: &AbaqusBlock, kw: &str) -> Result<Vec<String>, DeckE
     Ok(entries)
 }
 
-fn parse_abaqus_face_label(tok: &str, dl: &AbaqusDataLine, kw: &str) -> Result<usize, DeckError> {
+fn parse_abaqus_face_label_opt(
+    tok: &str,
+    dl: &AbaqusDataLine,
+    kw: &str,
+) -> Result<Option<usize>, DeckError> {
     let upper = tok.trim().to_ascii_uppercase();
+    // Known non-solid-face Abaqus/CalculiX load/surface labels fail closed cleanly rather than parse error.
+    if matches!(
+        upper.as_str(),
+        "CENT" | "NEWTON" | "ROTA" | "P" | "SNEG" | "SPOS" | "BX" | "BY" | "BZ" | "EDNOR"
+    ) || upper.ends_with("NU")
+        || upper.starts_with("TR")
+        || upper.starts_with("BF")
+        || upper.starts_with("S") && upper.len() > 2
+        || upper.starts_with("P") && upper.len() > 2
+    {
+        return Ok(None);
+    }
     let num_str = upper
         .strip_prefix('S')
         .or_else(|| upper.strip_prefix('P'))
@@ -1643,7 +2679,7 @@ fn parse_abaqus_face_label(tok: &str, dl: &AbaqusDataLine, kw: &str) -> Result<u
             format!("face index out of range 1..6 in `{tok}`"),
         ));
     }
-    Ok(idx - 1)
+    Ok(Some(idx - 1))
 }
 
 fn parse_equations(block: &AbaqusBlock) -> Result<Vec<RawEquation>, DeckError> {
@@ -1688,7 +2724,7 @@ fn parse_equations(block: &AbaqusBlock) -> Result<Vec<RawEquation>, DeckError> {
     Ok(out)
 }
 
-fn parse_boundary_lines(block: &AbaqusBlock) -> Result<Vec<RawBoundarySpec>, DeckError> {
+fn parse_boundary_lines(block: &AbaqusBlock) -> Result<Result<Vec<RawBoundarySpec>, i64>, DeckError> {
     let mut out = Vec::new();
     for dl in &block.data_lines {
         let fields = split_csv_fields(&dl.text);
@@ -1723,6 +2759,10 @@ fn parse_boundary_lines(block: &AbaqusBlock) -> Result<Vec<RawBoundarySpec>, Dec
                 } else {
                     first_dof
                 };
+                if first_dof <= 0 || last_dof > 6 || last_dof < first_dof {
+                    // Thermal/fluid/acoustic DOFs (e.g. 11, 8, 0) -> clean Fail-Closed UnsupportedPhysics!
+                    return Ok(Err(if first_dof <= 0 { first_dof } else { last_dof }));
+                }
                 let value = if fields.len() >= 4 && !fields[3].is_empty() {
                     parse_f64(fields[3], dl, "*BOUNDARY")?
                 } else {
@@ -1743,7 +2783,7 @@ fn parse_boundary_lines(block: &AbaqusBlock) -> Result<Vec<RawBoundarySpec>, Dec
             line: dl.line,
         });
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 fn parse_cload_lines(block: &AbaqusBlock) -> Result<Vec<RawCloadSpec>, DeckError> {
@@ -1773,7 +2813,10 @@ fn parse_cload_lines(block: &AbaqusBlock) -> Result<Vec<RawCloadSpec>, DeckError
     Ok(out)
 }
 
-fn parse_dload_lines(block: &AbaqusBlock, is_dsload: bool) -> Result<Vec<RawDloadSpec>, DeckError> {
+fn parse_dload_lines(
+    block: &AbaqusBlock,
+    is_dsload: bool,
+) -> Result<Result<Vec<RawDloadSpec>, String>, DeckError> {
     let kw = if is_dsload { "*DSLOAD" } else { "*DLOAD" };
     let mut out = Vec::new();
     for dl in &block.data_lines {
@@ -1825,7 +2868,10 @@ fn parse_dload_lines(block: &AbaqusBlock, is_dsload: bool) -> Result<Vec<RawDloa
                 line: dl.line,
             });
         } else {
-            let face_idx = parse_abaqus_face_label(&label, dl, kw)?;
+            let face_idx = match parse_abaqus_face_label_opt(&label, dl, kw)? {
+                Some(idx) => idx,
+                None => return Ok(Err(label)),
+            };
             let magnitude = parse_f64(fields[2], dl, kw)?;
             out.push(RawDloadSpec {
                 kind: RawDloadKind::Pressure {
@@ -1838,7 +2884,168 @@ fn parse_dload_lines(block: &AbaqusBlock, is_dsload: bool) -> Result<Vec<RawDloa
             });
         }
     }
-    Ok(out)
+    Ok(Ok(out))
+}
+
+/// Converts `*CLOAD` entries (defined in each node's `*TRANSFORM` local frame if present)
+/// into global Cartesian `NodalLoad` entries for `CaseIR`.
+fn build_global_cloads(
+    active_cloads: &BTreeMap<(NodeId, DofKind), f64>,
+    mesh: &MeshIR,
+) -> Vec<NodalLoad> {
+    let mut by_node: BTreeMap<NodeId, ([f64; 3], [f64; 3])> = BTreeMap::new();
+    let mut extras: Vec<NodalLoad> = Vec::new();
+
+    for (&(node, dof), &val) in active_cloads {
+        let entry = by_node.entry(node).or_insert(([0.0; 3], [0.0; 3]));
+        match dof {
+            DofKind::Tx => entry.0[0] += val,
+            DofKind::Ty => entry.0[1] += val,
+            DofKind::Tz => entry.0[2] += val,
+            DofKind::Rx => entry.1[0] += val,
+            DofKind::Ry => entry.1[1] += val,
+            DofKind::Rz => entry.1[2] += val,
+            other => extras.push(NodalLoad {
+                node,
+                dof: other,
+                value: val,
+            }),
+        }
+    }
+
+    let mut out = extras;
+    for (node, (f_loc, m_loc)) in by_node {
+        let (f_glob, m_glob) = if let Some(&fid) = mesh.node_frames.get(&node) {
+            if let Some(frame) = mesh.frames.get(&fid) {
+                let pt = mesh.coords[node.0];
+                (
+                    frame.local_to_global_vec(pt, f_loc),
+                    frame.local_to_global_vec(pt, m_loc),
+                )
+            } else {
+                (f_loc, m_loc)
+            }
+        } else {
+            (f_loc, m_loc)
+        };
+        for (dof, val) in [
+            (DofKind::Tx, f_glob[0]),
+            (DofKind::Ty, f_glob[1]),
+            (DofKind::Tz, f_glob[2]),
+            (DofKind::Rx, m_glob[0]),
+            (DofKind::Ry, m_glob[1]),
+            (DofKind::Rz, m_glob[2]),
+        ] {
+            if val != 0.0 {
+                out.push(NodalLoad {
+                    node,
+                    dof,
+                    value: val,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_abaqus_beam_section(
+    block: &AbaqusBlock,
+    elset: &str,
+    material: &str,
+    sec_type: &str,
+) -> Result<Option<RawBeamSection>, DeckError> {
+    let dl0 = match block.data_lines.first() {
+        Some(dl) => dl,
+        None => return Ok(None),
+    };
+    let f0 = split_csv_fields(&dl0.text);
+    let (area, iy, iz, j) = match sec_type {
+        "RECT" => {
+            if f0.len() < 2 {
+                return Ok(None);
+            }
+            let a = parse_f64(f0[0], dl0, "*BEAM SECTION")?;
+            let b = parse_f64(f0[1], dl0, "*BEAM SECTION")?;
+            let area = a * b;
+            let i1 = a * b.powi(3) / 12.0;
+            let i2 = b * a.powi(3) / 12.0;
+            let (long, short) = if a >= b { (a, b) } else { (b, a) };
+            let r = short / long.max(1e-30);
+            let j = long * short.powi(3) * (1.0 / 3.0 - 0.21 * r * (1.0 - r.powi(4) / 12.0));
+            (area, i1, i2, j)
+        }
+        "CIRC" => {
+            if f0.is_empty() || f0[0].is_empty() {
+                return Ok(None);
+            }
+            let r = parse_f64(f0[0], dl0, "*BEAM SECTION")?;
+            let pi = std::f64::consts::PI;
+            let area = pi * r * r;
+            let i = 0.25 * pi * r.powi(4);
+            (area, i, i, 2.0 * i)
+        }
+        "PIPE" => {
+            if f0.len() < 2 {
+                return Ok(None);
+            }
+            let ro = parse_f64(f0[0], dl0, "*BEAM SECTION")?;
+            let t = parse_f64(f0[1], dl0, "*BEAM SECTION")?;
+            let ri = (ro - t).max(0.0);
+            let pi = std::f64::consts::PI;
+            let area = pi * (ro * ro - ri * ri);
+            let i = 0.25 * pi * (ro.powi(4) - ri.powi(4));
+            (area, i, i, 2.0 * i)
+        }
+        "BOX" => {
+            if f0.len() < 6 {
+                return Ok(None);
+            }
+            let a = parse_f64(f0[0], dl0, "*BEAM SECTION")?;
+            let b = parse_f64(f0[1], dl0, "*BEAM SECTION")?;
+            let t1 = parse_f64(f0[2], dl0, "*BEAM SECTION")?;
+            let t2 = parse_f64(f0[3], dl0, "*BEAM SECTION")?;
+            let t3 = parse_f64(f0[4], dl0, "*BEAM SECTION")?;
+            let t4 = parse_f64(f0[5], dl0, "*BEAM SECTION")?;
+            let ai = (a - t2 - t4).max(0.0);
+            let bi = (b - t1 - t3).max(0.0);
+            let area = (a * b - ai * bi).max(1e-30);
+            let i1 = (a * b.powi(3) - ai * bi.powi(3)) / 12.0;
+            let i2 = (b * a.powi(3) - bi * ai.powi(3)) / 12.0;
+            let am = (a - 0.5 * (t2 + t4)).max(0.0) * (b - 0.5 * (t1 + t3)).max(0.0);
+            let perim_t = (a - 0.5 * (t2 + t4)) / t1.max(1e-30)
+                + (b - 0.5 * (t1 + t3)) / t2.max(1e-30)
+                + (a - 0.5 * (t2 + t4)) / t3.max(1e-30)
+                + (b - 0.5 * (t1 + t3)) / t4.max(1e-30);
+            let j = if perim_t > 0.0 { 4.0 * am * am / perim_t } else { 0.0 };
+            (area, i1.max(0.0), i2.max(0.0), j)
+        }
+        _ => return Ok(None),
+    };
+    let n1 = if let Some(dl1) = block.data_lines.get(1) {
+        let f1 = split_csv_fields(&dl1.text);
+        if f1.len() >= 3 {
+            [
+                parse_f64(f1[0], dl1, "*BEAM SECTION")?,
+                parse_f64(f1[1], dl1, "*BEAM SECTION")?,
+                parse_f64(f1[2], dl1, "*BEAM SECTION")?,
+            ]
+        } else {
+            [0.0, 0.0, -1.0]
+        }
+    } else {
+        [0.0, 0.0, -1.0]
+    };
+    Ok(Some(RawBeamSection {
+        elset: elset.to_string(),
+        material: material.to_string(),
+        area,
+        iy,
+        iz,
+        j,
+        n1,
+        file: block.file.clone(),
+        line: block.line,
+    }))
 }
 
 fn resolve_node_sets(

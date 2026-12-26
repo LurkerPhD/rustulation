@@ -709,6 +709,7 @@ pub fn assemble_geometric_stiffness_matrix(
             Some(
                 SectionSpec::Solid2DPlaneStress { .. }
                     | SectionSpec::Solid2DPlaneStrain
+                    | SectionSpec::Solid2DPlaneStrainThick { .. }
                     | SectionSpec::Solid3D
             )
         )
@@ -952,13 +953,12 @@ pub fn assemble_geometric_stiffness_matrix(
             // ----------------------------------------------------------------
             (
                 CellType::Tri3,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 let rec = &recovered_blocks.as_ref().expect("solids recovered")[block_index];
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
@@ -982,13 +982,12 @@ pub fn assemble_geometric_stiffness_matrix(
             }
             (
                 CellType::Quad4,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 let rec = &recovered_blocks.as_ref().expect("solids recovered")[block_index];
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
@@ -1014,13 +1013,12 @@ pub fn assemble_geometric_stiffness_matrix(
             }
             (
                 CellType::Quad8,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 let rec = &recovered_blocks.as_ref().expect("solids recovered")[block_index];
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;

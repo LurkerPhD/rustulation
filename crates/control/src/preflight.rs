@@ -179,7 +179,9 @@ fn estimate_dofs_fallback(case: &CaseIR) -> usize {
     for block in &case.mesh.blocks {
         let d = if let Some(prop) = case.properties.get(&block.property_id) {
             match prop.section {
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain => 2,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. } => 2,
                 SectionSpec::Solid3D => 3,
                 SectionSpec::Shell { .. }
                 | SectionSpec::CompositeShell { .. }

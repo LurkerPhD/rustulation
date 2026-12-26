@@ -21,7 +21,8 @@ use kits::variational::{
 };
 use plugin_fem::{FemAssembler, FemAssemblyConfig, FemMaterialState};
 use plugin_materials::{
-    DruckerPrager, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
+    DruckerPrager, J2Plastic, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
+    J2_PLASTIC_NUM_STATE_VARS, J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
 };
 use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
@@ -209,6 +210,8 @@ pub fn build_builtin_drucker_prager_case(
             dload_set_id: None,
             sdamping_set_id: None,
             loadset_id: None,
+            tstep_set_id: None,
+            nlparm_set_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -233,6 +236,10 @@ pub fn build_builtin_drucker_prager_case(
         param_g: 0.0,
         param_w3: 0.0,
         param_w4: 0.0,
+        tsteps: BTreeMap::new(),
+        tload1s: Vec::new(),
+        tload2s: Vec::new(),
+        nlparms: BTreeMap::new(),
     };
     case.validate()?;
     Ok(case)
@@ -279,6 +286,9 @@ impl FemNonlinearEvaluator {
         for (&mat_id, spec) in &case.materials {
             let model: Arc<dyn ConstitutiveModel> = match spec.model_plugin_id.as_str() {
                 DRUCKER_PRAGER_PLUGIN_ID => Arc::new(DruckerPrager::from_spec(spec)?),
+                J2_PLASTIC_PLUGIN_ID | J2_PLASTIC_PLUGIN_ALIAS => {
+                    Arc::new(J2Plastic::from_spec(spec)?)
+                }
                 _ => plugin_materials::constitutive_model_from_spec(spec)?,
             };
             assembler.register_material(mat_id, model);
@@ -436,7 +446,9 @@ impl FemNonlinearEvaluator {
         let mut kappa_flat = Vec::with_capacity(total_gp);
         let mut max_kappa = 0.0_f64;
         for blk_state in &committed_state.blocks {
-            if blk_state.num_vars == DRUCKER_PRAGER_NUM_STATE_VARS {
+            if blk_state.num_vars == DRUCKER_PRAGER_NUM_STATE_VARS
+                || blk_state.num_vars == J2_PLASTIC_NUM_STATE_VARS
+            {
                 let offset = 18 * blk_state.num_gp;
                 for gp in 0..blk_state.num_gp {
                     let k = blk_state.data[offset + gp];
@@ -708,6 +720,27 @@ pub fn run_sol106_incremental(
     thread_budget: usize,
     cancel: &CancellationToken,
 ) -> KernelResult<Sol106RunResult> {
+    // Inherit NASTRAN `NLPARM` controls when present on the active subcase / CaseIR and
+    // the caller left `Sol106Config` at its default increment/iteration settings.
+    let mut eff_cfg = cfg.clone();
+    let default_cfg = Sol106Config::default();
+    let active_nlparm = resolve_active_nlparm(case, cfg.subcase_id);
+    if let Some(nlp) = active_nlparm {
+        if (eff_cfg.initial_step_size - default_cfg.initial_step_size).abs() <= 1e-15 {
+            let step = (1.0 / (nlp.ninc.max(1) as f64)).clamp(eff_cfg.min_step_size, 1.0);
+            eff_cfg.initial_step_size = step;
+            eff_cfg.max_step_size = eff_cfg.max_step_size.min(step.max(eff_cfg.min_step_size));
+        }
+        if eff_cfg.max_iters == default_cfg.max_iters {
+            eff_cfg.max_iters = nlp.max_iter.max(1);
+        }
+        if (eff_cfg.rel_tol - default_cfg.rel_tol).abs() <= 1e-18 {
+            let tol = nlp.eps_p.min(nlp.eps_u).clamp(1e-12, 1e-2);
+            eff_cfg.rel_tol = eff_cfg.rel_tol.min(tol);
+        }
+    }
+    let cfg = &eff_cfg;
+
     let eff_threads = effective_sol106_thread_budget(thread_budget, cfg.deterministic);
     let (storage, linear_solver) =
         build_sol106_linear_solver_kernel(&cfg.solver, cfg.deterministic, eff_threads)?;
@@ -798,6 +831,24 @@ pub fn run_sol106_incremental(
         anchors: inc_res.anchors,
         path_cursor: inc_res.path_cursor,
     })
+}
+
+fn resolve_active_nlparm(
+    case: &CaseIR,
+    subcase_id: Option<u32>,
+) -> Option<&kits::variational::NlparmSpec> {
+    if let AnalysisSequence::IndependentCases(cases) = &case.analysis {
+        let lc = match subcase_id {
+            Some(id) => cases.iter().find(|c| c.id == id),
+            None => cases.first(),
+        };
+        if let Some(nlid) = lc.and_then(|c| c.nlparm_set_id) {
+            if let Some(spec) = case.nlparms.get(&nlid) {
+                return Some(spec);
+            }
+        }
+    }
+    case.nlparms.values().next()
 }
 
 fn resolve_nonlinear_load_case(

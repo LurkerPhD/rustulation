@@ -1,0 +1,232 @@
+{
+  "schema_version": "1.0",
+  "name": "sol_109",
+  "tier": "portable",
+  "budget": {
+    "max_wall_ms": null,
+    "max_memory_mb": null,
+    "max_iters": null,
+    "max_cutbacks": null,
+    "divergence_streak_limit": null,
+    "max_threads": 1
+  },
+  "nodes": [
+    {
+      "id": "for_each_subcase",
+      "op_id": "control.for_each_subcase",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "for_each_subcase",
+        "subcases": null,
+        "selection": "all",
+        "body": [
+          {
+            "id": "assemble_linear",
+            "op_id": "fem.assemble_linear",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "fem.assemble_linear",
+              "inputs": {},
+              "params": {
+                "deterministic": true,
+                "include_loads": false,
+                "storage": "SymmetricLower"
+              },
+              "outputs": {
+                "physical": "sol109.physical"
+              }
+            },
+            "depends_on": [],
+            "source_location": null
+          },
+          {
+            "id": "assemble_mass",
+            "op_id": "fem.assemble_mass",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "fem.assemble_mass",
+              "inputs": {
+                "physical": "sol109.physical"
+              },
+              "params": {
+                "coupled_mass": null,
+                "storage": "SymmetricLower"
+              },
+              "outputs": {
+                "mass": "sol109.mass"
+              }
+            },
+            "depends_on": [
+              "assemble_linear"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "assemble_transient_load",
+            "op_id": "fem.assemble_transient_load",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "fem.assemble_transient_load",
+              "inputs": {
+                "physical": "sol109.physical"
+              },
+              "params": {},
+              "outputs": {
+                "transient_load": "sol109.transient_load"
+              }
+            },
+            "depends_on": [
+              "assemble_mass"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_local_rotation",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "companion": "sol109.mass",
+                "physical": "sol109.physical"
+              },
+              "params": {
+                "enabled": true,
+                "homogeneous_constraints": true,
+                "pass": "local_rotation"
+              },
+              "outputs": {
+                "algebraic": "sol109.algebraic"
+              }
+            },
+            "depends_on": [
+              "assemble_transient_load"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_constraint",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol109.algebraic",
+                "physical": "sol109.physical"
+              },
+              "params": {
+                "homogeneous_constraints": true,
+                "pass": "elimination"
+              },
+              "outputs": {
+                "algebraic": "sol109.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_local_rotation"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "pass_auto_spc",
+            "op_id": "pass.apply",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "pass.apply",
+              "inputs": {
+                "algebraic": "sol109.algebraic",
+                "physical": "sol109.physical"
+              },
+              "params": {
+                "enabled": null,
+                "homogeneous_constraints": true,
+                "pass": "auto_spc",
+                "tol": 1e-15
+              },
+              "outputs": {
+                "algebraic": "sol109.algebraic"
+              }
+            },
+            "depends_on": [
+              "pass_constraint"
+            ],
+            "source_location": null
+          },
+          {
+            "id": "solve_transient_direct",
+            "op_id": "solver.transient_direct",
+            "plugin_version": "0.1.0",
+            "device": "Cpu",
+            "kind": {
+              "kind": "op_invocation",
+              "op_id": "solver.transient_direct",
+              "inputs": {
+                "algebraic": "sol109.algebraic",
+                "physical": "sol109.physical",
+                "transient_load": "sol109.transient_load"
+              },
+              "params": {
+                "deterministic": true,
+                "newmark_beta": 0.25,
+                "newmark_gamma": 0.5,
+                "rayleigh_alpha": 0.0,
+                "rayleigh_beta": 0.0,
+                "structural_damping_g": null
+              },
+              "outputs": {
+                "subcase_result": "sol109.subcase_result"
+              }
+            },
+            "depends_on": [
+              "pass_auto_spc"
+            ],
+            "source_location": null
+          }
+        ]
+      },
+      "depends_on": [],
+      "source_location": null
+    },
+    {
+      "id": "commit_attempt",
+      "op_id": "control.commit_attempt",
+      "plugin_version": "0.1.0",
+      "device": "Cpu",
+      "kind": {
+        "kind": "op_invocation",
+        "op_id": "control.commit_attempt",
+        "inputs": {
+          "accumulator": "sol109.accumulator"
+        },
+        "params": {
+          "sol_type": "sol_109"
+        },
+        "outputs": {
+          "result": "sol109.result"
+        }
+      },
+      "depends_on": [
+        "for_each_subcase"
+      ],
+      "source_location": null
+    }
+  ],
+  "metadata": {
+    "expects_external_session": "true",
+    "frozen_by": "rustulation-control 0.1.0",
+    "sol_type": "sol_109"
+  }
+}

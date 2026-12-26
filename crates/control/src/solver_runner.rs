@@ -687,14 +687,16 @@ pub(crate) fn resolve_subcases_to_run(
                 name: s.name.clone(),
                 load_set_id: s.load_set_id,
                 constraint_set_id: s.constraint_set_id,
-                temp_load_set_id: None,
-                temp_init_set_id: None,
+                temp_load_set_id: s.temp_load_set_id,
+                temp_init_set_id: s.temp_init_set_id,
                 method_id: None,
                 statsub_id: None,
                 frequency_set_id: None,
                 dload_set_id: None,
                 sdamping_set_id: None,
                 loadset_id: None,
+                tstep_set_id: None,
+                nlparm_set_id: None,
             })
             .collect(),
     };
@@ -2357,6 +2359,194 @@ pub struct Sol111RunResult {
 
 impl Sol111RunResult {
     pub fn first_subcase(&self) -> Option<&FreqResponseSubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Configuration overrides for `SOL 109` (Direct Transient Response via Newmark-β).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol109Config {
+    /// Optional coupled/consistent mass override (`None` inherits `CaseIR.coupled_mass`).
+    pub coupled_mass: Option<bool>,
+    /// Optional uniform structural damping `g` override (`None` inherits `CaseIR.param_g`,
+    /// mapped to stiffness-proportional damping `(g / w4) K` or `(g / w3) K`).
+    pub structural_damping_g: Option<f64>,
+    /// Rayleigh mass-proportional viscous damping `α` (`C = α M + β K`, default `0.0`).
+    pub rayleigh_alpha: f64,
+    /// Rayleigh stiffness-proportional viscous damping `β` (`C = α M + β K`, default `0.0`).
+    pub rayleigh_beta: f64,
+    /// Newmark-β integration parameter `β` (default `0.25` average acceleration).
+    pub newmark_beta: f64,
+    /// Newmark-β integration parameter `γ` (default `0.5` average acceleration).
+    pub newmark_gamma: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol109Config {
+    fn default() -> Self {
+        Self {
+            coupled_mass: None,
+            structural_damping_g: None,
+            rayleigh_alpha: 0.0,
+            rayleigh_beta: 0.0,
+            newmark_beta: 0.25,
+            newmark_gamma: 0.5,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Configuration overrides for `SOL 112` (Modal Transient Response via SOL 103 modes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sol112Config {
+    /// Optional override for number of modes `ND` (otherwise uses `EIGRL`/`EIGR` or default `10`).
+    pub num_modes: Option<usize>,
+    /// Optional lower frequency bound in Hz for modal extraction.
+    pub v1_hz: Option<f64>,
+    /// Optional upper frequency bound in Hz for modal extraction.
+    pub v2_hz: Option<f64>,
+    /// Optional explicit spectral shift `σ` for modal extraction.
+    pub shift: Option<f64>,
+    /// Optional coupled/consistent mass override (`None` inherits `CaseIR.coupled_mass`).
+    pub coupled_mass: Option<bool>,
+    /// Per-mode eigenvalue residual convergence tolerance (default `1e-6`).
+    pub eigen_tol: f64,
+    /// Optional uniform structural damping `g` override (`None` inherits `CaseIR.param_g`,
+    /// mapped to modal critical damping ratio `ζ_j = g / 2`).
+    pub structural_damping_g: Option<f64>,
+    /// Rayleigh mass-proportional viscous damping `α` (default `0.0`).
+    pub rayleigh_alpha: f64,
+    /// Rayleigh stiffness-proportional viscous damping `β` (default `0.0`).
+    pub rayleigh_beta: f64,
+    /// Newmark-β integration parameter `β` (default `0.25` average acceleration).
+    pub newmark_beta: f64,
+    /// Newmark-β integration parameter `γ` (default `0.5` average acceleration).
+    pub newmark_gamma: f64,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: Option<bool>,
+    pub auto_spc_tol: f64,
+    pub deterministic: bool,
+}
+
+impl Default for Sol112Config {
+    fn default() -> Self {
+        Self {
+            num_modes: None,
+            v1_hz: None,
+            v2_hz: None,
+            shift: None,
+            coupled_mass: None,
+            eigen_tol: 1e-6,
+            structural_damping_g: None,
+            rayleigh_alpha: 0.0,
+            rayleigh_beta: 0.0,
+            newmark_beta: 0.25,
+            newmark_gamma: 0.5,
+            enable_local_rotation: true,
+            enable_auto_spc: None,
+            auto_spc_tol: 1e-15,
+            deterministic: true,
+        }
+    }
+}
+
+/// Full-space physical response snapshot at a single recorded transient time step.
+#[derive(Debug, Clone)]
+pub struct TransientStepPoint {
+    pub step: usize,
+    pub time: f64,
+    /// Full physical-space displacement vector matching `dof_layout`.
+    pub u_full: Arc<[f64]>,
+    /// Full physical-space velocity vector matching `dof_layout`.
+    pub v_full: Arc<[f64]>,
+    /// Full physical-space acceleration vector matching `dof_layout`.
+    pub a_full: Arc<[f64]>,
+    /// Nodal translational displacement field (`[num_nodes, 3]`).
+    pub displacement_field: FieldBuffer,
+    /// Maximum Euclidean nodal displacement magnitude at this step.
+    pub max_displacement: f64,
+    pub max_displacement_ext_node: Option<i64>,
+    pub kinetic_energy: f64,
+    pub potential_energy: f64,
+}
+
+impl TransientStepPoint {
+    /// Returns displacement component for `(node, dof)` in full physical space.
+    pub fn dof_displacement(
+        &self,
+        layout: &DofLayout,
+        node: kits::variational::NodeId,
+        dof: DofKind,
+    ) -> Option<f64> {
+        let idx = layout.node_dof(node, dof)?;
+        Some(self.u_full[idx])
+    }
+}
+
+/// Complete transient time-history results for a single `SOL 109` or `SOL 112` subcase.
+#[derive(Debug, Clone)]
+pub struct TransientSubcaseResult {
+    pub subcase_id: u32,
+    /// `"direct"` for `SOL 109`, `"modal"` for `SOL 112`.
+    pub method: String,
+    pub dof_layout: DofLayout,
+    pub external_ids: ExternalIdMap,
+    pub coupled_mass: bool,
+    pub num_modes_used: Option<usize>,
+    pub modal_frequencies_hz: Vec<f64>,
+    pub steps: Vec<TransientStepPoint>,
+    pub peak_displacement: f64,
+    pub peak_time: f64,
+    pub peak_displacement_ext_node: Option<i64>,
+    pub total_steps_executed: usize,
+    pub factorizations: usize,
+}
+
+impl TransientSubcaseResult {
+    pub fn times(&self) -> Vec<f64> {
+        self.steps.iter().map(|s| s.time).collect()
+    }
+
+    pub fn dof_history(
+        &self,
+        node: kits::variational::NodeId,
+        dof: DofKind,
+    ) -> Option<Vec<f64>> {
+        let idx = self.dof_layout.node_dof(node, dof)?;
+        Some(self.steps.iter().map(|s| s.u_full[idx]).collect())
+    }
+}
+
+/// Aggregated results for a `SOL 109` Direct Transient Response run.
+#[derive(Debug, Clone)]
+pub struct Sol109RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, TransientSubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol109RunResult {
+    pub fn first_subcase(&self) -> Option<&TransientSubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Aggregated results for a `SOL 112` Modal Transient Response run.
+#[derive(Debug, Clone)]
+pub struct Sol112RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, TransientSubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol112RunResult {
+    pub fn first_subcase(&self) -> Option<&TransientSubcaseResult> {
         self.subcases.values().next()
     }
 }

@@ -177,6 +177,10 @@ pub enum SectionSpec {
         thickness: f64,
     },
     Solid2DPlaneStrain,
+    /// 2D Plane Strain with explicit out-of-plane thickness `t` (e.g. Abaqus `*SOLID SECTION` on `CPE4`/`CPE8`).
+    Solid2DPlaneStrainThick {
+        thickness: f64,
+    },
     Solid3D,
     Shell {
         thickness: f64,
@@ -401,12 +405,25 @@ impl SectionSpec {
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
         match *self {
             Self::Solid2DPlaneStress { thickness } => Some(AnalysisMode::PlaneStress { thickness }),
-            Self::Solid2DPlaneStrain => Some(AnalysisMode::PlaneStrain),
+            Self::Solid2DPlaneStrain | Self::Solid2DPlaneStrainThick { .. } => {
+                Some(AnalysisMode::PlaneStrain)
+            }
             Self::Solid3D => Some(AnalysisMode::Solid3D),
             Self::Shell { .. }
             | Self::CompositeShell { .. }
             | Self::Rod { .. }
             | Self::Beam { .. } => None,
+        }
+    }
+
+    /// Returns the out-of-plane thickness for 2D solid sections (`1.0` for unit-thickness `Solid2DPlaneStrain`).
+    pub fn solid2d_thickness(&self) -> Option<f64> {
+        match *self {
+            Self::Solid2DPlaneStress { thickness } | Self::Solid2DPlaneStrainThick { thickness } => {
+                Some(thickness)
+            }
+            Self::Solid2DPlaneStrain => Some(1.0),
+            _ => None,
         }
     }
 }
@@ -749,6 +766,148 @@ pub enum SolutionType {
     DirectFreqResponse108,
     /// Modal Frequency Response (`SOL 111` / `SEMFREQ` / `MFREQ`).
     ModalFreqResponse111,
+    /// Direct Transient Response (`SOL 109` / `SEDTRAN` / `DTRAN`).
+    DirectTransient109,
+    /// Modal Transient Response (`SOL 112` / `SEMTRAN` / `MTRAN`).
+    ModalTransient112,
+}
+
+fn default_nlparm_ninc() -> usize {
+    10
+}
+
+fn default_nlparm_maxiter() -> usize {
+    25
+}
+
+fn default_nlparm_epsu() -> f64 {
+    1e-3
+}
+
+fn default_nlparm_epsp() -> f64 {
+    1e-3
+}
+
+fn default_nlparm_epsw() -> f64 {
+    1e-7
+}
+
+/// Time-step integration schedule (`TSTEP`) for `SOL 109` / `SOL 112`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TstepSpec {
+    pub sid: u32,
+    /// Ordered segments `(n_steps, dt, no_skip)` where `no_skip >= 1` controls output decimation.
+    #[serde(default)]
+    pub segments: Vec<(usize, f64, usize)>,
+}
+
+impl TstepSpec {
+    /// Total number of time steps across all segments.
+    pub fn total_steps(&self) -> usize {
+        self.segments.iter().map(|&(n, _, _)| n).sum()
+    }
+
+    /// Total simulated duration `Σ n_steps * dt`.
+    pub fn total_duration(&self) -> f64 {
+        self.segments.iter().map(|&(n, dt, _)| (n as f64) * dt).sum()
+    }
+}
+
+/// Time-dependent tabular dynamic load (`TLOAD1`):
+/// `P(t) = A * F(t - delay)` where `F` is evaluated from `TABLED1(tid)` for `t >= delay`, else `0.0`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tload1 {
+    pub sid: u32,
+    pub excite_id: u32,
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default)]
+    pub load_type: DynamicLoadType,
+    pub tid: u32,
+}
+
+/// Time-dependent analytic dynamic load (`TLOAD2`):
+/// For `t1 <= t - delay <= t2`, with `t_tilde = (t - delay) - t1`:
+/// `P(t) = A * (t_tilde)^b * exp(c * t_tilde) * cos(2*pi*freq*t_tilde + phase_rad)`, else `0.0`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tload2 {
+    pub sid: u32,
+    pub excite_id: u32,
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default)]
+    pub load_type: DynamicLoadType,
+    #[serde(default)]
+    pub t1: f64,
+    #[serde(default)]
+    pub t2: f64,
+    #[serde(default)]
+    pub freq: f64,
+    #[serde(default)]
+    pub phase: f64,
+    #[serde(default)]
+    pub c: f64,
+    #[serde(default)]
+    pub b: f64,
+}
+
+impl Tload2 {
+    /// Evaluates the dimensionless scalar envelope `F(t)` at time `t`.
+    pub fn evaluate_scalar(&self, t: f64) -> f64 {
+        let t_shifted = t - self.delay;
+        let eps = 1e-14 * self.t2.abs().max(self.t1.abs()).max(1.0);
+        if t_shifted < self.t1 - eps || t_shifted > self.t2 + eps {
+            return 0.0;
+        }
+        let tau = (t_shifted - self.t1).max(0.0);
+        let pow_term = if self.b == 0.0 {
+            1.0
+        } else if tau == 0.0 {
+            if self.b > 0.0 {
+                0.0
+            } else {
+                0.0
+            }
+        } else {
+            tau.powf(self.b)
+        };
+        let exp_term = if self.c == 0.0 {
+            1.0
+        } else {
+            (self.c * tau).exp()
+        };
+        let angle = 2.0 * std::f64::consts::PI * self.freq * tau + self.phase.to_radians();
+        pow_term * exp_term * angle.cos()
+    }
+}
+
+/// Nonlinear static iteration control parameters (`NLPARM`) for `SOL 106`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NlparmSpec {
+    pub id: u32,
+    #[serde(default = "default_nlparm_ninc")]
+    pub ninc: usize,
+    #[serde(default = "default_nlparm_maxiter")]
+    pub max_iter: usize,
+    #[serde(default = "default_nlparm_epsu")]
+    pub eps_u: f64,
+    #[serde(default = "default_nlparm_epsp")]
+    pub eps_p: f64,
+    #[serde(default = "default_nlparm_epsw")]
+    pub eps_w: f64,
+}
+
+impl Default for NlparmSpec {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            ninc: default_nlparm_ninc(),
+            max_iter: default_nlparm_maxiter(),
+            eps_u: default_nlparm_epsu(),
+            eps_p: default_nlparm_epsp(),
+            eps_w: default_nlparm_epsw(),
+        }
+    }
 }
 
 fn is_zero_f64(v: &f64) -> bool {
@@ -1118,6 +1277,12 @@ pub struct IndependentLoadCase {
     /// Selected static-to-dynamic load sequence ID (`Case Control LOADSET = sid` for `LSEQ`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loadset_id: Option<u32>,
+    /// Selected transient time-step schedule ID (`Case Control TSTEP = sid` for `SOL 109`/`112`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tstep_set_id: Option<u32>,
+    /// Selected nonlinear static iteration control ID (`Case Control NLPARM = sid` for `SOL 106`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nlparm_set_id: Option<u32>,
 }
 
 /// History-dependent sequential analysis step (e.g. Abaqus `*STEP` / `SOL 106`).
@@ -1130,6 +1295,10 @@ pub struct SequentialStep {
     pub load_set_id: Option<u32>,
     pub constraint_policy: StepInheritance,
     pub constraint_set_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_load_set_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_init_set_id: Option<u32>,
 }
 
 /// Explicitly distinguishes independent load cases from history-inheriting sequential steps.
@@ -1243,6 +1412,18 @@ pub struct CaseIR {
     /// Reference angular frequency for element structural damping (`PARAM,W4`, default `0.0`).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub param_w4: f64,
+    /// Transient time-step schedules (`TSTEP`) keyed by `SID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tsteps: BTreeMap<u32, TstepSpec>,
+    /// Time-dependent tabular dynamic loads (`TLOAD1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tload1s: Vec<Tload1>,
+    /// Time-dependent analytic dynamic loads (`TLOAD2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tload2s: Vec<Tload2>,
+    /// Nonlinear static iteration control cards (`NLPARM`) keyed by `ID`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nlparms: BTreeMap<u32, NlparmSpec>,
 }
 
 impl CaseIR {
@@ -1833,9 +2014,62 @@ impl CaseIR {
             }
         }
 
+        for (&tid, ts) in &self.tsteps {
+            for &(n_steps, dt, no_skip) in &ts.segments {
+                if n_steps == 0 || !dt.is_finite() || dt <= 0.0 || no_skip == 0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "TstepSpec {tid} has invalid segment (n_steps={n_steps}, dt={dt}, no_skip={no_skip})"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        for (&nid, nlp) in &self.nlparms {
+            if nlp.ninc == 0
+                || nlp.max_iter == 0
+                || !nlp.eps_u.is_finite()
+                || !nlp.eps_p.is_finite()
+                || !nlp.eps_w.is_finite()
+            {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!("NlparmSpec {nid} contains invalid increment/tolerance parameters"),
+                ));
+            }
+        }
+
         match &self.analysis {
             AnalysisSequence::IndependentCases(cases) => {
                 for lc in cases {
+                    if let Some(tsid) = lc.tstep_set_id {
+                        if !self.tsteps.contains_key(&tsid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing tstep_set_id {}",
+                                    lc.id, tsid
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(nlid) = lc.nlparm_set_id {
+                        if !self.nlparms.contains_key(&nlid) {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "Load case {} references missing nlparm_set_id {}",
+                                    lc.id, nlid
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(fid) = lc.frequency_set_id {
                         if !self.frequency_tables.contains_key(&fid) {
                             return Err(domain_error(
@@ -2043,6 +2277,8 @@ mod tests {
                     load_set_id: Some(1),
                     constraint_policy: StepInheritance::Replace,
                     constraint_set_id: Some(1),
+                    temp_load_set_id: None,
+                    temp_init_set_id: None,
                 },
                 SequentialStep {
                     id: 2,
@@ -2052,6 +2288,8 @@ mod tests {
                     load_set_id: None,
                     constraint_policy: StepInheritance::Clear,
                     constraint_set_id: None,
+                    temp_load_set_id: None,
+                    temp_init_set_id: None,
                 },
             ]),
             metadata: BTreeMap::new(),
@@ -2078,6 +2316,10 @@ mod tests {
             param_g: 0.0,
             param_w3: 0.0,
             param_w4: 0.0,
+            tsteps: BTreeMap::new(),
+            tload1s: Vec::new(),
+            tload2s: Vec::new(),
+            nlparms: BTreeMap::new(),
         };
         assert!(good_case.validate().is_ok());
 
@@ -2091,6 +2333,8 @@ mod tests {
             load_set_id: None,
             constraint_policy: StepInheritance::Inherit,
             constraint_set_id: None,
+            temp_load_set_id: None,
+            temp_init_set_id: None,
         }]);
         assert!(bad_case.validate().is_err());
     }

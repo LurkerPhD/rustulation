@@ -506,14 +506,15 @@ impl DeckExporter for NastranExporter {
                         "Composite laminate shell property",
                     ));
                 }
-                SectionSpec::Solid2DPlaneStrain => {
+                SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. } => {
+                    let t = pspec.section.solid2d_thickness().unwrap_or(1.0);
                     write_card(
                         &mut out,
                         "PSHELL",
                         &[
                             pid_ext.to_string(),
                             mid_ext.to_string(),
-                            fmt_f64(1.0, options.nastran_field_format),
+                            fmt_f64(t, options.nastran_field_format),
                         ],
                         options.nastran_field_format,
                     );

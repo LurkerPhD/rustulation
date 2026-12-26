@@ -11,6 +11,7 @@ mod p2_ext;
 mod session;
 mod sol106;
 mod state_bag_py;
+mod transient_py;
 mod whitebox;
 
 use pyo3::prelude::*;
@@ -34,6 +35,9 @@ use crate::session::{
 };
 use crate::sol106::{PySol106Anchor, PySol106Result, PySol106Stepper};
 use crate::state_bag_py::PyStateBag;
+use crate::transient_py::{
+    PySol109Result, PySol112Result, PyTransientStepPoint, PyTransientSubcaseResult,
+};
 use crate::whitebox::{
     eval_constitutive_batch_with_python, PyAlgebraicSystem, PyCscMatrix, PyLinearSolver,
     PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
@@ -92,6 +96,10 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFreqResponseSubcaseResult>()?;
     m.add_class::<PySol108Result>()?;
     m.add_class::<PySol111Result>()?;
+    m.add_class::<PyTransientStepPoint>()?;
+    m.add_class::<PyTransientSubcaseResult>()?;
+    m.add_class::<PySol109Result>()?;
+    m.add_class::<PySol112Result>()?;
     m.add_class::<PyStateBag>()?;
     m.add_class::<PyExpr>()?;
     m.add_class::<PyExplicitStepper>()?;

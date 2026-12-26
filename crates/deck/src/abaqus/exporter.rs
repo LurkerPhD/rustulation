@@ -230,6 +230,7 @@ impl DeckExporter for AbaqusExporter {
             writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
             match &pspec.section {
                 SectionSpec::Solid2DPlaneStress { thickness }
+                | SectionSpec::Solid2DPlaneStrainThick { thickness }
                 | SectionSpec::Shell { thickness, .. } => {
                     writeln!(out, "{thickness:.15e},").unwrap();
                 }
@@ -608,17 +609,26 @@ fn abaqus_elem_type(
     match (ct, sec) {
         (CellType::Line2, SectionSpec::Rod { .. }) => ("T3D2", None),
         (CellType::Line2, _) => ("B31", None),
-        (CellType::Tri3, SectionSpec::Solid2DPlaneStrain) => ("CPE3", None),
+        (
+            CellType::Tri3,
+            SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. },
+        ) => ("CPE3", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS3", None),
         (CellType::Tri3, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS3", Some("Shell Tri3 exported as plane stress CPS3"))
         }
-        (CellType::Quad4, SectionSpec::Solid2DPlaneStrain) => ("CPE4", None),
+        (
+            CellType::Quad4,
+            SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. },
+        ) => ("CPE4", None),
         (CellType::Quad4, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS4", None),
         (CellType::Quad4, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS4", Some("Shell Quad4 exported as plane stress CPS4"))
         }
-        (CellType::Quad8, SectionSpec::Solid2DPlaneStrain) => ("CPE8", None),
+        (
+            CellType::Quad8,
+            SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. },
+        ) => ("CPE8", None),
         (CellType::Quad8, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS8", None),
         (CellType::Quad8, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
             ("CPS8", Some("Shell Quad8 exported as plane stress CPS8"))

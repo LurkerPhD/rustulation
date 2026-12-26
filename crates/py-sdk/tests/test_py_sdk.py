@@ -1973,12 +1973,14 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
         ("sol_105", rsl.trace_canonical_sol_105),
         ("sol_106", rsl.trace_canonical_sol_106),
         ("sol_108", rsl.trace_canonical_sol_108),
+        ("sol_109", rsl.trace_canonical_sol_109),
         ("sol_111", rsl.trace_canonical_sol_111),
+        ("sol_112", rsl.trace_canonical_sol_112),
     ],
 )
 def test_w10_mandatory_ci_drift_guard_embedded_sol_workflows(sol_name: str, trace_fn):
-    """Mandatory CI drift-guard (§8.5): live-traces `sol_{101,103,105,106,108,111}.py` and asserts
-    exact canonical JSON equality against `crates/control/workflows/sol_{101,103,105,106,108,111}.workflow.json`."""
+    """Mandatory CI drift-guard (§8.5): live-traces `sol_{101,103,105,106,108,109,111,112}.py` and asserts
+    exact canonical JSON equality against `crates/control/workflows/sol_{101,103,105,106,108,109,111,112}.workflow.json`."""
     embedded_path = REPO_ROOT / "crates" / "control" / "workflows" / f"{sol_name}.workflow.json"
     assert embedded_path.is_file(), f"Missing embedded workflow JSON: {embedded_path}"
 
@@ -2317,6 +2319,129 @@ def test_w11_sol108_and_sol111_eager_session_and_portable_replay(tmp_path: Path)
     assert len(rep111["sol111"]) == 1
     assert rep111["sol111"][0]["num_modes_used"] == 1
     assert abs(rep111["sol111"][0]["peak_displacement_mag"] - rep108["sol108"][0]["peak_displacement_mag"]) < 1e-12
+
+
+def test_w12_sol109_and_sol112_unified_eager_session_and_portable_replay(tmp_path):
+    """Verify SOL 109 (Direct Transient) and SOL 112 (Modal Transient) end-to-end in Python SDK:
+    Eager white-box (`run_sol_109` / `run_sol_112`), `Session.solve_sol109` / `solve_sol112`,
+    and Trace + Portable pure-Rust replay match analytical SDOF step response to < 1e-4 and each other to < 1e-11."""
+    import math
+
+    k_val = 400.0
+    m_val = 1.0
+    f0 = 10.0
+    omega0 = math.sqrt(k_val / m_val)  # 20 rad/s
+    dt = 0.0005
+    n_steps = 400  # T = 0.2 s (~0.64 periods)
+
+    bdf109 = tmp_path / "sdof_109.bdf"
+    bdf109.write_text(
+        "\n".join(
+            [
+                "SOL 109",
+                "CEND",
+                "SPC = 1",
+                "DLOAD = 20",
+                "TSTEP = 10",
+                "BEGIN BULK",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 1.0, 0.0, 0.0",
+                "SPC1, 1, 123456, 1",
+                "SPC1, 1, 23456, 2",
+                f"CELAS2, 1, {k_val}, 1, 1, 2, 1",
+                f"CONM2, 2, 2, 0, {m_val}",
+                f"DAREA, 30, 2, 1, {f0}",
+                "TABLED1, 40",
+                ", 0.0, 1.0, 10.0, 1.0, ENDT",
+                "TLOAD1, 20, 30, , LOAD, 40",
+                f"TSTEP, 10, {n_steps}, {dt}, 1",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bdf112 = tmp_path / "sdof_112.bdf"
+    bdf112.write_text(
+        "\n".join(
+            [
+                "SOL 112",
+                "CEND",
+                "SPC = 1",
+                "METHOD = 1",
+                "DLOAD = 20",
+                "TSTEP = 10",
+                "BEGIN BULK",
+                "EIGRL, 1, , , 1",
+                "GRID, 1, , 0.0, 0.0, 0.0",
+                "GRID, 2, , 1.0, 0.0, 0.0",
+                "SPC1, 1, 123456, 1",
+                "SPC1, 1, 23456, 2",
+                f"CELAS2, 1, {k_val}, 1, 1, 2, 1",
+                f"CONM2, 2, 2, 0, {m_val}",
+                f"DAREA, 30, 2, 1, {f0}",
+                "TABLED1, 40",
+                ", 0.0, 1.0, 10.0, 1.0, ENDT",
+                "TLOAD1, 20, 30, , LOAD, 40",
+                f"TSTEP, 10, {n_steps}, {dt}, 1",
+                "ENDDATA",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sess109 = Session.from_bdf(str(bdf109))
+    out109 = rsl.run_sol_109(sess109)
+    res109 = sess109.solve_sol109()
+    sc109_eager = out109.result.first_subcase()
+    sc109_sess = res109.first_subcase()
+    assert sc109_eager.factorizations == 1
+    assert sc109_eager.total_steps_executed == n_steps
+
+    sess112 = Session.from_bdf(str(bdf112))
+    out112 = rsl.run_sol_112(sess112, eigen_tol=1e-12)
+    res112 = sess112.solve_sol112(eigen_tol=1e-12)
+    sc112_eager = out112.result.first_subcase()
+    sc112_sess = res112.first_subcase()
+    assert sc112_eager.num_modes_used == 1
+    assert sc112_eager.total_steps_executed == n_steps
+
+    u_static = f0 / k_val
+    max_ana_err = 0.0
+    max_diff_109_112 = 0.0
+    for idx in range(sc109_eager.num_steps):
+        p109 = sc109_eager.step(idx)
+        p109_s = sc109_sess.step(idx)
+        p112 = sc112_eager.step(idx)
+        p112_s = sc112_sess.step(idx)
+        t = p109.time
+        u_exact = u_static * (1.0 - math.cos(omega0 * t))
+        max_ana_err = max(max_ana_err, abs(p109.max_displacement - u_exact) / u_static)
+        max_diff_109_112 = max(
+            max_diff_109_112,
+            abs(p109.max_displacement - p112.max_displacement),
+            abs(p109.max_displacement - p109_s.max_displacement),
+            abs(p112.max_displacement - p112_s.max_displacement),
+        )
+    assert max_ana_err < 1e-4, f"SDOF transient analytical error {max_ana_err} >= 1e-4"
+    assert max_diff_109_112 < 1e-11, f"SOL 109 vs SOL 112 diff {max_diff_109_112} >= 1e-11"
+
+    with trace_workflow("w12_traced_sol109", tier=ExecutionTier.TRACEABLE) as wf109:
+        m109 = ops.load_deck(bdf109)
+        rsl.run_sol_109(m109)
+    rep109 = wf109.replay()
+    assert len(rep109["sol109"]) == 1
+    assert rep109["sol109"][0]["factorizations"] == 1
+
+    with trace_workflow("w12_traced_sol112", tier=ExecutionTier.TRACEABLE) as wf112:
+        m112 = ops.load_deck(bdf112)
+        rsl.run_sol_112(m112, eigen_tol=1e-12)
+    rep112 = wf112.replay()
+    assert len(rep112["sol112"]) == 1
+    assert rep112["sol112"][0]["num_modes_used"] == 1
+    assert abs(rep112["sol112"][0]["peak_displacement"] - rep109["sol109"][0]["peak_displacement"]) < 1e-11
 
 
 

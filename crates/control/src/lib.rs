@@ -67,15 +67,19 @@ pub use sol_ops::{
     Sol101ResultArtifact, Sol103AccumulatorArtifact, Sol103ConfigArtifact, Sol103ResultArtifact,
     Sol105AccumulatorArtifact, Sol105ConfigArtifact, Sol105PreloadCacheArtifact,
     Sol105ResultArtifact, Sol106ConfigArtifact, Sol106ResultArtifact, Sol108AccumulatorArtifact,
-    Sol108ConfigArtifact, Sol108ResultArtifact, Sol111AccumulatorArtifact, Sol111ConfigArtifact,
-    Sol111ResultArtifact, DynamicLoadArtifact, SubcaseResultArtifact, SLOT_ACTIVE_SUBCASE,
+    Sol108ConfigArtifact, Sol108ResultArtifact, Sol109AccumulatorArtifact, Sol109ConfigArtifact,
+    Sol109ResultArtifact, Sol111AccumulatorArtifact, Sol111ConfigArtifact, Sol111ResultArtifact,
+    Sol112AccumulatorArtifact, Sol112ConfigArtifact, Sol112ResultArtifact, DynamicLoadArtifact,
+    TransientLoadArtifact, SubcaseResultArtifact, SLOT_ACTIVE_SUBCASE,
     SLOT_EXPORT_VTU_REPORT, SLOT_SOL101_ACCUMULATOR, SLOT_SOL101_ATTEMPT_ID,
     SLOT_SOL101_OVERRIDE_CONFIGS, SLOT_SOL101_RESULT, SLOT_SOL101_SMOOTHED,
     SLOT_SOL103_ACCUMULATOR, SLOT_SOL103_CONFIG_OVERRIDE, SLOT_SOL103_RESULT,
     SLOT_SOL105_ACCUMULATOR, SLOT_SOL105_CONFIG_OVERRIDE, SLOT_SOL105_PRELOAD_CACHE,
     SLOT_SOL105_RESULT, SLOT_SOL106_CONFIG_OVERRIDE, SLOT_SOL106_RESULT, SLOT_SOL108_ACCUMULATOR,
-    SLOT_SOL108_CONFIG_OVERRIDE, SLOT_SOL108_RESULT, SLOT_SOL111_ACCUMULATOR,
-    SLOT_SOL111_CONFIG_OVERRIDE, SLOT_SOL111_RESULT, SLOT_WORKFLOW_BASE_DIR,
+    SLOT_SOL108_CONFIG_OVERRIDE, SLOT_SOL108_RESULT, SLOT_SOL109_ACCUMULATOR,
+    SLOT_SOL109_CONFIG_OVERRIDE, SLOT_SOL109_RESULT, SLOT_SOL111_ACCUMULATOR,
+    SLOT_SOL111_CONFIG_OVERRIDE, SLOT_SOL111_RESULT, SLOT_SOL112_ACCUMULATOR,
+    SLOT_SOL112_CONFIG_OVERRIDE, SLOT_SOL112_RESULT, SLOT_WORKFLOW_BASE_DIR,
 };
 pub use solver_runner::{
     build_default_plugin_registry, run_sol101, run_sol103, run_sol105,
@@ -83,8 +87,9 @@ pub use solver_runner::{
     FreqResponseSubcaseResult, LinearSolverChoice, NumericCacheKey, PrecondChoice,
     RecoveredEigenMode, Sol101RunResult, Sol103Config, Sol103RunResult, Sol103SubcaseResult,
     Sol105Config, Sol105RunResult, Sol105SubcaseResult, Sol108Config, Sol108RunResult,
-    Sol111Config, Sol111RunResult, SolverCache, SolverCacheStats, SubcaseResult,
-    SubcaseSolveConfig, SymbolicCacheKey,
+    Sol109Config, Sol109RunResult, Sol111Config, Sol111RunResult, Sol112Config, Sol112RunResult,
+    SolverCache, SolverCacheStats, SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
+    TransientStepPoint, TransientSubcaseResult,
 };
 pub use state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 pub use workflow::{
@@ -93,7 +98,8 @@ pub use workflow::{
     OperatorContext, OperatorRegistry, PortableExecutor, SourceLocation, WorkflowExportFormat,
     WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowRunReport, WorkflowSpec,
     WorkflowValidationReport, WorkflowValidator, SOL_101_WORKFLOW_JSON, SOL_103_WORKFLOW_JSON,
-    SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON, SOL_108_WORKFLOW_JSON, SOL_111_WORKFLOW_JSON,
+    SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON, SOL_108_WORKFLOW_JSON, SOL_109_WORKFLOW_JSON,
+    SOL_111_WORKFLOW_JSON, SOL_112_WORKFLOW_JSON,
 };
 
 /// Returns the crate version string.

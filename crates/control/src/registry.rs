@@ -887,7 +887,9 @@ impl ModelCatalog {
 fn section_tag(section: &SectionSpec) -> &'static str {
     match section {
         SectionSpec::Solid2DPlaneStress { .. } => "plane_stress",
-        SectionSpec::Solid2DPlaneStrain => "plane_strain",
+        SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. } => {
+            "plane_strain"
+        }
         SectionSpec::Solid3D => "solid_3d",
         SectionSpec::Shell { .. } => "shell",
         SectionSpec::CompositeShell { .. } => "composite_shell",
@@ -897,10 +899,7 @@ fn section_tag(section: &SectionSpec) -> &'static str {
 }
 
 fn thickness_for_2d(section: Option<&SectionSpec>) -> f64 {
-    match section {
-        Some(SectionSpec::Solid2DPlaneStress { thickness }) => *thickness,
-        _ => 1.0,
-    }
+    section.and_then(SectionSpec::solid2d_thickness).unwrap_or(1.0)
 }
 
 fn face_measure(

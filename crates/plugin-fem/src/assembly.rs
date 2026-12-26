@@ -597,7 +597,9 @@ impl FemAssembler {
                         builder.activate_node_dofs(nid, &SHELL_6DOFS);
                     }
                 }
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain => {
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. } => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
                     }
@@ -5807,6 +5809,20 @@ fn resolve_2d_section(
             ))
         }
         SectionSpec::Solid2DPlaneStrain => Ok((AnalysisMode::PlaneStrain, 1.0, prop.material_id)),
+        SectionSpec::Solid2DPlaneStrainThick { thickness } => {
+            let thickness = *thickness;
+            if !thickness.is_finite() || thickness <= 0.0 {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "Property {:?} has invalid plane-strain thickness {}",
+                        property_id, thickness
+                    ),
+                ));
+            }
+            Ok((AnalysisMode::PlaneStrain, thickness, prop.material_id))
+        }
         other => Err(domain_error(
             DOMAIN_FEM,
             DomainErrorCode::UnsupportedElement,
@@ -7044,6 +7060,13 @@ impl FemAssembler {
                             continue;
                         }
                         self.assemble_2d_block_rforce(case, block, layout, rho_phys, 1.0, rf, f_ext)?;
+                    }
+                    SectionSpec::Solid2DPlaneStrainThick { thickness } => {
+                        let rho_phys = case.wtmass * rho_mat;
+                        if rho_phys == 0.0 {
+                            continue;
+                        }
+                        self.assemble_2d_block_rforce(case, block, layout, rho_phys, *thickness, rf, f_ext)?;
                     }
                     SectionSpec::Solid3D => {
                         let rho_phys = case.wtmass * rho_mat;

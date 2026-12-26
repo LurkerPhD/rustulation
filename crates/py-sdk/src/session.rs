@@ -11,9 +11,9 @@ use control::{
     ActiveSubcaseArtifact, AttemptIdArtifact, BatchCandidate, BuiltinModelSpec, ConstraintMethod,
     ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget, LinearSolverChoice,
     ModelMutation, OperatorContext, OperatorRegistry, PortableExecutor, PrecondChoice,
-    Sol101RunResult, Sol103Config, Sol105Config, Sol108Config, Sol111Config, SubcaseResult,
-    SubcaseSolveConfig, WorkflowSpec, WorkflowValidator, SLOT_ACTIVE_SUBCASE,
-    SLOT_SOL101_ATTEMPT_ID,
+    Sol101RunResult, Sol103Config, Sol105Config, Sol108Config, Sol109Config, Sol111Config,
+    Sol112Config, SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
+    SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
@@ -39,6 +39,7 @@ use crate::sol106::{
     PySol106Stepper,
 };
 use crate::state_bag_py::PyStateBag;
+use crate::transient_py::{PySol109Result, PySol112Result};
 use crate::whitebox::{assemble_linear_system_from_case, PyCscMatrix, PyPhysicalSystem};
 
 /// Zero-copy result wrapper for a single solved SOL 101 subcase.
@@ -909,6 +910,119 @@ impl PySession {
             .detach(|| self.inner.solve_sol111(subcases.as_deref(), Some(&cfg), None))
             .map_err(diag_to_pyerr)?;
         Ok(PySol111Result { inner: res })
+    }
+
+    /// Executes `SOL 109` (Direct Transient Response) on the active snapshot via the embedded
+    /// `sol_109.workflow.json`, releasing the Python GIL during Newmark-β time stepping.
+    #[pyo3(signature = (
+        subcases=None,
+        coupled_mass=None,
+        structural_damping_g=None,
+        rayleigh_alpha=0.0,
+        rayleigh_beta=0.0,
+        newmark_beta=0.25,
+        newmark_gamma=0.5,
+        enable_local_rotation=true,
+        enable_auto_spc=None,
+        auto_spc_tol=1e-15,
+        deterministic=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol109(
+        &mut self,
+        py: Python<'_>,
+        subcases: Option<Vec<u32>>,
+        coupled_mass: Option<bool>,
+        structural_damping_g: Option<f64>,
+        rayleigh_alpha: f64,
+        rayleigh_beta: f64,
+        newmark_beta: f64,
+        newmark_gamma: f64,
+        enable_local_rotation: bool,
+        enable_auto_spc: Option<bool>,
+        auto_spc_tol: f64,
+        deterministic: bool,
+    ) -> PyResult<PySol109Result> {
+        let cfg = Sol109Config {
+            coupled_mass,
+            structural_damping_g,
+            rayleigh_alpha,
+            rayleigh_beta,
+            newmark_beta,
+            newmark_gamma,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            deterministic,
+        };
+        let res = py
+            .detach(|| self.inner.solve_sol109(subcases.as_deref(), Some(&cfg), None))
+            .map_err(diag_to_pyerr)?;
+        Ok(PySol109Result { inner: res })
+    }
+
+    /// Executes `SOL 112` (Modal Transient Response) on the active snapshot via the embedded
+    /// `sol_112.workflow.json`, releasing the Python GIL during eigensolve and modal stepping.
+    #[pyo3(signature = (
+        subcases=None,
+        num_modes=None,
+        v1_hz=None,
+        v2_hz=None,
+        shift=None,
+        coupled_mass=None,
+        eigen_tol=1e-6,
+        structural_damping_g=None,
+        rayleigh_alpha=0.0,
+        rayleigh_beta=0.0,
+        newmark_beta=0.25,
+        newmark_gamma=0.5,
+        enable_local_rotation=true,
+        enable_auto_spc=None,
+        auto_spc_tol=1e-15,
+        deterministic=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol112(
+        &mut self,
+        py: Python<'_>,
+        subcases: Option<Vec<u32>>,
+        num_modes: Option<usize>,
+        v1_hz: Option<f64>,
+        v2_hz: Option<f64>,
+        shift: Option<f64>,
+        coupled_mass: Option<bool>,
+        eigen_tol: f64,
+        structural_damping_g: Option<f64>,
+        rayleigh_alpha: f64,
+        rayleigh_beta: f64,
+        newmark_beta: f64,
+        newmark_gamma: f64,
+        enable_local_rotation: bool,
+        enable_auto_spc: Option<bool>,
+        auto_spc_tol: f64,
+        deterministic: bool,
+    ) -> PyResult<PySol112Result> {
+        let cfg = Sol112Config {
+            num_modes,
+            v1_hz,
+            v2_hz,
+            shift,
+            coupled_mass,
+            eigen_tol,
+            structural_damping_g,
+            rayleigh_alpha,
+            rayleigh_beta,
+            newmark_beta,
+            newmark_gamma,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            deterministic,
+        };
+        let res = py
+            .detach(|| self.inner.solve_sol112(subcases.as_deref(), Some(&cfg), None))
+            .map_err(diag_to_pyerr)?;
+        Ok(PySol112Result { inner: res })
     }
 
     /// Assembles the global physical-space mass matrix `M` (`CscMatrix`), releasing the Python GIL.
@@ -2067,6 +2181,37 @@ pub fn replay_portable_workflow_fn(
         }
     }
 
+    let mut sol109_summaries = Vec::new();
+    if let Some(s109) = &report.last_sol109 {
+        for sc in s109.subcases.values() {
+            sol109_summaries.push(serde_json::json!({
+                "subcase_id": sc.subcase_id,
+                "method": sc.method,
+                "total_steps_executed": sc.total_steps_executed,
+                "num_recorded_steps": sc.steps.len(),
+                "factorizations": sc.factorizations,
+                "peak_displacement": sc.peak_displacement,
+                "peak_time": sc.peak_time,
+            }));
+        }
+    }
+
+    let mut sol112_summaries = Vec::new();
+    if let Some(s112) = &report.last_sol112 {
+        for sc in s112.subcases.values() {
+            sol112_summaries.push(serde_json::json!({
+                "subcase_id": sc.subcase_id,
+                "method": sc.method,
+                "num_modes_used": sc.num_modes_used,
+                "modal_frequencies_hz": sc.modal_frequencies_hz,
+                "total_steps_executed": sc.total_steps_executed,
+                "num_recorded_steps": sc.steps.len(),
+                "peak_displacement": sc.peak_displacement,
+                "peak_time": sc.peak_time,
+            }));
+        }
+    }
+
     let payload = serde_json::json!({
         "workflow_name": report.workflow_name,
         "executed_nodes": report.executed_nodes,
@@ -2076,7 +2221,9 @@ pub fn replay_portable_workflow_fn(
         "sol105": sol105_summaries,
         "sol106": sol106_summary,
         "sol108": sol108_summaries,
+        "sol109": sol109_summaries,
         "sol111": sol111_summaries,
+        "sol112": sol112_summaries,
         "target_evaluations": report.target_evaluations,
         "catalog": report.catalog,
         "op_outputs": report.op_outputs,

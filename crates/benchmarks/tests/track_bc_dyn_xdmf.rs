@@ -350,6 +350,8 @@ fn build_3d_hex8_cantilever_case(e: f64, nu: f64) -> CaseIR {
             dload_set_id: None,
             sdamping_set_id: None,
             loadset_id: None,
+            tstep_set_id: None,
+            nlparm_set_id: None,
         }]),
         metadata: BTreeMap::new(),
         auto_spc: None,
@@ -374,6 +376,10 @@ fn build_3d_hex8_cantilever_case(e: f64, nu: f64) -> CaseIR {
         param_g: 0.0,
         param_w3: 0.0,
         param_w4: 0.0,
+        tsteps: BTreeMap::new(),
+        tload1s: Vec::new(),
+        tload2s: Vec::new(),
+        nlparms: BTreeMap::new(),
     }
 }
 

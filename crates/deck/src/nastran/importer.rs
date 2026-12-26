@@ -14,11 +14,12 @@ use kits::variational::{
     DynamicLoadType, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId,
     FrameKind, FrequencySpec, FrequencyTable, GroupId, IndependentLoadCase, Line2ElementAux,
     LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
-    LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NodalLoad, NodeId,
+    LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NlparmSpec, NodalLoad, NodeId,
     PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Rload1, Rload2,
     RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
     ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SurfaceTraction,
-    TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, VaryingSurfaceTraction,
+    TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, Tload1, Tload2, TstepSpec,
+    VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -37,6 +38,7 @@ const ELASTIC_PLUGIN_ID: &str = "mat.elastic";
 const ORTHOTROPIC2D_PLUGIN_ID: &str = "mat.orthotropic2d";
 const ANISOTROPIC2D_PLUGIN_ID: &str = "mat.anisotropic2d";
 const ANISOTROPIC3D_PLUGIN_ID: &str = "mat.anisotropic3d";
+const J2_PLASTIC_PLUGIN_ID: &str = "material.j2_plastic";
 
 /// NASTRAN `.bdf` / `.dat` two-stage streaming importer.
 #[derive(Debug, Default, Clone, Copy)]
@@ -481,6 +483,15 @@ struct RawDarea {
     line: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RawMats1 {
+    mid: i64,
+    h: f64,
+    limit1: f64,
+    file: Option<String>,
+    line: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ParsedSubcase {
     id: u32,
@@ -496,6 +507,8 @@ struct ParsedSubcase {
     dload: Option<i64>,
     sdamping: Option<i64>,
     loadset: Option<i64>,
+    tstep: Option<i64>,
+    nlparm: Option<i64>,
 }
 
 fn build_case_ir(
@@ -563,6 +576,22 @@ fn build_case_ir(
                     "SOL",
                     Some("SOL 111".to_string()),
                     format!("Modal frequency response analysis (SOL {sol} -> SOL 111)"),
+                ));
+            }
+            "109" | "SEDTRAN" | "DTRAN" => {
+                sol_type = SolutionType::DirectTransient109;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 109".to_string()),
+                    format!("Direct transient response analysis (SOL {sol} -> SOL 109)"),
+                ));
+            }
+            "112" | "SEMTRAN" | "MTRAN" => {
+                sol_type = SolutionType::ModalTransient112;
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 112".to_string()),
+                    format!("Modal transient response analysis (SOL {sol} -> SOL 112)"),
                 ));
             }
             other => {
@@ -669,6 +698,11 @@ fn build_case_ir(
     let mut dload_combos: BTreeMap<u32, DloadCombo> = BTreeMap::new();
     let mut lseqs: Vec<LseqEntry> = Vec::new();
     let mut tabdmp1s: BTreeMap<u32, TabDmp1> = BTreeMap::new();
+    let mut tsteps: BTreeMap<u32, TstepSpec> = BTreeMap::new();
+    let mut tload1s: Vec<Tload1> = Vec::new();
+    let mut tload2s: Vec<Tload2> = Vec::new();
+    let mut nlparms: BTreeMap<u32, NlparmSpec> = BTreeMap::new();
+    let mut raw_mats1s: BTreeMap<i64, RawMats1> = BTreeMap::new();
 
     for card in &parsed.bulk_cards {
         match card.name.as_str() {
@@ -1683,6 +1717,96 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "TSTEP" => {
+                let ts = parse_tstep(card)?;
+                let sid = ts.sid;
+                tsteps
+                    .entry(sid)
+                    .and_modify(|existing| existing.segments.extend(ts.segments.iter().copied()))
+                    .or_insert(ts);
+                report.record(
+                    ReportItem::exact(
+                        "TSTEP",
+                        Some(format!("TstepSpec({sid})")),
+                        "Transient time-step integration schedule",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TLOAD1" => {
+                let tl = parse_tload1(card)?;
+                let sid = tl.sid;
+                let load_type = tl.load_type;
+                tload1s.push(tl);
+                if load_type != DynamicLoadType::Load {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "TLOAD1 (enforced motion)",
+                            format!(
+                                "TLOAD1 {sid} with TYPE={load_type:?} (enforced displacement/velocity/acceleration) is unsupported (Fail-Closed)"
+                            ),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else {
+                    report.record(
+                        ReportItem::exact(
+                            "TLOAD1",
+                            Some(format!("Tload1({sid})")),
+                            "Time-dependent tabular dynamic load",
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
+            }
+            "TLOAD2" => {
+                let tl = parse_tload2(card)?;
+                let sid = tl.sid;
+                let load_type = tl.load_type;
+                tload2s.push(tl);
+                if load_type != DynamicLoadType::Load {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "TLOAD2 (enforced motion)",
+                            format!(
+                                "TLOAD2 {sid} with TYPE={load_type:?} (enforced displacement/velocity/acceleration) is unsupported (Fail-Closed)"
+                            ),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else {
+                    report.record(
+                        ReportItem::exact(
+                            "TLOAD2",
+                            Some(format!("Tload2({sid})")),
+                            "Time-dependent analytic dynamic load",
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
+            }
+            "MATS1" => {
+                match parse_mats1(card)? {
+                    Ok(m1) => {
+                        let mid = m1.mid;
+                        raw_mats1s.insert(mid, m1);
+                        report.record(
+                            ReportItem::exact(
+                                "MATS1",
+                                Some(format!("J2Plastic({mid})")),
+                                "Associative von Mises (J2) elastoplastic material extension",
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    Err(reason) => {
+                        report.record(
+                            ReportItem::unsupported_physics("MATS1", reason)
+                                .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                }
+            }
             "PARAM" => {
                 classify_param_card(card, &mut report, &mut metadata);
             }
@@ -1705,16 +1829,18 @@ fn build_case_ir(
                 );
             }
             "NLPARM" => {
+                let nlp = parse_nlparm(card)?;
+                let id = nlp.id;
+                nlparms.insert(id, nlp);
+                metadata.insert(format!("nastran.nlparm.{id}"), card.fields.join(","));
                 report.record(
-                    ReportItem::ignored_non_physical(
+                    ReportItem::exact(
                         "NLPARM",
-                        "Nonlinear solver iteration control parameter recorded in metadata",
+                        Some(format!("NlparmSpec({id})")),
+                        "Nonlinear static iteration control parameters",
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
-                if let Some(id) = card.fields.first() {
-                    metadata.insert(format!("nastran.nlparm.{id}"), card.fields.join(","));
-                }
             }
             other => {
                 report.record(
@@ -2014,9 +2140,24 @@ fn build_case_ir(
             DeckError::InvalidModel(format!("MAT1 MID {ext_mid} must be non-negative u32"))
         })?);
         mat.id = mid;
+        if let Some(m1) = raw_mats1s.get(&ext_mid) {
+            mat.model_plugin_id = J2_PLASTIC_PLUGIN_ID.to_string();
+            mat.params.insert("sigma_y".to_string(), m1.limit1);
+            mat.params.insert("H".to_string(), m1.h);
+        }
         external_ids.mat_int_to_ext.insert(mid, ext_mid);
         external_ids.mat_ext_to_int.insert(ext_mid, mid);
         materials.insert(mid, mat);
+    }
+    for (ext_mid, m1) in &raw_mats1s {
+        if !external_ids.mat_ext_to_int.contains_key(ext_mid) {
+            return Err(DeckError::parse_error(
+                m1.file.as_deref(),
+                m1.line,
+                Some("MATS1"),
+                format!("MATS1 references undefined MAT1 MID {ext_mid}"),
+            ));
+        }
     }
 
     let k6rot_value: f64 = metadata
@@ -4045,8 +4186,12 @@ fn build_case_ir(
             .copied()
             .or_else(|| rload1s.first().map(|r| r.sid))
             .or_else(|| rload2s.first().map(|r| r.sid))
+            .or_else(|| tload1s.first().map(|t| t.sid))
+            .or_else(|| tload2s.first().map(|t| t.sid))
             .map(|v| v as i64);
         let default_loadset = lseqs.first().map(|l| l.sid as i64);
+        let default_tstep = tsteps.keys().next().map(|&v| v as i64);
+        let default_nlparm = nlparms.keys().next().map(|&v| v as i64);
         vec![ParsedSubcase {
             id: 1,
             label: Some("DEFAULT".to_string()),
@@ -4061,6 +4206,8 @@ fn build_case_ir(
             dload: default_dload,
             sdamping: None,
             loadset: default_loadset,
+            tstep: default_tstep,
+            nlparm: default_nlparm,
         }]
     } else {
         subcases
@@ -4243,10 +4390,12 @@ fn build_case_ir(
                 })?;
                 let exists = dload_combos.contains_key(&uid)
                     || rload1s.iter().any(|r| r.sid == uid)
-                    || rload2s.iter().any(|r| r.sid == uid);
+                    || rload2s.iter().any(|r| r.sid == uid)
+                    || tload1s.iter().any(|t| t.sid == uid)
+                    || tload2s.iter().any(|t| t.sid == uid);
                 if !exists {
                     return Err(DeckError::InvalidModel(format!(
-                        "SUBCASE {} references undefined DLOAD/RLOAD set {did}",
+                        "SUBCASE {} references undefined DLOAD/RLOAD/TLOAD set {did}",
                         sc.id
                     )));
                 }
@@ -4278,6 +4427,39 @@ fn build_case_ir(
             }
             None => None,
         };
+        let tstep_set_id = match sc.tstep {
+            Some(tsid) => {
+                let uid = u32::try_from(tsid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} TSTEP={tsid} invalid", sc.id))
+                })?;
+                if !tsteps.contains_key(&uid) {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined TSTEP set {tsid}",
+                        sc.id
+                    )));
+                }
+                Some(uid)
+            }
+            None => None,
+        };
+        let nlparm_set_id = match sc.nlparm {
+            Some(nlid) => {
+                let uid = u32::try_from(nlid).map_err(|_| {
+                    DeckError::InvalidModel(format!("SUBCASE {} NLPARM={nlid} invalid", sc.id))
+                })?;
+                if nlparms.contains_key(&uid) {
+                    Some(uid)
+                } else if sol_type == SolutionType::NonlinearStatic106 {
+                    return Err(DeckError::InvalidModel(format!(
+                        "SUBCASE {} references undefined NLPARM set {nlid}",
+                        sc.id
+                    )));
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
 
         let name = sc
             .label
@@ -4295,6 +4477,8 @@ fn build_case_ir(
             dload_set_id,
             sdamping_set_id,
             loadset_id,
+            tstep_set_id,
+            nlparm_set_id,
         });
     }
 
@@ -4374,6 +4558,10 @@ fn build_case_ir(
         param_g,
         param_w3,
         param_w4,
+        tsteps,
+        tload1s,
+        tload2s,
+        nlparms,
     };
 
     case.validate()?;
@@ -4422,6 +4610,8 @@ fn parse_case_control(
     let mut global_dload: Option<i64> = None;
     let mut global_sdamping: Option<i64> = None;
     let mut global_loadset: Option<i64> = None;
+    let mut global_tstep: Option<i64> = None;
+    let mut global_nlparm: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -4452,6 +4642,8 @@ fn parse_case_control(
                 dload: global_dload,
                 sdamping: global_sdamping,
                 loadset: global_loadset,
+                tstep: global_tstep,
+                nlparm: global_nlparm,
             });
             in_subcase = true;
             report.record(
@@ -4755,6 +4947,42 @@ fn parse_case_control(
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if matches_nastran_abbrev(&key_base, "TSTEP", 4) {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.tstep = Some(val);
+                    }
+                } else {
+                    global_tstep = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "TSTEP=",
+                        Some(format!("TSTEP({val})")),
+                        "Case Control transient time-step schedule selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if key_base == "NLPARM" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.nlparm = Some(val);
+                    }
+                } else {
+                    global_nlparm = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "NLPARM=",
+                        Some(format!("NLPARM({val})")),
+                        "Case Control nonlinear static iteration control selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
         } else if is_non_physical_case_control_key(&key_base) {
             report.record(
                 ReportItem::ignored_non_physical(
@@ -4785,7 +5013,9 @@ fn parse_case_control(
             || global_frequency.is_some()
             || global_dload.is_some()
             || global_sdamping.is_some()
-            || global_loadset.is_some())
+            || global_loadset.is_some()
+            || global_tstep.is_some()
+            || global_nlparm.is_some())
     {
         subcases.push(ParsedSubcase {
             id: 1,
@@ -4801,6 +5031,8 @@ fn parse_case_control(
             dload: global_dload,
             sdamping: global_sdamping,
             loadset: global_loadset,
+            tstep: global_tstep,
+            nlparm: global_nlparm,
         });
     }
 
@@ -5174,7 +5406,6 @@ fn is_non_physical_case_control_key(key: &str) -> bool {
             | "ESE"
             | "GPKE"
             | "EKIN"
-            | "NLPARM"
             | "MODES"
             | "BMODES"
             | "MODALSE"
@@ -8571,10 +8802,10 @@ fn parse_dynamic_load_type(card: &RawBulkCard, idx: usize) -> Result<DynamicLoad
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_default();
     match raw.as_str() {
-        "" | "0" | "LOAD" | "LOA" | "FORCE" => Ok(DynamicLoadType::Load),
-        "1" | "DISP" | "DIS" => Ok(DynamicLoadType::Disp),
-        "2" | "VELO" | "VEL" => Ok(DynamicLoadType::Velo),
-        "3" | "ACCE" | "ACC" => Ok(DynamicLoadType::Acce),
+        "" | "0" | "L" | "LO" | "LOA" | "LOAD" | "FORCE" => Ok(DynamicLoadType::Load),
+        "1" | "D" | "DI" | "DIS" | "DISP" => Ok(DynamicLoadType::Disp),
+        "2" | "V" | "VE" | "VEL" | "VELO" => Ok(DynamicLoadType::Velo),
+        "3" | "A" | "AC" | "ACC" | "ACCE" => Ok(DynamicLoadType::Acce),
         other => Err(DeckError::parse_error(
             card.file.as_deref(),
             card.line,
@@ -8739,4 +8970,242 @@ fn parse_lseq(card: &RawBulkCard) -> Result<LseqEntry, DeckError> {
         load_set_id,
         temp_load_set_id,
     })
+}
+
+fn parse_tstep(card: &RawBulkCard) -> Result<TstepSpec, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TSTEP"),
+            format!("TSTEP SID {sid_raw} must be positive"),
+        )
+    })?;
+    let mut segments = Vec::new();
+    // Line 1: fields[1]=N1, fields[2]=DT1, fields[3]=NO1
+    // Continuation lines k >= 1 start at index 8*k: fields[8*k+1]=Nk, fields[8*k+2]=DTk, fields[8*k+3]=NOk
+    // (also allow free-field continuations starting at 8*k when field 8*k is non-empty).
+    let mut base = 0usize;
+    while base < card.fields.len() {
+        let (n_idx, dt_idx, no_idx) = if base == 0 {
+            (1, 2, 3)
+        } else {
+            let f0 = card.fields.get(base).map(|s| s.trim()).unwrap_or("");
+            if f0.is_empty() {
+                (base + 1, base + 2, base + 3)
+            } else {
+                (base, base + 1, base + 2)
+            }
+        };
+        let n_opt = opt_i64(card, n_idx)?;
+        let dt_opt = opt_f64(card, dt_idx)?;
+        let no_opt = opt_i64(card, no_idx)?;
+        if let (Some(n_raw), Some(dt)) = (n_opt, dt_opt) {
+            if n_raw <= 0 || !dt.is_finite() || dt <= 0.0 {
+                return Err(DeckError::parse_error(
+                    card.file.as_deref(),
+                    card.line,
+                    Some("TSTEP"),
+                    format!("TSTEP {sid} invalid segment (N={n_raw}, DT={dt})"),
+                ));
+            }
+            let no_skip = match no_opt {
+                Some(v) if v > 0 => v as usize,
+                Some(v) => {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("TSTEP"),
+                        format!("TSTEP {sid} NO must be >= 1, got {v}"),
+                    ));
+                }
+                None => 1,
+            };
+            segments.push((n_raw as usize, dt, no_skip));
+        }
+        base += 8;
+    }
+    if segments.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TSTEP"),
+            format!("TSTEP {sid} requires at least one (N, DT) segment"),
+        ));
+    }
+    Ok(TstepSpec { sid, segments })
+}
+
+fn parse_tload1(card: &RawBulkCard) -> Result<Tload1, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TLOAD1"),
+            format!("TLOAD1 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let excite_raw = req_i64(card, 1, "EXCITEID")?;
+    let excite_id = u32::try_from(excite_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TLOAD1"),
+            format!("TLOAD1 EXCITEID {excite_raw} must be positive"),
+        )
+    })?;
+    let delay = opt_f64(card, 2)?.unwrap_or(0.0);
+    let load_type = parse_dynamic_load_type(card, 3)?;
+    let tid_raw = req_i64(card, 4, "TID")?;
+    let tid = u32::try_from(tid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TLOAD1"),
+            format!("TLOAD1 TID {tid_raw} must be positive"),
+        )
+    })?;
+    Ok(Tload1 {
+        sid,
+        excite_id,
+        delay,
+        load_type,
+        tid,
+    })
+}
+
+fn parse_tload2(card: &RawBulkCard) -> Result<Tload2, DeckError> {
+    let sid_raw = req_i64(card, 0, "SID")?;
+    let sid = u32::try_from(sid_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TLOAD2"),
+            format!("TLOAD2 SID {sid_raw} must be positive"),
+        )
+    })?;
+    let excite_raw = req_i64(card, 1, "EXCITEID")?;
+    let excite_id = u32::try_from(excite_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("TLOAD2"),
+            format!("TLOAD2 EXCITEID {excite_raw} must be positive"),
+        )
+    })?;
+    let delay = opt_f64(card, 2)?.unwrap_or(0.0);
+    let load_type = parse_dynamic_load_type(card, 3)?;
+    let t1 = opt_f64(card, 4)?.unwrap_or(0.0);
+    let t2 = opt_f64(card, 5)?.unwrap_or(0.0);
+    let freq = opt_f64(card, 6)?.unwrap_or(0.0);
+    let phase = opt_f64(card, 7)?.unwrap_or(0.0);
+    let c = opt_f64(card, 8)?.unwrap_or(0.0);
+    let b = opt_f64(card, 9)?.unwrap_or(0.0);
+    Ok(Tload2 {
+        sid,
+        excite_id,
+        delay,
+        load_type,
+        t1,
+        t2,
+        freq,
+        phase,
+        c,
+        b,
+    })
+}
+
+fn parse_nlparm(card: &RawBulkCard) -> Result<NlparmSpec, DeckError> {
+    let id_raw = req_i64(card, 0, "ID")?;
+    let id = u32::try_from(id_raw).map_err(|_| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("NLPARM"),
+            format!("NLPARM ID {id_raw} must be positive"),
+        )
+    })?;
+    let ninc = opt_i64(card, 1)?
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(10);
+    let max_iter = opt_i64(card, 5)?
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(25);
+    let eps_u = opt_f64(card, 8)?.filter(|v| *v > 0.0).unwrap_or(1e-3);
+    let eps_p = opt_f64(card, 9)?.filter(|v| *v > 0.0).unwrap_or(1e-3);
+    let eps_w = opt_f64(card, 10)?.filter(|v| *v > 0.0).unwrap_or(1e-7);
+    Ok(NlparmSpec {
+        id,
+        ninc,
+        max_iter,
+        eps_u,
+        eps_p,
+        eps_w,
+    })
+}
+
+fn parse_mats1(card: &RawBulkCard) -> Result<Result<RawMats1, String>, DeckError> {
+    let mid = req_i64(card, 0, "MID")?;
+    let tid = opt_i64(card, 1)?.unwrap_or(0);
+    if tid > 0 {
+        return Ok(Err(format!(
+            "MATS1 {mid} tabular TABLES1 stress-strain curve (TID={tid}) is unsupported (Fail-Closed)"
+        )));
+    }
+    let ty = card
+        .fields
+        .get(2)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if ty != "PLASTIC" {
+        return Ok(Err(format!(
+            "MATS1 {mid} TYPE=`{ty}` is unsupported (only TYPE=PLASTIC von Mises is supported, Fail-Closed)"
+        )));
+    }
+    let h = opt_f64(card, 3)?.unwrap_or(0.0);
+    if !h.is_finite() || h < 0.0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MATS1"),
+            format!("MATS1 {mid} hardening slope H must be >= 0, got {h}"),
+        ));
+    }
+    let yf = opt_i64(card, 4)?.unwrap_or(1);
+    if yf != 1 {
+        return Ok(Err(format!(
+            "MATS1 {mid} yield function YF={yf} is unsupported (only YF=1 von Mises is supported, Fail-Closed)"
+        )));
+    }
+    let hr = opt_i64(card, 5)?.unwrap_or(1);
+    if hr != 1 {
+        return Ok(Err(format!(
+            "MATS1 {mid} hardening rule HR={hr} is unsupported (only HR=1 isotropic hardening is supported, Fail-Closed)"
+        )));
+    }
+    let limit1 = opt_f64(card, 6)?.ok_or_else(|| {
+        DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MATS1"),
+            format!("MATS1 {mid} requires initial yield stress LIMIT1 > 0"),
+        )
+    })?;
+    if !limit1.is_finite() || limit1 <= 0.0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("MATS1"),
+            format!("MATS1 {mid} LIMIT1 must be > 0, got {limit1}"),
+        ));
+    }
+    Ok(Ok(RawMats1 {
+        mid,
+        h,
+        limit1,
+        file: card.file.clone(),
+        line: card.line,
+    }))
 }

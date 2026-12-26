@@ -741,6 +741,8 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
                 dload_set_id: None,
                 sdamping_set_id: None,
                 loadset_id: None,
+                tstep_set_id: None,
+                nlparm_set_id: None,
             },
             IndependentLoadCase {
                 id: 2,
@@ -755,6 +757,8 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
                 dload_set_id: None,
                 sdamping_set_id: None,
                 loadset_id: None,
+                tstep_set_id: None,
+                nlparm_set_id: None,
             },
         ]),
         metadata: BTreeMap::new(),
@@ -805,6 +809,10 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
         param_g: 0.0,
         param_w3: 0.0,
         param_w4: 0.0,
+        tsteps: BTreeMap::new(),
+        tload1s: Vec::new(),
+        tload2s: Vec::new(),
+        nlparms: BTreeMap::new(),
     };
 
     // Serde JSON round-trip preserves all new Wave 7 protocol fields.

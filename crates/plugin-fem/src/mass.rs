@@ -788,15 +788,14 @@ pub fn assemble_mass_matrix(
             // ----------------------------------------------------------------
             (
                 CellType::Tri3,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 if rho_phys == 0.0 {
                     continue;
                 }
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
@@ -823,15 +822,14 @@ pub fn assemble_mass_matrix(
             }
             (
                 CellType::Quad4,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 if rho_phys == 0.0 {
                     continue;
                 }
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
@@ -863,15 +861,14 @@ pub fn assemble_mass_matrix(
             }
             (
                 CellType::Quad8,
-                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
             ) => {
                 if rho_phys == 0.0 {
                     continue;
                 }
-                let t = match prop.section {
-                    SectionSpec::Solid2DPlaneStress { thickness } => thickness,
-                    _ => 1.0,
-                };
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
