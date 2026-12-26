@@ -1,5 +1,5 @@
-//! Pluggable field result sinks (`VTU`/`PVD`, `CSV`, `MemoryProbe`), `JsonlEventSink`
-//! + static HTML dashboard renderer, and lossless `DirectoryCheckpointStore`.
+//! Pluggable field result sinks (`VTU`/`PVD`, `XDMF 3.0 + Binary`, `CSV`, `MemoryProbe`),
+//! `JsonlEventSink` + static HTML dashboard renderer, and lossless `DirectoryCheckpointStore`.
 
 pub mod checkpoint;
 pub mod csv;
@@ -9,6 +9,7 @@ pub mod memory_probe;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod vtu;
+pub mod xdmf;
 
 pub use checkpoint::{
     CheckpointBufferEntry, CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore,
@@ -37,6 +38,11 @@ pub use vtu::{
     encode_vtk_binary_uncompressed, encode_vtk_binary_zlib, smooth_element_field_per_property,
     DatasetKey, PropertySmoothedField, PvdEntry, VtuCompression, VtuPvdConfig, VtuPvdSink,
     DEFAULT_VTK_ZLIB_BLOCK_SIZE, IO_EXPORT_VTU_ID, LOC_NODE_SMOOTHED,
+};
+pub use xdmf::{
+    read_xdmf_heavy_f64, read_xdmf_heavy_i32, read_xdmf_heavy_i64, xdmf_topology_spec, XdmfConfig,
+    XdmfExportReport, XdmfFieldRecord, XdmfSink, XdmfStepManifest, XdmfTopologySpec,
+    IO_XDMF_PLUGIN_ID,
 };
 
 use std::collections::BTreeSet;
@@ -246,11 +252,51 @@ pub fn sqlite_store_descriptor() -> PluginDescriptor {
     desc
 }
 
+/// Static `PluginDescriptor` for `io.xdmf_binary`.
+pub fn xdmf_binary_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        IO_XDMF_PLUGIN_ID,
+        RESULT_SINK_SLOT,
+        crate_version(),
+        "Pure-Rust contiguous raw binary (.bin) + XDMF 3.0 XML (.xmf) temporal collection result sink",
+    );
+    desc.provides = vec![
+        RESULT_SINK_SLOT.to_string(),
+        "io.xdmf".to_string(),
+        "io.xdmf_binary".to_string(),
+    ];
+    desc.requires = vec!["mesh_ir".to_string()];
+    desc.read_slots = BTreeSet::from(["mesh_ir".to_string(), "field_buffer".to_string()]);
+    desc.write_slots = BTreeSet::from([
+        "xdmf_output".to_string(),
+        "binary_heavy_data".to_string(),
+    ]);
+    desc.param_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "XDMF 3.0 Raw Binary Result Sink Configuration",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "output_dir": { "type": "string" },
+            "collection_name": { "type": "string", "default": "results" },
+            "include_external_ids": { "type": "boolean", "default": true },
+            "write_manifest_sidecar": { "type": "boolean", "default": true }
+        },
+        "required": ["output_dir"]
+    });
+    desc.deterministic = true;
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Session;
+    desc
+}
+
 /// Returns all static `PluginDescriptor`s exposed by `plugin-io`.
 pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
     #[allow(unused_mut)]
     let mut descriptors = vec![
         export_vtu_descriptor(),
+        xdmf_binary_descriptor(),
         export_csv_descriptor(),
         memory_probe_descriptor(),
         jsonl_events_descriptor(),
@@ -447,6 +493,7 @@ mod tests {
     #[test]
     fn plugin_types_are_send_sync_and_register_cleanly() {
         assert_send_sync::<VtuPvdSink>();
+        assert_send_sync::<XdmfSink>();
         assert_send_sync::<CsvSink>();
         assert_send_sync::<MemoryProbeSink>();
         assert_send_sync::<JsonlEventSink>();
@@ -460,6 +507,7 @@ mod tests {
         let mut reg = PluginRegistry::new();
         register_plugins(&mut reg).unwrap();
         assert!(reg.get(IO_EXPORT_VTU_ID).is_some());
+        assert!(reg.get(IO_XDMF_PLUGIN_ID).is_some());
         assert!(reg.get(IO_EXPORT_CSV_ID).is_some());
         assert!(reg.get(IO_MEMORY_PROBE_ID).is_some());
         assert!(reg.get(IO_JSONL_EVENTS_ID).is_some());
@@ -469,7 +517,7 @@ mod tests {
             assert!(reg.get(IO_SQLITE_STORE_ID).is_some());
             assert_eq!(reg.by_slot(SESSION_STORE_SLOT).len(), 1);
         }
-        assert_eq!(reg.by_slot(RESULT_SINK_SLOT).len(), 3);
+        assert_eq!(reg.by_slot(RESULT_SINK_SLOT).len(), 4);
         assert_eq!(reg.by_slot(EVENT_SINK_SLOT).len(), 1);
         assert_eq!(reg.by_slot(CHECKPOINT_STORE_SLOT).len(), 1);
     }

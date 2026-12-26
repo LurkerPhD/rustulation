@@ -40,20 +40,21 @@ const _: () = {
 };
 
 impl CAbiConstitutiveAdapter {
-    /// Validates `header` against `RUSTULATION_C_ABI_VERSION`, checks that `slot_id == "material"`,
-    /// and binds `eval_fn` into a safe `ConstitutiveModel` implementation.
+    /// Validates `header` against `RUSTULATION_C_ABI_VERSION`, checks that `slot_id` is
+    /// `"constitutive"` or `"material"`, and binds `eval_fn` into a safe `ConstitutiveModel`
+    /// implementation.
     pub fn try_new(
         header: &PluginAbiHeader,
         eval_fn: ConstitutiveBatchAbiFn,
         state_layout: MaterialStateLayout,
     ) -> KernelResult<Self> {
         let (slot_id, plugin_id) = validate_abi_header(header)?;
-        if slot_id != "material" {
+        if slot_id != "material" && slot_id != "constitutive" {
             return Err(DiagnosticError::new(
                 ErrorDomain::PLUGIN,
                 ErrorCode::CAPABILITY_MISMATCH,
                 format!(
-                    "CAbiConstitutiveAdapter requires slot_id='material', got '{slot_id}'"
+                    "CAbiConstitutiveAdapter requires slot_id='constitutive' or 'material', got '{slot_id}'"
                 ),
             )
             .with_context_str("slot_id", slot_id)

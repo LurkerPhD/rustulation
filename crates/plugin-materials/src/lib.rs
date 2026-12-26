@@ -3,6 +3,7 @@
 pub mod anisotropic;
 pub mod c_abi;
 pub mod drucker_prager;
+pub mod dynamic_loader;
 pub mod elastic;
 
 pub use anisotropic::{
@@ -19,6 +20,10 @@ pub use c_abi::CAbiConstitutiveAdapter;
 pub use drucker_prager::{
     drucker_prager_plugin_descriptor, DruckerPrager, DruckerPragerPointResult,
     DruckerPragerPointState, ReturnBranch, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
+};
+pub use dynamic_loader::{
+    DynamicCAbiConstitutive, DynamicLibraryHandle, DYNAMIC_CONSTITUTIVE_SLOT_ID,
+    SYMBOL_CONSTITUTIVE_EVAL, SYMBOL_PLUGIN_HEADER,
 };
 pub use elastic::{elastic_plugin_descriptor, Elastic, ELASTIC_PLUGIN_ID};
 
