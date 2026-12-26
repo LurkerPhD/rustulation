@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 use crate::error::{control_error, control_error_code};
 use crate::registry::{EntityKind, EntityRegistry, EntitySelector};
 use crate::solver_runner::{
-    build_default_plugin_registry, ConstraintMethod, LinearSolverChoice, SubcaseResult,
-    SubcaseSolveConfig,
+    build_default_plugin_registry, validate_subcase_solve_config, ConstraintMethod,
+    LinearSolverChoice, SubcaseResult, SubcaseSolveConfig,
 };
 
 /// Declarative strong-typed model modification addressed by name/alias, external ID, or internal ID.
@@ -1088,6 +1088,13 @@ fn check_solver_constraint_compatibility(
     cfg: &SubcaseSolveConfig,
     warnings: &mut Vec<MutationWarning>,
 ) {
+    if let Err(diag) = validate_subcase_solve_config(cfg) {
+        warnings.push(MutationWarning {
+            code: diag.code.as_str().to_string(),
+            severity: WarningSeverity::Warning,
+            message: diag.message,
+        });
+    }
     if matches!(cfg.constraint_method, ConstraintMethod::Lagrange)
         && matches!(
             cfg.solver,

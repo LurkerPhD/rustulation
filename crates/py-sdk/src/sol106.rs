@@ -502,6 +502,7 @@ pub struct PySol106Result {
     pub total_cutbacks: usize,
     pub total_factorizations: usize,
     pub total_duration_ms: f64,
+    pub thread_budget: usize,
     pub fields: RecoveredSol106Fields,
     pub increments: Vec<Sol106IncrementSummary>,
 }
@@ -531,6 +532,11 @@ impl PySol106Result {
     #[getter]
     fn total_duration_ms(&self) -> f64 {
         self.total_duration_ms
+    }
+
+    #[getter]
+    fn thread_budget(&self) -> usize {
+        self.thread_budget
     }
 
     #[getter]
@@ -611,9 +617,11 @@ pub fn run_sol106_composite(
     max_cutbacks: usize,
     subcase_id: Option<u32>,
     deterministic: bool,
+    thread_budget: usize,
     use_bbar: bool,
 ) -> PyResult<PySol106Result> {
-    let (storage, linear_solver) = build_sol106_linear_solver(solver, deterministic)?;
+    let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
+    let (storage, linear_solver) = build_sol106_linear_solver(solver, deterministic, eff_threads)?;
     let newton = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
     let cutback = CutbackConfig {
         initial_step_size,
@@ -685,6 +693,7 @@ pub fn run_sol106_composite(
         total_cutbacks: inc_res.total_cutbacks,
         total_factorizations: inc_res.total_factorizations,
         total_duration_ms: inc_res.total_duration_ms,
+        thread_budget: eff_threads,
         fields: final_fields,
         increments: summaries,
     })
@@ -697,6 +706,7 @@ pub struct PySol106Stepper {
     newton_config: NewtonConfig,
     solver_name: String,
     deterministic: bool,
+    thread_budget: usize,
     committed_state: FemMaterialState,
     u_committed: Vec<f64>,
     current_load_factor: f64,
@@ -717,9 +727,12 @@ impl PySol106Stepper {
         line_search: bool,
         subcase_id: Option<u32>,
         deterministic: bool,
+        thread_budget: usize,
         use_bbar: bool,
     ) -> PyResult<Self> {
-        let (storage, _solver_check) = build_sol106_linear_solver(solver, deterministic)?;
+        let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
+        let (storage, _solver_check) =
+            build_sol106_linear_solver(solver, deterministic, eff_threads)?;
         let newton_config = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
         let evaluator =
             FemNonlinearEvaluator::build(case, subcase_id, storage, deterministic, use_bbar)
@@ -735,6 +748,7 @@ impl PySol106Stepper {
             newton_config,
             solver_name: solver.to_string(),
             deterministic,
+            thread_budget: eff_threads,
             committed_state,
             u_committed,
             current_load_factor: 0.0,
@@ -755,6 +769,11 @@ impl PySol106Stepper {
     #[getter]
     fn step_id(&self) -> usize {
         self.step_id
+    }
+
+    #[getter]
+    fn thread_budget(&self) -> usize {
+        self.thread_budget
     }
 
     #[getter]
@@ -802,7 +821,8 @@ impl PySol106Stepper {
         target_load_factor: f64,
         commit: bool,
     ) -> PyResult<Py<PyAny>> {
-        let (_, linear_solver) = build_sol106_linear_solver(&self.solver_name, self.deterministic)?;
+        let (_, linear_solver) =
+            build_sol106_linear_solver(&self.solver_name, self.deterministic, self.thread_budget)?;
         let cancel = CancellationToken::new();
         let attempt_id = self.step_id + 1;
         let outcome = step_increment(
@@ -893,7 +913,8 @@ impl PySol106Stepper {
         let state = self.active_iter_state.as_mut().ok_or_else(|| {
             PyValueError::new_err("No active increment; call begin_increment(target_load_factor) first")
         })?;
-        let (_, linear_solver) = build_sol106_linear_solver(&self.solver_name, self.deterministic)?;
+        let (_, linear_solver) =
+            build_sol106_linear_solver(&self.solver_name, self.deterministic, self.thread_budget)?;
         let cancel = CancellationToken::new();
         let outcome = step_iteration(
             state,
@@ -978,6 +999,7 @@ impl PySol106Stepper {
             newton_config: self.newton_config.clone(),
             solver_name: self.solver_name.clone(),
             deterministic: self.deterministic,
+            thread_budget: self.thread_budget,
             committed_state: self.committed_state.clone(),
             u_committed: self.u_committed.clone(),
             current_load_factor: self.current_load_factor,
@@ -1036,15 +1058,25 @@ fn build_newton_config(
     Ok(cfg)
 }
 
+fn effective_sol106_thread_budget(thread_budget: usize, deterministic: bool) -> usize {
+    if deterministic {
+        1
+    } else {
+        thread_budget.max(1)
+    }
+}
+
 fn build_sol106_linear_solver(
     solver: &str,
     deterministic: bool,
+    thread_budget: usize,
 ) -> PyResult<(MatrixStorage, Box<dyn LinearSolver>)> {
+    let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
     match solver.trim().to_ascii_lowercase().as_str() {
         "faer_lu" | "lu" => {
             let s = FaerLuSolver::new(FaerLuConfig {
                 deterministic,
-                thread_budget: 1,
+                thread_budget: eff_threads,
                 ..FaerLuConfig::default()
             })
             .map_err(diag_to_pyerr)?;
@@ -1053,7 +1085,7 @@ fn build_sol106_linear_solver(
         "faer_llt" | "llt" => {
             let s = FaerLltSolver::new(FaerLltConfig {
                 deterministic,
-                thread_budget: 1,
+                thread_budget: eff_threads,
                 ..FaerLltConfig::default()
             })
             .map_err(diag_to_pyerr)?;

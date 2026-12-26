@@ -20,7 +20,7 @@ use kernel::plugin::{
     Symmetry, ThreadSafety, KERNEL_PROTOCOL_VERSION,
 };
 use kernel::telemetry::{
-    DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult,
+    DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult, Suggestion,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use kits::variational::case::{ConstraintRowKind, ConstraintSet};
@@ -989,6 +989,36 @@ impl SystemPass for AutoSpcPass {
 
     fn forward(&self, sys: ReducedSystem) -> KernelResult<(ReducedSystem, UndoToken)> {
         let n = validate_reduced_system(self.id(), &sys)?;
+        if sys.properties.is_saddle_point
+            || sys.properties.expected_definiteness == ExpectedDefiniteness::Indefinite
+        {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!(
+                    "{} cannot operate on augmented saddle-point or indefinite systems \
+                     (is_saddle_point={}, expected_definiteness={:?}): eliminating zero-diagonal \
+                     rows would silently delete Lagrange multiplier constraint equations",
+                    self.id(),
+                    sys.properties.is_saddle_point,
+                    sys.properties.expected_definiteness
+                ),
+            )
+            .with_context_str("pass_id", self.id())
+            .with_context_bool("is_saddle_point", sys.properties.is_saddle_point)
+            .with_context_str(
+                "expected_definiteness",
+                format!("{:?}", sys.properties.expected_definiteness),
+            )
+            .with_suggestion(Suggestion::new(
+                "disable_auto_spc",
+                "Disable AutoSPC (enable_auto_spc = false) when solving Lagrange multiplier saddle-point systems",
+            ))
+            .with_suggestion(Suggestion::new(
+                "use_constraint_method",
+                "Switch constraint_method to Elimination if AutoSPC is required",
+            )));
+        }
         let diag = extract_diagonal(&sys.matrix);
 
         let mut constrained_dofs = Vec::new();

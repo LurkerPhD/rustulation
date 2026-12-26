@@ -702,6 +702,20 @@ impl EventSink for TeeEventSink {
     }
 }
 
+/// Summary of the most recent failed or rejected SOL 101 solve attempt on a `ControlSession`.
+///
+/// Stored for diagnostics without mutating the active snapshot's accepted `solve_configs` or
+/// `last_result`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedAttemptSummary {
+    pub attempt_id: u64,
+    pub snapshot_id: SnapshotId,
+    pub subcases: Vec<u32>,
+    pub attempted_configs: BTreeMap<u32, SubcaseSolveConfig>,
+    pub error_code: String,
+    pub error_message: String,
+}
+
 /// Unified stateful control-plane session owning `SnapshotTree`, `EntityRegistry`,
 /// `SolverCache`, `Budget`, optional `EventSink`, and optional `SqliteSessionStore`.
 pub struct ControlSession {
@@ -714,6 +728,8 @@ pub struct ControlSession {
     event_sink: Option<Arc<dyn EventSink>>,
     sqlite_store: Option<Arc<SqliteSessionStore>>,
     control_event_seq: AtomicU64,
+    next_attempt_id: AtomicU64,
+    last_failed_attempt: Option<FailedAttemptSummary>,
 }
 
 impl ControlSession {
@@ -734,7 +750,19 @@ impl ControlSession {
             event_sink: None,
             sqlite_store: None,
             control_event_seq: AtomicU64::new(1),
+            next_attempt_id: AtomicU64::new(1),
+            last_failed_attempt: None,
         })
+    }
+
+    /// Returns the most recent failed or rejected SOL 101 solve attempt, if any.
+    pub fn last_failed_attempt(&self) -> Option<&FailedAttemptSummary> {
+        self.last_failed_attempt.as_ref()
+    }
+
+    /// Returns the accepted SOL 101 result on the active snapshot, if any.
+    pub fn last_result(&self) -> Option<&Arc<Sol101RunResult>> {
+        self.tree.current().last_result.as_ref()
     }
 
     /// Returns this session's unique identifier.
@@ -1220,25 +1248,89 @@ impl ControlSession {
         subcase_ids: Option<&[u32]>,
         cancel: Option<&CancellationToken>,
     ) -> KernelResult<Arc<Sol101RunResult>> {
+        self.solve_sol101_with_configs(subcase_ids, None, cancel)
+    }
+
+    /// Transactionally solves SOL 101 on the active snapshot with optional per-subcase candidate
+    /// config overrides (`override_configs`).
+    ///
+    /// - Resolves effective configs WITHOUT mutating `node.solve_configs` beforehand.
+    /// - Validates configuration, runs the solver, and enforces post-solve physical verification.
+    /// - ONLY on full success & verification pass: commits `node.solve_configs` (for solved
+    ///   subcases), `node.field_buffers`, and `node.last_result` carrying monotonic `attempt_id`
+    ///   and `effective_configs`.
+    /// - On any failure or rejection: leaves `node.solve_configs` and previously accepted
+    ///   `node.last_result` completely intact, recording `last_failed_attempt` for inspection.
+    pub fn solve_sol101_with_configs(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        override_configs: Option<&BTreeMap<u32, SubcaseSolveConfig>>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol101RunResult>> {
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::AcqRel);
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let node = self.tree.get(cur_id).expect("resident").clone();
         let case = node.case.as_deref().expect("resident CaseIR");
 
+        let mut candidate_configs = node.solve_configs.clone();
+        if let Some(overrides) = override_configs {
+            for (&sc_id, cfg) in overrides {
+                candidate_configs.insert(sc_id, cfg.clone());
+            }
+        }
+
         let owned_token = CancellationToken::with_budget(&self.budget);
         let tok = cancel.unwrap_or(&owned_token);
 
-        let result = run_sol101(
+        let mut result = match run_sol101(
             case,
             node.versions,
             subcase_ids,
-            &node.solve_configs,
+            &candidate_configs,
             &self.default_solve_config,
             &self.solver_cache,
             self.budget.max_threads.max(1),
             tok,
             self.event_sink.as_deref(),
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let attempted_subcases: Vec<u32> = match subcase_ids {
+                    Some(ids) => ids.to_vec(),
+                    None => match &case.analysis {
+                        kits::variational::AnalysisSequence::IndependentCases(lcs) => {
+                            lcs.iter().map(|c| c.id).collect()
+                        }
+                        kits::variational::AnalysisSequence::SequentialSteps(st) => {
+                            st.iter().map(|s| s.id).collect()
+                        }
+                    },
+                };
+                let mut attempted_configs = BTreeMap::new();
+                for &sc_id in &attempted_subcases {
+                    let cfg = candidate_configs
+                        .get(&sc_id)
+                        .cloned()
+                        .unwrap_or_else(|| self.default_solve_config.clone());
+                    attempted_configs.insert(sc_id, cfg);
+                }
+                self.last_failed_attempt = Some(FailedAttemptSummary {
+                    attempt_id,
+                    snapshot_id: cur_id,
+                    subcases: attempted_subcases,
+                    attempted_configs,
+                    error_code: err.code.as_str().to_string(),
+                    error_message: err.message.clone(),
+                });
+                return Err(err);
+            }
+        };
+
+        result.attempt_id = attempt_id;
+        for sc in result.subcases.values_mut() {
+            sc.attempt_id = attempt_id;
+        }
 
         let mut all_bufs = Vec::new();
         for sc in result.subcases.values() {
@@ -1246,6 +1338,9 @@ impl ControlSession {
         }
         let res_arc = Arc::new(result);
         if let Some(n) = self.tree.get_mut(cur_id) {
+            for (&sc_id, cfg) in &res_arc.effective_configs {
+                n.solve_configs.insert(sc_id, cfg.clone());
+            }
             n.field_buffers = all_bufs;
             n.last_result = Some(Arc::clone(&res_arc));
         }
@@ -1260,6 +1355,7 @@ impl ControlSession {
             json!({
                 "node_id": format!("snap_{}", cur_id.0),
                 "snapshot_id": cur_id.0,
+                "attempt_id": attempt_id,
                 "metrics": metrics,
             }),
         );
@@ -1267,8 +1363,9 @@ impl ControlSession {
             "solver",
             "solve_sol101",
             &format!(
-                "Solved SOL 101 on snapshot #{} ({} subcase(s), {:.2} ms)",
+                "Solved SOL 101 on snapshot #{} attempt #{} ({} subcase(s), {:.2} ms)",
                 cur_id.0,
+                attempt_id,
                 res_arc.subcases.len(),
                 res_arc.elapsed_ms
             ),
@@ -1535,7 +1632,9 @@ impl ControlSession {
                         let mut buffers = Vec::new();
                         let res_opt = if spec.solve {
                             cancel.check()?;
-                            let solved = run_sol101(
+                            let branch_attempt_id =
+                                self.next_attempt_id.fetch_add(1, Ordering::AcqRel);
+                            let mut solved = run_sol101(
                                 &cur_case,
                                 cur_vers,
                                 spec.subcase_ids.as_deref(),
@@ -1546,7 +1645,9 @@ impl ControlSession {
                                 cancel,
                                 event_sink.as_deref(),
                             )?;
-                            for sc in solved.subcases.values() {
+                            solved.attempt_id = branch_attempt_id;
+                            for sc in solved.subcases.values_mut() {
+                                sc.attempt_id = branch_attempt_id;
                                 buffers.extend(sc.field_buffers());
                             }
                             Some(Arc::new(solved))
@@ -1882,12 +1983,14 @@ fn summarize_sol101_metrics(result: &Sol101RunResult) -> serde_json::Value {
         .map(|sc| {
             json!({
                 "subcase_id": sc.subcase_id,
+                "attempt_id": sc.attempt_id,
                 "max_displacement": sc.max_displacement,
                 "max_displacement_ext_node": sc.max_displacement_ext_node,
                 "max_von_mises": sc.max_von_mises,
                 "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
                 "equilibrium_force_error": sc.equilibrium.force_error,
                 "equilibrium_moment_error": sc.equilibrium.moment_error,
+                "max_constraint_residual": sc.max_constraint_residual,
                 "backward_error": sc.backward_error,
                 "symbolic_reused": sc.symbolic_reused,
                 "factorization_reused": sc.factorization_reused,
@@ -1895,6 +1998,7 @@ fn summarize_sol101_metrics(result: &Sol101RunResult) -> serde_json::Value {
         })
         .collect();
     json!({
+        "attempt_id": result.attempt_id,
         "elapsed_ms": result.elapsed_ms,
         "subcases": subcases,
     })

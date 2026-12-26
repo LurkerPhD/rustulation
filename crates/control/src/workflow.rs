@@ -627,30 +627,32 @@ impl PortableExecutor {
                     default_config,
                 } => {
                     let s = session.as_mut().expect("validated model loaded first");
-                    if let Some(cfg) = default_config {
-                        let cur_id = s.current_snapshot_id();
-                        if let Some(cur_node) = s.tree_mut().get_mut(cur_id) {
-                            let target_scs: Vec<u32> = match subcases {
-                                Some(ids) => ids.clone(),
-                                None => cur_node
-                                    .case
-                                    .as_ref()
-                                    .map(|c| match &c.analysis {
-                                        AnalysisSequence::IndependentCases(lcs) => {
-                                            lcs.iter().map(|lc| lc.id).collect()
-                                        }
-                                        AnalysisSequence::SequentialSteps(st) => {
-                                            st.iter().map(|x| x.id).collect()
-                                        }
-                                    })
-                                    .unwrap_or_default(),
-                            };
-                            for sc_id in target_scs {
-                                cur_node.solve_configs.insert(sc_id, cfg.clone());
-                            }
-                        }
-                    }
-                    let res = s.solve_sol101(subcases.as_deref(), Some(tok))?;
+                    let overrides = default_config.as_ref().map(|cfg| {
+                        let target_scs: Vec<u32> = match subcases {
+                            Some(ids) => ids.clone(),
+                            None => s
+                                .current_case()
+                                .ok()
+                                .map(|c| match &c.analysis {
+                                    AnalysisSequence::IndependentCases(lcs) => {
+                                        lcs.iter().map(|lc| lc.id).collect()
+                                    }
+                                    AnalysisSequence::SequentialSteps(st) => {
+                                        st.iter().map(|x| x.id).collect()
+                                    }
+                                })
+                                .unwrap_or_default(),
+                        };
+                        target_scs
+                            .into_iter()
+                            .map(|sc_id| (sc_id, cfg.clone()))
+                            .collect::<BTreeMap<u32, SubcaseSolveConfig>>()
+                    });
+                    let res = s.solve_sol101_with_configs(
+                        subcases.as_deref(),
+                        overrides.as_ref(),
+                        Some(tok),
+                    )?;
                     for sc in res.subcases.values() {
                         sc.write_to_sink("portable", 0, &mut probe)?;
                     }

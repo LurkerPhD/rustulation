@@ -9,13 +9,14 @@
 
 use std::sync::Arc;
 
+use control::SubcaseSolveConfig;
 use kernel::data_plane::{FieldBuffer, LocationTag};
 use numpy::ndarray::{ArrayView1, ArrayViewD, IxDyn};
 use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::errors::diag_to_pyerr;
+use crate::errors::{diag_to_pyerr, serialize_to_py};
 
 /// Opaque Python owner object keeping an `Arc<[f64]>` alive as the `base` of zero-copy NumPy views.
 #[pyclass]
@@ -28,11 +29,29 @@ struct ArcF64Owner {
 #[derive(Clone)]
 pub struct PyFieldBuffer {
     pub(crate) inner: FieldBuffer,
+    pub(crate) attempt_id: Option<u64>,
+    pub(crate) effective_config: Option<SubcaseSolveConfig>,
 }
 
 impl PyFieldBuffer {
     pub fn from_kernel(inner: FieldBuffer) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            attempt_id: None,
+            effective_config: None,
+        }
+    }
+
+    pub fn from_kernel_with_provenance(
+        inner: FieldBuffer,
+        attempt_id: u64,
+        effective_config: SubcaseSolveConfig,
+    ) -> Self {
+        Self {
+            inner,
+            attempt_id: Some(attempt_id),
+            effective_config: Some(effective_config),
+        }
     }
 
     pub fn into_kernel(self) -> FieldBuffer {
@@ -66,7 +85,11 @@ impl PyFieldBuffer {
             flat,
         )
         .map_err(diag_to_pyerr)?;
-        Ok(Self { inner: buf })
+        Ok(Self {
+            inner: buf,
+            attempt_id: None,
+            effective_config: None,
+        })
     }
 
     /// Returns a **read-only zero-copy** `numpy.ndarray` view sharing the underlying Rust `Arc<[f64]>`.
@@ -144,6 +167,21 @@ impl PyFieldBuffer {
         self.inner.meta().units.clone()
     }
 
+    /// Returns the monotonic SOL 101 solve `attempt_id` that produced this buffer, if known.
+    #[getter]
+    fn attempt_id(&self) -> Option<u64> {
+        self.attempt_id
+    }
+
+    /// Returns the effective `SubcaseSolveConfig` dict that produced this buffer, if known.
+    #[getter]
+    fn effective_config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.effective_config {
+            Some(cfg) => serialize_to_py(py, cfg),
+            None => Ok(py.None()),
+        }
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -178,7 +216,11 @@ impl PyFieldBuffer {
                 dst.copy_from_slice(&flat);
             })
             .map_err(diag_to_pyerr)?;
-        Ok(Self { inner: updated })
+        Ok(Self {
+            inner: updated,
+            attempt_id: None,
+            effective_config: None,
+        })
     }
 }
 

@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use control::{
-    build_builtin_case, BatchCandidate, BuiltinModelSpec, ConstraintMethod, ControlSession,
-    EntityKind, EntitySelector, ExecutionTier, GoldenTarget, LinearSolverChoice, ModelMutation,
-    PortableExecutor, PrecondChoice, Sol101RunResult, SubcaseResult, SubcaseSolveConfig,
-    WorkflowSpec, WorkflowValidator,
+    build_builtin_case, validate_subcase_solve_config, BatchCandidate, BuiltinModelSpec,
+    ConstraintMethod, ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget,
+    LinearSolverChoice, ModelMutation, PortableExecutor, PrecondChoice, Sol101RunResult,
+    SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions};
 use kernel::data_plane::{LocationTag, MatrixStorage};
@@ -24,6 +24,7 @@ use plugin_io::{InteractionRecord, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_materials::Elastic;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::deck_io::PyCaseModel;
 use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_to_py};
@@ -45,6 +46,21 @@ impl PySubcaseResult {
     #[getter]
     fn subcase_id(&self) -> u32 {
         self.inner.subcase_id
+    }
+
+    #[getter]
+    fn attempt_id(&self) -> u64 {
+        self.inner.attempt_id
+    }
+
+    #[getter]
+    fn effective_config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, &self.inner.effective_config)
+    }
+
+    #[getter]
+    fn max_constraint_residual(&self) -> f64 {
+        self.inner.max_constraint_residual
     }
 
     #[getter]
@@ -103,27 +119,51 @@ impl PySubcaseResult {
     }
 
     fn displacement(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.displacement_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.displacement_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     fn reaction(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.reaction_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.reaction_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     fn stress_gp(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.stress_gp_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.stress_gp_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     fn strain_gp(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.strain_gp_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.strain_gp_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     fn stress_elem(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.stress_elem_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.stress_elem_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     fn von_mises_elem(&self) -> PyFieldBuffer {
-        PyFieldBuffer::from_kernel(self.inner.von_mises_elem_field.clone())
+        PyFieldBuffer::from_kernel_with_provenance(
+            self.inner.von_mises_elem_field.clone(),
+            self.inner.attempt_id,
+            self.inner.effective_config.clone(),
+        )
     }
 
     /// Returns per-property smoothed nodal stresses (`{property_id: FieldBuffer}`) when
@@ -135,17 +175,28 @@ impl PySubcaseResult {
         self.inner
             .smoothed_stress_by_property
             .iter()
-            .map(|(pid, buf)| (pid.0, PyFieldBuffer::from_kernel(buf.clone())))
+            .map(|(pid, buf)| {
+                (
+                    pid.0,
+                    PyFieldBuffer::from_kernel_with_provenance(
+                        buf.clone(),
+                        self.inner.attempt_id,
+                        self.inner.effective_config.clone(),
+                    ),
+                )
+            })
             .collect()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "SubcaseResult(subcase_id={}, max_disp={:.4e}, max_vm={:.4e}, eq_F={:.2e}, berr={:.2e})",
+            "SubcaseResult(subcase_id={}, attempt_id={}, max_disp={:.4e}, max_vm={:.4e}, eq_F={:.2e}, max_c_res={:.2e}, berr={:.2e})",
             self.inner.subcase_id,
+            self.inner.attempt_id,
             self.inner.max_displacement,
             self.inner.max_von_mises,
             self.inner.equilibrium.force_error,
+            self.inner.max_constraint_residual,
             self.inner.backward_error
         )
     }
@@ -161,6 +212,21 @@ pub struct PySol101Result {
 
 #[pymethods]
 impl PySol101Result {
+    #[getter]
+    fn attempt_id(&self) -> u64 {
+        self.inner.attempt_id
+    }
+
+    #[getter]
+    fn effective_configs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let dict = PyDict::new(py);
+        for (&sc_id, cfg) in &self.inner.effective_configs {
+            let py_cfg = serialize_to_py(py, cfg)?;
+            dict.set_item(sc_id, py_cfg)?;
+        }
+        Ok(dict.into_any().unbind())
+    }
+
     #[getter]
     fn elapsed_ms(&self) -> f64 {
         self.inner.elapsed_ms
@@ -210,7 +276,8 @@ impl PySol101Result {
 
     fn __repr__(&self) -> String {
         format!(
-            "Sol101Result(subcases={:?}, elapsed_ms={:.2})",
+            "Sol101Result(attempt_id={}, subcases={:?}, elapsed_ms={:.2})",
+            self.inner.attempt_id,
             self.subcase_ids(),
             self.inner.elapsed_ms
         )
@@ -476,6 +543,7 @@ impl PySession {
             enable_scaling,
             enable_reordering,
         )?;
+        validate_subcase_solve_config(&cfg).map_err(diag_to_pyerr)?;
         let target_ids = match subcase_id {
             Some(id) => vec![id],
             None => all_subcase_ids(self.inner.current_case().map_err(diag_to_pyerr)?),
@@ -491,6 +559,10 @@ impl PySession {
 
     /// Solves SOL 101 on the active snapshot with configurable constraint pass, solver, preconditioner,
     /// pass toggles, and optional per-property nodal stress smoothing.
+    ///
+    /// Transactional: candidate configs are NEVER written into `node.solve_configs` before the
+    /// solve and post-solve physical verification succeed; rejected/failed attempts leave the
+    /// active snapshot's accepted `solve_configs` and `last_result` completely intact.
     #[pyo3(signature = (
         subcases=None,
         constraint=None,
@@ -529,7 +601,7 @@ impl PySession {
         enable_reordering: bool,
         smooth_stress: bool,
     ) -> PyResult<PySol101Result> {
-        if constraint.is_some()
+        let override_configs = if constraint.is_some()
             || solver.is_some()
             || enable_auto_spc
             || enable_scaling
@@ -557,22 +629,41 @@ impl PySession {
                 Some(ids) => ids.clone(),
                 None => all_subcase_ids(self.inner.current_case().map_err(diag_to_pyerr)?),
             };
-            let cur_id = self.inner.current_snapshot_id();
-            if let Some(node) = self.inner.tree_mut().get_mut(cur_id) {
-                for id in target_ids {
-                    node.solve_configs.insert(id, cfg.clone());
-                }
+            let mut overrides = BTreeMap::new();
+            for id in target_ids {
+                overrides.insert(id, cfg.clone());
             }
-        }
+            Some(overrides)
+        } else {
+            None
+        };
 
         let res = self
             .inner
-            .solve_sol101(subcases.as_deref(), None)
+            .solve_sol101_with_configs(subcases.as_deref(), override_configs.as_ref(), None)
             .map_err(diag_to_pyerr)?;
         Ok(PySol101Result {
             inner: res,
             include_smoothed: smooth_stress,
         })
+    }
+
+    /// Returns the most recently accepted SOL 101 result on the active snapshot, if any.
+    #[getter]
+    fn last_result(&self) -> Option<PySol101Result> {
+        self.inner.last_result().map(|res| PySol101Result {
+            inner: Arc::clone(res),
+            include_smoothed: true,
+        })
+    }
+
+    /// Returns diagnostic provenance for the most recent failed/rejected SOL 101 attempt, if any.
+    #[getter]
+    fn last_failed_attempt(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.inner.last_failed_attempt() {
+            Some(summary) => serialize_to_py(py, summary),
+            None => Ok(py.None()),
+        }
     }
 
     /// Explicitly runs nodal stress smoothing (`"spr"` or `"average"`, default `per_property_group=True`)
@@ -648,7 +739,14 @@ impl PySession {
             let buf = grp
                 .to_field_buffer(name, case.mesh.units_tag.clone())
                 .map_err(diag_to_pyerr)?;
-            out.insert(key, PyFieldBuffer::from_kernel(buf));
+            out.insert(
+                key,
+                PyFieldBuffer::from_kernel_with_provenance(
+                    buf,
+                    sc.attempt_id,
+                    sc.effective_config.clone(),
+                ),
+            );
         }
         Ok(out)
     }
@@ -692,6 +790,7 @@ impl PySession {
         use_bbar: bool,
     ) -> PyResult<PySol106Result> {
         let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let thread_budget = self.inner.budget().max_threads.max(1);
         run_sol106_composite(
             case,
             &load_targets,
@@ -708,6 +807,7 @@ impl PySession {
             max_cutbacks,
             subcase_id,
             deterministic,
+            thread_budget,
             use_bbar,
         )
     }
@@ -739,6 +839,7 @@ impl PySession {
         use_bbar: bool,
     ) -> PyResult<PySol106Stepper> {
         let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let thread_budget = self.inner.budget().max_threads.max(1);
         PySol106Stepper::create(
             case,
             method,
@@ -749,6 +850,7 @@ impl PySession {
             line_search,
             subcase_id,
             deterministic,
+            thread_budget,
             use_bbar,
         )
     }
@@ -937,6 +1039,9 @@ impl PySession {
                     "state": node.state,
                     "is_current": node.id == cur,
                     "has_result": node.last_result.is_some(),
+                    "last_attempt_id": node.last_result.as_ref().map(|r| r.attempt_id),
+                    "effective_configs": node.last_result.as_ref().map(|r| &r.effective_configs),
+                    "solve_configs": &node.solve_configs,
                 }));
             }
         }
@@ -1240,12 +1345,14 @@ pub fn replay_portable_workflow_fn(
         for sc in solve.subcases.values() {
             subcase_summaries.push(serde_json::json!({
                 "subcase_id": sc.subcase_id,
+                "attempt_id": sc.attempt_id,
                 "max_displacement": sc.max_displacement,
                 "max_displacement_ext_node": sc.max_displacement_ext_node,
                 "max_von_mises": sc.max_von_mises,
                 "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
                 "equilibrium_force_error": sc.equilibrium.force_error,
                 "equilibrium_moment_error": sc.equilibrium.moment_error,
+                "max_constraint_residual": sc.max_constraint_residual,
                 "backward_error": sc.backward_error,
             }));
         }

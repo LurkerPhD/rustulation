@@ -36,12 +36,14 @@ pub use registry::{
 };
 pub use snapshot::{
     batch_evaluate, diff_snapshots, preview_mutation, BranchOutcome, BranchSpec, ControlSession,
-    MemoryUsageReport, RaceParallelReport, SnapshotNode, SnapshotStorageState, SnapshotTree,
+    FailedAttemptSummary, MemoryUsageReport, RaceParallelReport, SnapshotNode,
+    SnapshotStorageState, SnapshotTree,
 };
 pub use solver_runner::{
-    build_default_plugin_registry, run_sol101, ConstraintMethod, LinearSolverChoice,
-    NumericCacheKey, PrecondChoice, Sol101RunResult, SolverCache, SolverCacheStats,
-    SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
+    build_default_plugin_registry, run_sol101, validate_subcase_solve_config,
+    verify_subcase_physics, ConstraintMethod, LinearSolverChoice, NumericCacheKey, PrecondChoice,
+    Sol101RunResult, SolverCache, SolverCacheStats, SubcaseResult, SubcaseSolveConfig,
+    SymbolicCacheKey,
 };
 pub use workflow::{
     build_builtin_case, BuiltinModelSpec, ExecutionTier, PortableExecutor, SourceLocation,

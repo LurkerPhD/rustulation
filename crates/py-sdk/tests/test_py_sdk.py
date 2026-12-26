@@ -717,3 +717,148 @@ def test_sqlite_session_persistence_search_and_reload(tmp_path: Path):
     assert s1_evals[0]["passed"] is True
     s1_events = s2.query_events(session_id=sid1)
     assert any(e["kind"] == "solve_sol101" for e in s1_events)
+
+
+# ---------------------------------------------------------------------------
+# 8. P0-1: Block `Lagrange + AutoSPC` & expose raw `max_constraint_residual`
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_lagrange_auto_spc_blocked_and_constraint_residual_exposed():
+    session = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+
+    # Reject Lagrange + AutoSPC at solve time (never silently corrupts displacements!)
+    with pytest.raises(CapabilityMismatchError) as exc_info:
+        session.solve_sol101(
+            subcases=[10],
+            constraint="lagrange",
+            solver="faer_lu",
+            enable_auto_spc=True,
+        )
+    msg = str(exc_info.value)
+    assert "CAPABILITY_MISMATCH" in msg
+    assert "AutoSPC" in msg or "enable_auto_spc" in msg
+
+    # Reject Lagrange + AutoSPC in configure_subcase as well
+    with pytest.raises(CapabilityMismatchError):
+        session.configure_subcase(
+            subcase_id=10,
+            constraint="lagrange",
+            solver="faer_lu",
+            enable_auto_spc=True,
+        )
+
+    # Valid Lagrange + faer_lu (enable_auto_spc=False) succeeds with exact constraint satisfaction
+    res = session.solve_sol101(
+        subcases=[10],
+        constraint="lagrange",
+        solver="faer_lu",
+        enable_auto_spc=False,
+    )
+    sc10 = res.subcase(10)
+    assert sc10.max_constraint_residual < 1e-11
+    assert sc10.equilibrium()["force_error"] < 1e-10
+    assert sc10.max_displacement < 1e3
+
+
+# ---------------------------------------------------------------------------
+# 9. P0-2: Transactional solve attempts & result/field provenance
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_transactional_solve_attempts_and_result_provenance():
+    s = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+
+    # 1. Accepted attempt #1: Lagrange + faer_lu
+    r1 = s.solve_sol101(subcases=[10], constraint="lagrange", solver="faer_lu")
+    assert r1.attempt_id == 1
+    assert r1.effective_configs[10]["constraint_method"]["method"] == "lagrange"
+    assert r1.effective_configs[10]["solver"]["solver"] == "faer_lu"
+    sc1 = r1.subcase(10)
+    assert sc1.attempt_id == 1
+    assert sc1.effective_config["solver"]["solver"] == "faer_lu"
+    assert s.last_failed_attempt is None
+
+    # 2. Failed attempt #2: Lagrange + faer_llt -> raises CapabilityMismatchError,
+    #    MUST NOT poison node.solve_configs or last_result!
+    with pytest.raises(CapabilityMismatchError):
+        s.solve_sol101(subcases=[10], constraint="lagrange", solver="faer_llt")
+
+    failed = s.last_failed_attempt
+    assert failed is not None
+    assert failed["attempt_id"] == 2
+    assert failed["error_code"] == "CAPABILITY_MISMATCH"
+    assert failed["attempted_configs"]["10"]["solver"]["solver"] == "faer_llt"
+
+    # Accepted last_result and smooth_stresses clearly report attempt_id == 1 + faer_lu provenance
+    last = s.last_result
+    assert last is not None
+    assert last.attempt_id == 1
+    assert last.effective_configs[10]["solver"]["solver"] == "faer_lu"
+
+    smoothed = s.smooth_stresses(subcase_id=10, method="average")
+    assert len(smoothed) >= 1
+    for buf in smoothed.values():
+        assert buf.attempt_id == 1
+        assert buf.effective_config["solver"]["solver"] == "faer_lu"
+        assert buf.effective_config["constraint_method"]["method"] == "lagrange"
+
+    snaps = s.snapshot_list()
+    cur_snap = next(item for item in snaps if item["is_current"])
+    assert cur_snap["last_attempt_id"] == 1
+    assert cur_snap["solve_configs"]["10"]["solver"]["solver"] == "faer_lu"
+    assert cur_snap["effective_configs"]["10"]["solver"]["solver"] == "faer_lu"
+
+    # 3. Default retry (no constraint/solver args!) retries using accepted Lagrange+faer_lu & SUCCEEDS!
+    r3 = s.solve_sol101(subcases=[10])
+    assert r3.attempt_id == 3
+    assert r3.effective_configs[10]["constraint_method"]["method"] == "lagrange"
+    assert r3.effective_configs[10]["solver"]["solver"] == "faer_lu"
+    sc3 = r3.subcase(10)
+    assert sc3.attempt_id == 3
+    assert sc3.max_displacement == pytest.approx(sc1.max_displacement, rel=1e-12)
+    assert sc3.displacement().attempt_id == 3
+    assert sc3.displacement().effective_config["solver"]["solver"] == "faer_lu"
+
+
+# ---------------------------------------------------------------------------
+# 10. P1-6: SOL 106 inherits Session Budget.max_threads (1 when deterministic)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_6_sol106_inherits_session_thread_budget():
+    s = Session.from_builtin_drucker_prager(
+        length=1.0,
+        nx=2,
+        ny=2,
+        e=10000.0,
+        nu=0.3,
+        cohesion=20.0,
+        phi_deg=30.0,
+        psi_deg=30.0,
+        hardening=500.0,
+        traction=-150.0,
+        plane_strain=True,
+        max_threads=4,
+    )
+
+    res_par = s.solve_sol106([0.5], method="full_newton", solver="faer_lu", deterministic=False)
+    assert res_par.thread_budget == 4
+
+    res_det = s.solve_sol106([0.5], method="full_newton", solver="faer_lu", deterministic=True)
+    assert res_det.thread_budget == 1
+    assert res_det.max_displacement == pytest.approx(res_par.max_displacement, rel=1e-10)
+    assert res_det.max_kappa == pytest.approx(res_par.max_kappa, rel=1e-10)
+
+    stepper_par = s.create_sol106_stepper(method="full_newton", solver="faer_lu", deterministic=False)
+    assert stepper_par.thread_budget == 4
+    assert stepper_par.clone_state().thread_budget == 4
+    step_out = stepper_par.step_increment(0.5, commit=True)
+    assert step_out["converged"] is True
+
+    stepper_det = s.create_sol106_stepper(method="full_newton", solver="faer_lu", deterministic=True)
+    assert stepper_det.thread_budget == 1
+    step_det = stepper_det.step_increment(0.5, commit=True)
+    assert step_det["converged"] is True
+    assert stepper_det.max_displacement == pytest.approx(stepper_par.max_displacement, rel=1e-10)
+

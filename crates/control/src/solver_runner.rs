@@ -12,7 +12,9 @@ use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::{NumericVersion, PatternVersion, SolverConfigVersion, VersionChain};
 use kernel::plugin::PluginRegistry;
 use kernel::session::CancellationToken;
-use kernel::telemetry::{Event, EventKind, EventSink, KernelResult};
+use kernel::telemetry::{
+    DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult, Suggestion,
+};
 use kits::continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::variational::{
@@ -163,6 +165,36 @@ impl Default for SubcaseSolveConfig {
     }
 }
 
+/// Shared preflight and execution validator for `SubcaseSolveConfig`.
+///
+/// Explicitly rejects structurally unsafe pass combinations before assembling or solving:
+/// - `ConstraintMethod::Lagrange` combined with `enable_auto_spc == true`: AutoSPC eliminates
+///   zero-diagonal rows and would silently destroy Lagrange multiplier constraint rows.
+pub fn validate_subcase_solve_config(cfg: &SubcaseSolveConfig) -> KernelResult<()> {
+    if matches!(cfg.constraint_method, ConstraintMethod::Lagrange) && cfg.enable_auto_spc {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::CAPABILITY_MISMATCH,
+            "Incompatible SOL 101 configuration: ConstraintMethod::Lagrange cannot be combined \
+             with enable_auto_spc = true because AutoSPC eliminates zero-diagonal rows on the \
+             augmented saddle-point matrix, which would silently delete Lagrange multiplier \
+             constraint equations. Use Lagrange with enable_auto_spc = false, or switch to \
+             ConstraintMethod::Elimination with enable_auto_spc = true.",
+        )
+        .with_context_str("constraint_method", "lagrange")
+        .with_context_bool("enable_auto_spc", true)
+        .with_suggestion(Suggestion::new(
+            "disable_auto_spc",
+            "Use ConstraintMethod::Lagrange with enable_auto_spc = false",
+        ))
+        .with_suggestion(Suggestion::new(
+            "use_constraint_method",
+            "Use ConstraintMethod::Elimination with enable_auto_spc = true",
+        )));
+    }
+    Ok(())
+}
+
 /// Telemetry counters describing `SolverCache` hit/miss and eviction activity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolverCacheStats {
@@ -293,6 +325,10 @@ impl SolverCache {
 #[derive(Debug, Clone)]
 pub struct SubcaseResult {
     pub subcase_id: u32,
+    /// Monotonic session solve attempt identifier (1-based when produced by `ControlSession`).
+    pub attempt_id: u64,
+    /// Exact solver & pass configuration that produced this result.
+    pub effective_config: SubcaseSolveConfig,
     pub versions: VersionChain,
     pub units_tag: Option<String>,
     pub coord_frame: String,
@@ -318,6 +354,8 @@ pub struct SubcaseResult {
     pub smoothed_stress_by_property: BTreeMap<PropertyId, FieldBuffer>,
     /// Global static force and moment equilibrium self-check (§4.3 & §7.2).
     pub equilibrium: EquilibriumMetrics,
+    /// Raw nodal local-frame constraint residual `max(||C_s u_loc - g_s||_inf, ||C_m u_loc - g_m||_inf)`.
+    pub max_constraint_residual: f64,
     /// Linear solver backward error `||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)`.
     pub backward_error: f64,
     /// Maximum Euclidean nodal displacement magnitude and its external node ID.
@@ -394,6 +432,10 @@ impl SubcaseResult {
 /// Aggregated result for a SOL 101 run across one or more subcases.
 #[derive(Debug, Clone)]
 pub struct Sol101RunResult {
+    /// Monotonic session solve attempt identifier (1-based when produced by `ControlSession`).
+    pub attempt_id: u64,
+    /// Per-subcase effective solver/pass configurations that produced this result.
+    pub effective_configs: BTreeMap<u32, SubcaseSolveConfig>,
     pub versions: VersionChain,
     pub subcases: BTreeMap<u32, SubcaseResult>,
     pub elapsed_ms: f64,
@@ -477,15 +519,24 @@ pub fn run_sol101(
     let registry = build_default_plugin_registry()?;
     let load_cases = resolve_subcases_to_run(case, subcase_ids)?;
 
-    let mut subcases = BTreeMap::new();
-    let mut seq = 1u64;
-
-    for lc in load_cases {
-        cancel.check()?;
+    // Resolve and validate all subcase configs up front before mutating cache or running any solve.
+    let mut resolved_configs = Vec::with_capacity(load_cases.len());
+    let mut effective_configs = BTreeMap::new();
+    for lc in &load_cases {
         let cfg = subcase_configs
             .get(&lc.id)
             .cloned()
             .unwrap_or_else(|| default_config.clone());
+        validate_subcase_solve_config(&cfg)?;
+        effective_configs.insert(lc.id, cfg.clone());
+        resolved_configs.push(cfg);
+    }
+
+    let mut subcases = BTreeMap::new();
+    let mut seq = 1u64;
+
+    for (lc, cfg) in load_cases.into_iter().zip(resolved_configs.into_iter()) {
+        cancel.check()?;
 
         let sc_res = solve_single_subcase(
             case,
@@ -503,6 +554,8 @@ pub fn run_sol101(
     }
 
     Ok(Sol101RunResult {
+        attempt_id: 0,
+        effective_configs,
         versions,
         subcases,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -947,7 +1000,7 @@ fn solve_single_subcase(
         .collect();
     let r_s_support_glob = match &rot_pass {
         Some(rot) => rot.local_to_global(&r_s_support_loc)?,
-        None => r_s_support_loc,
+        None => r_s_support_loc.clone(),
     };
 
     // Global static equilibrium self-check (§4.3 & §7.2).
@@ -958,6 +1011,53 @@ fn solve_single_subcase(
         &u_full_vec,
         &physical.f_ext,
         &r_s_support_glob,
+    )?;
+
+    // Also compute constraint-inclusive equilibrium (f_ext + R_s + q_m, where q_m = -C_m^T lambda_m)
+    // so non-rigid general MPCs (which legitimately inject net moment/force into support equilibrium)
+    // still satisfy exact total static equilibrium while broken solves are reliably rejected.
+    let equilibrium_with_mpc = if let (Some((cm, _)), Some(lm)) =
+        (physical.constraints_mpc.as_ref(), lambda_mpc.as_deref())
+    {
+        let mut cm_t_lm = vec![0.0_f64; f_int_loc.len()];
+        cm.spmv_transpose(lm, &mut cm_t_lm)?;
+        let total_reac_loc: Vec<f64> = r_s_support_loc
+            .iter()
+            .zip(cm_t_lm.iter())
+            .map(|(&rs, &cm_l)| rs - cm_l)
+            .collect();
+        let total_reac_glob = match &rot_pass {
+            Some(rot) => rot.local_to_global(&total_reac_loc)?,
+            None => total_reac_loc,
+        };
+        compute_case_equilibrium(
+            case,
+            &physical.dof_layout,
+            &physical.stiffness,
+            &u_full_vec,
+            &physical.f_ext,
+            &total_reac_glob,
+        )?
+    } else {
+        equilibrium
+    };
+
+    // Post-solve raw constraint residual in nodal local CD coordinates where C_s and C_m live,
+    // plus mandatory finiteness, exact-constraint, and equilibrium verification gate.
+    let u_loc_owned = match &rot_pass {
+        Some(rot) => Some(rot.global_to_local(&u_full_vec)?),
+        None => None,
+    };
+    let u_loc: &[f64] = u_loc_owned.as_deref().unwrap_or(&u_full_vec);
+    let max_constraint_residual = verify_subcase_physics(
+        lc.id,
+        cfg,
+        &u_full_vec,
+        u_loc,
+        &reactions_vec,
+        physical.constraints_support.as_ref(),
+        physical.constraints_mpc.as_ref(),
+        &equilibrium_with_mpc,
     )?;
 
     // Build zero-copy self-describing FieldBuffers & extrema summaries.
@@ -1021,6 +1121,8 @@ fn solve_single_subcase(
 
     Ok(SubcaseResult {
         subcase_id: lc.id,
+        attempt_id: 0,
+        effective_config: cfg.clone(),
         versions,
         units_tag: case.mesh.units_tag.clone(),
         coord_frame: "Global".to_string(),
@@ -1036,6 +1138,7 @@ fn solve_single_subcase(
         von_mises_elem_field,
         smoothed_stress_by_property,
         equilibrium,
+        max_constraint_residual,
         backward_error,
         max_displacement,
         max_displacement_ext_node,
@@ -1044,6 +1147,182 @@ fn solve_single_subcase(
         symbolic_reused,
         factorization_reused,
     })
+}
+
+fn compute_constraint_block_residual_inf(
+    c: &CscMatrix,
+    u_loc: &[f64],
+    g: &[f64],
+) -> KernelResult<(f64, f64)> {
+    let m = c.nrows();
+    let n = c.ncols();
+    if g.len() != m || u_loc.len() != n {
+        return Err(domain_error(
+            DOMAIN_VARIATIONAL,
+            DomainErrorCode::InvalidTopology,
+            format!(
+                "Constraint residual dimension mismatch: C is {}x{}, u_loc len {}, g len {}",
+                m,
+                n,
+                u_loc.len(),
+                g.len()
+            ),
+        ));
+    }
+    let mut cu = vec![0.0_f64; m];
+    for col in 0..n {
+        let u_col = u_loc[col];
+        if u_col == 0.0 {
+            continue;
+        }
+        for idx in c.col_ptrs()[col]..c.col_ptrs()[col + 1] {
+            let row = c.row_indices()[idx];
+            cu[row] += c.values()[idx] * u_col;
+        }
+    }
+    let mut max_res = 0.0_f64;
+    let mut max_g = 0.0_f64;
+    for i in 0..m {
+        let r = (cu[i] - g[i]).abs();
+        if !r.is_finite() {
+            return Ok((f64::INFINITY, f64::INFINITY));
+        }
+        max_res = max_res.max(r);
+        max_g = max_g.max(g[i].abs());
+    }
+    Ok((max_res, max_g))
+}
+
+/// Computes raw nodal local-frame constraint residual `max(||C_s u_loc - g_s||_inf, ||C_m u_loc - g_m||_inf)`
+/// and enforces post-solve physical verification gates before accepting a SOL 101 result:
+/// 1. Displacements `u_full` and support reactions `reactions` must be 100% finite.
+/// 2. For exact constraint enforcement (`Elimination`, `Lagrange`), fails with `NUMERICAL_FAILURE`
+///    if `max_constraint_residual > 1e-6 * max(1.0, ||g||_inf, ||u||_inf)`.
+///    (Penalty method is exempt from the exact `1e-6` constraint gate because `Cu - g = O(1/alpha)`.)
+/// 3. Total constraint-inclusive static equilibrium (`equilibrium_with_mpc`) must be finite and
+///    within numerical tolerance.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_subcase_physics(
+    subcase_id: u32,
+    cfg: &SubcaseSolveConfig,
+    u_full: &[f64],
+    u_loc: &[f64],
+    reactions: &[f64],
+    constraints_support: Option<&(CscMatrix, Vec<f64>)>,
+    constraints_mpc: Option<&(CscMatrix, Vec<f64>)>,
+    equilibrium_with_mpc: &EquilibriumMetrics,
+) -> KernelResult<f64> {
+    if let Some((idx, &val)) = u_full.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::NUMERICAL_FAILURE,
+            format!(
+                "Subcase {} post-solve verification failed: non-finite displacement {} at DOF {}",
+                subcase_id, val, idx
+            ),
+        )
+        .with_context_u64("subcase_id", subcase_id as u64)
+        .with_context_usize("dof_index", idx));
+    }
+    if let Some((idx, &val)) = reactions.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::NUMERICAL_FAILURE,
+            format!(
+                "Subcase {} post-solve verification failed: non-finite reaction {} at DOF {}",
+                subcase_id, val, idx
+            ),
+        )
+        .with_context_u64("subcase_id", subcase_id as u64)
+        .with_context_usize("dof_index", idx));
+    }
+
+    let mut max_constraint_residual = 0.0_f64;
+    let mut g_inf = 0.0_f64;
+    if let Some((cs, gs)) = constraints_support {
+        let (res, gn) = compute_constraint_block_residual_inf(cs, u_loc, gs)?;
+        max_constraint_residual = max_constraint_residual.max(res);
+        g_inf = g_inf.max(gn);
+    }
+    if let Some((cm, gm)) = constraints_mpc {
+        let (res, gn) = compute_constraint_block_residual_inf(cm, u_loc, gm)?;
+        max_constraint_residual = max_constraint_residual.max(res);
+        g_inf = g_inf.max(gn);
+    }
+
+    if !max_constraint_residual.is_finite() {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::NUMERICAL_FAILURE,
+            format!(
+                "Subcase {} post-solve verification failed: non-finite constraint residual",
+                subcase_id
+            ),
+        )
+        .with_context_u64("subcase_id", subcase_id as u64));
+    }
+
+    let u_inf = u_loc.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let exact_constraints = matches!(
+        cfg.constraint_method,
+        ConstraintMethod::Elimination | ConstraintMethod::Lagrange
+    );
+    if exact_constraints {
+        let constraint_scale = 1.0_f64.max(g_inf).max(u_inf);
+        let constraint_tol = 1e-6 * constraint_scale;
+        if max_constraint_residual > constraint_tol {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::NUMERICAL_FAILURE,
+                format!(
+                    "Subcase {} post-solve constraint verification failed: raw ||Cu - g||_inf = {:.3e} \
+                     exceeds tolerance {:.3e} (scale = {:.3e}, ||g||_inf = {:.3e}, ||u||_inf = {:.3e})",
+                    subcase_id,
+                    max_constraint_residual,
+                    constraint_tol,
+                    constraint_scale,
+                    g_inf,
+                    u_inf
+                ),
+            )
+            .with_context_u64("subcase_id", subcase_id as u64)
+            .with_context_f64("max_constraint_residual", max_constraint_residual)
+            .with_context_f64("constraint_tol", constraint_tol)
+            .with_context_f64("g_inf", g_inf)
+            .with_context_f64("u_inf", u_inf));
+        }
+    }
+
+    let eq_tol = match cfg.solver {
+        LinearSolverChoice::Pcg { tol, .. }
+        | LinearSolverChoice::Gmres { tol, .. }
+        | LinearSolverChoice::Minres { tol, .. } => (1e3 * tol).max(1e-3),
+        LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu => 1e-3,
+    };
+    if !equilibrium_with_mpc.force_error.is_finite()
+        || !equilibrium_with_mpc.moment_error.is_finite()
+        || equilibrium_with_mpc.force_error > eq_tol
+        || equilibrium_with_mpc.moment_error > eq_tol
+    {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::NUMERICAL_FAILURE,
+            format!(
+                "Subcase {} post-solve equilibrium verification failed: total force_error = {:.3e}, \
+                 moment_error = {:.3e} (tolerance {:.3e})",
+                subcase_id,
+                equilibrium_with_mpc.force_error,
+                equilibrium_with_mpc.moment_error,
+                eq_tol
+            ),
+        )
+        .with_context_u64("subcase_id", subcase_id as u64)
+        .with_context_f64("force_error", equilibrium_with_mpc.force_error)
+        .with_context_f64("moment_error", equilibrium_with_mpc.moment_error)
+        .with_context_f64("eq_tol", eq_tol));
+    }
+
+    Ok(max_constraint_residual)
 }
 
 fn solve_reduced_system(
