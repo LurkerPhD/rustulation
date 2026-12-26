@@ -281,3 +281,46 @@ Golden 等级描述参考数据可比性，四类门禁描述验证内容。M1 �
   - **L1 数学精确层**。良态精确基准的无量纲误差目标 $<10^{-11}$，补片按第 7.2 节更严格的专项指标。跨格式只在无损且公式相同的可比字段上使用 L1。
   - **L2 同公式求解器对照层**。相同单元公式和积分阶次下，按外部编号及完整上下文对标 MYSTRAN / CalculiX 位移和反力，按字段选定 $10^{-6}$ 至 $10^{-4}$ 的相对容差。
   - **L3 NAFEMS / 商业工程参考层**。按题目与文献明确的输出口径确定工程容差（通常 $1\%$ 至 $5\%$），另验网格加密趋势。不得用该层放宽精确约束、求解残差或物理平衡门槛。
+
+---
+
+## 8. 面向多数值方法演进与二次开发自由度的架构约束（v1.2 增补）
+
+为确保平台在不提前编写空壳代码的前提下，未来能够平滑长出 **FDM / FVM / MPM / 多物理场耦合**，同时为用户提供**绝对的流程改造与自定义函数自由度**，后续演进须遵守以下两套硬约束：
+
+### 8.1 多数值方法（FDM / FVM / MPM）预留的 6 条解耦红线
+
+1. **L4 `SnapshotNode` 泛化为通用 `StateBag`**：快照节点不得写死持有 `CaseIR` 或 `SubcaseResult`，须演进为按 `SlotId` 索引的不可变共享句柄表（`BTreeMap<SlotId, Arc<dyn StateArtifact>>`），各 artifact 自报 `type_tag`、`memory_bytes()` 与 checkpoint 序列化能力；并且大对象内部（如网格拓扑/坐标、粒子云、背景网格）必须按子组件 **结构共享（`Arc` CoW）**，修改材料/载荷/边界时严禁整份复制未改动的大网格。
+2. **L4 `WorkflowNode` 从封闭枚举演进为开放 `OpInvocation`**：工作流节点不得持续向封闭 `enum` 硬编码新 SOL 或新方法，须统一为 `{ node_id, op_id, inputs, params, outputs }`，`PortableExecutor` 通过 `PluginRegistry` 动态调度已注册算子，保证未来接入 `fvm.*`、`fdm.*`、`mpm.*` 或耦合算子时 DAG 校验、调度与 `freeze/replay` 零重写。
+3. **L4 变更与目录协议下沉为 `DomainAdapter` Trait**：`control` 仅保留通用的“查目录 → 预览 → 事务提交 → 差异对比 → 回滚”控制面原语，具体实体类型与变更语义（FEM 的 `Material/Property/Load/Spc`、FVM 的 `BoundaryPatch/TurbulenceModel`、MPM 的 `ParticleSeed`）由各领域适配器实现。
+4. **L2 纯代数求解协议独立为 `kits::algebra`**：`LinearOperator`、`LinearSolver`、`Preconditioner` 与非线性残差/雅可比驱动属于纯代数算法，须从 `kits::variational` 独立为 `kits::algebra`，供 FEM、FVM、FDM 与隐式 MPM 共同复用。
+5. **L2 跨方法公共协议平级放置**：时间推进与批步进（`kits::time`）、解析表达式（`kits::expr`）、跨网格/网格-粒子场映射（`kits::transfer`）及大变形连续介质本构均平级置于 `kits/` 顶层，严禁塞入 `kits::variational`；未来 `kits::{fdm, fvm, mpm}` 与 `kits::variational` 平级并列。
+6. **L1 `kernel::data_plane` 严守四类纯数学载体**：只维护（1）稠密 N 维张量/场数组（`FieldBuffer`）、（2）稀疏线性算子（`CscMatrix`/`MatrixFreeOp`）、（3）不规则连接图（`CsrGraph`）、（4）SoA 列式实体表，严禁将 `Node/Element/Dof/Subcase` 等 FEM 概念泄漏进 `kernel`。
+
+### 8.2 二次开发与自定义函数的四层渐进扩展契约
+
+同一插件槽位按性能与可移植性分层开放，确保用户自由定制且外层 SOL 编排脚本零重写切换：
+
+1. **流程编排层（白盒原语 + 批步进/事件守卫）**：向 Python 暴露细粒度算子与零拷贝矩阵/场句柄（所有重算子入口须释放 GIL），高频步进类 SOL 提供 `step_chunk(max_steps, stop_if)` 中间层，避免每步进出 Python 循环。
+2. **自定义 Python 函数层（强制整桶 Batch/SoA 向量化回调）**：严禁暴露单点/单单元标量回调；所有 Python 函数槽位（载荷、边界、本构、单元、矩阵 Pass、后处理）一律按整桶 SoA 零拷贝 NumPy/DLPack 张量批进批出，将跨界开销从 $O(N)$ 压到 $O(1)$。
+3. **解析公式层（轻量 `ExprIR`）**：常规时空/状态解析公式（载荷、边界、停机判据）可经符号前端编译为可序列化字节码/JIT，实现 0 FFI、0 GIL、可哈希审计并支持 `freeze()` 脱离 Python 部署。
+4. **原生插件层（同槽位版本化 C-ABI `.so`）**：复杂分支热循环算法可编译为原生动态插件挂回同一槽位 ID，实现探索期到工业千万自由度生产的零重写演进。
+
+### 8.3 自动求解 Agent 的单线试错、轻量回滚与可行动诊断主路径
+
+外层 Agent 的核心业务场景定位为**“模型给定、自动寻参算通并校核（Auto-Solve / Solver-Tuning / Calibration）”**，不以交互式改几何 Undo 或同机多分支竞赛并发作为主路径：
+
+1. **单线顺序试错 + 求解内部满核并行**：并行计算集中用于单次求解内部（Rayon 多核 / 未来 MPI & GPU）；外层 Agent 试错采用**单线顺序执行 + 早停预算（`Budget`：发散连击、迭代停滞、耗时/内存上限）**，避免同机多分支抢占 RAM 与 L3 带宽，保证耗时、峰值内存、残差曲线和诊断事件干净可复现。
+2. **低负荷轻量回滚（严禁每微步全量快照）**：
+   - 全程内存中仅常驻 **1 份只读共享模型网格（`Arc<Mesh>`）**；
+   - 常规求解配方试错仅保存 **KB 级配置快照**（`SolveConfig` + 诊断与标量 KPI），绝不复制网格或稀疏分解因子；
+   - 非线性/瞬态内循环仅用 `committed/trial` 双缓冲实现发散减步事务回退（$O(1)$ 空间）；跨配方重试最多保留 **1–3 个近期收敛锚点**（仅位移与高斯点内变量，不含 $K$ 与 $L/U$ 因子），支持从中途收敛荷载点原地换策略续算，无需从零重跑。
+3. **预检菜单（Preflight）与可行动失败诊断（Actionable Diagnostics）**：
+   - 求解前向 Agent 提供规模、稀疏度/直接法内存预估、局部坐标系/约束特征与合法兼容的 `Pass + Solver + Precond` 旋钮清单；
+   - 求解失败时必须返回可机读定位与修复线索（零主元对应的外部 `GRID`/DOF、迭代停滞与条件数估计、非线性发散荷载因子与单元桶），驱动外层 Agent 系统化收敛未知模型。
+
+### 8.4 v1.2 演进落地优先级（需求驱动 + 架构升级并轨）
+
+1. **P0（基线清零与 BDF 需求驱动推进）**：以本地合法开源 BDF 语料库（1,288 算例，737 黄金参考）及零回归门禁持续驱动，优先修复静默数值 Bug 与 M0 清理，再按 Pareto 收益推进壳弯曲（M1）→ 一维杆梁（M2）→ `RBE3`/弹簧/棱柱/质量（M3）→ 复材（M4）→ `SOL 103/105`（M5–M6）→ 热载荷（M7）。
+2. **P1（白盒原语 + 架构泛化同步落地）**：将 `SOL 101` 拆解为 Python 细粒度原语 + 零拷贝 `CscMatrix` + `py.detach` 释放 GIL + Batch 回调适配器；顺手落地 `CaseIR.mesh: Arc<MeshIR>`、`SnapshotNode -> StateBag`、`WorkflowNode -> OpInvocation` 与 `kits::algebra` 提升，以及 Auto-Solve Preflight 与可行动诊断增强。
+3. **P2（公式与高频扩展）**：补齐轻量 `ExprIR`、`step_chunk` 批步进协议（为显式动力学/瞬态/MPM 铺路）与同槽位 C-ABI 动态插件加载器。
