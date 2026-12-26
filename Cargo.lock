@@ -81,6 +81,9 @@ version = "0.1.0"
 dependencies = [
  "kernel",
  "kits",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -89,6 +92,8 @@ version = "0.1.0"
 dependencies = [
  "kernel",
  "kits",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
