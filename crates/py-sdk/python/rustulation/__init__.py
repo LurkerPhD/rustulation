@@ -1,0 +1,144 @@
+"""Rustulation Python SDK (M3 + M5 + M6).
+
+Exposes:
+- Zero-copy read-only NumPy `FieldBuffer` with controlled CoW (`with_updated_values`)
+- Bidirectional deck import/export (`import_bdf`, `import_inp`, `export_bdf`, `export_inp`)
+- Unified stateful control-plane `Session` (`catalog`, `register_alias`, `preview_mutation`,
+  `apply_mutation`, `solve_sol101`, `solve_sol106`, `create_sol106_stepper`, `snapshot_list`,
+  `fork`, `rollback`, `diff_snapshots`, `evaluate_target`, `batch_evaluate`, `export_vtu`,
+  `validate_workflow`, `freeze_portable_workflow`, `replay_portable_workflow`)
+- `ExecutionTier` (`EAGER`, `TRACEABLE`, `PORTABLE`) workflow tracing & pure-Rust freeze/replay
+- White-box human-readable `sol_101` and `sol_106` solution sequences
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType
+
+
+def _load_native_extension() -> ModuleType:
+    if "_rustulation" in sys.modules:
+        return sys.modules["_rustulation"]
+    try:
+        return importlib.import_module("_rustulation")
+    except ImportError:
+        pass
+
+    pkg_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        pkg_root / "target" / "debug" / "lib_rustulation.so",
+        pkg_root / "target" / "release" / "lib_rustulation.so",
+        pkg_root / "target" / "debug" / "_rustulation.so",
+        pkg_root / "target" / "release" / "_rustulation.so",
+    ]
+    for so_path in candidates:
+        if so_path.is_file():
+            spec = importlib.util.spec_from_file_location("_rustulation", so_path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_rustulation"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+    searched = ", ".join(str(p) for p in candidates)
+    raise ImportError(
+        f"Could not locate compiled Rustulation extension `_rustulation`. "
+        f"Build it with `PYO3_PYTHON=$(which python3) cargo build --manifest-path "
+        f"crates/py-sdk/Cargo.toml`. Searched: {searched}"
+    )
+
+
+_ext = _load_native_extension()
+
+# Native classes
+FieldBuffer = _ext.FieldBuffer
+CaseModel = _ext.CaseModel
+ImportReport = _ext.ImportReport
+ExportReport = _ext.ExportReport
+Session = _ext.Session
+Sol101Result = _ext.Sol101Result
+SubcaseResult = _ext.SubcaseResult
+Sol106Result = _ext.Sol106Result
+Sol106Stepper = _ext.Sol106Stepper
+
+# Native functions
+version = _ext.version
+import_bdf = _ext.import_bdf
+import_bdf_str = _ext.import_bdf_str
+import_inp = _ext.import_inp
+import_inp_str = _ext.import_inp_str
+export_bdf = _ext.export_bdf
+export_inp = _ext.export_inp
+validate_workflow = _ext.validate_workflow
+freeze_portable_workflow = _ext.freeze_portable_workflow
+replay_portable_workflow = _ext.replay_portable_workflow
+
+# Native exceptions
+RustulationError = _ext.RustulationError
+UnsupportedAlterCardError = _ext.UnsupportedAlterCardError
+UnsupportedPhysicsError = _ext.UnsupportedPhysicsError
+CapabilityMismatchError = _ext.CapabilityMismatchError
+EvaluationContextMismatchError = _ext.EvaluationContextMismatchError
+NonPortableWorkflowError = _ext.NonPortableWorkflowError
+
+# Python white-box modules & tracer
+from . import ops, sol_101, sol_106, trace  # noqa: E402
+from .sol_101 import Sol101Output, run_sol_101  # noqa: E402
+from .sol_106 import Sol106StepOutput, run_sol_106  # noqa: E402
+from .trace import (  # noqa: E402
+    ExecutionTier,
+    SourceLocation,
+    TracedCondition,
+    TracedValue,
+    WorkflowTracer,
+    get_active_tracer,
+    trace_workflow,
+)
+
+__all__ = [
+    "FieldBuffer",
+    "CaseModel",
+    "ImportReport",
+    "ExportReport",
+    "Session",
+    "Sol101Result",
+    "SubcaseResult",
+    "Sol106Result",
+    "Sol106Stepper",
+    "Sol101Output",
+    "Sol106StepOutput",
+    "version",
+    "import_bdf",
+    "import_bdf_str",
+    "import_inp",
+    "import_inp_str",
+    "export_bdf",
+    "export_inp",
+    "validate_workflow",
+    "freeze_portable_workflow",
+    "replay_portable_workflow",
+    "RustulationError",
+    "UnsupportedAlterCardError",
+    "UnsupportedPhysicsError",
+    "CapabilityMismatchError",
+    "EvaluationContextMismatchError",
+    "NonPortableWorkflowError",
+    "ExecutionTier",
+    "SourceLocation",
+    "TracedValue",
+    "TracedCondition",
+    "WorkflowTracer",
+    "trace_workflow",
+    "get_active_tracer",
+    "ops",
+    "trace",
+    "sol_101",
+    "sol_106",
+    "run_sol_101",
+    "run_sol_106",
+]

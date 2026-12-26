@@ -1,0 +1,1284 @@
+//! PyO3 `Session` wrapping `control::ControlSession`, `Sol101Result`/`SubcaseResult`,
+//! VTU export with optional smoothing toggle & Python custom `FieldBuffer`s, and M6 workflow
+//! validation, freezing, and pure-Rust Python-free replay.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use control::{
+    build_builtin_case, evaluate_target_for_step, BatchCandidate, BuiltinModelSpec,
+    ConstraintMethod, ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget,
+    LinearSolverChoice, ModelMutation, PortableExecutor, PrecondChoice, Sol101RunResult,
+    SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
+};
+use deck::{import_deck_path, DeckFormat, ImportOptions};
+use kernel::data_plane::{LocationTag, MatrixStorage};
+use kernel::pass::VersionChain;
+use kernel::session::{Budget, CancellationToken, SnapshotId};
+use kits::continuum::ConstitutiveModel;
+use kits::diagnostics::LocationKind;
+use kits::variational::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
+use plugin_fem::{smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, SmoothingConfig, SmoothingMethod};
+use plugin_io::{VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
+use plugin_materials::Elastic;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use crate::deck_io::PyCaseModel;
+use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_to_py};
+use crate::field_buffer::PyFieldBuffer;
+use crate::sol106::{
+    build_builtin_drucker_prager_case, run_sol106_composite, PySol106Result, PySol106Stepper,
+};
+
+/// Zero-copy result wrapper for a single solved SOL 101 subcase.
+#[pyclass(name = "SubcaseResult")]
+#[derive(Clone)]
+pub struct PySubcaseResult {
+    pub(crate) inner: Arc<SubcaseResult>,
+    pub(crate) include_smoothed: bool,
+}
+
+#[pymethods]
+impl PySubcaseResult {
+    #[getter]
+    fn subcase_id(&self) -> u32 {
+        self.inner.subcase_id
+    }
+
+    #[getter]
+    fn units_tag(&self) -> Option<String> {
+        self.inner.units_tag.clone()
+    }
+
+    #[getter]
+    fn coord_frame(&self) -> String {
+        self.inner.coord_frame.clone()
+    }
+
+    #[getter]
+    fn max_displacement(&self) -> f64 {
+        self.inner.max_displacement
+    }
+
+    #[getter]
+    fn max_displacement_ext_node(&self) -> Option<i64> {
+        self.inner.max_displacement_ext_node
+    }
+
+    #[getter]
+    fn max_von_mises(&self) -> f64 {
+        self.inner.max_von_mises
+    }
+
+    #[getter]
+    fn max_von_mises_ext_elem(&self) -> Option<i64> {
+        self.inner.max_von_mises_ext_elem
+    }
+
+    #[getter]
+    fn backward_error(&self) -> f64 {
+        self.inner.backward_error
+    }
+
+    #[getter]
+    fn symbolic_reused(&self) -> bool {
+        self.inner.symbolic_reused
+    }
+
+    #[getter]
+    fn factorization_reused(&self) -> bool {
+        self.inner.factorization_reused
+    }
+
+    fn equilibrium(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let eq = serde_json::json!({
+            "force_error": self.inner.equilibrium.force_error,
+            "moment_error": self.inner.equilibrium.moment_error,
+            "force_sum": self.inner.equilibrium.force_sum,
+            "moment_sum": self.inner.equilibrium.moment_sum,
+        });
+        serialize_to_py(py, &eq)
+    }
+
+    fn displacement(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.displacement_field.clone())
+    }
+
+    fn reaction(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.reaction_field.clone())
+    }
+
+    fn stress_gp(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.stress_gp_field.clone())
+    }
+
+    fn strain_gp(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.strain_gp_field.clone())
+    }
+
+    fn stress_elem(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.stress_elem_field.clone())
+    }
+
+    fn von_mises_elem(&self) -> PyFieldBuffer {
+        PyFieldBuffer::from_kernel(self.inner.von_mises_elem_field.clone())
+    }
+
+    /// Returns per-property smoothed nodal stresses (`{property_id: FieldBuffer}`) when
+    /// smoothing is enabled, or an empty dict when nodal smoothing was skipped.
+    fn smoothed_stress_by_property(&self) -> BTreeMap<u32, PyFieldBuffer> {
+        if !self.include_smoothed {
+            return BTreeMap::new();
+        }
+        self.inner
+            .smoothed_stress_by_property
+            .iter()
+            .map(|(pid, buf)| (pid.0, PyFieldBuffer::from_kernel(buf.clone())))
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SubcaseResult(subcase_id={}, max_disp={:.4e}, max_vm={:.4e}, eq_F={:.2e}, berr={:.2e})",
+            self.inner.subcase_id,
+            self.inner.max_displacement,
+            self.inner.max_von_mises,
+            self.inner.equilibrium.force_error,
+            self.inner.backward_error
+        )
+    }
+}
+
+/// Aggregated result returned by `Session.solve_sol101(...)`.
+#[pyclass(name = "Sol101Result")]
+#[derive(Clone)]
+pub struct PySol101Result {
+    pub(crate) inner: Arc<Sol101RunResult>,
+    pub(crate) include_smoothed: bool,
+}
+
+#[pymethods]
+impl PySol101Result {
+    #[getter]
+    fn elapsed_ms(&self) -> f64 {
+        self.inner.elapsed_ms
+    }
+
+    #[getter]
+    fn subcase_ids(&self) -> Vec<u32> {
+        self.inner.subcases.keys().copied().collect()
+    }
+
+    fn subcase(&self, subcase_id: u32) -> PyResult<PySubcaseResult> {
+        let sc = self.inner.subcases.get(&subcase_id).ok_or_else(|| {
+            PyValueError::new_err(format!("Subcase {subcase_id} not found in Sol101Result"))
+        })?;
+        Ok(PySubcaseResult {
+            inner: Arc::new(sc.clone()),
+            include_smoothed: self.include_smoothed,
+        })
+    }
+
+    fn first_subcase(&self) -> PyResult<PySubcaseResult> {
+        let sc = self
+            .inner
+            .first_subcase()
+            .ok_or_else(|| PyValueError::new_err("Sol101Result contains no subcases"))?;
+        Ok(PySubcaseResult {
+            inner: Arc::new(sc.clone()),
+            include_smoothed: self.include_smoothed,
+        })
+    }
+
+    fn subcases(&self) -> BTreeMap<u32, PySubcaseResult> {
+        self.inner
+            .subcases
+            .iter()
+            .map(|(&id, sc)| {
+                (
+                    id,
+                    PySubcaseResult {
+                        inner: Arc::new(sc.clone()),
+                        include_smoothed: self.include_smoothed,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Sol101Result(subcases={:?}, elapsed_ms={:.2})",
+            self.subcase_ids(),
+            self.inner.elapsed_ms
+        )
+    }
+}
+
+/// Stateful Rustulation control-plane session wrapping `control::ControlSession`.
+#[pyclass(name = "Session", unsendable)]
+pub struct PySession {
+    inner: ControlSession,
+}
+
+#[pymethods]
+impl PySession {
+    /// Creates a `Session` from a `CaseModel` returned by `import_bdf` / `import_inp`.
+    #[staticmethod]
+    #[pyo3(signature = (case_model, max_threads=2))]
+    fn from_case(case_model: &PyCaseModel, max_threads: usize) -> PyResult<Self> {
+        let session = ControlSession::new(case_model.inner.clone())
+            .map_err(diag_to_pyerr)?
+            .with_budget(Budget {
+                max_threads: max_threads.max(1),
+                ..Budget::default()
+            });
+        Ok(Self { inner: session })
+    }
+
+    /// Creates a `Session` directly from a NASTRAN `.bdf` file path.
+    #[staticmethod]
+    #[pyo3(signature = (path, units_tag=None, max_threads=2))]
+    fn from_bdf(path: &str, units_tag: Option<String>, max_threads: usize) -> PyResult<Self> {
+        let (mut case, _report) =
+            import_deck_path(Path::new(path), Some(DeckFormat::NastranBdf), &ImportOptions::default())
+                .map_err(deck_to_pyerr)?;
+        if let Some(u) = units_tag {
+            case.mesh.units_tag = Some(u);
+        }
+        let session = ControlSession::new(case)
+            .map_err(diag_to_pyerr)?
+            .with_budget(Budget {
+                max_threads: max_threads.max(1),
+                ..Budget::default()
+            });
+        Ok(Self { inner: session })
+    }
+
+    /// Creates a `Session` directly from an Abaqus `.inp` file path.
+    #[staticmethod]
+    #[pyo3(signature = (path, units_tag=None, max_threads=2))]
+    fn from_inp(path: &str, units_tag: Option<String>, max_threads: usize) -> PyResult<Self> {
+        let (mut case, _report) =
+            import_deck_path(Path::new(path), Some(DeckFormat::AbaqusInp), &ImportOptions::default())
+                .map_err(deck_to_pyerr)?;
+        if let Some(u) = units_tag {
+            case.mesh.units_tag = Some(u);
+        }
+        let session = ControlSession::new(case)
+            .map_err(diag_to_pyerr)?
+            .with_budget(Budget {
+                max_threads: max_threads.max(1),
+                ..Budget::default()
+            });
+        Ok(Self { inner: session })
+    }
+
+    /// Creates a `Session` with a built-in linear elastic uniaxial `Quad4` patch model.
+    #[staticmethod]
+    #[pyo3(signature = (length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0, thickness=1.0, units_tag=Some("SI".to_string()), max_threads=2))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_builtin_uniaxial(
+        length: f64,
+        nx: usize,
+        ny: usize,
+        e: f64,
+        nu: f64,
+        traction: f64,
+        thickness: f64,
+        units_tag: Option<String>,
+        max_threads: usize,
+    ) -> PyResult<Self> {
+        let case = build_builtin_case(&BuiltinModelSpec::UniaxialQuad4 {
+            length,
+            nx,
+            ny,
+            e,
+            nu,
+            traction,
+            thickness,
+            units_tag,
+        })
+        .map_err(diag_to_pyerr)?;
+        let session = ControlSession::new(case)
+            .map_err(diag_to_pyerr)?
+            .with_budget(Budget {
+                max_threads: max_threads.max(1),
+                ..Budget::default()
+            });
+        Ok(Self { inner: session })
+    }
+
+    /// Creates a `Session` with a built-in `DruckerPrager` elastoplastic `Quad4` specimen for SOL 106.
+    #[staticmethod]
+    #[pyo3(signature = (length=1.0, nx=2, ny=2, e=10000.0, nu=0.3, cohesion=20.0, phi_deg=30.0, psi_deg=30.0, hardening=500.0, traction=-60.0, plane_strain=true, thickness=1.0, units_tag=Some("SI".to_string()), max_threads=2))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_builtin_drucker_prager(
+        length: f64,
+        nx: usize,
+        ny: usize,
+        e: f64,
+        nu: f64,
+        cohesion: f64,
+        phi_deg: f64,
+        psi_deg: f64,
+        hardening: f64,
+        traction: f64,
+        plane_strain: bool,
+        thickness: f64,
+        units_tag: Option<String>,
+        max_threads: usize,
+    ) -> PyResult<Self> {
+        let case = build_builtin_drucker_prager_case(
+            length,
+            nx,
+            ny,
+            e,
+            nu,
+            cohesion,
+            phi_deg,
+            psi_deg,
+            hardening,
+            traction,
+            plane_strain,
+            thickness,
+            units_tag,
+        )
+        .map_err(diag_to_pyerr)?;
+        let session = ControlSession::new(case)
+            .map_err(diag_to_pyerr)?
+            .with_budget(Budget {
+                max_threads: max_threads.max(1),
+                ..Budget::default()
+            });
+        Ok(Self { inner: session })
+    }
+
+    /// Returns a clone of the current snapshot's `CaseModel`.
+    fn current_case(&self) -> PyResult<PyCaseModel> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        Ok(PyCaseModel::from_case(case.clone()))
+    }
+
+    /// Returns the compact low-token `ModelCatalog` for the active snapshot as a Python `dict`.
+    fn catalog(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let cat = self.inner.catalog().map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &cat)
+    }
+
+    /// Returns the `ModelCatalog` serialized as a JSON string.
+    #[pyo3(signature = (compact=false))]
+    fn catalog_json(&self, compact: bool) -> PyResult<String> {
+        let cat = self.inner.catalog().map_err(diag_to_pyerr)?;
+        if compact {
+            cat.to_compact_json().map_err(diag_to_pyerr)
+        } else {
+            cat.to_pretty_json().map_err(diag_to_pyerr)
+        }
+    }
+
+    /// Registers a dynamic business alias (e.g., `"边界条件A"`) on an entity.
+    fn register_alias(
+        &mut self,
+        py: Python<'_>,
+        entity_kind: &str,
+        selector: &Bound<'_, PyAny>,
+        alias: &str,
+    ) -> PyResult<()> {
+        let kind = parse_entity_kind(entity_kind)?;
+        let sel = parse_entity_selector(py, selector)?;
+        self.inner
+            .register_alias(kind, &sel, alias.to_string())
+            .map_err(diag_to_pyerr)
+    }
+
+    /// Dry-run impact preview of a `ModelMutation` dict/JSON without modifying state.
+    fn preview_mutation(
+        &self,
+        py: Python<'_>,
+        mutation: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let m: ModelMutation = py_to_deserialize(py, mutation)?;
+        let preview = self.inner.preview_mutation(&m).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &preview)
+    }
+
+    /// Transactionally applies a `ModelMutation`, commits a new snapshot, and returns `(snapshot_id, preview_dict)`.
+    #[pyo3(signature = (mutation, message="apply mutation"))]
+    fn apply_mutation(
+        &mut self,
+        py: Python<'_>,
+        mutation: &Bound<'_, PyAny>,
+        message: &str,
+    ) -> PyResult<(u64, Py<PyAny>)> {
+        let m: ModelMutation = py_to_deserialize(py, mutation)?;
+        let (sid, preview) = self
+            .inner
+            .apply_mutation(m, message.to_string())
+            .map_err(diag_to_pyerr)?;
+        let prev_py = serialize_to_py(py, &preview)?;
+        Ok((sid.0, prev_py))
+    }
+
+    /// Configures constraint pass, linear solver, preconditioner, and pass options for a subcase
+    /// on the active snapshot.
+    #[pyo3(signature = (
+        subcase_id=None,
+        constraint="elimination",
+        penalty_alpha=1e8,
+        penalty_cond_warn=1e10,
+        solver="faer_llt",
+        precond="identity",
+        tol=1e-10,
+        max_iters=1000,
+        restart=50,
+        deterministic=false,
+        enable_local_rotation=true,
+        enable_auto_spc=false,
+        auto_spc_tol=1e-12,
+        enable_scaling=false,
+        enable_reordering=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn configure_subcase(
+        &mut self,
+        subcase_id: Option<u32>,
+        constraint: &str,
+        penalty_alpha: f64,
+        penalty_cond_warn: f64,
+        solver: &str,
+        precond: &str,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        deterministic: bool,
+        enable_local_rotation: bool,
+        enable_auto_spc: bool,
+        auto_spc_tol: f64,
+        enable_scaling: bool,
+        enable_reordering: bool,
+    ) -> PyResult<()> {
+        let cfg = build_subcase_solve_config(
+            constraint,
+            penalty_alpha,
+            penalty_cond_warn,
+            solver,
+            precond,
+            tol,
+            max_iters,
+            restart,
+            deterministic,
+            enable_local_rotation,
+            enable_auto_spc,
+            auto_spc_tol,
+            enable_scaling,
+            enable_reordering,
+        )?;
+        let target_ids = match subcase_id {
+            Some(id) => vec![id],
+            None => all_subcase_ids(self.inner.current_case().map_err(diag_to_pyerr)?),
+        };
+        let cur_id = self.inner.current_snapshot_id();
+        if let Some(node) = self.inner.tree_mut().get_mut(cur_id) {
+            for id in target_ids {
+                node.solve_configs.insert(id, cfg.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Solves SOL 101 on the active snapshot with configurable constraint pass, solver, preconditioner,
+    /// pass toggles, and optional per-property nodal stress smoothing.
+    #[pyo3(signature = (
+        subcases=None,
+        constraint=None,
+        penalty_alpha=1e8,
+        penalty_cond_warn=1e10,
+        solver=None,
+        precond="identity",
+        tol=1e-10,
+        max_iters=1000,
+        restart=50,
+        deterministic=false,
+        enable_local_rotation=true,
+        enable_auto_spc=false,
+        auto_spc_tol=1e-12,
+        enable_scaling=false,
+        enable_reordering=false,
+        smooth_stress=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol101(
+        &mut self,
+        subcases: Option<Vec<u32>>,
+        constraint: Option<&str>,
+        penalty_alpha: f64,
+        penalty_cond_warn: f64,
+        solver: Option<&str>,
+        precond: &str,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        deterministic: bool,
+        enable_local_rotation: bool,
+        enable_auto_spc: bool,
+        auto_spc_tol: f64,
+        enable_scaling: bool,
+        enable_reordering: bool,
+        smooth_stress: bool,
+    ) -> PyResult<PySol101Result> {
+        if constraint.is_some()
+            || solver.is_some()
+            || enable_auto_spc
+            || enable_scaling
+            || enable_reordering
+            || !enable_local_rotation
+            || deterministic
+        {
+            let cfg = build_subcase_solve_config(
+                constraint.unwrap_or("elimination"),
+                penalty_alpha,
+                penalty_cond_warn,
+                solver.unwrap_or("faer_llt"),
+                precond,
+                tol,
+                max_iters,
+                restart,
+                deterministic,
+                enable_local_rotation,
+                enable_auto_spc,
+                auto_spc_tol,
+                enable_scaling,
+                enable_reordering,
+            )?;
+            let target_ids = match &subcases {
+                Some(ids) => ids.clone(),
+                None => all_subcase_ids(self.inner.current_case().map_err(diag_to_pyerr)?),
+            };
+            let cur_id = self.inner.current_snapshot_id();
+            if let Some(node) = self.inner.tree_mut().get_mut(cur_id) {
+                for id in target_ids {
+                    node.solve_configs.insert(id, cfg.clone());
+                }
+            }
+        }
+
+        let res = self
+            .inner
+            .solve_sol101(subcases.as_deref(), None)
+            .map_err(diag_to_pyerr)?;
+        Ok(PySol101Result {
+            inner: res,
+            include_smoothed: smooth_stress,
+        })
+    }
+
+    /// Explicitly runs nodal stress smoothing (`"spr"` or `"average"`, default `per_property_group=True`)
+    /// on the active snapshot's solved subcase, returning `{property_id_or_0: FieldBuffer}`.
+    #[pyo3(signature = (subcase_id=None, method="spr", per_property_group=true))]
+    fn smooth_stresses(
+        &self,
+        subcase_id: Option<u32>,
+        method: &str,
+        per_property_group: bool,
+    ) -> PyResult<BTreeMap<u32, PyFieldBuffer>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let last = self
+            .inner
+            .tree()
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
+            })?;
+        let sc = match subcase_id {
+            Some(id) => last.subcases.get(&id).ok_or_else(|| {
+                PyValueError::new_err(format!("Subcase {id} not found in active SOL 101 result"))
+            })?,
+            None => last
+                .first_subcase()
+                .ok_or_else(|| PyValueError::new_err("No solved subcases available"))?,
+        };
+
+        let sm_method = match method.trim().to_ascii_lowercase().as_str() {
+            "spr" | "superconvergent_patch_recovery" => SmoothingMethod::SuperconvergentPatchRecovery,
+            "average" | "nodal_average" => SmoothingMethod::NodalAverage,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown smoothing method '{other}' (expected 'spr' or 'average')"
+                )));
+            }
+        };
+
+        let mut assembler = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: true,
+            subcase_id: sc.subcase_id,
+        });
+        for (&mat_id, spec) in &case.materials {
+            let elastic = Arc::new(Elastic::from_spec(spec).map_err(diag_to_pyerr)?);
+            assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+        }
+        let physical = assembler
+            .assemble_linear_subcase(case, sc.subcase_id, VersionChain::new())
+            .map_err(diag_to_pyerr)?;
+        let recovery = assembler
+            .compute_internal_forces(case, &physical, &sc.u_full)
+            .map_err(diag_to_pyerr)?;
+        let smoothed = smooth_nodal_stresses(
+            case,
+            &recovery,
+            &SmoothingConfig {
+                method: sm_method,
+                per_property_group,
+            },
+        )
+        .map_err(diag_to_pyerr)?;
+
+        let mut out = BTreeMap::new();
+        for grp in smoothed.groups {
+            let key = grp.property_id.map(|p| p.0).unwrap_or(0);
+            let name = match grp.property_id {
+                Some(p) => format!("smoothed_stress_prop_{}", p.0),
+                None => "smoothed_stress_global".to_string(),
+            };
+            let buf = grp
+                .to_field_buffer(name, case.mesh.units_tag.clone())
+                .map_err(diag_to_pyerr)?;
+            out.insert(key, PyFieldBuffer::from_kernel(buf));
+        }
+        Ok(out)
+    }
+
+    /// Executes composite SOL 106 (`IncrementalNonlinearDriver` with Drucker-Prager elastoplasticity,
+    /// Full/Modified Newton, Backtracking LineSearch, and Adaptive Cutback).
+    #[pyo3(signature = (
+        load_targets,
+        method="full_newton",
+        solver="faer_lu",
+        rel_tol=1e-8,
+        abs_tol=1e-12,
+        max_iters=25,
+        line_search=true,
+        initial_step_size=0.25,
+        min_step_size=1e-4,
+        max_step_size=1.0,
+        cutback_factor=0.5,
+        max_cutbacks=12,
+        subcase_id=None,
+        deterministic=false,
+        use_bbar=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sol106(
+        &self,
+        load_targets: Vec<f64>,
+        method: &str,
+        solver: &str,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_iters: usize,
+        line_search: bool,
+        initial_step_size: f64,
+        min_step_size: f64,
+        max_step_size: f64,
+        cutback_factor: f64,
+        max_cutbacks: usize,
+        subcase_id: Option<u32>,
+        deterministic: bool,
+        use_bbar: bool,
+    ) -> PyResult<PySol106Result> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        run_sol106_composite(
+            case,
+            &load_targets,
+            method,
+            solver,
+            rel_tol,
+            abs_tol,
+            max_iters,
+            line_search,
+            initial_step_size,
+            min_step_size,
+            max_step_size,
+            cutback_factor,
+            max_cutbacks,
+            subcase_id,
+            deterministic,
+            use_bbar,
+        )
+    }
+
+    /// Creates an interactive `Sol106Stepper` for white-box single-increment and single-iteration
+    /// nonlinear stepping from the active snapshot's model.
+    #[pyo3(signature = (
+        method="full_newton",
+        solver="faer_lu",
+        rel_tol=1e-8,
+        abs_tol=1e-12,
+        max_iters=25,
+        line_search=true,
+        subcase_id=None,
+        deterministic=false,
+        use_bbar=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_sol106_stepper(
+        &self,
+        method: &str,
+        solver: &str,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_iters: usize,
+        line_search: bool,
+        subcase_id: Option<u32>,
+        deterministic: bool,
+        use_bbar: bool,
+    ) -> PyResult<PySol106Stepper> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        PySol106Stepper::create(
+            case,
+            method,
+            solver,
+            rel_tol,
+            abs_tol,
+            max_iters,
+            line_search,
+            subcase_id,
+            deterministic,
+            use_bbar,
+        )
+    }
+
+    /// Returns the active snapshot ID.
+    fn current_snapshot_id(&self) -> u64 {
+        self.inner.current_snapshot_id().0
+    }
+
+    /// Lists all snapshots in `SnapshotTree` as a list of summary dicts.
+    fn snapshot_list(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tree = self.inner.tree();
+        let cur = tree.current_id();
+        let mut items = Vec::with_capacity(tree.len());
+        for &sid in tree.snapshot_ids() {
+            if let Some(node) = tree.get(sid) {
+                items.push(serde_json::json!({
+                    "id": node.id.0,
+                    "parent_id": node.parent_id.map(|p| p.0),
+                    "branch_id": node.branch_id,
+                    "message": node.message,
+                    "pinned": node.pinned,
+                    "state": node.state,
+                    "is_current": node.id == cur,
+                    "has_result": node.last_result.is_some(),
+                }));
+            }
+        }
+        serialize_to_py(py, &items)
+    }
+
+    /// Forks a child snapshot from `snapshot_id` onto `branch_id` and switches HEAD to it.
+    #[pyo3(signature = (snapshot_id, branch_id, message="fork"))]
+    fn fork(&mut self, snapshot_id: u64, branch_id: &str, message: &str) -> PyResult<u64> {
+        let new_id = self
+            .inner
+            .fork(SnapshotId(snapshot_id), branch_id.to_string(), message.to_string())
+            .map_err(diag_to_pyerr)?;
+        Ok(new_id.0)
+    }
+
+    /// Rolls back HEAD to `snapshot_id`.
+    fn rollback(&mut self, snapshot_id: u64) -> PyResult<u64> {
+        let id = self
+            .inner
+            .rollback(SnapshotId(snapshot_id))
+            .map_err(diag_to_pyerr)?;
+        Ok(id.0)
+    }
+
+    /// Computes quantitative `SnapshotDiff` between two solved snapshots for `subcase_id`.
+    #[pyo3(signature = (snap_a, snap_b, subcase_id=1))]
+    fn diff_snapshots(
+        &self,
+        py: Python<'_>,
+        snap_a: u64,
+        snap_b: u64,
+        subcase_id: u32,
+    ) -> PyResult<Py<PyAny>> {
+        let diff = self
+            .inner
+            .diff_snapshots(SnapshotId(snap_a), SnapshotId(snap_b), subcase_id)
+            .map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &diff)
+    }
+
+    /// Evaluates active snapshot's solved subcase against a full-context `GoldenTarget` dict/JSON.
+    ///
+    /// Strictly raises `EvaluationContextMismatchError` if ANY context field mismatches (§6.2).
+    #[pyo3(signature = (target, subcase_id=None, step_id=0))]
+    fn evaluate_target(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+        subcase_id: Option<u32>,
+        step_id: u32,
+    ) -> PyResult<Py<PyAny>> {
+        let golden: GoldenTarget = py_to_deserialize(py, target)?;
+        let last = self
+            .inner
+            .tree()
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
+            })?;
+        let target_sc_id = subcase_id
+            .or_else(|| golden.quantities.first().map(|q| q.context.subcase_id))
+            .ok_or_else(|| PyValueError::new_err("Cannot infer subcase_id from GoldenTarget"))?;
+        let sc = last.subcases.get(&target_sc_id).ok_or_else(|| {
+            PyValueError::new_err(format!("Solved subcase {target_sc_id} not found"))
+        })?;
+        let report = evaluate_target_for_step(sc, step_id, &golden).map_err(diag_to_pyerr)?;
+        serialize_to_py(py, &report)
+    }
+
+    /// Runs K parameter-mutation candidates in parallel from `base_snapshot`, respecting thread
+    /// budget (`A = min(B, N)`, `max(1, N/A)` per branch) and returning a structured `TrialTable` dict.
+    #[pyo3(signature = (base_snapshot, candidates, target=None, max_threads=2))]
+    fn batch_evaluate(
+        &mut self,
+        py: Python<'_>,
+        base_snapshot: u64,
+        candidates: &Bound<'_, PyAny>,
+        target: Option<&Bound<'_, PyAny>>,
+        max_threads: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let cands: Vec<BatchCandidate> = py_to_deserialize(py, candidates)?;
+        let gt: Option<GoldenTarget> = match target {
+            Some(obj) => Some(py_to_deserialize(py, obj)?),
+            None => None,
+        };
+        let budget = Budget {
+            max_threads: max_threads.max(1),
+            ..self.inner.budget().clone()
+        };
+        let cancel = CancellationToken::with_budget(&budget);
+        let table = self
+            .inner
+            .batch_evaluate(
+                SnapshotId(base_snapshot),
+                cands,
+                gt.as_ref(),
+                &budget,
+                &cancel,
+            )
+            .map_err(diag_to_pyerr)?;
+
+        let payload = serde_json::json!({
+            "base_snapshot": table.base_snapshot.0,
+            "thread_plan": {
+                "total_threads": table.thread_plan.total_threads,
+                "requested_branches": table.thread_plan.requested_branches,
+                "active_branches": table.thread_plan.active_branches,
+                "threads_per_branch": table.thread_plan.threads_per_branch,
+            },
+            "max_observed_concurrent": table.max_observed_concurrent,
+            "rows": table.rows,
+        });
+        serialize_to_py(py, &payload)
+    }
+
+    /// Exports solved SOL 101 fields (plus optional Python custom `FieldBuffer`s) to Binary Base64 VTU/PVD.
+    #[pyo3(signature = (
+        output_dir,
+        subcase_id=None,
+        branch_id="main",
+        step_id=0,
+        include_smoothed=true,
+        extra_fields=None
+    ))]
+    fn export_vtu(
+        &self,
+        py: Python<'_>,
+        output_dir: &str,
+        subcase_id: Option<u32>,
+        branch_id: &str,
+        step_id: u32,
+        include_smoothed: bool,
+        extra_fields: Option<Vec<Py<PyFieldBuffer>>>,
+    ) -> PyResult<Py<PyAny>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let last = self
+            .inner
+            .tree()
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
+            })?;
+
+        let mut cfg = VtuPvdConfig::new(output_dir);
+        cfg.per_property_group_smoothing = include_smoothed;
+        let mut sink = VtuPvdSink::new(case.mesh.clone(), cfg).map_err(diag_to_pyerr)?;
+
+        let target_subcases: Vec<&SubcaseResult> = match subcase_id {
+            Some(id) => {
+                let sc = last.subcases.get(&id).ok_or_else(|| {
+                    PyValueError::new_err(format!("Subcase {id} not found in active SOL 101 result"))
+                })?;
+                vec![sc]
+            }
+            None => last.subcases.values().collect(),
+        };
+
+        let mut extra_names = Vec::new();
+        if let Some(extras) = &extra_fields {
+            for extra in extras {
+                extra_names.push(extra.borrow(py).kernel_ref().meta().name.clone());
+            }
+        }
+
+        for sc in &target_subcases {
+            write_subcase_to_vtu_sink(sc, branch_id, step_id, include_smoothed, &mut sink)
+                .map_err(diag_to_pyerr)?;
+            if let Some(extras) = &extra_fields {
+                for extra in extras {
+                    let borrowed = extra.borrow(py);
+                    let key = ResultKey {
+                        branch_id: branch_id.to_string(),
+                        subcase_id: sc.subcase_id,
+                        step_id,
+                        location: borrowed.kernel_ref().meta().location.clone(),
+                    };
+                    sink.write_field(&key, borrowed.kernel_ref())
+                        .map_err(diag_to_pyerr)?;
+                }
+            }
+        }
+        sink.flush().map_err(diag_to_pyerr)?;
+
+        let entries = sink.written_entries();
+        let pvd_path = sink.pvd_path();
+        let payload = serde_json::json!({
+            "output_dir": output_dir,
+            "pvd_path": pvd_path.display().to_string(),
+            "vtu_files": entries.iter().map(|e| e.full_path.display().to_string()).collect::<Vec<_>>(),
+            "entry_count": entries.len(),
+            "include_smoothed": include_smoothed,
+            "extra_field_names": extra_names,
+        });
+        serialize_to_py(py, &payload)
+    }
+
+    /// Validates a `WorkflowSpec` JSON string or dict against its declared or overridden `ExecutionTier`.
+    #[pyo3(signature = (spec, target_tier=None))]
+    fn validate_workflow(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        target_tier: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        validate_workflow_fn(py, spec, target_tier)
+    }
+
+    /// Freezes a pure-Rust `WorkflowSpec` into `ExecutionTier::Portable` JSON (optionally saving to `output_path`).
+    #[pyo3(signature = (spec, output_path=None))]
+    fn freeze_portable_workflow(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        output_path: Option<&str>,
+    ) -> PyResult<String> {
+        freeze_portable_workflow_fn(py, spec, output_path)
+    }
+
+    /// Replays a frozen `ExecutionTier::Portable` `WorkflowSpec` (JSON string, dict, or `.json` file path)
+    /// completely in pure Rust via `control::PortableExecutor` without invoking Python!
+    #[pyo3(signature = (spec_or_path, base_dir=None))]
+    fn replay_portable_workflow(
+        &self,
+        py: Python<'_>,
+        spec_or_path: &Bound<'_, PyAny>,
+        base_dir: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        replay_portable_workflow_fn(py, spec_or_path, base_dir)
+    }
+
+    /// Returns solver cache hit/miss and eviction statistics.
+    fn solver_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, &self.inner.solver_cache().stats())
+    }
+}
+
+/// Top-level PyO3 function validating a `WorkflowSpec` JSON/dict.
+#[pyfunction(name = "validate_workflow")]
+#[pyo3(signature = (spec, target_tier=None))]
+pub fn validate_workflow_fn(
+    py: Python<'_>,
+    spec: &Bound<'_, PyAny>,
+    target_tier: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let wf: WorkflowSpec = py_to_deserialize(py, spec)?;
+    let validator = WorkflowValidator::new();
+    let tier = match target_tier {
+        Some(t) => parse_execution_tier(t)?,
+        None => wf.tier,
+    };
+    let report = validator
+        .validate_for_tier(&wf, tier)
+        .map_err(diag_to_pyerr)?;
+    serialize_to_py(py, &report)
+}
+
+/// Top-level PyO3 function freezing a `WorkflowSpec` to `ExecutionTier::Portable` JSON.
+#[pyfunction(name = "freeze_portable_workflow")]
+#[pyo3(signature = (spec, output_path=None))]
+pub fn freeze_portable_workflow_fn(
+    py: Python<'_>,
+    spec: &Bound<'_, PyAny>,
+    output_path: Option<&str>,
+) -> PyResult<String> {
+    let wf: WorkflowSpec = py_to_deserialize(py, spec)?;
+    let validator = WorkflowValidator::new();
+    let frozen = validator.freeze_to_portable(&wf).map_err(diag_to_pyerr)?;
+    let json = frozen.to_json_pretty().map_err(diag_to_pyerr)?;
+    if let Some(p) = output_path {
+        frozen.save_path(Path::new(p)).map_err(diag_to_pyerr)?;
+    }
+    Ok(json)
+}
+
+/// Top-level PyO3 function replaying a frozen `ExecutionTier::Portable` workflow purely in Rust.
+#[pyfunction(name = "replay_portable_workflow")]
+#[pyo3(signature = (spec_or_path, base_dir=None))]
+pub fn replay_portable_workflow_fn(
+    py: Python<'_>,
+    spec_or_path: &Bound<'_, PyAny>,
+    base_dir: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let (wf, inferred_base) = if let Ok(s) = spec_or_path.extract::<String>() {
+        let p = Path::new(&s);
+        if !s.trim_start().starts_with('{') && p.exists() {
+            let loaded = WorkflowSpec::load_path(p).map_err(diag_to_pyerr)?;
+            (loaded, p.parent().map(|d| d.to_path_buf()))
+        } else {
+            let parsed = WorkflowSpec::from_json(&s).map_err(diag_to_pyerr)?;
+            (parsed, None)
+        }
+    } else {
+        let parsed: WorkflowSpec = py_to_deserialize(py, spec_or_path)?;
+        (parsed, None)
+    };
+
+    let eff_base = base_dir
+        .map(|d| Path::new(d).to_path_buf())
+        .or(inferred_base);
+
+    let executor = PortableExecutor::new();
+    let report = executor
+        .execute(&wf, eff_base.as_deref(), None)
+        .map_err(diag_to_pyerr)?;
+
+    let mut subcase_summaries = Vec::new();
+    if let Some(solve) = &report.last_solve {
+        for sc in solve.subcases.values() {
+            subcase_summaries.push(serde_json::json!({
+                "subcase_id": sc.subcase_id,
+                "max_displacement": sc.max_displacement,
+                "max_displacement_ext_node": sc.max_displacement_ext_node,
+                "max_von_mises": sc.max_von_mises,
+                "max_von_mises_ext_elem": sc.max_von_mises_ext_elem,
+                "equilibrium_force_error": sc.equilibrium.force_error,
+                "equilibrium_moment_error": sc.equilibrium.moment_error,
+                "backward_error": sc.backward_error,
+            }));
+        }
+    }
+
+    let payload = serde_json::json!({
+        "workflow_name": report.workflow_name,
+        "executed_nodes": report.executed_nodes,
+        "final_snapshot": report.final_snapshot.0,
+        "subcases": subcase_summaries,
+        "target_evaluations": report.target_evaluations,
+        "catalog": report.catalog,
+    });
+    serialize_to_py(py, &payload)
+}
+
+fn write_subcase_to_vtu_sink(
+    sc: &SubcaseResult,
+    branch_id: &str,
+    step_id: u32,
+    include_smoothed: bool,
+    sink: &mut VtuPvdSink,
+) -> kernel::telemetry::KernelResult<()> {
+    let node_key = ResultKey {
+        branch_id: branch_id.to_string(),
+        subcase_id: sc.subcase_id,
+        step_id,
+        location: LocationKind::Node.to_tag(),
+    };
+    sink.write_field(&node_key, &sc.displacement_field)?;
+    sink.write_field(&node_key, &sc.reaction_field)?;
+
+    let elem_key = ResultKey {
+        branch_id: branch_id.to_string(),
+        subcase_id: sc.subcase_id,
+        step_id,
+        location: LocationKind::ElementCenter.to_tag(),
+    };
+    sink.write_field(&elem_key, &sc.stress_elem_field)?;
+    sink.write_field(&elem_key, &sc.von_mises_elem_field)?;
+
+    let gp_key = ResultKey {
+        branch_id: branch_id.to_string(),
+        subcase_id: sc.subcase_id,
+        step_id,
+        location: LocationKind::GaussPoint.to_tag(),
+    };
+    sink.write_field(&gp_key, &sc.stress_gp_field)?;
+    sink.write_field(&gp_key, &sc.strain_gp_field)?;
+
+    if include_smoothed {
+        for (&PropertyId(pid), buf) in &sc.smoothed_stress_by_property {
+            let sm_key = ResultKey {
+                branch_id: branch_id.to_string(),
+                subcase_id: sc.subcase_id,
+                step_id,
+                location: LocationTag::new(format!("{LOC_NODE_SMOOTHED}:prop_{pid}")),
+            };
+            sink.write_field(&sm_key, buf)?;
+        }
+    }
+    Ok(())
+}
+
+fn all_subcase_ids(case: &kits::variational::CaseIR) -> Vec<u32> {
+    match &case.analysis {
+        AnalysisSequence::IndependentCases(lcs) => lcs.iter().map(|c| c.id).collect(),
+        AnalysisSequence::SequentialSteps(steps) => steps.iter().map(|s| s.id).collect(),
+    }
+}
+
+fn parse_execution_tier(s: &str) -> PyResult<ExecutionTier> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "eager" => Ok(ExecutionTier::Eager),
+        "traceable" => Ok(ExecutionTier::Traceable),
+        "portable" => Ok(ExecutionTier::Portable),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown ExecutionTier '{other}' (expected 'eager', 'traceable', or 'portable')"
+        ))),
+    }
+}
+
+fn parse_entity_kind(s: &str) -> PyResult<EntityKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "material" => Ok(EntityKind::Material),
+        "property" => Ok(EntityKind::Property),
+        "region" => Ok(EntityKind::Region),
+        "constraint_set" | "bc" | "boundary" => Ok(EntityKind::ConstraintSet),
+        "load_set" | "load" => Ok(EntityKind::LoadSet),
+        "subcase" => Ok(EntityKind::Subcase),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown EntityKind '{other}' (expected material|property|region|constraint_set|load_set|subcase)"
+        ))),
+    }
+}
+
+fn parse_entity_selector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<EntitySelector> {
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(EntitySelector::Name(s));
+    }
+    if let Ok(id) = obj.extract::<i64>() {
+        return Ok(EntitySelector::ExternalId(id));
+    }
+    py_to_deserialize(py, obj)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subcase_solve_config(
+    constraint: &str,
+    penalty_alpha: f64,
+    penalty_cond_warn: f64,
+    solver: &str,
+    precond: &str,
+    tol: f64,
+    max_iters: usize,
+    restart: usize,
+    deterministic: bool,
+    enable_local_rotation: bool,
+    enable_auto_spc: bool,
+    auto_spc_tol: f64,
+    enable_scaling: bool,
+    enable_reordering: bool,
+) -> PyResult<SubcaseSolveConfig> {
+    let constraint_method = match constraint.trim().to_ascii_lowercase().as_str() {
+        "elimination" => ConstraintMethod::Elimination,
+        "penalty" => ConstraintMethod::Penalty {
+            alpha: penalty_alpha,
+            cond_warn_threshold: penalty_cond_warn,
+        },
+        "lagrange" => ConstraintMethod::Lagrange,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown constraint method '{other}' (expected 'elimination', 'penalty', or 'lagrange')"
+            )));
+        }
+    };
+
+    let pc = match precond.trim().to_ascii_lowercase().as_str() {
+        "identity" | "none" => PrecondChoice::Identity,
+        "jacobi" => PrecondChoice::Jacobi,
+        "ic0" => PrecondChoice::Ic0,
+        "ilu0" => PrecondChoice::Ilu0,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown preconditioner '{other}' (expected 'identity', 'jacobi', 'ic0', or 'ilu0')"
+            )));
+        }
+    };
+
+    let linear_solver = match solver.trim().to_ascii_lowercase().as_str() {
+        "faer_llt" | "llt" => LinearSolverChoice::FaerLlt,
+        "faer_lu" | "lu" => LinearSolverChoice::FaerLu,
+        "pcg" => LinearSolverChoice::Pcg {
+            tol,
+            max_iters,
+            precond: pc,
+        },
+        "gmres" => LinearSolverChoice::Gmres {
+            tol,
+            max_iters,
+            restart,
+            precond: pc,
+        },
+        "minres" => LinearSolverChoice::Minres {
+            tol,
+            max_iters,
+            precond: pc,
+        },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown solver '{other}' (expected 'faer_llt', 'faer_lu', 'pcg', 'gmres', or 'minres')"
+            )));
+        }
+    };
+
+    Ok(SubcaseSolveConfig {
+        constraint_method,
+        solver: linear_solver,
+        storage: MatrixStorage::SymmetricLower,
+        deterministic,
+        enable_local_rotation,
+        enable_auto_spc,
+        auto_spc_tol,
+        enable_scaling,
+        enable_reordering,
+    })
+}

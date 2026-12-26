@@ -1,0 +1,206 @@
+//! Zero-copy read-only NumPy view and controlled Copy-on-Write (CoW) `PyFieldBuffer` (§3.2, §6.1).
+//!
+//! Per verified `pyo3 0.30.1` + `numpy 0.30.0` behavior:
+//! `PyArray1::borrow_from_array(&ArrayView1::from(slice), owner.into_any())` creates a writeable
+//! NumPy array by default; we IMMEDIATELY call `arr.readwrite().make_nonwriteable()` so Python
+//! sees `WRITEABLE=False` and `OWNDATA=False` (preventing both `arr[0] = ...` and
+//! `arr.flags.writeable = True`), while sharing the exact `Arc<[f64]>` backing address with zero
+//! copy and keeping the `Arc` alive for the full lifetime of any NumPy view.
+
+use std::sync::Arc;
+
+use kernel::data_plane::{FieldBuffer, LocationTag};
+use numpy::ndarray::{ArrayView1, ArrayViewD, IxDyn};
+use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use crate::errors::diag_to_pyerr;
+
+/// Opaque Python owner object keeping an `Arc<[f64]>` alive as the `base` of zero-copy NumPy views.
+#[pyclass]
+struct ArcF64Owner {
+    _arc: Arc<[f64]>,
+}
+
+/// Zero-copy read-only self-describing numeric field buffer with controlled CoW updates.
+#[pyclass(name = "FieldBuffer")]
+#[derive(Clone)]
+pub struct PyFieldBuffer {
+    pub(crate) inner: FieldBuffer,
+}
+
+impl PyFieldBuffer {
+    pub fn from_kernel(inner: FieldBuffer) -> Self {
+        Self { inner }
+    }
+
+    pub fn into_kernel(self) -> FieldBuffer {
+        self.inner
+    }
+
+    pub fn kernel_ref(&self) -> &FieldBuffer {
+        &self.inner
+    }
+}
+
+#[pymethods]
+impl PyFieldBuffer {
+    /// Creates a new CPU `f64` `FieldBuffer` from a Python list or NumPy array.
+    #[new]
+    #[pyo3(signature = (name, values, shape=None, location="Node", units=None))]
+    fn new(
+        name: String,
+        values: &Bound<'_, PyAny>,
+        shape: Option<Vec<usize>>,
+        location: &str,
+        units: Option<String>,
+    ) -> PyResult<Self> {
+        let (flat, inferred_shape) = extract_f64_values_and_shape(values)?;
+        let final_shape = shape.unwrap_or(inferred_shape);
+        let buf = FieldBuffer::new_f64(
+            name,
+            final_shape,
+            LocationTag::new(location),
+            units,
+            flat,
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(Self { inner: buf })
+    }
+
+    /// Returns a **read-only zero-copy** `numpy.ndarray` view sharing the underlying Rust `Arc<[f64]>`.
+    ///
+    /// - Pointer matches `self.data_ptr()` (`arr.ctypes.data == buf.data_ptr()`).
+    /// - `arr[0] = ...` raises `ValueError: assignment destination is read-only`.
+    /// - `arr.flags.writeable = True` raises `ValueError` (`OWNDATA=False`).
+    /// - The underlying `Arc<[f64]>` stays alive as long as the NumPy view exists, even after
+    ///   `self` is dropped or CoW-updated.
+    fn as_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arc = self.inner.as_f64_arc().map_err(diag_to_pyerr)?;
+        let shape = self.inner.meta().shape.clone();
+        let owner = Py::new(
+            py,
+            ArcF64Owner {
+                _arc: Arc::clone(&arc),
+            },
+        )?;
+
+        if shape.len() <= 1 {
+            // SAFETY: `slice` points into `Arc<[f64]>` whose refcount is held alive by `owner`
+            // attached as the NumPy array's base object. Immediately marked non-writeable below.
+            let slice: &[f64] = &arc;
+            let arr = unsafe {
+                PyArray1::borrow_from_array(&ArrayView1::from(slice), owner.into_any().into_bound(py))
+            };
+            arr.readwrite().make_nonwriteable();
+            Ok(arr.into_any().unbind())
+        } else {
+            let slice: &[f64] = &arc;
+            let view = ArrayViewD::from_shape(IxDyn(&shape), slice).map_err(|e| {
+                PyValueError::new_err(format!("Failed to form N-D array view for shape {shape:?}: {e}"))
+            })?;
+            // SAFETY: `view` borrows from `arc`, which is owned for the array's full lifetime by `owner`.
+            // Immediately marked non-writeable below.
+            let arr = unsafe {
+                PyArrayDyn::borrow_from_array(&view, owner.into_any().into_bound(py))
+            };
+            arr.readwrite().make_nonwriteable();
+            Ok(arr.into_any().unbind())
+        }
+    }
+
+    /// Returns the raw memory address of the underlying `Arc<[f64]>` data buffer.
+    fn data_ptr(&self) -> PyResult<usize> {
+        let arc = self.inner.as_f64_arc().map_err(diag_to_pyerr)?;
+        Ok(arc.as_ptr() as usize)
+    }
+
+    /// Returns the monotonic CoW buffer version counter.
+    fn version(&self) -> u64 {
+        self.inner.version().0
+    }
+
+    /// Returns the tensor shape of this buffer.
+    fn shape(&self) -> Vec<usize> {
+        self.inner.meta().shape.clone()
+    }
+
+    /// Returns the field name.
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.meta().name.clone()
+    }
+
+    /// Returns the location tag (e.g., `"Node"`, `"ElementCenter"`, `"GaussPoint"`).
+    #[getter]
+    fn location(&self) -> String {
+        self.inner.meta().location.as_str().to_string()
+    }
+
+    /// Returns the optional units metadata string.
+    #[getter]
+    fn units(&self) -> Option<String> {
+        self.inner.meta().units.clone()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FieldBuffer(name={:?}, shape={:?}, location={:?}, version={})",
+            self.inner.meta().name,
+            self.inner.meta().shape,
+            self.inner.meta().location.as_str(),
+            self.inner.version().0
+        )
+    }
+
+    /// Controlled Copy-on-Write (CoW) update: returns a **new** `FieldBuffer` with bumped
+    /// `version() == self.version() + 1` backed by a fresh `Arc<[f64]>`, leaving all existing
+    /// NumPy views on `self` completely intact on the original `Arc`.
+    fn with_updated_values(&self, values: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (flat, _) = extract_f64_values_and_shape(values)?;
+        let expected = self.inner.len();
+        if flat.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "with_updated_values length mismatch: got {} elements, expected {} for shape {:?}",
+                flat.len(),
+                expected,
+                self.inner.meta().shape
+            )));
+        }
+        let updated = self
+            .inner
+            .cow_update_f64(|dst| {
+                dst.copy_from_slice(&flat);
+            })
+            .map_err(diag_to_pyerr)?;
+        Ok(Self { inner: updated })
+    }
+}
+
+/// Extracts a flat `Vec<f64>` and inferred shape from either a NumPy array or a Python sequence.
+pub fn extract_f64_values_and_shape(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<f64>, Vec<usize>)> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+        let view = arr.as_array();
+        let shape = view.shape().to_vec();
+        let flat: Vec<f64> = view.iter().copied().collect();
+        return Ok((flat, shape));
+    }
+    if let Ok(flat) = obj.extract::<Vec<f64>>() {
+        let len = flat.len();
+        return Ok((flat, vec![len]));
+    }
+    // Fallback for nested Python lists or integer-typed NumPy arrays via `numpy.asarray(..., dtype=float64)`.
+    let py = obj.py();
+    let np = py.import("numpy")?;
+    let as_f64 = np.call_method1("asarray", (obj, "float64"))?;
+    let arr: PyReadonlyArrayDyn<'_, f64> = as_f64.extract()?;
+    let view = arr.as_array();
+    let shape = view.shape().to_vec();
+    let flat: Vec<f64> = view.iter().copied().collect();
+    Ok((flat, shape))
+}

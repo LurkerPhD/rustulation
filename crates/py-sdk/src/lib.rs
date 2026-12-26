@@ -1,0 +1,58 @@
+//! PyO3 native extension module `_rustulation` exposing the Rustulation microkernel,
+//! zero-copy read-only NumPy `FieldBuffer`, bidirectional deck I/O, unified `ControlSession`,
+//! SOL 101 / SOL 106 (Drucker-Prager composite & single-step), and M6 Portable workflow freeze/replay.
+
+mod deck_io;
+mod errors;
+mod field_buffer;
+mod session;
+mod sol106;
+
+use pyo3::prelude::*;
+
+use crate::deck_io::{
+    export_bdf, export_inp, import_bdf, import_bdf_str, import_inp, import_inp_str, PyCaseModel,
+    PyExportReport, PyImportReport,
+};
+use crate::errors::register_exceptions;
+use crate::field_buffer::PyFieldBuffer;
+use crate::session::{
+    freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
+    PySol101Result, PySubcaseResult,
+};
+use crate::sol106::{PySol106Result, PySol106Stepper};
+
+/// Returns the Rustulation `py-sdk` version string.
+#[pyfunction]
+fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// PyO3 native extension entrypoint (`import _rustulation`).
+#[pymodule]
+fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    register_exceptions(m)?;
+
+    m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(import_bdf, m)?)?;
+    m.add_function(wrap_pyfunction!(import_bdf_str, m)?)?;
+    m.add_function(wrap_pyfunction!(import_inp, m)?)?;
+    m.add_function(wrap_pyfunction!(import_inp_str, m)?)?;
+    m.add_function(wrap_pyfunction!(export_bdf, m)?)?;
+    m.add_function(wrap_pyfunction!(export_inp, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_workflow_fn, m)?)?;
+    m.add_function(wrap_pyfunction!(freeze_portable_workflow_fn, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_portable_workflow_fn, m)?)?;
+
+    m.add_class::<PyFieldBuffer>()?;
+    m.add_class::<PyCaseModel>()?;
+    m.add_class::<PyImportReport>()?;
+    m.add_class::<PyExportReport>()?;
+    m.add_class::<PySession>()?;
+    m.add_class::<PySol101Result>()?;
+    m.add_class::<PySubcaseResult>()?;
+    m.add_class::<PySol106Result>()?;
+    m.add_class::<PySol106Stepper>()?;
+
+    Ok(())
+}

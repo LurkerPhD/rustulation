@@ -1,0 +1,581 @@
+"""Comprehensive M3 + M5 + M6 pytest verification suite for `crates/py-sdk`."""
+
+from __future__ import annotations
+
+import gc
+import inspect
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import rustulation as rsl
+from rustulation import (
+    CapabilityMismatchError,
+    EvaluationContextMismatchError,
+    ExecutionTier,
+    FieldBuffer,
+    NonPortableWorkflowError,
+    Session,
+    UnsupportedAlterCardError,
+    export_bdf,
+    export_inp,
+    import_bdf,
+    import_inp_str,
+    ops,
+    replay_portable_workflow,
+    run_sol_101,
+    run_sol_106,
+    trace_workflow,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+GOLDEN_DIR = REPO_ROOT / "crates" / "benchmarks" / "golden"
+CANTILEVER_BDF = GOLDEN_DIR / "solid_cantilever_cord2r_rbe2" / "model.bdf"
+ALTER_BDF = GOLDEN_DIR / "alter_rejected" / "model.bdf"
+
+
+# ---------------------------------------------------------------------------
+# 1. Read-only zero-copy NumPy view & controlled CoW (`FieldBuffer`)
+# ---------------------------------------------------------------------------
+
+
+def test_field_buffer_zero_copy_readonly_and_cow():
+    buf = FieldBuffer("disp_1d", [1.0, 2.5, -3.75, 4.0], location="Node", units="m")
+    assert buf.version() == 1
+    assert buf.shape() == [4]
+
+    arr = buf.as_numpy()
+    assert isinstance(arr, np.ndarray)
+    assert arr.shape == (4,)
+    assert arr.dtype == np.float64
+
+    # Zero-copy pointer equality against Rust Arc<[f64]> backing address
+    ptr = buf.data_ptr()
+    assert arr.ctypes.data == ptr
+    assert arr.__array_interface__["data"][0] == ptr
+    assert arr.flags.writeable is False
+    assert arr.flags.owndata is False
+
+    # Direct mutation MUST raise ValueError
+    with pytest.raises(ValueError, match="read-only"):
+        arr[0] = 99.0
+
+    # Attempting to flip writeable flag MUST raise ValueError (OWNDATA=False)
+    with pytest.raises(ValueError):
+        arr.flags.writeable = True
+
+    # Controlled CoW update bumps version and allocates a new Arc, leaving `arr` untouched
+    buf_v2 = buf.with_updated_values([10.0, 20.0, 30.0, 40.0])
+    assert buf_v2.version() == 2
+    assert buf.version() == 1
+    assert buf_v2.data_ptr() != ptr
+
+    arr_v2 = buf_v2.as_numpy()
+    assert arr_v2.ctypes.data == buf_v2.data_ptr()
+    assert np.allclose(arr_v2, [10.0, 20.0, 30.0, 40.0])
+    assert np.allclose(arr, [1.0, 2.5, -3.75, 4.0])
+
+    # Dropping the original Python FieldBuffer holder MUST keep `arr` valid via ArcF64Owner
+    del buf
+    gc.collect()
+    assert np.allclose(arr, [1.0, 2.5, -3.75, 4.0])
+
+    # Also verify 2D tensor view preserves zero-copy pointer and read-only enforcement
+    buf_2d = FieldBuffer("stress_2d", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], shape=[1, 6])
+    arr_2d = buf_2d.as_numpy()
+    assert arr_2d.shape == (1, 6)
+    assert arr_2d.ctypes.data == buf_2d.data_ptr()
+    assert arr_2d.flags.writeable is False
+    with pytest.raises(ValueError):
+        arr_2d[0, 0] = 99.0
+    with pytest.raises(ValueError):
+        arr_2d.flags.writeable = True
+
+
+# ---------------------------------------------------------------------------
+# 2. Deck import/export & hard NASTRAN `ALTER` rejection
+# ---------------------------------------------------------------------------
+
+
+def test_deck_import_export_and_hard_alter_rejection(tmp_path: Path):
+    case, rep = import_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    assert case.num_nodes == 13
+    assert case.num_elements == 2
+    assert rep.exact_count > 0
+    assert rep.ignored_non_physical_count > 0  # TITLE, ECHO, PLOTEL, etc.
+    rep_dict = rep.to_dict()
+    assert "items" in rep_dict and "mesh_quality" in rep_dict
+
+    # Export to BDF and INP and re-import INP cleanly
+    bdf_out = tmp_path / "exported.bdf"
+    bdf_text, bdf_rep = export_bdf(case, str(bdf_out))
+    assert bdf_out.is_file()
+    assert "CHEXA" in bdf_text
+    assert bdf_rep.item_count > 0
+
+    inp_out = tmp_path / "exported.inp"
+    inp_text, inp_rep = export_inp(case, str(inp_out))
+    assert inp_out.is_file()
+    assert "*NODE" in inp_text
+    assert inp_rep.item_count > 0
+
+    case_from_inp, inp_import_rep = import_inp_str(inp_text)
+    assert case_from_inp.num_nodes == case.num_nodes
+    assert case_from_inp.num_elements == case.num_elements
+    assert inp_import_rep.item_count > 0
+
+    # Hard NASTRAN ALTER error propagation (never silently ignored!)
+    with pytest.raises(UnsupportedAlterCardError) as exc_info:
+        import_bdf(str(ALTER_BDF))
+    assert "UNSUPPORTED_ALTER_CARD" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 3. White-box `sol_101` Eager on real `.bdf` (smoothing toggle, lagrange+faer_lu,
+#    capability mismatch, and custom Python NumPy post-processing before VTU export)
+# ---------------------------------------------------------------------------
+
+
+def test_whitebox_sol101_eager_on_real_bdf(tmp_path: Path):
+    # (a) Default Elimination + faer_llt WITH nodal smoothing on real multi-subcase BDF
+    session = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    out_smoothed = run_sol_101(session, smooth_stress=True, smoothing_method="average")
+    assert set(out_smoothed.result.subcase_ids) == {10, 20}
+    assert 10 in out_smoothed.smoothed_stresses and len(out_smoothed.smoothed_stresses[10]) >= 1
+
+    sc10_elim = out_smoothed.result.subcase(10)
+    assert out_smoothed.equilibrium[10]["force_error"] < 1e-10
+    assert out_smoothed.equilibrium[10]["moment_error"] < 1e-10
+    u_elim = sc10_elim.displacement().as_numpy()
+    assert u_elim.flags.writeable is False
+    assert u_elim.shape == (13, 3)
+
+    # (b) Skip nodal smoothing cleanly (smooth_stress=False)
+    out_raw = run_sol_101(session, subcases=[10], smooth_stress=False)
+    assert out_raw.smoothed_stresses == {}
+    assert out_raw.result.subcase(10).smoothed_stress_by_property() == {}
+
+    # (c) Swap constraint="lagrange" + solver="faer_lu" and match Elimination solution!
+    # Also verify capability negotiation rejects lagrange + faer_llt!
+    session_lag = Session.from_bdf(str(CANTILEVER_BDF), units_tag="N-mm")
+    with pytest.raises(CapabilityMismatchError):
+        run_sol_101(session_lag, subcases=[10], constraint="lagrange", solver="faer_llt")
+
+    out_lag = run_sol_101(
+        session_lag,
+        subcases=[10],
+        constraint="lagrange",
+        solver="faer_lu",
+        smooth_stress=False,
+    )
+    sc10_lag = out_lag.result.subcase(10)
+    u_lag = sc10_lag.displacement().as_numpy()
+    assert np.allclose(u_lag, u_elim, rtol=1e-9, atol=1e-11)
+    assert out_lag.equilibrium[10]["force_error"] < 1e-10
+
+    # Also verify constraint="penalty" + Krylov PCG solver swap on a builtin uniaxial model
+    s_pen = Session.from_builtin_uniaxial(length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0)
+    out_pen = run_sol_101(
+        s_pen,
+        constraint="penalty",
+        penalty_alpha=1e9,
+        solver="pcg",
+        precond="jacobi",
+        tol=1e-11,
+        smooth_stress=False,
+    )
+    assert out_pen.result.first_subcase().max_displacement == pytest.approx(
+        float(np.hypot(0.01, -0.003)), rel=1e-4
+    )
+
+    # (d) Insert a custom Python NumPy post-processing operator in Eager mode before VTU export
+    yield_strength = 250.0
+
+    def compute_safety_factor(subcase_res):
+        vm_buf = subcase_res.von_mises_elem()
+        vm_np = vm_buf.as_numpy()
+        assert vm_np.flags.writeable is False
+        sf_vals = yield_strength / np.maximum(vm_np, 1e-12)
+        return FieldBuffer(
+            "safety_factor",
+            sf_vals,
+            shape=[len(sf_vals)],
+            location="ElementCenter",
+            units="1",
+        )
+
+    vtu_dir = tmp_path / "sol101_vtu"
+    out_custom = run_sol_101(
+        session,
+        subcases=[10],
+        smooth_stress=True,
+        post_ops=[compute_safety_factor],
+        export_vtu_dir=vtu_dir,
+    )
+    assert 10 in out_custom.custom_fields
+    sf_buf = out_custom.custom_fields[10][0]
+    assert sf_buf.name == "safety_factor"
+    sf_arr = sf_buf.as_numpy()
+    assert np.all(sf_arr > 0.0)
+    assert out_custom.vtu_export is not None
+    assert "safety_factor" in out_custom.vtu_export["extra_field_names"]
+    pvd_path = Path(out_custom.vtu_export["pvd_path"])
+    assert pvd_path.is_file()
+    vtu_files = [Path(p) for p in out_custom.vtu_export["vtu_files"]]
+    assert len(vtu_files) == 1 and vtu_files[0].is_file()
+    vtu_xml = vtu_files[0].read_text(encoding="utf-8")
+    assert 'Name="safety_factor"' in vtu_xml
+
+
+# ---------------------------------------------------------------------------
+# 4. White-box `sol_106` Eager (`DruckerPrager` loading-unloading, composite & single-step)
+# ---------------------------------------------------------------------------
+
+
+def test_whitebox_sol106_drucker_prager_composite_and_single_step():
+    # Plane-strain uniaxial compression beyond Drucker-Prager yield, then full unloading to 0
+    # E=10000, nu=0.3, c=20, phi=30 deg, psi=30 deg, H=500, compressive traction=-150
+    session = Session.from_builtin_drucker_prager(
+        length=1.0,
+        nx=2,
+        ny=2,
+        e=10000.0,
+        nu=0.3,
+        cohesion=20.0,
+        phi_deg=30.0,
+        psi_deg=30.0,
+        hardening=500.0,
+        traction=-150.0,
+        plane_strain=True,
+    )
+
+    # (a) Composite driver (Newton + LineSearch + Adaptive Cutback) loading [1.0] -> unloading [0.0]
+    comp = run_sol_106(
+        session,
+        load_targets=[1.0, 0.0],
+        mode="composite",
+        method="full_newton",
+        solver="faer_lu",
+        line_search=True,
+        initial_step_size=0.25,
+    )
+    assert abs(comp.final_load_factor) < 1e-12
+    assert comp.max_kappa > 1e-4, "Specimen must yield plastically under compressive load"
+    assert comp.max_displacement > 1e-4, "Permanent plastic displacement must remain after unloading"
+
+    # Plane-strain stress at peak (lambda == 1.0) must have non-zero sigma_zz (component index 2)
+    incs = comp.increments()
+    peak_inc = max(incs, key=lambda r: r["load_factor"])
+    assert abs(peak_inc["load_factor"] - 1.0) < 1e-12
+    assert abs(peak_inc["mean_stress"][0] - (-150.0)) < 1e-4
+    assert abs(peak_inc["mean_stress"][2]) > 1.0, "Plane strain must produce real out-of-plane sigma_33"
+
+    # After full unloading to lambda=0, mean stress returns near zero while kappa stays locked
+    assert abs(comp.mean_stress()[0]) < 1e-4
+    assert comp.equilibrium()["force_error"] < 1e-9
+
+    # Zero-copy read-only NumPy check on SOL 106 fields
+    kappa_buf = comp.kappa_gp()
+    kappa_np = kappa_buf.as_numpy()
+    assert kappa_np.ctypes.data == kappa_buf.data_ptr()
+    assert kappa_np.flags.writeable is False
+    assert np.all(kappa_np > 1e-4)
+
+    # (b) White-box single-step mode driving Sol106Stepper with a Python callback hook
+    observed_lambdas: list[float] = []
+
+    def step_hook(step_info, stepper):
+        observed_lambdas.append(float(step_info["load_factor"]))
+        assert stepper.step_id == step_info["step_id"]
+
+    step_out = run_sol_106(
+        session,
+        load_targets=[1.0, 0.0],
+        mode="step",
+        method="full_newton",
+        solver="faer_lu",
+        line_search=True,
+        initial_step_size=0.25,
+        on_step_converged=step_hook,
+    )
+    assert len(observed_lambdas) == len(step_out.increments)
+    assert abs(step_out.final_load_factor) < 1e-12
+    assert np.isclose(step_out.stepper.max_kappa, comp.max_kappa, rtol=1e-4)
+    assert np.allclose(
+        step_out.displacement().as_numpy(),
+        comp.displacement().as_numpy(),
+        rtol=1e-4,
+        atol=1e-8,
+    )
+
+    # (c) Interactive single-iteration stepping + M5 atomic state transaction (abort leaves committed untouched!)
+    stepper = session.create_sol106_stepper(method="full_newton", solver="faer_lu")
+    res_half = stepper.step_increment(0.5, commit=True)
+    assert res_half["converged"] is True
+    snap_branch = stepper.clone_state()
+
+    stepper.begin_increment(1.0)
+    it1 = stepper.step_iteration()
+    assert it1["status"] in ("continue", "converged")
+    stepper.abort_current_increment()
+    # Aborting must leave committed state completely unchanged at lambda=0.5!
+    assert stepper.current_load_factor == pytest.approx(0.5)
+    assert np.allclose(
+        stepper.displacement().as_numpy(),
+        snap_branch.displacement().as_numpy(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. `Session` control-plane lifecycle + `evaluate_target` context-mismatch rejection
+# ---------------------------------------------------------------------------
+
+
+def test_session_control_plane_and_target_context_rejection():
+    session = Session.from_builtin_uniaxial(
+        length=1.0, nx=2, ny=2, e=1000.0, nu=0.3, traction=10.0, thickness=1.0, units_tag="SI"
+    )
+    snap0 = session.current_snapshot_id()
+
+    # Catalog & Unicode business alias registration
+    cat = session.catalog()
+    assert cat["model_name"] == "uniaxial_quad4"
+    assert len(cat["materials"]) == 1
+    mat_name = cat["materials"][0]["name"]
+    session.register_alias("material", mat_name, "主结构钢材")
+    assert "主结构钢材" in session.catalog()["materials"][0]["aliases"]
+
+    # Solve baseline snapshot
+    sol0 = session.solve_sol101()
+    u0 = sol0.first_subcase().max_displacement
+    assert u0 > 0.0
+
+    # Preview mutation (dry run does not change snapshot ID)
+    mutation = {
+        "op": "update_material_param",
+        "target": {"by": "name", "value": "主结构钢材"},
+        "param": "E",
+        "value": 2000.0,
+    }
+    preview = session.preview_mutation(mutation)
+    assert preview["valid"] is True
+    assert preview["invalidates_sparsity_pattern"] is False
+    assert session.current_snapshot_id() == snap0
+
+    # Apply mutation transactionally -> commits new snapshot
+    snap1, applied_preview = session.apply_mutation(mutation, message="double Young modulus")
+    assert snap1 != snap0
+    assert applied_preview["valid"] is True
+    sol1 = session.solve_sol101()
+    u1 = sol1.first_subcase().max_displacement
+    assert u1 == pytest.approx(0.5 * u0, rel=1e-10)
+
+    # Diff snapshots
+    diff = session.diff_snapshots(snap0, snap1, subcase_id=1)
+    assert diff["delta_max_displacement"] < 0.0
+    assert diff["field_l2_deltas"]["displacement"] > 0.0
+
+    # Rollback to snap0 and confirm state restored
+    session.rollback(snap0)
+    assert session.current_snapshot_id() == snap0
+    snaps = session.snapshot_list()
+    assert len(snaps) >= 2
+    assert any(s["id"] == snap0 and s["is_current"] for s in snaps)
+
+    # Fork + batch_evaluate parallel parameter sweep
+    fork_id = session.fork(snap0, "sweep_branch", "fork before sweep")
+    assert fork_id != snap0
+    candidates = [
+        {
+            "label": "E_500",
+            "mutations": [
+                {
+                    "op": "update_material_param",
+                    "target": {"by": "name", "value": mat_name},
+                    "param": "E",
+                    "value": 500.0,
+                }
+            ],
+        },
+        {
+            "label": "E_2000",
+            "mutations": [
+                {
+                    "op": "update_material_param",
+                    "target": {"by": "name", "value": mat_name},
+                    "param": "E",
+                    "value": 2000.0,
+                }
+            ],
+        },
+    ]
+    trial_table = session.batch_evaluate(snap0, candidates, max_threads=2)
+    assert len(trial_table["rows"]) == 2
+    assert all(r["status"] == "succeeded" for r in trial_table["rows"])
+    u_500 = trial_table["rows"][0]["max_displacement"]
+    u_2000 = trial_table["rows"][1]["max_displacement"]
+    assert u_500 == pytest.approx(4.0 * u_2000, rel=1e-10)
+
+    # Full-context evaluate_target: passes on exact context, rejects any mismatch!
+    session.rollback(snap0)
+    session.solve_sol101()
+    # Right-edge node external ID 3 is at (x=1, y=0): u_x = t*L/E = 10/1000 = 0.01, u_y = 0
+    valid_target = {
+        "name": "uniaxial_exact",
+        "quantities": [
+            {
+                "quantity_name": "displacement",
+                "context": {
+                    "units_tag": "SI",
+                    "coord_frame": "Global",
+                    "subcase_id": 1,
+                    "step_id": 0,
+                    "location": "Node",
+                    "component_order": ["Tx", "Ty", "Tz"],
+                    "smoothing_mode": "raw",
+                    "property_group": None,
+                },
+                "tolerance": {
+                    "abs_tol": 1e-10,
+                    "rel_tol": 1e-9,
+                    "ref_floor": 1e-8,
+                    "tier": "L1",
+                },
+                "samples": [
+                    {"external_id": 3, "gp_index": None, "values": [0.01, 0.0, 0.0]},
+                ],
+                "top_k": 3,
+            }
+        ],
+    }
+    eval_ok = session.evaluate_target(valid_target, subcase_id=1)
+    assert eval_ok["passed"] is True
+
+    # Mismatched units_tag MUST be rejected with EvaluationContextMismatchError!
+    bad_target = json.loads(json.dumps(valid_target))
+    bad_target["quantities"][0]["context"]["units_tag"] = "mm-MPa"
+    with pytest.raises(EvaluationContextMismatchError) as exc_info:
+        session.evaluate_target(bad_target, subcase_id=1)
+    assert "EVALUATION_CONTEXT_MISMATCH" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 6. `Traceable` & `Portable` freeze + pure-Rust CLI replay without Python
+#    + exact node_id & source_location rejection for Python callbacks & dynamic branches
+# ---------------------------------------------------------------------------
+
+
+def test_traceable_portable_freeze_pure_rust_cli_replay_and_callback_rejection(tmp_path: Path):
+    workflow_path = tmp_path / "portable_workflow.json"
+    vtu_dir = tmp_path / "portable_vtu"
+
+    # (a) Trace a pure-Rust workflow and freeze to workflow.json
+    with trace_workflow("portable_uniaxial_sol101", tier=ExecutionTier.TRACEABLE) as wf:
+        model = ops.build_builtin_model(
+            length=1.0,
+            nx=2,
+            ny=2,
+            e=1000.0,
+            nu=0.3,
+            traction=10.0,
+            thickness=1.0,
+            units_tag="SI",
+            node_id="build_model",
+        )
+        mutated = ops.apply_mutation(
+            model,
+            {
+                "op": "scale_load",
+                "target": {"by": "external_id", "value": 1},
+                "factor": 2.0,
+            },
+            message="double traction to 20",
+            node_id="scale_load_2x",
+        )
+        solved = run_sol_101(
+            mutated,
+            constraint="elimination",
+            solver="faer_llt",
+            export_vtu_dir=vtu_dir,
+        )
+        assert solved is not None
+
+    val_report = wf.validate()
+    assert val_report["portable_ready"] is True
+
+    frozen_json = wf.freeze(workflow_path)
+    assert workflow_path.is_file()
+    frozen_obj = json.loads(frozen_json)
+    assert frozen_obj["tier"] == "portable"
+
+    # Replay via in-process pure-Rust PortableExecutor
+    replay_inproc = replay_portable_workflow(str(workflow_path))
+    assert replay_inproc["workflow_name"] == "portable_uniaxial_sol101"
+    assert len(replay_inproc["subcases"]) == 1
+    # Scaled traction = 20, E = 1000, L = 1, nu = 0.3 -> max|u| at top-right = sqrt(0.02^2 + (-0.006)^2)
+    expected_max_u = float(np.hypot(0.02, -0.006))
+    assert replay_inproc["subcases"][0]["max_displacement"] == pytest.approx(expected_max_u, rel=1e-9)
+
+    # Replay via standalone pure-Rust `rustulation` CLI binary completely WITHOUT Python!
+    proc = subprocess.run(
+        ["cargo", "run", "--quiet", "--bin", "rustulation", "--", "run", str(workflow_path), "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_out = json.loads(proc.stdout)
+    assert cli_out["workflow"] == "portable_uniaxial_sol101"
+    assert cli_out["subcases"][0]["max_displacement"] == pytest.approx(expected_max_u, rel=1e-9)
+    assert cli_out["subcases"][0]["equilibrium_force_error"] < 1e-11
+    assert (vtu_dir / "results.pvd").is_file()
+
+    # (b) Freezing a workflow containing a Python callback MUST fail with exact node_id & source_location!
+    def my_non_portable_numpy_hook(res):
+        return res
+
+    with trace_workflow("workflow_with_py_callback", tier=ExecutionTier.TRACEABLE) as bad_wf:
+        m = ops.build_builtin_model(node_id="init_model")
+        s = ops.solve_sol101(m, node_id="solve_step")
+        expected_line = inspect.currentframe().f_lineno + 1
+        ops.python_op(my_non_portable_numpy_hook, s, node_id="custom_py_post_node")
+
+    with pytest.raises(NonPortableWorkflowError) as cb_exc:
+        bad_wf.freeze()
+    err_msg = str(cb_exc.value)
+    assert "NON_PORTABLE_WORKFLOW" in err_msg
+    assert "custom_py_post_node" in err_msg
+    assert "my_non_portable_numpy_hook" in err_msg
+    assert Path(__file__).name in err_msg
+    assert str(expected_line) in err_msg
+
+    # Also confirm white-box run_sol_101(..., post_ops=[...]) under tracing rejects freeze with source location
+    with trace_workflow("sol101_with_post_op", tier=ExecutionTier.TRACEABLE) as post_wf:
+        m2 = ops.build_builtin_model(node_id="init_post")
+        post_line = inspect.currentframe().f_lineno + 1
+        run_sol_101(m2, post_ops=[my_non_portable_numpy_hook])
+    with pytest.raises(NonPortableWorkflowError) as post_exc:
+        post_wf.freeze()
+    post_msg = str(post_exc.value)
+    assert "NON_PORTABLE_WORKFLOW" in post_msg
+    assert "my_non_portable_numpy_hook" in post_msg
+    assert Path(__file__).name in post_msg
+    assert str(post_line) in post_msg
+
+    # (c) Data-dependent Python control flow (`if traced > 0:`) in Traceable mode MUST fail
+    #     immediately with exact node_id & source_location!
+    with trace_workflow("workflow_with_dynamic_branch", tier=ExecutionTier.TRACEABLE) as dyn_wf:
+        m = ops.build_builtin_model(node_id="init_dyn")
+        s = ops.solve_sol101(m, node_id="solve_dyn")
+        branch_line = inspect.currentframe().f_lineno + 2
+        with pytest.raises(NonPortableWorkflowError) as dyn_exc:
+            if s > 0.0:  # pragma: no cover
+                pass
+    dyn_msg = str(dyn_exc.value)
+    assert "NON_TRACEABLE_WORKFLOW" in dyn_msg
+    assert Path(__file__).name in dyn_msg
+    assert str(branch_line) in dyn_msg
+    assert any(n["op_id"] == "python.dynamic_control_flow" for n in dyn_wf.nodes)
