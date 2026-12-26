@@ -72,15 +72,23 @@ enum Section {
 }
 
 /// Parses a NASTRAN real number supporting exponent-less scientific notation
-/// (e.g., `1.25-5`, `2.1+5`, `-3.0-4`, `.5-2`, `1.2D-5`).
+/// (e.g., `1.25-5`, `2.1+5`, `-3.0-4`, `.5-2`, `1.2D-5`) and Fortran/NASTRAN
+/// embedded whitespace around signs or exponent markers (e.g., `10.4  +6`,
+/// `1.6  E7`, `12.5 E-6`, `- 1.0`, `1.0 + 3`).
 pub fn parse_nastran_f64(raw: &str) -> Result<f64, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("empty float field".to_string());
     }
 
+    // Collapse internal whitespace only where adjacent to a sign (`+`, `-`) or
+    // exponent indicator (`E`, `e`, `D`, `d`), so Fortran-style fixed-width
+    // floats like `10.4  +6`, `1.6  E7`, `12.5 E-6`, `- 1.0`, and `1.0 + 3`
+    // parse cleanly while genuinely separate numbers like `1 2` still fail.
+    let collapsed = collapse_nastran_float_whitespace(s);
+
     // Normalize Fortran 'D'/'d' exponent marker to 'e'.
-    let normalized: String = s
+    let normalized: String = collapsed
         .chars()
         .map(|c| if c == 'D' || c == 'd' { 'e' } else { c })
         .collect();
@@ -254,6 +262,10 @@ pub fn lex_nastran(
                         trimmed,
                     ));
                 }
+
+                // NASTRAN standard 8-column tab expansion prior to fixed-width column slicing.
+                let code_expanded = expand_tabs_8(code);
+                let code = code_expanded.as_ref();
 
                 let is_free = code.contains(',');
                 if is_free {
@@ -561,14 +573,25 @@ fn parse_include_directive(trimmed: &str) -> Option<String> {
 }
 
 fn resolve_include_path(inc: &str, current_dir: Option<&Path>) -> PathBuf {
-    let p = PathBuf::from(inc);
-    if p.is_absolute() {
-        p
-    } else if let Some(dir) = current_dir {
-        dir.join(p)
-    } else {
-        p
+    let join_candidate = |s: &str| {
+        let p = PathBuf::from(s);
+        if p.is_absolute() {
+            p
+        } else if let Some(dir) = current_dir {
+            dir.join(p)
+        } else {
+            p
+        }
+    };
+    let direct = join_candidate(inc);
+    if !direct.exists() && inc.contains('\\') {
+        let slash_norm = inc.replace('\\', "/");
+        let alt = join_candidate(&slash_norm);
+        if alt.exists() {
+            return alt;
+        }
     }
+    direct
 }
 
 fn detect_initial_section(lines: &[SourceLine]) -> Section {
@@ -654,6 +677,61 @@ fn strip_inline_comment(line: &str) -> &str {
         Some(idx) => &line[..idx],
         None => line,
     }
+}
+
+/// Expands ASCII tab characters (`\t`) to spaces advancing to the next multiple-of-8
+/// column, matching the NASTRAN small-field tab stop convention.
+fn expand_tabs_8(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains('\t') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let spaces = 8 - (col % 8);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn is_float_sign_or_exp(c: char) -> bool {
+    matches!(c, '+' | '-' | 'e' | 'E' | 'd' | 'D')
+}
+
+fn collapse_nastran_float_whitespace(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(char::is_whitespace) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            let ws_start = i;
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            let prev_ok = ws_start > 0 && is_float_sign_or_exp(chars[ws_start - 1]);
+            let next_ok = i < chars.len() && is_float_sign_or_exp(chars[i]);
+            if !prev_ok && !next_ok {
+                for &c in &chars[ws_start..i] {
+                    out.push(c);
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn slice_cols(line: &str, start: usize, end: usize) -> String {

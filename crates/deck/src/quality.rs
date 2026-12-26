@@ -14,7 +14,7 @@ pub fn inspect_mesh_quality(mesh: &MeshIR) -> MeshQualitySummary {
     let mut summary = MeshQualitySummary {
         num_nodes: mesh.num_nodes(),
         num_elements: mesh.num_elements(),
-        valid: true,
+        valid: mesh.num_nodes() > 0 && mesh.num_elements() > 0,
         ..Default::default()
     };
 

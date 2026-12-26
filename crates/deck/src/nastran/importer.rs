@@ -110,7 +110,8 @@ struct RawSpc1Range {
     sid: i64,
     dofs: Vec<DofKind>,
     nodes: Vec<i64>,
-    thru: Option<(i64, i64)>,
+    /// Inclusive `(start, end, step)` ranges from `G1 THRU G2 [BY step]`.
+    ranges: Vec<(i64, i64, i64)>,
     file: Option<String>,
     line: usize,
 }
@@ -129,6 +130,8 @@ struct RawRbe2 {
     gn: i64,
     dofs: Vec<DofKind>,
     gms: Vec<i64>,
+    /// Inclusive `(start, end, step)` ranges from `GM1 THRU GM2 [BY step]`.
+    gm_ranges: Vec<(i64, i64, i64)>,
     file: Option<String>,
     line: usize,
 }
@@ -149,6 +152,8 @@ struct RawForceMoment {
 struct RawPload4 {
     sid: i64,
     eid: i64,
+    /// Optional inclusive end element ID for NASTRAN `PLOAD4` Format 2 (`THRU EID2`).
+    eid_end: Option<i64>,
     pressures: [f64; 4],
     g1: Option<i64>,
     g34: Option<i64>,
@@ -158,6 +163,16 @@ struct RawPload4 {
     ldir: Option<String>,
     file: Option<String>,
     line: usize,
+}
+
+enum ElementParseOutcome {
+    Supported {
+        elem: RawElement,
+        item: ReportItem,
+    },
+    UnsupportedPartialMidside {
+        item: ReportItem,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +293,7 @@ fn build_case_ir(
     let mut raw_grids: Vec<RawGrid> = Vec::new();
     let mut raw_elems: Vec<RawElement> = Vec::new();
     let mut raw_materials: BTreeMap<i64, MaterialSpec> = BTreeMap::new();
+    let mut incomplete_mat1s: BTreeMap<i64, (&'static str, Option<String>, usize)> = BTreeMap::new();
     let mut raw_properties: BTreeMap<i64, (i64, SectionSpec, Option<String>)> = BTreeMap::new();
     let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
     let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
@@ -313,28 +329,31 @@ fn build_case_ir(
                 );
             }
             "CTRIA3" | "CQUAD4" | "CQUAD8" | "CTETRA" | "CHEXA" => {
-                let el = parse_element(card)?;
-                report.record(
-                    ReportItem::exact(
-                        &card.name,
-                        Some(format!("{:?}", el.cell_type)),
-                        format!("Element {} -> {:?}", el.eid, el.cell_type),
-                    )
-                    .with_source(card.file.clone(), Some(card.line)),
-                );
-                raw_elems.push(el);
+                match parse_element(card)? {
+                    ElementParseOutcome::Supported { elem, item } => {
+                        report.record(item.with_source(card.file.clone(), Some(card.line)));
+                        raw_elems.push(elem);
+                    }
+                    ElementParseOutcome::UnsupportedPartialMidside { item } => {
+                        report.record(item.with_source(card.file.clone(), Some(card.line)));
+                    }
+                }
             }
             "MAT1" => {
-                let (mid, mat) = parse_mat1(card, &mat_names)?;
+                let (mid, mat, incomplete_reason) = parse_mat1(card, &mat_names)?;
                 raw_materials.insert(mid, mat);
-                report.record(
-                    ReportItem::exact(
-                        "MAT1",
-                        Some(format!("Material({mid})")),
-                        "Isotropic linear elastic material",
-                    )
-                    .with_source(card.file.clone(), Some(card.line)),
-                );
+                if let Some(reason) = incomplete_reason {
+                    incomplete_mat1s.insert(mid, (reason, card.file.clone(), card.line));
+                } else {
+                    report.record(
+                        ReportItem::exact(
+                            "MAT1",
+                            Some(format!("Material({mid})")),
+                            "Isotropic linear elastic material",
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
             }
             "PSOLID" => {
                 let pid = req_i64(card, 0, "PID")?;
@@ -532,6 +551,15 @@ fn build_case_ir(
             "PARAM" => {
                 classify_param_card(card, &mut report, &mut metadata);
             }
+            "DEBUG" => {
+                report.record(
+                    ReportItem::ignored_non_physical(
+                        "DEBUG",
+                        "MYSTRAN diagnostic debug print switch card ignored",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
             "PLOTEL" => {
                 report.record(
                     ReportItem::ignored_non_physical(
@@ -567,22 +595,69 @@ fn build_case_ir(
         }
     }
 
-    // Classify deferred PLOAD4 cards now that all elements (order-independent) are known.
-    let raw_elem_types: HashMap<i64, CellType> =
+    // Classify single-constant MAT1 cards (E-only or G-only) now that all properties are known.
+    // Per NASTRAN QRG, single-constant MAT1 is valid for 1D rods/bars or shear panels,
+    // but 2D/3D continuum properties (PSOLID/PSHELL) require both (E, nu) — Fail-Closed!
+    for (mid, (reason, file, line)) in incomplete_mat1s {
+        let continuum_pids: Vec<i64> = raw_properties
+            .iter()
+            .filter_map(|(&pid, (prop_mid, _, _))| if *prop_mid == mid { Some(pid) } else { None })
+            .collect();
+        if !continuum_pids.is_empty() {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "MAT1",
+                    format!(
+                        "MAT1 {mid} defines only {reason}, which is insufficient for 2D/3D continuum property PID(s) {continuum_pids:?} requiring both (E, nu) (Fail-Closed)"
+                    ),
+                )
+                .with_source(file, Some(line)),
+            );
+        } else {
+            report.record(
+                ReportItem::equivalent(
+                    "MAT1",
+                    Some(format!("Material({mid})")),
+                    format!("Single-constant MAT1 ({reason}); syntactically valid for 1D/shear elements only"),
+                )
+                .with_source(file, Some(line)),
+            );
+        }
+    }
+
+    // Classify deferred PLOAD4 cards (expanding Format 2 `THRU EID2` ranges) now that all elements
+    // (order-independent) are known.
+    let raw_elem_types: BTreeMap<i64, CellType> =
         raw_elems.iter().map(|e| (e.eid, e.cell_type)).collect();
     let mut supported_pload4s: Vec<RawPload4> = Vec::with_capacity(raw_pload4s.len());
     for pl in raw_pload4s {
-        let is_2d_surface_pressure = raw_elem_types
-            .get(&pl.eid)
-            .map(|ct| ct.dimension() == 2 && pl.g1.is_none() && pl.g34.is_none())
-            .unwrap_or(false);
-        if is_2d_surface_pressure {
+        let target_eids: Vec<i64> = if let Some(eid2) = pl.eid_end {
+            let matched: Vec<i64> = raw_elem_types
+                .range(pl.eid..=eid2)
+                .map(|(&eid, _)| eid)
+                .collect();
+            if matched.is_empty() && report.unsupported_physics_count == 0 {
+                vec![pl.eid]
+            } else {
+                matched
+            }
+        } else {
+            vec![pl.eid]
+        };
+
+        let first_2d_surface = target_eids.iter().copied().find(|eid| {
+            raw_elem_types
+                .get(eid)
+                .map(|ct| ct.dimension() == 2 && pl.g1.is_none() && pl.g34.is_none())
+                .unwrap_or(false)
+        });
+        if let Some(eid_2d) = first_2d_surface {
             report.record(
                 ReportItem::unsupported_physics(
                     "PLOAD4",
                     format!(
                         "PLOAD4 {} applies out-of-plane surface pressure to 2D element {} (requires bending shell, Fail-Closed)",
-                        pl.sid, pl.eid
+                        pl.sid, eid_2d
                     ),
                 )
                 .with_source(pl.file.clone(), Some(pl.line)),
@@ -600,7 +675,13 @@ fn build_case_ir(
                 ReportItem::exact("PLOAD4", None, msg)
                     .with_source(pl.file.clone(), Some(pl.line)),
             );
-            supported_pload4s.push(pl);
+            for eid in target_eids {
+                supported_pload4s.push(RawPload4 {
+                    eid,
+                    eid_end: None,
+                    ..pl.clone()
+                });
+            }
         }
     }
 
@@ -840,11 +921,19 @@ fn build_case_ir(
     }
 
     for spc1 in &raw_spc1s {
-        let mut target_gids: Vec<i64> = spc1.nodes.clone();
-        if let Some((start_g, end_g)) = spc1.thru {
+        let mut target_gids: Vec<i64> = Vec::with_capacity(spc1.nodes.len());
+        let mut seen_gids: BTreeSet<i64> = BTreeSet::new();
+        for &gid in &spc1.nodes {
+            if seen_gids.insert(gid) {
+                target_gids.push(gid);
+            }
+        }
+        for &(start_g, end_g, step) in &spc1.ranges {
             for &gid in &mesh.external_ids.node_int_to_ext {
-                if gid >= start_g && gid <= end_g {
-                    target_gids.push(gid);
+                if gid >= start_g && gid <= end_g && (gid - start_g) % step == 0 {
+                    if seen_gids.insert(gid) {
+                        target_gids.push(gid);
+                    }
                 }
             }
         }
@@ -916,8 +1005,13 @@ fn build_case_ir(
         mpc_sets.entry(sid).or_default().extend(expanded);
     }
 
-    // Expand model-level RBE2 rigid body kinematic equations:
-    //   u_m - u_n - theta_n x (x_m - x_n) = 0,  theta_m - theta_n = 0
+    // Expand model-level RBE2 rigid body kinematic equations expressed in each node's local CD
+    // frame (matching `LocalFrameRotationPass` where `u_glob = Q_cd * u_loc`, `theta_glob = Q_cd * theta_loc`):
+    //   Q_s^T (Q_s u_s_loc - Q_m u_m_loc + [r]_x Q_m theta_m_loc) = 0
+    //   Q_s^T (Q_s theta_s_loc - Q_m theta_m_loc) = 0
+    // where `r = x_s - x_m` in global Cartesian coordinates and slave rows are selected by CM.
+    const TRANS_DOFS: [DofKind; 3] = [DofKind::Tx, DofKind::Ty, DofKind::Tz];
+    const ROT_DOFS: [DofKind; 3] = [DofKind::Rx, DofKind::Ry, DofKind::Rz];
     let mut rbe2_rows: Vec<LinearConstraintRow> = Vec::new();
     for rbe in &raw_rbe2s {
         let gn = mesh.external_ids.internal_node_id(rbe.gn).ok_or_else(|| {
@@ -929,7 +1023,30 @@ fn build_case_ir(
             )
         })?;
         let xn = mesh.coord(gn);
+        let em = mesh
+            .node_frames
+            .get(&gn)
+            .map(|fid| mesh.frames[fid].basis_at(xn))
+            .unwrap_or_else(|| LocalFrame::global().axes);
+
+        let mut target_gms: Vec<i64> = Vec::with_capacity(rbe.gms.len());
+        let mut seen_gms: BTreeSet<i64> = BTreeSet::new();
         for &gm_ext in &rbe.gms {
+            if seen_gms.insert(gm_ext) {
+                target_gms.push(gm_ext);
+            }
+        }
+        for &(start_g, end_g, step) in &rbe.gm_ranges {
+            for &gid in &mesh.external_ids.node_int_to_ext {
+                if gid != rbe.gn && gid >= start_g && gid <= end_g && (gid - start_g) % step == 0 {
+                    if seen_gms.insert(gid) {
+                        target_gms.push(gid);
+                    }
+                }
+            }
+        }
+
+        for gm_ext in target_gms {
             let gm = mesh.external_ids.internal_node_id(gm_ext).ok_or_else(|| {
                 DeckError::parse_error(
                     rbe.file.as_deref(),
@@ -939,73 +1056,68 @@ fn build_case_ir(
                 )
             })?;
             let xm = mesh.coord(gm);
-            let rx = xm[0] - xn[0];
-            let ry = xm[1] - xn[1];
-            let rz = xm[2] - xn[2];
+            let es = mesh
+                .node_frames
+                .get(&gm)
+                .map(|fid| mesh.frames[fid].basis_at(xm))
+                .unwrap_or_else(|| LocalFrame::global().axes);
+            let r = [xm[0] - xn[0], xm[1] - xn[1], xm[2] - xn[2]];
 
             for &dof in &rbe.dofs {
-                let mut terms = vec![
-                    ConstraintTerm {
-                        node: gm,
-                        dof,
-                        coeff: 1.0,
-                    },
-                    ConstraintTerm {
-                        node: gn,
-                        dof,
-                        coeff: -1.0,
-                    },
-                ];
+                let mut terms = vec![ConstraintTerm {
+                    node: gm,
+                    dof,
+                    coeff: 1.0,
+                }];
                 match dof {
-                    DofKind::Tx => {
-                        if rz.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Ry,
-                                coeff: -rz,
-                            });
+                    DofKind::Tx | DofKind::Ty | DofKind::Tz => {
+                        let a = match dof {
+                            DofKind::Tx => 0,
+                            DofKind::Ty => 1,
+                            DofKind::Tz => 2,
+                            _ => unreachable!(),
+                        };
+                        let esa = es[a];
+                        for b in 0..3 {
+                            let c_u = -dot3(esa, em[b]);
+                            if c_u.abs() > 1e-15 {
+                                terms.push(ConstraintTerm {
+                                    node: gn,
+                                    dof: TRANS_DOFS[b],
+                                    coeff: c_u,
+                                });
+                            }
                         }
-                        if ry.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Rz,
-                                coeff: ry,
-                            });
-                        }
-                    }
-                    DofKind::Ty => {
-                        if rz.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Rx,
-                                coeff: rz,
-                            });
-                        }
-                        if rx.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Rz,
-                                coeff: -rx,
-                            });
+                        for b in 0..3 {
+                            let c_th = dot3(esa, cross3(r, em[b]));
+                            if c_th.abs() > 1e-15 {
+                                terms.push(ConstraintTerm {
+                                    node: gn,
+                                    dof: ROT_DOFS[b],
+                                    coeff: c_th,
+                                });
+                            }
                         }
                     }
-                    DofKind::Tz => {
-                        if ry.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Rx,
-                                coeff: -ry,
-                            });
-                        }
-                        if rx.abs() > 1e-15 {
-                            terms.push(ConstraintTerm {
-                                node: gn,
-                                dof: DofKind::Ry,
-                                coeff: rx,
-                            });
+                    DofKind::Rx | DofKind::Ry | DofKind::Rz => {
+                        let a = match dof {
+                            DofKind::Rx => 0,
+                            DofKind::Ry => 1,
+                            DofKind::Rz => 2,
+                            _ => unreachable!(),
+                        };
+                        let esa = es[a];
+                        for b in 0..3 {
+                            let c_th = -dot3(esa, em[b]);
+                            if c_th.abs() > 1e-15 {
+                                terms.push(ConstraintTerm {
+                                    node: gn,
+                                    dof: ROT_DOFS[b],
+                                    coeff: c_th,
+                                });
+                            }
                         }
                     }
-                    DofKind::Rx | DofKind::Ry | DofKind::Rz => {}
                     _ => {}
                 }
                 rbe2_rows.push(LinearConstraintRow {
@@ -1224,7 +1336,7 @@ fn build_case_ir(
         }
     }
 
-    // Resolve LOAD linear combinations.
+    // Resolve LOAD linear combinations (preserving & merging any direct loads sharing the same SID).
     let mut final_load_sets: BTreeMap<u32, LoadSet> = BTreeMap::new();
     for (&sid, lset) in &base_loads {
         let id_u32 = u32::try_from(sid).map_err(|_| {
@@ -1232,20 +1344,43 @@ fn build_case_ir(
         })?;
         final_load_sets.insert(id_u32, lset.clone());
     }
+    let mut warned_shared_sids: BTreeSet<i64> = BTreeSet::new();
     for combo in &raw_load_combos {
         let id_u32 = u32::try_from(combo.sid).map_err(|_| {
             DeckError::InvalidModel(format!("LOAD SID {} must be non-negative u32", combo.sid))
         })?;
-        let name = load_names
-            .get(&combo.sid)
-            .and_then(|v| v.first())
-            .cloned()
-            .unwrap_or_else(|| format!("LOAD_{}", combo.sid));
-        let mut combined = LoadSet {
-            id: id_u32,
-            name,
-            ..Default::default()
-        };
+        // Fail-Closed on self-referencing LOAD cycle (`LOAD sid ... li` where `li == sid`).
+        for &(_, li) in &combo.components {
+            if li == combo.sid {
+                return Err(DeckError::parse_error(
+                    combo.file.as_deref(),
+                    combo.line,
+                    Some("LOAD"),
+                    format!(
+                        "LOAD {} recursively references its own SID {} (cycle detected, Fail-Closed)",
+                        combo.sid, li
+                    ),
+                ));
+            }
+        }
+        if base_loads.contains_key(&combo.sid) && warned_shared_sids.insert(combo.sid) {
+            report.warnings.push(format!(
+                "LOAD {} shares SID with direct load cards (FORCE/MOMENT/PLOAD4/GRAV); preserving and summing direct loads with scaled LOAD combination terms",
+                combo.sid
+            ));
+        }
+        let combined = final_load_sets.entry(id_u32).or_insert_with(|| {
+            let name = load_names
+                .get(&combo.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", combo.sid));
+            LoadSet {
+                id: id_u32,
+                name,
+                ..Default::default()
+            }
+        });
         for &(si, li) in &combo.components {
             let factor = combo.overall_scale * si;
             if let Some(src) = base_loads.get(&li) {
@@ -1297,7 +1432,6 @@ fn build_case_ir(
                 ));
             }
         }
-        final_load_sets.insert(id_u32, combined);
     }
 
     // --- 12. Build IndependentLoadCases (NASTRAN SUBCASE NEVER chained into SequentialSteps!) ---
@@ -1435,6 +1569,25 @@ fn build_case_ir(
 
     if options.check_mesh_quality {
         report.mesh_quality = inspect_mesh_quality(&case.mesh);
+    }
+
+    if case.mesh.num_nodes() == 0 || case.mesh.num_elements() == 0 {
+        report.mesh_quality.num_nodes = case.mesh.num_nodes();
+        report.mesh_quality.num_elements = case.mesh.num_elements();
+        report.mesh_quality.valid = false;
+        if report.accepted_downgrades.is_empty() && options.fail_on_unsupported_physics {
+            return Err(DeckError::InvalidModel(format!(
+                "Deck contains an empty mesh (nodes={}, elements={}); at least 1 node and 1 element are required",
+                case.mesh.num_nodes(),
+                case.mesh.num_elements()
+            )));
+        }
+        report.blocked_by_unsupported_physics = true;
+        report.warnings.push(format!(
+            "Empty mesh cannot be solved (nodes={}, elements={})",
+            case.mesh.num_nodes(),
+            case.mesh.num_elements()
+        ));
     }
 
     Ok((case, report))
@@ -1627,37 +1780,83 @@ fn classify_param_card(
     let card_tag = format!("PARAM,{param_name}");
     metadata.insert(format!("nastran.param.{param_name}"), param_val.clone());
 
-    match param_name.as_str() {
-        "POST"
-        | "PRTMAXIM"
-        | "PRGPST"
-        | "OGEOM"
-        | "OUTOPT"
-        | "NOCOMPS"
-        | "GRDPNT"
-        | "NEWSEQ"
-        | "SRCOMPS"
-        | "OMACHPR"
-        | "STR_CID" => {
+    if param_name == "BAILOUT" {
+        let is_default_abort = if param_val.is_empty() {
+            true
+        } else if let Ok(v) = parse_nastran_i64(&param_val) {
+            v >= 0
+        } else if let Ok(v) = parse_nastran_f64(&param_val) {
+            v >= 0.0
+        } else {
+            false
+        };
+        if is_default_abort {
             report.record(
                 ReportItem::ignored_non_physical(
                     card_tag,
-                    format!("Output/control parameter PARAM,{param_name},{param_val} ignored"),
+                    format!(
+                        "Default PARAM,BAILOUT,{param_val} (>= 0, abort on singular matrix) matches Fail-Closed solver behavior"
+                    ),
                 )
                 .with_source(card.file.clone(), Some(card.line)),
             );
-        }
-        _ => {
+        } else {
             report.record(
                 ReportItem::unsupported_physics(
                     card_tag,
                     format!(
-                        "Physics-affecting parameter PARAM,{param_name},{param_val} is unsupported (Fail-Closed)"
+                        "PARAM,BAILOUT,{param_val} requests continuing through a singular stiffness matrix (Fail-Closed)"
                     ),
                 )
                 .with_source(card.file.clone(), Some(card.line)),
             );
         }
+        return;
+    }
+
+    let is_non_physical_param = param_name.starts_with("PRT")
+        || matches!(
+            param_name.as_str(),
+            "POST"
+                | "POSTEXT"
+                | "PRGPST"
+                | "OGEOM"
+                | "OUGCORD"
+                | "OUTOPT"
+                | "NOCOMPS"
+                | "GRDPNT"
+                | "NEWSEQ"
+                | "SRCOMPS"
+                | "OMACHPR"
+                | "STR_CID"
+                | "SOLLIB"
+                | "SPARSTOR"
+                | "EQCHECK"
+                | "MAXRATIO"
+                | "USETPRT"
+                | "USETSEL"
+                | "NASPRT"
+                | "RCONDK"
+        );
+
+    if is_non_physical_param {
+        report.record(
+            ReportItem::ignored_non_physical(
+                card_tag,
+                format!("Output/print/solver-library parameter PARAM,{param_name},{param_val} ignored"),
+            )
+            .with_source(card.file.clone(), Some(card.line)),
+        );
+    } else {
+        report.record(
+            ReportItem::unsupported_physics(
+                card_tag,
+                format!(
+                    "Physics-affecting parameter PARAM,{param_name},{param_val} is unsupported (Fail-Closed)"
+                ),
+            )
+            .with_source(card.file.clone(), Some(card.line)),
+        );
     }
 }
 
@@ -1681,13 +1880,22 @@ fn matches_nastran_abbrev(key: &str, full: &str, min_len: usize) -> bool {
 
 fn is_non_physical_case_control_key(key: &str) -> bool {
     matches!(key, "ECHO" | "SET" | "LINE" | "PAGE" | "ESE" | "GPKE" | "NLPARM")
-        || matches_nastran_abbrev(key, "DISPLACEMENT", 4)
-        || matches_nastran_abbrev(key, "STRESS", 4)
+        || matches_nastran_abbrev(key, "DISPLACEMENTS", 4)
+        || matches_nastran_abbrev(key, "ACCELERATIONS", 4)
+        || matches_nastran_abbrev(key, "VELOCITY", 4)
+        || matches_nastran_abbrev(key, "VELOCITIES", 4)
+        || matches_nastran_abbrev(key, "SDISPLACEMENTS", 4)
+        || matches_nastran_abbrev(key, "SVELOCITY", 4)
+        || matches_nastran_abbrev(key, "SACCELERATIONS", 4)
+        || matches_nastran_abbrev(key, "MEFFMASS", 4)
+        || matches_nastran_abbrev(key, "MPFACTOR", 4)
+        || matches_nastran_abbrev(key, "MAXMIN", 4)
+        || matches_nastran_abbrev(key, "STRESSES", 4)
         || matches_nastran_abbrev(key, "ELSTRESS", 4)
-        || matches_nastran_abbrev(key, "STRAIN", 4)
+        || matches_nastran_abbrev(key, "STRAINS", 4)
         || matches_nastran_abbrev(key, "SPCFORCES", 4)
         || matches_nastran_abbrev(key, "MPCFORCES", 4)
-        || matches_nastran_abbrev(key, "OLOAD", 4)
+        || matches_nastran_abbrev(key, "OLOADS", 4)
         || matches_nastran_abbrev(key, "ELFORCES", 4)
         || matches_nastran_abbrev(key, "FORCES", 4)
         || matches_nastran_abbrev(key, "GPFORCES", 4)
@@ -1795,31 +2003,131 @@ fn parse_grid(card: &RawBulkCard) -> Result<RawGrid, DeckError> {
     })
 }
 
-fn parse_element(card: &RawBulkCard) -> Result<RawElement, DeckError> {
+fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
     let eid = req_i64(card, 0, "EID")?;
     let pid = req_i64(card, 1, "PID")?;
-    let mut nodes = Vec::new();
-    let max_nodes = match card.name.as_str() {
-        "CTRIA3" => 3,
-        "CQUAD4" => 4,
-        "CQUAD8" => 8,
-        "CTETRA" => 10,
-        "CHEXA" => 20,
+    let (corner_count, max_nodes) = match card.name.as_str() {
+        "CTRIA3" => (3usize, 3usize),
+        "CQUAD4" => (4, 4),
+        "CQUAD8" => (4, 8),
+        "CTETRA" => (4, 10),
+        "CHEXA" => (8, 20),
         _ => unreachable!(),
     };
-    for i in 0..max_nodes {
+    let mut corners = Vec::with_capacity(corner_count);
+    for i in 0..corner_count {
         if let Some(g) = opt_i64(card, 2 + i)? {
-            nodes.push(g);
+            corners.push(g);
         }
     }
-    let cell_type = match (card.name.as_str(), nodes.len()) {
-        ("CTRIA3", 3) => CellType::Tri3,
-        ("CQUAD4", 4) => CellType::Quad4,
-        ("CQUAD8", 8) => CellType::Quad8,
-        ("CTETRA", 4) => CellType::Tet4,
-        ("CTETRA", 10) => CellType::Tet10,
-        ("CHEXA", 8) => CellType::Hex8,
-        ("CHEXA", 20) => CellType::Hex20,
+    if corners.len() != corner_count {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!(
+                "missing corner node(s) for {} (EID {}): expected {} corners, got {}",
+                card.name,
+                eid,
+                corner_count,
+                corners.len()
+            ),
+        ));
+    }
+
+    let mut midsides = Vec::new();
+    for i in corner_count..max_nodes {
+        if let Some(g) = opt_i64(card, 2 + i)? {
+            midsides.push(g);
+        }
+    }
+    let total_nodes = corners.len() + midsides.len();
+    let expected_midsides = max_nodes - corner_count;
+
+    // NASTRAN allows blank midside node slots on higher-order elements (`CQUAD8`, `CTETRA`,
+    // `CHEXA`):
+    // - All midsides present -> full quadratic element (`Quad8`, `Tet10`, `Hex20`).
+    // - All midsides omitted -> clean linear element (`Quad4`, `Tet4`, `Hex8`).
+    // - Partially omitted midsides -> Fail-Closed `UnsupportedPhysics` (NOT `PARSE_ERROR`).
+    if expected_midsides > 0 && !midsides.is_empty() && midsides.len() < expected_midsides {
+        return Ok(ElementParseOutcome::UnsupportedPartialMidside {
+            item: ReportItem::unsupported_physics(
+                &card.name,
+                format!(
+                    "{} (EID {eid}) has {total_nodes} nodes (partially omitted midside nodes require variable-node serendipity element, Fail-Closed)",
+                    card.name
+                ),
+            ),
+        });
+    }
+
+    let mut nodes = corners;
+    nodes.extend(midsides);
+    let (cell_type, item) = match (card.name.as_str(), nodes.len()) {
+        ("CTRIA3", 3) => (
+            CellType::Tri3,
+            ReportItem::exact(
+                "CTRIA3",
+                Some("Tri3".to_string()),
+                format!("Element {eid} -> Tri3"),
+            ),
+        ),
+        ("CQUAD4", 4) => (
+            CellType::Quad4,
+            ReportItem::exact(
+                "CQUAD4",
+                Some("Quad4".to_string()),
+                format!("Element {eid} -> Quad4"),
+            ),
+        ),
+        ("CQUAD8", 4) => (
+            CellType::Quad4,
+            ReportItem::equivalent(
+                "CQUAD8",
+                Some("Quad4".to_string()),
+                format!("4-node CQUAD8 (EID {eid}, all midside nodes omitted) mapped to Quad4"),
+            ),
+        ),
+        ("CQUAD8", 8) => (
+            CellType::Quad8,
+            ReportItem::exact(
+                "CQUAD8",
+                Some("Quad8".to_string()),
+                format!("Element {eid} -> Quad8"),
+            ),
+        ),
+        ("CTETRA", 4) => (
+            CellType::Tet4,
+            ReportItem::exact(
+                "CTETRA",
+                Some("Tet4".to_string()),
+                format!("Element {eid} -> Tet4"),
+            ),
+        ),
+        ("CTETRA", 10) => (
+            CellType::Tet10,
+            ReportItem::exact(
+                "CTETRA",
+                Some("Tet10".to_string()),
+                format!("Element {eid} -> Tet10"),
+            ),
+        ),
+        ("CHEXA", 8) => (
+            CellType::Hex8,
+            ReportItem::exact(
+                "CHEXA",
+                Some("Hex8".to_string()),
+                format!("Element {eid} -> Hex8"),
+            ),
+        ),
+        ("CHEXA", 20) => (
+            CellType::Hex20,
+            ReportItem::exact(
+                "CHEXA",
+                Some("Hex20".to_string()),
+                format!("Element {eid} -> Hex20"),
+            ),
+        ),
         (name, n) => {
             return Err(DeckError::parse_error(
                 card.file.as_deref(),
@@ -1829,21 +2137,24 @@ fn parse_element(card: &RawBulkCard) -> Result<RawElement, DeckError> {
             ));
         }
     };
-    Ok(RawElement {
-        eid,
-        pid,
-        cell_type,
-        nodes_ext: nodes,
-        card_name: card.name.clone(),
-        file: card.file.clone(),
-        line: card.line,
+    Ok(ElementParseOutcome::Supported {
+        elem: RawElement {
+            eid,
+            pid,
+            cell_type,
+            nodes_ext: nodes,
+            card_name: card.name.clone(),
+            file: card.file.clone(),
+            line: card.line,
+        },
+        item,
     })
 }
 
 fn parse_mat1(
     card: &RawBulkCard,
     mat_names: &HashMap<i64, Vec<String>>,
-) -> Result<(i64, MaterialSpec), DeckError> {
+) -> Result<(i64, MaterialSpec, Option<&'static str>), DeckError> {
     let mid = req_i64(card, 0, "MID")?;
     let e_opt = opt_f64(card, 1)?;
     let g_opt = opt_f64(card, 2)?;
@@ -1851,25 +2162,52 @@ fn parse_mat1(
     let rho_opt = opt_f64(card, 4)?;
     let alpha_opt = opt_f64(card, 5)?;
 
-    let (e, nu, g) = match (e_opt, g_opt, nu_opt) {
-        (Some(e), Some(g), Some(nu)) => (e, nu, g),
-        (Some(e), None, Some(nu)) => (e, nu, e / (2.0 * (1.0 + nu))),
-        (Some(e), Some(g), None) => (e, e / (2.0 * g) - 1.0, g),
-        (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), nu, g),
+    let mut params = BTreeMap::new();
+    let incomplete_reason = match (e_opt, g_opt, nu_opt) {
+        (Some(e), Some(g), Some(nu)) => {
+            params.insert("E".to_string(), e);
+            params.insert("nu".to_string(), nu);
+            params.insert("G".to_string(), g);
+            None
+        }
+        (Some(e), None, Some(nu)) => {
+            params.insert("E".to_string(), e);
+            params.insert("nu".to_string(), nu);
+            params.insert("G".to_string(), e / (2.0 * (1.0 + nu)));
+            None
+        }
+        (Some(e), Some(g), None) => {
+            params.insert("E".to_string(), e);
+            params.insert("nu".to_string(), e / (2.0 * g) - 1.0);
+            params.insert("G".to_string(), g);
+            None
+        }
+        (None, Some(g), Some(nu)) => {
+            params.insert("E".to_string(), 2.0 * g * (1.0 + nu));
+            params.insert("nu".to_string(), nu);
+            params.insert("G".to_string(), g);
+            None
+        }
+        // Per NASTRAN QRG, E-only (1D rods/bars) or G-only (shear panels) MAT1 is syntactically legal;
+        // do NOT fabricate `nu` — continuum usage is checked Fail-Closed before Step 5.
+        (Some(e), None, None) => {
+            params.insert("E".to_string(), e);
+            Some("E-only (missing G and NU)")
+        }
+        (None, Some(g), None) => {
+            params.insert("G".to_string(), g);
+            Some("G-only (missing E and NU)")
+        }
         _ => {
             return Err(DeckError::parse_error(
                 card.file.as_deref(),
                 card.line,
                 Some("MAT1"),
-                format!("MAT1 {mid} requires at least two of (E, G, NU)"),
+                format!("MAT1 {mid} requires at least E or G"),
             ));
         }
     };
 
-    let mut params = BTreeMap::new();
-    params.insert("E".to_string(), e);
-    params.insert("nu".to_string(), nu);
-    params.insert("G".to_string(), g);
     if let Some(rho) = rho_opt {
         params.insert("rho".to_string(), rho);
     }
@@ -1891,6 +2229,7 @@ fn parse_mat1(
             params,
             aliases,
         },
+        incomplete_reason,
     ))
 }
 
@@ -1946,41 +2285,108 @@ fn parse_spc(card: &RawBulkCard) -> Result<Vec<RawSpcEntry>, DeckError> {
     Ok(out)
 }
 
+/// Parses an integer list supporting individual IDs, `A THRU B`, and `A THRU B BY step`,
+/// including space-separated tokens packed inside a single free-field entry (e.g. `"1 THRU 9"`).
+fn parse_int_list_with_thru(
+    fields: &[String],
+    card: &RawBulkCard,
+    allow_trailing_float: bool,
+) -> Result<(Vec<i64>, Vec<(i64, i64, i64)>), DeckError> {
+    let mut tokens: Vec<&str> = Vec::new();
+    for f in fields {
+        for tok in f.split_whitespace() {
+            if !tok.is_empty() {
+                tokens.push(tok);
+            }
+        }
+    }
+
+    let mut singles = Vec::new();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let start = match parse_nastran_i64(tok) {
+            Ok(v) => v,
+            Err(e) => {
+                // On RBE2, an optional trailing ALPHA thermal expansion float may appear at the end.
+                if allow_trailing_float && i + 1 == tokens.len() && parse_nastran_f64(tok).is_ok() {
+                    break;
+                }
+                return Err(DeckError::parse_error(
+                    card.file.as_deref(),
+                    card.line,
+                    Some(&card.name),
+                    e,
+                ));
+            }
+        };
+
+        if tokens
+            .get(i + 1)
+            .map(|t| t.eq_ignore_ascii_case("THRU"))
+            .unwrap_or(false)
+        {
+            let end_tok = tokens.get(i + 2).ok_or_else(|| {
+                DeckError::parse_error(
+                    card.file.as_deref(),
+                    card.line,
+                    Some(&card.name),
+                    "expected end ID after `THRU`",
+                )
+            })?;
+            let end = parse_nastran_i64(end_tok).map_err(|e| {
+                DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+            })?;
+            let mut step = 1i64;
+            i += 3;
+            if tokens
+                .get(i)
+                .map(|t| t.eq_ignore_ascii_case("BY"))
+                .unwrap_or(false)
+            {
+                let step_tok = tokens.get(i + 1).ok_or_else(|| {
+                    DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some(&card.name),
+                        "expected step integer after `BY`",
+                    )
+                })?;
+                step = parse_nastran_i64(step_tok).map_err(|e| {
+                    DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+                })?;
+                if step <= 0 {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some(&card.name),
+                        format!("`THRU ... BY` step must be positive, got {step}"),
+                    ));
+                }
+                i += 2;
+            }
+            ranges.push((start.min(end), start.max(end), step));
+        } else {
+            singles.push(start);
+            i += 1;
+        }
+    }
+
+    Ok((singles, ranges))
+}
+
 fn parse_spc1(card: &RawBulkCard) -> Result<RawSpc1Range, DeckError> {
     let sid = req_i64(card, 0, "SID")?;
     let comp_str = card.fields.get(1).map(|s| s.as_str()).unwrap_or("");
     let dofs = parse_nastran_dofs(comp_str, card)?;
-
-    // Check `G1 THRU G2` syntax in fields[2..5].
-    let f3 = card
-        .fields
-        .get(3)
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_default();
-    if f3 == "THRU" {
-        let g1 = req_i64(card, 2, "G1")?;
-        let g2 = req_i64(card, 4, "G2")?;
-        return Ok(RawSpc1Range {
-            sid,
-            dofs,
-            nodes: Vec::new(),
-            thru: Some((g1.min(g2), g1.max(g2))),
-            file: card.file.clone(),
-            line: card.line,
-        });
-    }
-
-    let mut nodes = Vec::new();
-    for idx in 2..card.fields.len() {
-        if let Some(g) = opt_i64(card, idx)? {
-            nodes.push(g);
-        }
-    }
+    let tail = card.fields.get(2..).unwrap_or(&[]);
+    let (nodes, ranges) = parse_int_list_with_thru(tail, card, false)?;
     Ok(RawSpc1Range {
         sid,
         dofs,
         nodes,
-        thru: None,
+        ranges,
         file: card.file.clone(),
         line: card.line,
     })
@@ -2036,18 +2442,9 @@ fn parse_rbe2(card: &RawBulkCard) -> Result<RawRbe2, DeckError> {
     let gn = req_i64(card, 1, "GN")?;
     let cm_str = card.fields.get(2).map(|s| s.as_str()).unwrap_or("");
     let dofs = parse_nastran_dofs(cm_str, card)?;
-    let mut gms = Vec::new();
-    for idx in 3..card.fields.len() {
-        let tok = card.fields[idx].trim();
-        if tok.is_empty() {
-            continue;
-        }
-        // Optional ALPHA thermal expansion coefficient at the very end is a float; skip if non-int.
-        if let Ok(g) = parse_nastran_i64(tok) {
-            gms.push(g);
-        }
-    }
-    if gms.is_empty() {
+    let tail = card.fields.get(3..).unwrap_or(&[]);
+    let (gms, gm_ranges) = parse_int_list_with_thru(tail, card, true)?;
+    if gms.is_empty() && gm_ranges.is_empty() {
         return Err(DeckError::parse_error(
             card.file.as_deref(),
             card.line,
@@ -2060,6 +2457,7 @@ fn parse_rbe2(card: &RawBulkCard) -> Result<RawRbe2, DeckError> {
         gn,
         dofs,
         gms,
+        gm_ranges,
         file: card.file.clone(),
         line: card.line,
     })
@@ -2095,8 +2493,26 @@ fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
     let p2 = opt_f64(card, 3)?.unwrap_or(p1);
     let p3 = opt_f64(card, 4)?.unwrap_or(p1);
     let p4 = opt_f64(card, 5)?.unwrap_or(p1);
-    let g1 = opt_i64(card, 6)?;
-    let g34 = opt_i64(card, 7)?;
+    // NASTRAN PLOAD4 Format 2: `PLOAD4, SID, EID1, P1, P2, P3, P4, THRU, EID2`
+    let f6_upper = card
+        .fields
+        .get(6)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let (eid_end, g1, g34) = if f6_upper == "THRU" {
+        let eid2 = req_i64(card, 7, "EID2")?;
+        if eid2 < eid {
+            return Err(DeckError::parse_error(
+                card.file.as_deref(),
+                card.line,
+                Some("PLOAD4"),
+                format!("PLOAD4 {sid} THRU range EID2 ({eid2}) < EID1 ({eid})"),
+            ));
+        }
+        (Some(eid2), None, None)
+    } else {
+        (None, opt_i64(card, 6)?, opt_i64(card, 7)?)
+    };
     let cid = opt_i64(card, 8)?.unwrap_or(0);
     let n1 = opt_f64(card, 9)?;
     let n2 = opt_f64(card, 10)?;
@@ -2119,6 +2535,7 @@ fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
     Ok(RawPload4 {
         sid,
         eid,
+        eid_end,
         pressures: [p1, p2, p3, p4],
         g1,
         g34,
@@ -2292,6 +2709,10 @@ fn rotate_vector(axes: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

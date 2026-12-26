@@ -1427,3 +1427,698 @@ ENDDATA
     assert_eq!(bsurf.fields[17], "1440");
 }
 
+#[test]
+fn nastran_rbe2_rotated_cd_master_and_slave_coefficients() {
+    // Case A: Master GRID 5 at (0,0,1) with 45 deg CD=1, slave GRID 4 at (0,1,0) with CD=0.
+    // Exact geometry from MYSTRAN `S30 node-surface coupling 1 rotated constraint.bdf`.
+    let bdf_master_rot = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+CORD2R, 1, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, +C1
++C1, 0.7071067811865476, 0.7071067811865476, 0.0
+GRID, 1, 0, 0.0, 0.0, 0.0, 0
+GRID, 2, 0, 1.0, 0.0, 0.0, 0
+GRID, 3, 0, 1.0, 1.0, 0.0, 0
+GRID, 4, 0, 0.0, 1.0, 0.0, 0
+GRID, 5, 0, 0.0, 0.0, 1.0, 1
+CQUAD4, 1, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+11, , 0.0
+SPC, 1, 1, 123, 0.0
+RBE2, 4, 5, 123, 4, 1, 2, 3
+ENDDATA
+";
+    let (case_a, rep_a) = NastranImporter
+        .import_str(bdf_master_rot, &ImportOptions::default())
+        .expect("import rotated-CD RBE2");
+    assert!(rep_a.can_solve());
+    let n4 = case_a.mesh.external_ids.internal_node_id(4).unwrap();
+    let n5 = case_a.mesh.external_ids.internal_node_id(5).unwrap();
+    let cs_a = case_a.constraint_sets.values().next().unwrap();
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+
+    // For slave node 4 (0,1,0, CD=0) and master node 5 (0,0,1, CD=1): r = (0, 1, -1).
+    // e_m0 = (s, s, 0), e_m1 = (-s, s, 0), e_m2 = (0, 0, 1).
+    // Tx row: +1*Tx(4) - s*Tx(5) + s*Ty(5) + s*Rx(5) + s*Ry(5) + 1*Rz(5) = 0
+    let tx_row = cs_a
+        .mpc_rows()
+        .find(|r| {
+            r.label.as_deref() == Some("RBE2:4")
+                && r.terms.iter().any(|t| t.node == n4 && t.dof == DofKind::Tx)
+        })
+        .expect("RBE2 Tx row for GRID 4");
+    let coeff = |node: NodeId, dof: DofKind| -> f64 {
+        tx_row
+            .terms
+            .iter()
+            .find(|t| t.node == node && t.dof == dof)
+            .map(|t| t.coeff)
+            .unwrap_or(0.0)
+    };
+    assert!(approx_eq(coeff(n4, DofKind::Tx), 1.0, 1e-12));
+    assert!(approx_eq(coeff(n5, DofKind::Tx), -s, 1e-12));
+    assert!(approx_eq(coeff(n5, DofKind::Ty), s, 1e-12));
+    assert!(approx_eq(coeff(n5, DofKind::Tz), 0.0, 1e-15));
+    assert!(approx_eq(coeff(n5, DofKind::Rx), s, 1e-12));
+    assert!(approx_eq(coeff(n5, DofKind::Ry), s, 1e-12));
+    assert!(approx_eq(coeff(n5, DofKind::Rz), 1.0, 1e-12));
+    // Verify near-zero Tz term was omitted.
+    assert!(!tx_row.terms.iter().any(|t| t.node == n5 && t.dof == DofKind::Tz));
+
+    // Case B: BOTH master (CD=1, 45 deg about Z) and slave (CD=2, 90 deg about X) rotated, CM=123456.
+    // Check that all 6 constraint rows hold with zero residual for arbitrary 6-DOF master motion!
+    let bdf_both_rot = "\
+SOL 101
+CEND
+SPC = 1
+BEGIN BULK
+CORD2R, 1, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, +C1
++C1, 0.7071067811865476, 0.7071067811865476, 0.0
+$ CD=2: A=(0,0,0), B=(0,-1,0) -> e3=(0,-1,0); C=(1,0,0) -> e2=e3 x AC=(0,0,1), e1=e2 x e3=(1,0,0)
+CORD2R, 2, 0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, +C2
++C2, 1.0, 0.0, 0.0
+GRID, 1, 0, 0.0, 0.0, 0.0, 0
+GRID, 2, 0, 1.0, 0.0, 0.0, 0
+GRID, 3, 0, 1.0, 1.0, 0.0, 0
+GRID, 4, 0, 2.0, 3.0, -1.5, 2
+GRID, 5, 0, -0.5, 1.0, 2.0, 1
+CQUAD4, 1, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+11, , 0.3
+SPC, 1, 1, 123, 0.0
+RBE2, 9, 5, 123456, 4
+ENDDATA
+";
+    let (case_b, _) = NastranImporter
+        .import_str(bdf_both_rot, &ImportOptions::default())
+        .expect("import dual rotated-CD RBE2");
+    let m_id = case_b.mesh.external_ids.internal_node_id(5).unwrap();
+    let s_id = case_b.mesh.external_ids.internal_node_id(4).unwrap();
+    let qm = case_b.mesh.frames[&FrameId(1)].basis_at(case_b.mesh.coord(m_id));
+    let qs = case_b.mesh.frames[&FrameId(2)].basis_at(case_b.mesh.coord(s_id));
+    let xm = case_b.mesh.coord(m_id);
+    let xs = case_b.mesh.coord(s_id);
+    let r = [xs[0] - xm[0], xs[1] - xm[1], xs[2] - xm[2]];
+
+    // Arbitrary master local displacement & rotation:
+    let u_m_loc = [0.13, -0.27, 0.41];
+    let th_m_loc = [0.05, -0.08, 0.11];
+    let to_glob = |q: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        [
+            v[0] * q[0][0] + v[1] * q[1][0] + v[2] * q[2][0],
+            v[0] * q[0][1] + v[1] * q[1][1] + v[2] * q[2][1],
+            v[0] * q[0][2] + v[1] * q[1][2] + v[2] * q[2][2],
+        ]
+    };
+    let to_loc = |q: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        [
+            q[0][0] * v[0] + q[0][1] * v[1] + q[0][2] * v[2],
+            q[1][0] * v[0] + q[1][1] * v[1] + q[1][2] * v[2],
+            q[2][0] * v[0] + q[2][1] * v[1] + q[2][2] * v[2],
+        ]
+    };
+    let u_m_g = to_glob(qm, u_m_loc);
+    let th_m_g = to_glob(qm, th_m_loc);
+    // Rigid body: u_s_g = u_m_g + th_m_g x r, th_s_g = th_m_g
+    let cross_th_r = [
+        th_m_g[1] * r[2] - th_m_g[2] * r[1],
+        th_m_g[2] * r[0] - th_m_g[0] * r[2],
+        th_m_g[0] * r[1] - th_m_g[1] * r[0],
+    ];
+    let u_s_loc = to_loc(
+        qs,
+        [
+            u_m_g[0] + cross_th_r[0],
+            u_m_g[1] + cross_th_r[1],
+            u_m_g[2] + cross_th_r[2],
+        ],
+    );
+    let th_s_loc = to_loc(qs, th_m_g);
+
+    let cs_b = case_b.constraint_sets.values().next().unwrap();
+    let rbe_rows: Vec<_> = cs_b
+        .mpc_rows()
+        .filter(|row| row.label.as_deref() == Some("RBE2:9"))
+        .collect();
+    assert_eq!(rbe_rows.len(), 6);
+    for row in rbe_rows {
+        let mut res = 0.0;
+        for t in &row.terms {
+            assert!(t.coeff.abs() > 1e-15, "near-zero coeff should be dropped");
+            let val = if t.node == m_id {
+                match t.dof {
+                    DofKind::Tx => u_m_loc[0],
+                    DofKind::Ty => u_m_loc[1],
+                    DofKind::Tz => u_m_loc[2],
+                    DofKind::Rx => th_m_loc[0],
+                    DofKind::Ry => th_m_loc[1],
+                    DofKind::Rz => th_m_loc[2],
+                    _ => 0.0,
+                }
+            } else {
+                assert_eq!(t.node, s_id);
+                match t.dof {
+                    DofKind::Tx => u_s_loc[0],
+                    DofKind::Ty => u_s_loc[1],
+                    DofKind::Tz => u_s_loc[2],
+                    DofKind::Rx => th_s_loc[0],
+                    DofKind::Ry => th_s_loc[1],
+                    DofKind::Rz => th_s_loc[2],
+                    _ => 0.0,
+                }
+            };
+            res += t.coeff * val;
+        }
+        assert!(
+            res.abs() < 1e-12,
+            "RBE2 kinematic residual too large ({res}) on row {:?}",
+            row
+        );
+    }
+}
+
+#[test]
+fn nastran_load_combo_preserves_shared_sid_direct_loads_and_rejects_self_cycle() {
+    // Repro of MYSTRAN `NAS S30 multiple custom texts.bdf` pattern:
+    // LOAD 1 references FORCE 2 AND four direct FORCE* cards ALSO carry SID=1.
+    // Overall scale S=2.0 on LOAD 1 must scale FORCE 2 ONLY, preserving direct FORCE* 1 unscaled!
+    let bdf = "\
+SOL 101
+CEND
+SPC = 1
+LOAD = 1
+BEGIN BULK
+GRID, 1, 0, 0.0, 0.0, 0.0
+GRID, 2, 0, 1.0, 0.0, 0.0
+GRID, 3, 0, 1.0, 1.0, 0.0
+GRID, 4, 0, 0.0, 1.0, 0.0
+CQUAD4, 1, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+2, , 0.0
+SPC, 1, 1, 12, 0.0
+FORCE, 2, 2, 0, 1.0, 1.0, 0.0, 0.0
+LOAD, 1, 2.0, 1.5, 2
+FORCE*                 1               3               0          1.0+00*
+*                 0.0+00          2.5-01          0.0+00
+FORCE*                 1               4               0          1.0+00*
+*                 0.0+00          2.5-01          0.0+00
+ENDDATA
+";
+    let (case, report) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("shared SID LOAD + direct FORCE* must merge cleanly");
+    assert!(report.can_solve());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("LOAD 1") && w.contains("shares SID")),
+        "expected shared-SID diagnostic warning, got: {:?}",
+        report.warnings
+    );
+
+    let ls = &case.load_sets[&1];
+    let n2 = case.mesh.external_ids.internal_node_id(2).unwrap();
+    let n3 = case.mesh.external_ids.internal_node_id(3).unwrap();
+    let n4 = case.mesh.external_ids.internal_node_id(4).unwrap();
+    let sum_dof = |node: NodeId, dof: DofKind| -> f64 {
+        ls.nodal_loads
+            .iter()
+            .filter(|l| l.node == node && l.dof == dof)
+            .map(|l| l.value)
+            .sum()
+    };
+    // Scaled LOAD component: 2.0 * 1.5 * 1.0 = 3.0 on node 2 Tx
+    assert!(approx_eq(sum_dof(n2, DofKind::Tx), 3.0, 1e-12));
+    // Direct FORCE* 1 preserved unscaled: 0.25 on nodes 3 & 4 Ty
+    assert!(approx_eq(sum_dof(n3, DofKind::Ty), 0.25, 1e-12));
+    assert!(approx_eq(sum_dof(n4, DofKind::Ty), 0.25, 1e-12));
+
+    // Self-referencing LOAD cycle MUST fail closed with DeckError::ParseError!
+    let bdf_cycle = bdf.replace("LOAD, 1, 2.0, 1.5, 2", "LOAD, 1, 1.0, 1.0, 1");
+    let err = NastranImporter
+        .import_str(&bdf_cycle, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, DeckError::ParseError { ref message, .. } if message.contains("cycle")),
+        "expected self-referencing LOAD cycle error, got: {err:?}"
+    );
+}
+
+#[test]
+fn empty_zero_node_or_zero_element_deck_rejected() {
+    // 1. Empty NASTRAN diagnostic deck (d01001a.inp pattern: 0 nodes, 0 elements)
+    let empty_bdf = "\
+SOL 1
+CEND
+SUBTITLE = EMPTY DIAGNOSTIC DECK
+ECHO = NONE
+BEGIN BULK
+ENDDATA
+";
+    let err = NastranImporter
+        .import_str(empty_bdf, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, DeckError::InvalidModel(ref m) if m.contains("empty mesh")),
+        "expected InvalidModel for 0-node/0-elem BDF, got: {err:?}"
+    );
+
+    // Inspect mode (`fail_on_unsupported_physics: false`) must STILL report can_solve=false & mesh_valid=false!
+    let inspect_opts = ImportOptions {
+        fail_on_unsupported_physics: false,
+        ..Default::default()
+    };
+    let (_case, rep) = NastranImporter.import_str(empty_bdf, &inspect_opts).unwrap();
+    assert!(!rep.can_solve());
+    assert!(!rep.mesh_quality.valid);
+
+    // 2. Nodes-only BDF (0 elements) also rejected!
+    let nodes_only = "SOL 101\nCEND\nBEGIN BULK\nGRID, 1, 0, 0., 0., 0.\nENDDATA\n";
+    let err2 = NastranImporter
+        .import_str(nodes_only, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err2, DeckError::InvalidModel(_)));
+
+    // 3. Empty Abaqus deck also rejected!
+    let empty_inp = "*HEADING\nEmpty Abaqus Model\n";
+    let err3 = AbaqusImporter
+        .import_str(empty_inp, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err3, DeckError::InvalidModel(_)));
+
+    // 4. `rdeck inspect` CLI on empty BDF MUST exit non-zero!
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_rdeck"));
+    let empty_path = std::env::temp_dir().join(format!(
+        "rustulation_empty_deck_{}.bdf",
+        std::process::id()
+    ));
+    std::fs::write(&empty_path, empty_bdf).unwrap();
+    let out = Command::new(&bin)
+        .args(["inspect", empty_path.to_str().unwrap(), "--format", "bdf"])
+        .output()
+        .expect("run rdeck inspect on empty deck");
+    let _ = std::fs::remove_file(&empty_path);
+    assert!(
+        !out.status.success(),
+        "rdeck inspect must reject empty 0-node/0-elem deck"
+    );
+}
+
+#[test]
+fn nastran_m0_non_physical_case_control_debug_and_params_respect_fail_closed() {
+    let bdf = "\
+SOL 101
+CEND
+ACCELERATION = ALL
+ACCE(PLOT) = ALL
+VELOCITY = ALL
+VELO(PRINT) = ALL
+DISPLACEMENTS = ALL
+MEFFMASS = ALL
+MPFACTOR = ALL
+OLOAD = ALL
+MPCFORCES = ALL
+MPCF = ALL
+ESE = ALL
+GPFORCE = ALL
+GPFO = ALL
+GPKE = ALL
+MAXMIN = ALL
+SDISPLACEMENT = ALL
+SVELOCITY = ALL
+SACCELERATION = ALL
+SUBCASE 1
+  SPC = 1
+  LOAD = 1
+BEGIN BULK
+DEBUG, 1, 0, 2, 0
+PARAM, SOLLIB, BANDED
+PARAM, SPARSTOR, SYM
+PARAM, EQCHECK, 1
+PARAM, BAILOUT, 0
+PARAM, PRTDOF, 1
+PARAM, PRTSTIFD, 1
+PARAM, PRTPHIXA, 1
+PARAM, PRTDLR, 1
+PARAM, PRTCGLTM, 1
+PARAM, PRTMASS, 1
+PARAM, PRTBGPDT, 1
+PARAM, PRTGOA, 1
+PARAM, PRTDISP, 1
+PARAM, PRTOUT, 1
+PARAM, POST, -1
+PARAM, POSTEXT, YES
+PARAM, NEWSEQ, -1
+PARAM, MAXRATIO, 1.0E7
+PARAM, OGEOM, NO
+PARAM, OUGCORD, BASIC
+PARAM, GRDPNT, 0
+PARAM, RCONDK, Y
+PARAM, USETPRT, 0
+GRID, 1, 0, 0.0, 0.0, 0.0
+GRID, 2, 0, 1.0, 0.0, 0.0
+GRID, 3, 0, 1.0, 1.0, 0.0
+GRID, 4, 0, 0.0, 1.0, 0.0
+CQUAD4, 1, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+5, , 0.3
+SPC1, 1, 12, 1, 4
+FORCE, 1, 2, 0, 10.0, 1.0, 0.0, 0.0
+ENDDATA
+";
+    let (_case, report) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("verified M0 non-physical cards must pass cleanly");
+    assert!(report.can_solve());
+    assert!(report.lossless);
+    assert_eq!(report.unsupported_physics_count, 0);
+    assert!(report.ignored_non_physical_count >= 40);
+
+    // Every physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
+    for bad_param in [
+        "PARAM, BAILOUT, -1",
+        "PARAM, AUTOSPC, YES",
+        "PARAM, K6ROT, 100.0",
+        "PARAM, WTMASS, 0.00259",
+        "PARAM, QUAD4TYP, MIN4",
+        "PARAM, COUPMASS, 1",
+    ] {
+        let mutated = bdf.replace("PARAM, BAILOUT, 0", bad_param);
+        let err = NastranImporter
+            .import_str(&mutated, &ImportOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+            "expected Fail-Closed UnsupportedPhysicsBlocked for `{bad_param}`, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn nastran_lexer_expands_8_column_tabs_and_embedded_float_whitespace() {
+    // 1. Direct float parser checks for Fortran/NASTRAN embedded whitespace.
+    assert!(approx_eq(parse_nastran_f64("10.4  +6").unwrap(), 10.4e6, 1.0));
+    assert!(approx_eq(parse_nastran_f64("1.6  E7").unwrap(), 1.6e7, 1.0));
+    assert!(approx_eq(parse_nastran_f64("12.5 E-6").unwrap(), 12.5e-6, 1e-18));
+    assert!(approx_eq(parse_nastran_f64("- 1.0").unwrap(), -1.0, 1e-15));
+    assert!(approx_eq(parse_nastran_f64("1.0 + 3").unwrap(), 1000.0, 1e-12));
+    assert!(approx_eq(parse_nastran_f64(".2523 -3").unwrap(), 0.2523e-3, 1e-18));
+    // Distinct space-separated numbers must STILL fail cleanly!
+    assert!(parse_nastran_f64("1 2").is_err());
+    assert!(parse_nastran_f64("0.0  0.0  0.0").is_err());
+
+    // 2. Full BDF with 8-column tabs in GRID, CQUAD4, PSHELL, MAT1, SPC1, and leading-tab continuation!
+    let bdf = concat!(
+        "SOL 101\n",
+        "CEND\n",
+        "SPC = 10\n",
+        "BEGIN BULK\n",
+        "GRID     1               0.\t0.\t0.\n",
+        "GRID     2               1.\t0.\t0.\n",
+        "GRID     3               1.\t1.\t0.\n",
+        "GRID     4              -0.\t1.\t0.\n",
+        "CQUAD4\t 1\t 1\t 1\t 2\t 3\t 4\n",
+        "PSHELL\t1\t1\t0.5\n",
+        "MAT1     1      10.4  +6        .3\t0.01\n",
+        "SPC1\t    10\t 12\t   1\t   4\n",
+        "ENDDATA\n",
+    );
+    let (case, rep) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("tab-expanded BDF with embedded float spaces should parse cleanly");
+    assert!(rep.can_solve());
+    assert!(rep.mesh_quality.valid);
+    assert_eq!(case.mesh.num_nodes(), 4);
+    assert_eq!(case.mesh.num_elements(), 1);
+    let mat = case.materials.values().next().unwrap();
+    assert!(approx_eq(mat.params["E"], 10.4e6, 1.0));
+    assert!(approx_eq(mat.params["nu"], 0.3, 1e-12));
+    assert!(approx_eq(mat.params["rho"], 0.01, 1e-12));
+
+    // Leading-tab continuation on a 10-node CTETRA (cols 0..8 blank after 8-col tab expansion).
+    let bdf_tab_cont = concat!(
+        "SOL 101\nCEND\nBEGIN BULK\n",
+        "GRID    1               0.      0.      0.\n",
+        "GRID    2               1.      0.      0.\n",
+        "GRID    3               0.      1.      0.\n",
+        "GRID    4               0.      0.      1.\n",
+        "GRID    5               .5      0.      0.\n",
+        "GRID    6               .5      .5      0.\n",
+        "GRID    7               0.      .5      0.\n",
+        "GRID    8               0.      0.      .5\n",
+        "GRID    9               .5      0.      .5\n",
+        "GRID    10              0.      .5      .5\n",
+        "CTETRA  1       1       1       2       3       4       5       6\n",
+        "\t7\t8\t9\t10\n",
+        "PSOLID  1       1\n",
+        "MAT1    1       1.6  E7         .35\n",
+        "ENDDATA\n",
+    );
+    let (case_tet, rep_tet) = NastranImporter
+        .import_str(bdf_tab_cont, &ImportOptions::default())
+        .expect("leading-tab continuation line should assemble cleanly");
+    assert!(rep_tet.mesh_quality.valid);
+    assert_eq!(case_tet.mesh.blocks[0].cell_type, CellType::Tet10);
+}
+
+#[test]
+fn nastran_thru_and_by_ranges_in_spc1_rbe2_pload4_and_case_set() {
+    // Tests:
+    // - Case Control `SET 10 = 1 THRU 12 BY 2`
+    // - `SPC1` with packed single-field `"1 THRU 4"` AND `THRU ... BY 2`
+    // - `RBE2` with `THRU ... BY 2`
+    // - `PLOAD4` Format 2 (`THRU EID2`) on 3D solids (valid) and 2D shells (Fail-Closed, not PARSE_ERROR)
+    let bdf = "\
+SOL 101
+CEND
+SET 10 = 1 THRU 12 BY 2
+SUBCASE 1
+  SPC = 1
+  LOAD = 1
+SUBCASE 2
+  SPC = 2
+  LOAD = 1
+BEGIN BULK
+GRID,  1, 0, 0.0, 0.0, 0.0
+GRID,  2, 0, 1.0, 0.0, 0.0
+GRID,  3, 0, 1.0, 1.0, 0.0
+GRID,  4, 0, 0.0, 1.0, 0.0
+GRID,  5, 0, 0.0, 0.0, 1.0
+GRID,  6, 0, 1.0, 0.0, 1.0
+GRID,  7, 0, 1.0, 1.0, 1.0
+GRID,  8, 0, 0.0, 1.0, 1.0
+GRID,  9, 0, 2.0, 0.0, 0.0
+GRID, 10, 0, 2.0, 1.0, 0.0
+GRID, 11, 0, 2.0, 0.0, 1.0
+GRID, 12, 0, 2.0, 1.0, 1.0
+GRID, 99, 0, 1.5, 0.5, 1.5
+CHEXA, 1, 1, 1, 2, 3, 4, 5, 6, +H1
++H1, 7, 8
+CHEXA, 2, 1, 2, 9, 10, 3, 6, 11, +H2
++H2, 12, 7
+PSOLID, 1, 1
+MAT1, 1, 1.0+6, , 0.25
+$ Packed single-field `1 THRU 4` (as in NASTRAN-95 t01341a.inp)
+SPC1, 1, 123, 1 THRU 4
+$ Multi-term THRU ... BY ... (nodes 1, 3, 5, 7 + single node 9)
+SPC1, 2, 12, 1, THRU, 8, BY, 2, 9
+$ RBE2 using THRU ... BY ... (slaves 6, 8, 10, 12)
+RBE2, 50, 99, 123, 6, THRU, 12, BY, 2
+$ PLOAD4 Format 2 THRU across CHEXA 1..=2
+PLOAD4, 1, 1, 25.0, , , , THRU, 2
+ENDDATA
+";
+    let (case, rep) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("THRU/BY in SPC1, RBE2, PLOAD4, and SET should parse cleanly");
+    assert!(rep.can_solve());
+    assert!(rep.mesh_quality.valid);
+
+    let cases = match &case.analysis {
+        AnalysisSequence::IndependentCases(v) => v,
+        _ => panic!("expected IndependentCases"),
+    };
+    let cs1 = &case.constraint_sets[&cases[0].constraint_set_id.unwrap()];
+    // SPC1 1: nodes 1..=4 * 3 DOFs = 12 support rows
+    assert_eq!(cs1.support_rows().count(), 12);
+    // RBE2 50: slaves {6, 8, 10, 12} * 3 DOFs = 12 MPC rows
+    assert_eq!(cs1.mpc_rows().count(), 12);
+
+    let cs2 = &case.constraint_sets[&cases[1].constraint_set_id.unwrap()];
+    // SPC1 2: nodes {1, 3, 5, 7, 9} * 2 DOFs = 10 support rows
+    assert_eq!(cs2.support_rows().count(), 10);
+
+    // PLOAD4 Format 2 expanded to both CHEXA 1 and CHEXA 2 -> 2 surface tractions!
+    assert_eq!(case.load_sets[&1].tractions.len(), 2);
+
+    // PLOAD4 Format 2 THRU on 2D CQUAD4 must Fail-Closed as UnsupportedPhysics (NOT PARSE_ERROR!)
+    let bdf_2d_thru = "\
+SOL 101
+CEND
+LOAD = 1
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 1., 1., 0.
+GRID, 4, 0, 0., 1., 0.
+GRID, 5, 0, 2., 0., 0.
+GRID, 6, 0, 2., 1., 0.
+CQUAD4, 1, 1, 1, 2, 3, 4
+CQUAD4, 2, 1, 2, 5, 6, 3
+PSHELL, 1, 1, 1.0
+MAT1, 1, 1.0+5, , 0.3
+PLOAD4, 1, 1, 10.0, , , , THRU, 2
+ENDDATA
+";
+    let err = NastranImporter
+        .import_str(bdf_2d_thru, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+        "expected Fail-Closed UnsupportedPhysicsBlocked for 2D PLOAD4 THRU, got: {err:?}"
+    );
+}
+
+#[test]
+fn nastran_single_constant_mat1_parses_and_fails_closed_for_continuum() {
+    // 1. E-only MAT1 (MID=2) and G-only MAT1 (MID=3) NOT used by 2D/3D continuum -> parse cleanly without PARSE_ERROR!
+    let bdf_ok = "\
+SOL 101
+CEND
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 1., 1., 0.
+GRID, 4, 0, 0., 1., 0.
+CQUAD4, 1, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+5, , 0.3
+MAT1, 2, 30.0+6
+MAT1, 3, , 12.0+6
+ENDDATA
+";
+    let (case, rep) = NastranImporter
+        .import_str(bdf_ok, &ImportOptions::default())
+        .expect("unused/1D single-constant MAT1 must parse without PARSE_ERROR");
+    assert!(rep.can_solve());
+    let m2 = &case.materials[&kits::variational::MaterialId(2)];
+    assert!(approx_eq(m2.params["E"], 30.0e6, 1.0));
+    assert!(!m2.params.contains_key("nu"), "must NOT fabricate nu for E-only MAT1");
+    let m3 = &case.materials[&kits::variational::MaterialId(3)];
+    assert!(approx_eq(m3.params["G"], 12.0e6, 1.0));
+    assert!(!m3.params.contains_key("nu"), "must NOT fabricate nu for G-only MAT1");
+
+    // 2. E-only MAT1 used by PSOLID -> MUST fail closed as UnsupportedPhysics (NOT PARSE_ERROR, NOT fabricated nu!)
+    let bdf_solid_e_only = "\
+SOL 101
+CEND
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 0., 1., 0.
+GRID, 4, 0, 0., 0., 1.
+CTETRA, 1, 1, 1, 2, 3, 4
+PSOLID, 1, 1
+MAT1, 1, 30.0+6
+ENDDATA
+";
+    let err_e = NastranImporter
+        .import_str(bdf_solid_e_only, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err_e, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+        "expected UnsupportedPhysicsBlocked for E-only MAT1 on PSOLID, got: {err_e:?}"
+    );
+
+    // 3. G-only MAT1 used by PSHELL -> MUST fail closed as UnsupportedPhysics!
+    let bdf_shell_g_only = bdf_ok.replace("PSHELL, 1, 1, 1.0", "PSHELL, 1, 3, 1.0");
+    let err_g = NastranImporter
+        .import_str(&bdf_shell_g_only, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err_g, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+        "expected UnsupportedPhysicsBlocked for G-only MAT1 on PSHELL, got: {err_g:?}"
+    );
+}
+
+#[test]
+fn nastran_omitted_midside_nodes_on_cquad8_and_ctetra() {
+    // 1. 4-node CQUAD8 (all midside nodes omitted) maps cleanly to Quad4!
+    let bdf_q8_4 = "\
+SOL 101
+CEND
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 1., 1., 0.
+GRID, 4, 0, 0., 1., 0.
+CQUAD8, 181, 1, 1, 2, 3, 4
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+5, , 0.3
+ENDDATA
+";
+    let (case_q4, rep_q4) = NastranImporter
+        .import_str(bdf_q8_4, &ImportOptions::default())
+        .expect("4-node CQUAD8 must map cleanly to Quad4");
+    assert!(rep_q4.can_solve());
+    assert!(rep_q4.mesh_quality.valid);
+    assert_eq!(case_q4.mesh.blocks[0].cell_type, CellType::Quad4);
+
+    // 2. 7-node CQUAD8 (partially omitted midside node) -> Fail-Closed UnsupportedPhysics (NOT PARSE_ERROR!)
+    let bdf_q8_7 = "\
+SOL 101
+CEND
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 1., 1., 0.
+GRID, 4, 0, 0., 1., 0.
+GRID, 5, 0, 0.5, 0., 0.
+GRID, 7, 0, 0.5, 1., 0.
+GRID, 8, 0, 0., 0.5, 0.
+CQUAD8, 2, 1, 1, 2, 3, 4, 5, , +Q8
++Q8, 7, 8
+PSHELL, 1, 1, 1.0
+MAT1, 1, 2.0+5, , 0.3
+ENDDATA
+";
+    let err_q8_7 = NastranImporter
+        .import_str(bdf_q8_7, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err_q8_7, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+        "expected Fail-Closed UnsupportedPhysicsBlocked for 7-node CQUAD8, got: {err_q8_7:?}"
+    );
+
+    // 3. 9-node CTETRA (partially omitted midside node) -> Fail-Closed UnsupportedPhysics (NOT PARSE_ERROR!)
+    let bdf_tet9 = "\
+SOL 101
+CEND
+BEGIN BULK
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 0., 1., 0.
+GRID, 4, 0, 0., 0., 1.
+GRID, 5, 0, .5, 0., 0.
+GRID, 6, 0, .5, .5, 0.
+GRID, 8, 0, 0., 0., .5
+GRID, 9, 0, .5, 0., .5
+GRID, 10, 0, 0., .5, .5
+CTETRA, 646, 1, 1, 2, 3, 4, 5, 6, +T1
++T1, , 8, 9, 10
+PSOLID, 1, 1
+MAT1, 1, 2.0+5, , 0.3
+ENDDATA
+";
+    let err_tet9 = NastranImporter
+        .import_str(bdf_tet9, &ImportOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err_tet9, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }),
+        "expected Fail-Closed UnsupportedPhysicsBlocked for 9-node CTETRA, got: {err_tet9:?}"
+    );
+}
+

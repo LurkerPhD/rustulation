@@ -1423,6 +1423,25 @@ fn build_abaqus_case_ir(
         report.mesh_quality = inspect_mesh_quality(&case.mesh);
     }
 
+    if case.mesh.num_nodes() == 0 || case.mesh.num_elements() == 0 {
+        report.mesh_quality.num_nodes = case.mesh.num_nodes();
+        report.mesh_quality.num_elements = case.mesh.num_elements();
+        report.mesh_quality.valid = false;
+        if report.accepted_downgrades.is_empty() && options.fail_on_unsupported_physics {
+            return Err(DeckError::InvalidModel(format!(
+                "Deck contains an empty mesh (nodes={}, elements={}); at least 1 node and 1 element are required",
+                case.mesh.num_nodes(),
+                case.mesh.num_elements()
+            )));
+        }
+        report.blocked_by_unsupported_physics = true;
+        report.warnings.push(format!(
+            "Empty mesh cannot be solved (nodes={}, elements={})",
+            case.mesh.num_nodes(),
+            case.mesh.num_elements()
+        ));
+    }
+
     Ok((case, report))
 }
 
