@@ -947,6 +947,7 @@ fn factorize_shifted_matrix(
             thread_budget: config.thread_budget,
             supernodal_mode: SupernodalMode::Auto,
             symmetry_tol: config.symmetry_tol,
+            ..FaerLltConfig::default()
         })?;
         if let Ok(sym) = llt.analyze_typed(&pat, pv) {
             if let Ok(num) = llt.factorize_typed(&sym, a_sigma_general, nv) {
@@ -960,6 +961,7 @@ fn factorize_shifted_matrix(
         thread_budget: config.thread_budget,
         supernodal_mode: SupernodalMode::Auto,
         singularity_residual_tol: 1e-6,
+        ..FaerLuConfig::default()
     })?;
     let sym = lu.analyze_typed(&pat, pv)?;
     let num = lu.factorize_typed(&sym, a_sigma_general, nv)?;
@@ -1047,6 +1049,7 @@ impl<'a> ShiftInvertOperator<'a> {
                     thread_budget: config.thread_budget,
                     supernodal_mode: SupernodalMode::Auto,
                     symmetry_tol: config.symmetry_tol,
+                    ..FaerLltConfig::default()
                 })?;
                 let pat = a_sigma.pattern();
                 let vc = VersionChain::new();

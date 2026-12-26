@@ -22,7 +22,7 @@ use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use kits::algebra::{LinearOperator, Preconditioner};
 
 /// Canonical plugin slot name for orthogonal preconditioners.
-pub const PRECOND_SLOT: &str = "preconditioner";
+pub use crate::PRECOND_SLOT;
 
 pub const PRECOND_JACOBI_ID: &str = "precond.jacobi";
 pub const PRECOND_IC0_ID: &str = "precond.ic0";

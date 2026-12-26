@@ -40,6 +40,7 @@ use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
 use kits::variational::system::linear_backward_error;
 use serde::{Deserialize, Serialize};
 
+use crate::ooc::{validate_ooc_scratch_dir, SolverResourceConfig};
 use crate::SolveStats;
 
 /// Canonical plugin identifier for the `faer` sparse Cholesky (`LL^T`) direct solver.
@@ -81,6 +82,9 @@ pub struct FaerLltConfig {
     /// Symmetry check tolerance `|A_ij - A_ji| <= tol * (1 + max(|A_ij|, |A_ji|))`
     /// applied to `MatrixStorage::General` matrices.
     pub symmetry_tol: f64,
+    /// Resource and Out-of-Core (OOC) scratch-directory passthrough configuration.
+    #[serde(default)]
+    pub resources: SolverResourceConfig,
 }
 
 impl Default for FaerLltConfig {
@@ -90,6 +94,7 @@ impl Default for FaerLltConfig {
             thread_budget: 1,
             supernodal_mode: SupernodalMode::Auto,
             symmetry_tol: 1e-12,
+            resources: SolverResourceConfig::default(),
         }
     }
 }
@@ -113,6 +118,7 @@ impl FaerLltConfig {
                 ),
             ));
         }
+        let _ = validate_ooc_scratch_dir(&self.resources)?;
         Ok(())
     }
 
@@ -145,7 +151,16 @@ pub fn faer_llt_descriptor() -> PluginDescriptor {
                 "enum": ["Auto", "ForceSimplicial", "ForceSupernodal"],
                 "default": "Auto"
             },
-            "symmetry_tol": { "type": "number", "minimum": 0.0, "default": 1e-12 }
+            "symmetry_tol": { "type": "number", "minimum": 0.0, "default": 1e-12 },
+            "resources": {
+                "type": "object",
+                "properties": {
+                    "scratch_dir": { "type": ["string", "null"], "default": null },
+                    "ooc_memory_mb": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                    "allow_ooc": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }
         },
         "additionalProperties": false
     });

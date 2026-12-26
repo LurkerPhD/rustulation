@@ -15,7 +15,13 @@ use kernel::plugin::{PluginDescriptor, PluginRegistry};
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
+/// Canonical plugin slot name for orthogonal preconditioners.
+pub const PRECOND_SLOT: &str = "preconditioner";
+
+pub mod amg;
 pub mod nonlinear;
+pub mod ooc;
+pub mod partition;
 pub mod passes;
 pub mod spc;
 
@@ -37,6 +43,9 @@ pub mod precond;
 #[cfg(feature = "backend-krylov")]
 pub mod krylov;
 
+pub use amg::{
+    amg_precond_descriptor, AmgConfig, AmgPrecondPlugin, AmgSmoother, PRECOND_AMG_ID,
+};
 pub use nonlinear::{
     estimate_convergence_orders, modified_newton_solver_descriptor, newton_solver_descriptor,
     step_increment, step_iteration, CutbackConfig, FullNewtonSolver, IncrementRecord,
@@ -44,6 +53,12 @@ pub use nonlinear::{
     LineSearchConfig, ModifiedNewtonSolver, NewtonConfig, NewtonMethod, NonlinearEvaluator,
     StepOutcome, StepStats, TrialEvaluation, NONLINEAR_MODIFIED_NEWTON_ID, NONLINEAR_NEWTON_ID,
     NONLINEAR_SOLVER_SLOT,
+};
+pub use ooc::{validate_ooc_scratch_dir, SolverResourceConfig};
+pub use partition::{
+    adjacency_from_csc, distributed_pcg, distributed_spmv, exchange_halo,
+    expand_nodal_partition_to_dofs, partition_graph_rcb, DistributedCscMatrix,
+    DistributedPreconditioner, HaloSchedule, MockMultiRankComm, PartitionMap,
 };
 pub use passes::{
     auto_spc_descriptor, equilibration_scaling_descriptor, expand_symmetry_descriptor,
@@ -91,7 +106,6 @@ pub use faer_lu::{
 pub use precond::{
     ic0_precond_descriptor, ilu0_precond_descriptor, jacobi_precond_descriptor, Ic0PrecondPlugin,
     Ilu0PrecondPlugin, JacobiPrecondPlugin, PRECOND_IC0_ID, PRECOND_ILU0_ID, PRECOND_JACOBI_ID,
-    PRECOND_SLOT,
 };
 
 #[cfg(feature = "backend-krylov")]
@@ -135,6 +149,7 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         verify_matrix_descriptor(),
         newton_solver_descriptor(),
         modified_newton_solver_descriptor(),
+        amg_precond_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]

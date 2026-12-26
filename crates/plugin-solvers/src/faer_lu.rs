@@ -39,6 +39,7 @@ use kits::variational::system::linear_backward_error;
 use serde::{Deserialize, Serialize};
 
 use crate::faer_llt::{SupernodalMode, LINEAR_SOLVER_SLOT};
+use crate::ooc::{validate_ooc_scratch_dir, SolverResourceConfig};
 use crate::passes::PASS_EXPAND_SYMMETRY_ID;
 use crate::SolveStats;
 
@@ -58,6 +59,9 @@ pub struct FaerLuConfig {
     /// Matrices whose probe backward error exceeds this threshold are reported via
     /// `RuntimeNumericalDiagnostic::SingularFactorSuspected`.
     pub singularity_residual_tol: f64,
+    /// Resource and Out-of-Core (OOC) scratch-directory passthrough configuration.
+    #[serde(default)]
+    pub resources: SolverResourceConfig,
 }
 
 impl Default for FaerLuConfig {
@@ -67,6 +71,7 @@ impl Default for FaerLuConfig {
             thread_budget: 1,
             supernodal_mode: SupernodalMode::Auto,
             singularity_residual_tol: 1e-6,
+            resources: SolverResourceConfig::default(),
         }
     }
 }
@@ -90,6 +95,7 @@ impl FaerLuConfig {
                 ),
             ));
         }
+        let _ = validate_ooc_scratch_dir(&self.resources)?;
         Ok(())
     }
 
@@ -122,7 +128,16 @@ pub fn faer_lu_descriptor() -> PluginDescriptor {
                 "enum": ["Auto", "ForceSimplicial", "ForceSupernodal"],
                 "default": "Auto"
             },
-            "singularity_residual_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-6 }
+            "singularity_residual_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-6 },
+            "resources": {
+                "type": "object",
+                "properties": {
+                    "scratch_dir": { "type": ["string", "null"], "default": null },
+                    "ooc_memory_mb": { "type": ["integer", "null"], "minimum": 1, "default": null },
+                    "allow_ooc": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }
         },
         "additionalProperties": false
     });
