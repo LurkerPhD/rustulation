@@ -1,0 +1,1737 @@
+//! 3D 6-DOF linear & quadratic bending shell element formulations:
+//! - `Quad4`: MITC4 (Bathe & Dvorkin 1985) Mindlin-Reissner / Kirchhoff shell with Hughes-Brezzi
+//!   relative drilling stabilization (`PARAM,K6ROT`) and exact rigid-link warping & `ZOFFS` projection.
+//! - `Tri3`: DKT (Batoz, Bathe & Ho 1980) Kirchhoff / DST (Batoz & Lardeur 1989) Mindlin-Reissner
+//!   shell with CST membrane, exact 3-point relative drilling stabilization, and `ZOFFS` projection.
+//! - `Quad8`: 8-node Mindlin-Reissner serendipity shell (3×3 membrane/bending/drilling + 2×2
+//!   reduced transverse shear) with rigid-link warping & `ZOFFS` projection.
+//!
+//! ## Right-Hand Rule Rotation & Strain Convention
+//! In each element's local orthonormal right-handed frame `(e1, e2, e3)` (`e1 × e2 = e3`):
+//! - Nodal DOFs: `[u, v, w, θ_x, θ_y, θ_z]` (local `[Tx, Ty, Tz, Rx, Ry, Rz]`).
+//! - Kinematics: `u(z) = u_0 + z θ_y`, `v(z) = v_0 - z θ_x`, `w(z) = w_0`.
+//! - Membrane strain: `ε_m = [u_0,x, v_0,y, u_0,y + v_0,x]^T`.
+//! - Curvature: `κ = [θ_y,x, -θ_x,y, θ_y,y - θ_x,x]^T` so `ε(z) = ε_m + z κ`.
+//! - Transverse shear: `γ = [w,x + θ_y, w,y - θ_x]^T`.
+//! - Relative drilling rotation: `ω_drill = θ_z - 0.5 * (v_0,x - u_0,y)`.
+
+use kernel::telemetry::KernelResult;
+use kits::continuum::{EngineeringStrain, Stress};
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
+use kits::variational::ElemId;
+
+use crate::quad4::{quad4_shape, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS};
+use crate::quad8::{quad8_shape, QUAD8_GAUSS_POINTS, QUAD8_GAUSS_WEIGHTS};
+
+const DEGENERATE_SHELL_TOL: f64 = 1e-15;
+
+/// 3-point symmetric Gauss quadrature on the reference triangle `(L1, L2)` with `L0 = 1 - L1 - L2`.
+/// Weights sum to `1.0` (multiply by element area `A` when integrating).
+const TRI_GAUSS_3PT: [(f64, f64, f64); 3] = [
+    (1.0 / 6.0, 1.0 / 6.0, 1.0 / 3.0),
+    (2.0 / 3.0, 1.0 / 6.0, 1.0 / 3.0),
+    (1.0 / 6.0, 2.0 / 3.0, 1.0 / 3.0),
+];
+
+/// Orthonormal local coordinate frame `(e1, e2, e3)` of a 3D shell element.
+#[derive(Debug, Clone, Copy)]
+pub struct ShellFrame {
+    pub origin: [f64; 3],
+    /// Local basis vectors `[e1, e2, e3]` expressed in global Cartesian coordinates.
+    pub basis: [[f64; 3]; 3],
+}
+
+impl ShellFrame {
+    /// Projects a global 3D point into local `(x, y, z)` coordinates relative to `origin`.
+    #[inline]
+    pub fn project_point(&self, p: [f64; 3]) -> [f64; 3] {
+        let d = [
+            p[0] - self.origin[0],
+            p[1] - self.origin[1],
+            p[2] - self.origin[2],
+        ];
+        [
+            dot3(d, self.basis[0]),
+            dot3(d, self.basis[1]),
+            dot3(d, self.basis[2]),
+        ]
+    }
+
+    /// Transforms a 3D vector from local `(e1, e2, e3)` to global Cartesian (`v_glob = Q * v_loc`).
+    #[inline]
+    pub fn local_to_global_vec(&self, v_loc: [f64; 3]) -> [f64; 3] {
+        [
+            self.basis[0][0] * v_loc[0]
+                + self.basis[1][0] * v_loc[1]
+                + self.basis[2][0] * v_loc[2],
+            self.basis[0][1] * v_loc[0]
+                + self.basis[1][1] * v_loc[1]
+                + self.basis[2][1] * v_loc[2],
+            self.basis[0][2] * v_loc[0]
+                + self.basis[1][2] * v_loc[1]
+                + self.basis[2][2] * v_loc[2],
+        ]
+    }
+
+    /// Transforms a 3D vector from global Cartesian to local `(e1, e2, e3)` (`v_loc = Q^T * v_glob`).
+    #[inline]
+    pub fn global_to_local_vec(&self, v_glob: [f64; 3]) -> [f64; 3] {
+        [
+            dot3(self.basis[0], v_glob),
+            dot3(self.basis[1], v_glob),
+            dot3(self.basis[2], v_glob),
+        ]
+    }
+
+    /// Rotates a symmetric 3×3 tensor from local `(e1, e2, e3)` to global Cartesian (`Q * S_loc * Q^T`).
+    pub fn rotate_sym_tensor_to_global(&self, s_loc: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        // Q[i][a] = basis[a][i]
+        let mut tmp = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for b in 0..3 {
+                let mut acc = 0.0;
+                for a in 0..3 {
+                    acc += self.basis[a][i] * s_loc[a][b];
+                }
+                tmp[i][b] = acc;
+            }
+        }
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut acc = 0.0;
+                for b in 0..3 {
+                    acc += tmp[i][b] * self.basis[b][j];
+                }
+                out[i][j] = acc;
+            }
+        }
+        out
+    }
+}
+
+/// Precomputed section constitutive matrices and parameters for a `SectionSpec::Shell` block.
+#[derive(Debug, Clone, Copy)]
+pub struct ShellConstitutive {
+    pub thickness: f64,
+    pub has_membrane: bool,
+    pub has_bending: bool,
+    /// Plane-stress 3×3 material matrix for membrane (`MID1`), or zero if membrane disabled.
+    pub c_m: [[f64; 3]; 3],
+    /// Integrated membrane stiffness `D_m = T * C_m`.
+    pub d_m: [[f64; 3]; 3],
+    /// Plane-stress 3×3 material matrix for bending (`MID2`), or zero if bending disabled.
+    pub c_b: [[f64; 3]; 3],
+    /// Integrated bending stiffness `D_b = (12I/T^3) * (T^3/12) * C_b`.
+    pub d_b: [[f64; 3]; 3],
+    /// Mindlin-Reissner integrated transverse shear stiffness `D_s = (TS/T) * T * G_3 * I_2`.
+    /// `None` indicates Kirchhoff thin-plate limit (`MID3` blank).
+    pub d_s: Option<[[f64; 2]; 2]>,
+    /// Reference shear modulus `G` (from `MID1`, else `MID2`) for drilling / Kirchhoff scaling.
+    pub g_ref: f64,
+    /// Drilling penalty scale factor (`PARAM,K6ROT`, default `100.0`).
+    pub k6rot: f64,
+    /// Bottom fiber coordinate `z1` (default `-T/2`).
+    pub z1: f64,
+    /// Top fiber coordinate `z2` (default `+T/2`).
+    pub z2: f64,
+    /// Mid-surface normal offset `ZOFFS` along `+e3` (default `0.0`).
+    pub z_offset: f64,
+}
+
+impl ShellConstitutive {
+    /// Drilling penalty coefficient `α_d` (energy per unit area per rad^2).
+    ///
+    /// Uses MSC NASTRAN / Hughes-Brezzi scaling `k6rot * 1e-6 * G_ref * T` when membrane stiffness
+    /// and `k6rot > 0` are active; zero when `k6rot == 0` or membrane is disabled.
+    #[inline]
+    pub fn drilling_alpha(&self) -> f64 {
+        if self.has_membrane && self.k6rot > 0.0 && self.g_ref > 0.0 {
+            self.k6rot * 1e-3 * self.g_ref * self.thickness
+        } else {
+            0.0
+        }
+    }
+
+    /// Effective 2×2 transverse shear stiffness for MITC4 / Quad8 Mindlin elements.
+    ///
+    /// When `MID3` is specified (`d_s: Some(ds)`), returns `ds` directly.
+    /// When `MID3` is blank (`d_s: None`, Kirchhoff thin-plate limit), uses aspect-ratio-adaptive
+    /// shear stiffness `G_eff * T * I_2` with `G_eff = (5/6) * G_ref * (1 + 1000 * (T / h)^2)`:
+    /// - Thin plates (`T / h << 1`): `G_eff ≈ (5/6) G_ref` (zero locking, zero ill-conditioning,
+    ///   and shear deflection is already `O((T/L)^2) < 1e-4`).
+    /// - Thick plates (`T / h ~ 0.2..1.0`): suppresses transverse shear deformation to the
+    ///   Kirchhoff limit while keeping `K_s / K_b` well-conditioned.
+    #[inline]
+    pub fn effective_mindlin_ds(&self, area: f64) -> [[f64; 2]; 2] {
+        if let Some(ds) = self.d_s {
+            return ds;
+        }
+        if !self.has_bending {
+            return [[0.0; 2]; 2];
+        }
+        let h2 = area.max(1e-30);
+        let t_over_h_sq = (self.thickness * self.thickness) / h2;
+        let factor = (1.0 + 1000.0 * t_over_h_sq).min(1e4);
+        let ks = (5.0 / 6.0) * self.g_ref * self.thickness * factor;
+        [[ks, 0.0], [0.0, ks]]
+    }
+}
+
+/// Geometry of a `Tri3` shell element in its local orthonormal frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Tri3ShellGeometry {
+    pub frame: ShellFrame,
+    pub local_xy: [[f64; 2]; 3],
+    pub area: f64,
+    pub elem_id: Option<ElemId>,
+    pub external_elem_id: Option<i64>,
+}
+
+/// Geometry of a `Quad4` shell element in its local orthonormal mean-plane frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Quad4ShellGeometry {
+    pub frame: ShellFrame,
+    pub local_xy: [[f64; 2]; 4],
+    /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for rigid-link projection.
+    pub local_z: [f64; 4],
+    pub area: f64,
+    pub elem_id: Option<ElemId>,
+    pub external_elem_id: Option<i64>,
+}
+
+/// Geometry of a `Quad8` shell element in its local orthonormal mean-plane frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Quad8ShellGeometry {
+    pub frame: ShellFrame,
+    pub local_xy: [[f64; 2]; 8],
+    /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for rigid-link projection.
+    pub local_z: [f64; 8],
+    pub area: f64,
+    pub elem_id: Option<ElemId>,
+    pub external_elem_id: Option<i64>,
+}
+
+/// Builds the local orthonormal shell frame and planar coordinates for a `Tri3` element.
+pub fn tri3_shell_geometry(
+    coords: &[[f64; 3]; 3],
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> KernelResult<Tri3ShellGeometry> {
+    let origin = [
+        (coords[0][0] + coords[1][0] + coords[2][0]) / 3.0,
+        (coords[0][1] + coords[1][1] + coords[2][1]) / 3.0,
+        (coords[0][2] + coords[1][2] + coords[2][2]) / 3.0,
+    ];
+    let v1 = sub3(coords[1], coords[0]);
+    let v2 = sub3(coords[2], coords[0]);
+    let normal_raw = cross3(v1, v2);
+    let two_area = norm3(normal_raw);
+    if !two_area.is_finite() || two_area <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Tri3 shell element (zero area or collinear nodes)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e3 = scale3(normal_raw, 1.0 / two_area);
+    let len1 = norm3(v1);
+    if !len1.is_finite() || len1 <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Tri3 shell element (zero-length edge 0-1)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e1 = scale3(v1, 1.0 / len1);
+    let e2 = cross3(e3, e1);
+    let frame = ShellFrame {
+        origin,
+        basis: [e1, e2, e3],
+    };
+    let mut local_xy = [[0.0; 2]; 3];
+    for a in 0..3 {
+        let p = frame.project_point(coords[a]);
+        local_xy[a] = [p[0], p[1]];
+    }
+    Ok(Tri3ShellGeometry {
+        frame,
+        local_xy,
+        area: 0.5 * two_area,
+        elem_id,
+        external_elem_id,
+    })
+}
+
+/// Builds the local orthonormal mean-plane shell frame and projected coordinates for a `Quad4` element.
+pub fn quad4_shell_geometry(
+    coords: &[[f64; 3]; 4],
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> KernelResult<Quad4ShellGeometry> {
+    let origin = [
+        0.25 * (coords[0][0] + coords[1][0] + coords[2][0] + coords[3][0]),
+        0.25 * (coords[0][1] + coords[1][1] + coords[2][1] + coords[3][1]),
+        0.25 * (coords[0][2] + coords[1][2] + coords[2][2] + coords[3][2]),
+    ];
+    let v1 = [
+        0.5 * ((coords[1][0] + coords[2][0]) - (coords[0][0] + coords[3][0])),
+        0.5 * ((coords[1][1] + coords[2][1]) - (coords[0][1] + coords[3][1])),
+        0.5 * ((coords[1][2] + coords[2][2]) - (coords[0][2] + coords[3][2])),
+    ];
+    let v2 = [
+        0.5 * ((coords[2][0] + coords[3][0]) - (coords[0][0] + coords[1][0])),
+        0.5 * ((coords[2][1] + coords[3][1]) - (coords[0][1] + coords[1][1])),
+        0.5 * ((coords[2][2] + coords[3][2]) - (coords[0][2] + coords[1][2])),
+    ];
+    let normal_raw = cross3(v1, v2);
+    let n_len = norm3(normal_raw);
+    if !n_len.is_finite() || n_len <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Quad4 shell element (zero area or collapsed diagonals)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e3 = scale3(normal_raw, 1.0 / n_len);
+    let v1_proj = sub3(v1, scale3(e3, dot3(v1, e3)));
+    let v1_len = norm3(v1_proj);
+    if !v1_len.is_finite() || v1_len <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Quad4 shell element (zero mid-edge tangent vector)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e1 = scale3(v1_proj, 1.0 / v1_len);
+    let e2 = cross3(e3, e1);
+    let frame = ShellFrame {
+        origin,
+        basis: [e1, e2, e3],
+    };
+
+    let mut local_xy = [[0.0; 2]; 4];
+    let mut local_z = [0.0; 4];
+    for a in 0..4 {
+        let p = frame.project_point(coords[a]);
+        local_xy[a] = [p[0], p[1]];
+        local_z[a] = p[2];
+    }
+
+    // Validate positive planar Jacobian at all 2×2 Gauss points and compute projected area.
+    let mut area = 0.0;
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &local_xy);
+        if !det_j.is_finite() || det_j <= DEGENERATE_SHELL_TOL {
+            return Err(shell_geom_error(
+                format!(
+                    "Negative or degenerate local Jacobian ({det_j:.3e}) at Quad4 shell Gauss point {gp}"
+                ),
+                elem_id,
+                external_elem_id,
+            ));
+        }
+        area += det_j * QUAD4_GAUSS_WEIGHTS[gp];
+    }
+
+    Ok(Quad4ShellGeometry {
+        frame,
+        local_xy,
+        local_z,
+        area,
+        elem_id,
+        external_elem_id,
+    })
+}
+
+/// Builds the local orthonormal mean-plane shell frame and projected coordinates for a `Quad8` element.
+pub fn quad8_shell_geometry(
+    coords: &[[f64; 3]; 8],
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> KernelResult<Quad8ShellGeometry> {
+    let origin = [
+        0.25 * (coords[0][0] + coords[1][0] + coords[2][0] + coords[3][0]),
+        0.25 * (coords[0][1] + coords[1][1] + coords[2][1] + coords[3][1]),
+        0.25 * (coords[0][2] + coords[1][2] + coords[2][2] + coords[3][2]),
+    ];
+    let v1 = [
+        0.5 * ((coords[1][0] + coords[2][0]) - (coords[0][0] + coords[3][0])),
+        0.5 * ((coords[1][1] + coords[2][1]) - (coords[0][1] + coords[3][1])),
+        0.5 * ((coords[1][2] + coords[2][2]) - (coords[0][2] + coords[3][2])),
+    ];
+    let v2 = [
+        0.5 * ((coords[2][0] + coords[3][0]) - (coords[0][0] + coords[1][0])),
+        0.5 * ((coords[2][1] + coords[3][1]) - (coords[0][1] + coords[1][1])),
+        0.5 * ((coords[2][2] + coords[3][2]) - (coords[0][2] + coords[1][2])),
+    ];
+    let normal_raw = cross3(v1, v2);
+    let n_len = norm3(normal_raw);
+    if !n_len.is_finite() || n_len <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Quad8 shell element (zero area or collapsed corners)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e3 = scale3(normal_raw, 1.0 / n_len);
+    let v1_proj = sub3(v1, scale3(e3, dot3(v1, e3)));
+    let v1_len = norm3(v1_proj);
+    if !v1_len.is_finite() || v1_len <= DEGENERATE_SHELL_TOL {
+        return Err(shell_geom_error(
+            "Degenerate Quad8 shell element (zero tangent vector)",
+            elem_id,
+            external_elem_id,
+        ));
+    }
+    let e1 = scale3(v1_proj, 1.0 / v1_len);
+    let e2 = cross3(e3, e1);
+    let frame = ShellFrame {
+        origin,
+        basis: [e1, e2, e3],
+    };
+
+    let mut local_xy = [[0.0; 2]; 8];
+    let mut local_z = [0.0; 8];
+    for a in 0..8 {
+        let p = frame.project_point(coords[a]);
+        local_xy[a] = [p[0], p[1]];
+        local_z[a] = p[2];
+    }
+
+    let mut area = 0.0;
+    for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let s = quad8_shape(xi, eta);
+        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &local_xy);
+        if !det_j.is_finite() || det_j <= DEGENERATE_SHELL_TOL {
+            return Err(shell_geom_error(
+                format!(
+                    "Negative or degenerate local Jacobian ({det_j:.3e}) at Quad8 shell Gauss point {gp}"
+                ),
+                elem_id,
+                external_elem_id,
+            ));
+        }
+        area += det_j * QUAD8_GAUSS_WEIGHTS[gp];
+    }
+
+    Ok(Quad8ShellGeometry {
+        frame,
+        local_xy,
+        local_z,
+        area,
+        elem_id,
+        external_elem_id,
+    })
+}
+
+// ============================================================================
+// Quad4 MITC4 Shell (24 × 24 global stiffness, recovery, loads)
+// ============================================================================
+
+/// Builds the 4 covariant MITC4 midside tying strain-displacement rows `(A, B, C, D)`
+/// acting on the 24 local DOFs `[u0, v0, w0, rx0, ry0, rz0, ...]`:
+/// - `A(0, -1)`: `γ_ξz` on edge 0–1
+/// - `C(0, +1)`: `γ_ξz` on edge 3–2
+/// - `B(+1, 0)`: `γ_ηz` on edge 1–2
+/// - `D(-1, 0)`: `γ_ηz` on edge 0–3
+fn mitc4_tying_rows(xy: &[[f64; 2]; 4]) -> [[f64; 24]; 4] {
+    let mut rows = [[0.0; 24]; 4];
+    // (row_idx, node_start, node_end) along positive parametric direction (+ξ or +η)
+    let edges = [(0, 0, 1), (1, 1, 2), (2, 3, 2), (3, 0, 3)];
+    for (r, i, j) in edges {
+        let dx = xy[j][0] - xy[i][0];
+        let dy = xy[j][1] - xy[i][1];
+        // γ_s = 0.5*(w_j - w_i) + 0.25*dx*(θy_i + θy_j) - 0.25*dy*(θx_i + θx_j)
+        rows[r][6 * i + 2] -= 0.5;
+        rows[r][6 * j + 2] += 0.5;
+        rows[r][6 * i + 3] -= 0.25 * dy;
+        rows[r][6 * j + 3] -= 0.25 * dy;
+        rows[r][6 * i + 4] += 0.25 * dx;
+        rows[r][6 * j + 4] += 0.25 * dx;
+    }
+    rows
+}
+
+/// Computes the symmetric 24×24 global stiffness matrix for a 3D `Quad4` MITC4 shell element.
+pub fn quad4_shell_stiffness(
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+) -> [[f64; 24]; 24] {
+    let mut k_loc = [[0.0; 24]; 24];
+    let tying = mitc4_tying_rows(&geom.local_xy);
+    let ds = mat.effective_mindlin_ds(geom.area);
+    let alpha_d = mat.drilling_alpha();
+
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
+
+        let mut dn_dx = [0.0; 4];
+        let mut dn_dy = [0.0; 4];
+        for a in 0..4 {
+            dn_dx[a] = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            dn_dy[a] = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+        }
+
+        // 1. Membrane (2×2 plane stress)
+        if mat.has_membrane {
+            let mut bm = [[0.0; 24]; 3];
+            for a in 0..4 {
+                let c = 6 * a;
+                bm[0][c] = dn_dx[a];
+                bm[1][c + 1] = dn_dy[a];
+                bm[2][c] = dn_dy[a];
+                bm[2][c + 1] = dn_dx[a];
+            }
+            add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, w);
+        }
+
+        // 2. Bending (2×2 Mindlin curvature)
+        if mat.has_bending {
+            let mut bb = [[0.0; 24]; 3];
+            for a in 0..4 {
+                let c = 6 * a;
+                // κ_xx = ∂θ_y/∂x, κ_yy = -∂θ_x/∂y, κ_xy = ∂θ_y/∂y - ∂θ_x/∂x
+                bb[0][c + 4] = dn_dx[a];
+                bb[1][c + 3] = -dn_dy[a];
+                bb[2][c + 3] = -dn_dx[a];
+                bb[2][c + 4] = dn_dy[a];
+            }
+            add_bt_d_b_3x3(&mut k_loc, &bb, &mat.d_b, w);
+
+            // 3. MITC4 assumed covariant transverse shear mapped via J^{-1}
+            let mut bs = [[0.0; 24]; 2];
+            let c_a = 0.5 * (1.0 - eta);
+            let c_c = 0.5 * (1.0 + eta);
+            let c_b = 0.5 * (1.0 + xi);
+            let c_d = 0.5 * (1.0 - xi);
+            for col in 0..24 {
+                let g_xi = c_a * tying[0][col] + c_c * tying[2][col];
+                let g_eta = c_b * tying[1][col] + c_d * tying[3][col];
+                bs[0][col] = inv_j[0][0] * g_xi + inv_j[0][1] * g_eta;
+                bs[1][col] = inv_j[1][0] * g_xi + inv_j[1][1] * g_eta;
+            }
+            add_bt_d_b_2x2(&mut k_loc, &bs, &ds, w);
+        }
+
+        // 4. Hourglass drilling stabilization for non-constant θ_z modes (exact 0 on constant θ_z)
+        if alpha_d > 0.0 {
+            let alpha_h = 1e-3 * alpha_d;
+            let mut bh = [0.0; 24];
+            for a in 0..4 {
+                bh[6 * a + 5] = s.n[a] - 0.25;
+            }
+            add_rank1_sym(&mut k_loc, &bh, alpha_h * w);
+        }
+    }
+
+    // 4b. Hughes-Brezzi 1-point reduced relative drilling penalty at element center (0, 0):
+    // α_d * A * (θ_z_avg - ω_z(0, 0))^2 — zero membrane locking, exact 6 RBMs, prevents curved-shell hinges.
+    if alpha_d > 0.0 {
+        let s0 = quad4_shape(0.0, 0.0);
+        let (_, inv_j0) = jacobian_2d(&s0.dn_dxi, &s0.dn_deta, &geom.local_xy);
+        let mut bd0 = [0.0; 24];
+        for a in 0..4 {
+            let dn0_dx = inv_j0[0][0] * s0.dn_dxi[a] + inv_j0[0][1] * s0.dn_deta[a];
+            let dn0_dy = inv_j0[1][0] * s0.dn_dxi[a] + inv_j0[1][1] * s0.dn_deta[a];
+            let c = 6 * a;
+            bd0[c] = 0.5 * dn0_dy;
+            bd0[c + 1] = -0.5 * dn0_dx;
+            bd0[c + 5] = 0.25;
+        }
+        add_rank1_sym(&mut k_loc, &bd0, alpha_d * geom.area);
+    }
+
+    // Apply exact rigid-link warping & ZOFFS offset projection H^T K_loc H
+    let mut dz = [0.0; 4];
+    for a in 0..4 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_stiffness::<4, 24>(&mut k_loc, &dz);
+
+    // Transform local 24×24 to global 24×24: K_glob = T^T K_loc T
+    transform_stiffness_local_to_global::<4, 24>(&geom.frame, &k_loc)
+}
+
+/// Recovers variationally exact internal forces `f_int = K_glob * u_e` and 4 Gauss-point
+/// global-frame Cauchy stresses & engineering strains (at peak-von-Mises fiber `z1`/`z2`)
+/// for a `Quad4` MITC4 shell element.
+pub fn quad4_shell_recover(
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+    u_glob: &[f64; 24],
+) -> ([f64; 24], [[f64; 3]; 4], [EngineeringStrain; 4], [Stress; 4]) {
+    let ke = quad4_shell_stiffness(geom, mat);
+    let f_int = matvec_sym(&ke, u_glob);
+
+    let mut u_loc = transform_vec_global_to_local::<4, 24>(&geom.frame, u_glob);
+    let mut dz = [0.0; 4];
+    for a in 0..4 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_disp::<4, 24>(&mut u_loc, &dz);
+
+    let mut gp_coords = [[0.0; 3]; 4];
+    let mut strains = [EngineeringStrain::ZERO; 4];
+    let mut stresses = [Stress::ZERO; 4];
+
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (_, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+
+        let mut x_loc = 0.0;
+        let mut y_loc = 0.0;
+        let mut eps_m = [0.0; 3];
+        let mut kappa = [0.0; 3];
+
+        for a in 0..4 {
+            x_loc += s.n[a] * geom.local_xy[a][0];
+            y_loc += s.n[a] * geom.local_xy[a][1];
+            let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+            let c = 6 * a;
+            let u = u_loc[c];
+            let v = u_loc[c + 1];
+            let rx = u_loc[c + 3];
+            let ry = u_loc[c + 4];
+            eps_m[0] += dn_dx * u;
+            eps_m[1] += dn_dy * v;
+            eps_m[2] += dn_dy * u + dn_dx * v;
+            kappa[0] += dn_dx * ry;
+            kappa[1] -= dn_dy * rx;
+            kappa[2] += dn_dy * ry - dn_dx * rx;
+        }
+
+        let g_pt = geom.frame.local_to_global_vec([x_loc, y_loc, mat.z_offset]);
+        gp_coords[gp] = [
+            geom.frame.origin[0] + g_pt[0],
+            geom.frame.origin[1] + g_pt[1],
+            geom.frame.origin[2] + g_pt[2],
+        ];
+        let (eps_g, sig_g) = recover_shell_fiber_stress(&geom.frame, mat, eps_m, kappa);
+        strains[gp] = eps_g;
+        stresses[gp] = sig_g;
+    }
+
+    (f_int, gp_coords, strains, stresses)
+}
+
+/// Consistent 24-DOF global body force vector for a `Quad4` shell under body force per unit volume `b`.
+pub fn quad4_shell_body_forces(
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+    body_force_per_vol: [f64; 3],
+) -> [f64; 24] {
+    let b_loc = geom.frame.global_to_local_vec(body_force_per_vol);
+    let t_surf = [
+        b_loc[0] * mat.thickness,
+        b_loc[1] * mat.thickness,
+        b_loc[2] * mat.thickness,
+    ];
+    let mut f_loc = [0.0; 24];
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
+        for a in 0..4 {
+            let na_w = s.n[a] * w;
+            f_loc[6 * a] += na_w * t_surf[0];
+            f_loc[6 * a + 1] += na_w * t_surf[1];
+            f_loc[6 * a + 2] += na_w * t_surf[2];
+        }
+    }
+    let mut dz = [0.0; 4];
+    for a in 0..4 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_force::<4, 24>(&mut f_loc, &dz);
+    transform_vec_local_to_global::<4, 24>(&geom.frame, &f_loc)
+}
+
+/// Consistent 24-DOF global nodal load vector for a `Quad4` shell under bilinear corner surface
+/// tractions `[t0, t1, t2, t3]` (force per unit area in global coordinates) integrated over the
+/// exact 3D element surface.
+pub fn quad4_shell_surface_traction(
+    coords_3d: &[[f64; 3]; 4],
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+    corner_tractions: &[[f64; 3]; 4],
+) -> [f64; 24] {
+    let mut f_glob = [0.0; 24];
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let mut dx_dxi = [0.0; 3];
+        let mut dx_deta = [0.0; 3];
+        let mut t_gp = [0.0; 3];
+        for a in 0..4 {
+            for k in 0..3 {
+                dx_dxi[k] += s.dn_dxi[a] * coords_3d[a][k];
+                dx_deta[k] += s.dn_deta[a] * coords_3d[a][k];
+                t_gp[k] += s.n[a] * corner_tractions[a][k];
+            }
+        }
+        let da = norm3(cross3(dx_dxi, dx_deta)) * QUAD4_GAUSS_WEIGHTS[gp];
+        for a in 0..4 {
+            let w = s.n[a] * da;
+            f_glob[6 * a] += w * t_gp[0];
+            f_glob[6 * a + 1] += w * t_gp[1];
+            f_glob[6 * a + 2] += w * t_gp[2];
+        }
+    }
+    if mat.z_offset != 0.0 {
+        let mut f_loc = transform_vec_global_to_local::<4, 24>(&geom.frame, &f_glob);
+        let dz = [mat.z_offset; 4];
+        apply_rigid_link_force::<4, 24>(&mut f_loc, &dz);
+        return transform_vec_local_to_global::<4, 24>(&geom.frame, &f_loc);
+    }
+    f_glob
+}
+
+// ============================================================================
+// Tri3 DKT / DST Shell (18 × 18 global stiffness, recovery, loads)
+// ============================================================================
+
+/// Builds the 6-node quadratic rotation interpolation coefficients `(bx_coeff, by_coeff)`
+/// for DKT (Batoz, Bathe & Ho 1980) / DST (Batoz & Lardeur 1989).
+///
+/// The 9 bending DOFs are ordered `[w0, rx0, ry0, w1, rx1, ry1, w2, rx2, ry2]`, where
+/// `β_x = +θ_y` and `β_y = -θ_x`.
+/// Indices `0..3` are vertices `0, 1, 2`; indices `3, 4, 5` are edge midpoints `0-1, 1-2, 2-0`.
+fn tri3_dkt_dst_beta_coeffs(
+    xy: &[[f64; 2]; 3],
+    d_b: &[[f64; 3]; 3],
+    d_s: Option<&[[f64; 2]; 2]>,
+) -> ([[f64; 9]; 6], [[f64; 9]; 6]) {
+    let mut bx = [[0.0; 9]; 6];
+    let mut by = [[0.0; 9]; 6];
+
+    // Vertex values: β_x(a) = +θ_y(a), β_y(a) = -θ_x(a)
+    for a in 0..3 {
+        bx[a][3 * a + 2] = 1.0;
+        by[a][3 * a + 1] = -1.0;
+    }
+
+    let d_b_avg = 0.5 * (d_b[0][0] + d_b[1][1]);
+    let d_s_avg = d_s.map(|ds| 0.5 * (ds[0][0] + ds[1][1])).unwrap_or(0.0);
+
+    // Midpoints on edges: 3 -> (0,1), 4 -> (1,2), 5 -> (2,0)
+    let edges = [(3usize, 0usize, 1usize), (4, 1, 2), (5, 2, 0)];
+    for (m, i, j) in edges {
+        let dx = xy[j][0] - xy[i][0];
+        let dy = xy[j][1] - xy[i][1];
+        let l2 = dx * dx + dy * dy;
+        let l = l2.sqrt();
+        let c = dx / l;
+        let s = dy / l;
+
+        let phi = if d_s.is_some() && d_s_avg > 0.0 && l2 > 0.0 {
+            12.0 * d_b_avg / (d_s_avg * l2)
+        } else {
+            0.0
+        };
+        let r1 = 1.0 / (1.0 + phi);
+        let r2 = (1.0 - 2.0 * phi) / (4.0 * (1.0 + phi));
+
+        let mut bs = [0.0; 9];
+        let mut bn = [0.0; 9];
+        // β_s(m) = r1 * (-1.5/l * (w_j - w_i)) - r2 * (β_s(i) + β_s(j))
+        // where β_s(a) = c*θ_y(a) - s*θ_x(a)
+        bs[3 * i] = 1.5 * r1 / l;
+        bs[3 * j] = -1.5 * r1 / l;
+        for a in [i, j] {
+            bs[3 * a + 1] += r2 * s;
+            bs[3 * a + 2] -= r2 * c;
+            // β_n(m) = 0.5 * (β_n(i) + β_n(j)), where β_n(a) = s*θ_y(a) + c*θ_x(a)
+            bn[3 * a + 1] += 0.5 * c;
+            bn[3 * a + 2] += 0.5 * s;
+        }
+
+        for d in 0..9 {
+            bx[m][d] = c * bs[d] + s * bn[d];
+            by[m][d] = s * bs[d] - c * bn[d];
+        }
+    }
+
+    (bx, by)
+}
+
+/// Evaluates 6-node quadratic triangle shape function derivatives `(dN_dxi, dN_deta)` at `(xi, eta)`.
+/// Nodes: 0:(0,0), 1:(1,0), 2:(0,1), 3:(0.5,0), 4:(0.5,0.5), 5:(0,0.5).
+#[inline]
+fn tri6_shape_derivs(xi: f64, eta: f64) -> ([f64; 6], [f64; 6]) {
+    let l0 = 1.0 - xi - eta;
+    let dl0 = 1.0 - 4.0 * l0; // d/dxi [L0*(2*L0-1)] = -(4*L0 - 1)
+    let dn_dxi = [
+        dl0,
+        4.0 * xi - 1.0,
+        0.0,
+        4.0 * (l0 - xi),
+        4.0 * eta,
+        -4.0 * eta,
+    ];
+    let dn_deta = [
+        dl0,
+        0.0,
+        4.0 * eta - 1.0,
+        -4.0 * xi,
+        4.0 * xi,
+        4.0 * (l0 - eta),
+    ];
+    (dn_dxi, dn_deta)
+}
+
+/// Computes the symmetric 18×18 global stiffness matrix for a 3D `Tri3` DKT/DST shell element.
+pub fn tri3_shell_stiffness(
+    geom: &Tri3ShellGeometry,
+    mat: &ShellConstitutive,
+) -> [[f64; 18]; 18] {
+    let mut k_loc = [[0.0; 18]; 18];
+    let xy = &geom.local_xy;
+    let two_a = 2.0 * geom.area;
+
+    // Affine Jacobian inverse:
+    // d/dx = xi_x * d/dxi + eta_x * d/deta
+    // d/dy = xi_y * d/dxi + eta_y * d/deta
+    let xi_x = (xy[2][1] - xy[0][1]) / two_a;
+    let eta_x = (xy[0][1] - xy[1][1]) / two_a;
+    let xi_y = (xy[0][0] - xy[2][0]) / two_a;
+    let eta_y = (xy[1][0] - xy[0][0]) / two_a;
+
+    // Linear shape function gradients for CST membrane & drilling spin ω_z
+    let dn1_dx = [-(xi_x + eta_x), xi_x, eta_x];
+    let dn1_dy = [-(xi_y + eta_y), xi_y, eta_y];
+
+    // 1. CST Membrane (exact 1-point integration)
+    if mat.has_membrane {
+        let mut bm = [[0.0; 18]; 3];
+        for a in 0..3 {
+            let c = 6 * a;
+            bm[0][c] = dn1_dx[a];
+            bm[1][c + 1] = dn1_dy[a];
+            bm[2][c] = dn1_dy[a];
+            bm[2][c + 1] = dn1_dx[a];
+        }
+        add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, geom.area);
+    }
+
+    // 2. DKT / DST Bending (+ DST transverse shear when MID3 present)
+    if mat.has_bending {
+        let (bx_c, by_c) = tri3_dkt_dst_beta_coeffs(xy, &mat.d_b, mat.d_s.as_ref());
+        let bend_map: [usize; 9] = [2, 3, 4, 8, 9, 10, 14, 15, 16];
+        let mut k_bend = [[0.0; 9]; 9];
+
+        // Exact 3-point triangle Gauss integration of ∫ B_b^T D_b B_b dA
+        for &(xi, eta, w_tri) in &TRI_GAUSS_3PT {
+            let (dn_dxi, dn_deta) = tri6_shape_derivs(xi, eta);
+            let mut dn_dx = [0.0; 6];
+            let mut dn_dy = [0.0; 6];
+            for m in 0..6 {
+                dn_dx[m] = xi_x * dn_dxi[m] + eta_x * dn_deta[m];
+                dn_dy[m] = xi_y * dn_dxi[m] + eta_y * dn_deta[m];
+            }
+
+            let mut bb = [[0.0; 9]; 3];
+            for d in 0..9 {
+                let mut bx_x = 0.0;
+                let mut bx_y = 0.0;
+                let mut by_x = 0.0;
+                let mut by_y = 0.0;
+                for m in 0..6 {
+                    bx_x += dn_dx[m] * bx_c[m][d];
+                    bx_y += dn_dy[m] * bx_c[m][d];
+                    by_x += dn_dx[m] * by_c[m][d];
+                    by_y += dn_dy[m] * by_c[m][d];
+                }
+                bb[0][d] = bx_x;
+                bb[1][d] = by_y;
+                bb[2][d] = bx_y + by_x;
+            }
+            add_bt_d_b_3x3(&mut k_bend, &bb, &mat.d_b, geom.area * w_tri);
+        }
+
+        // DST transverse shear compliance term: A * B_q^T * D_s^{-1} * B_q
+        if let Some(ds) = mat.d_s {
+            let det_ds = ds[0][0] * ds[1][1] - ds[0][1] * ds[1][0];
+            if det_ds > 0.0 {
+                let inv_ds = [
+                    [ds[1][1] / det_ds, -ds[0][1] / det_ds],
+                    [-ds[1][0] / det_ds, ds[0][0] / det_ds],
+                ];
+                // Constant second derivatives of 6-node quadratic triangle shape functions
+                const D2_XIXI: [f64; 6] = [4.0, 4.0, 0.0, -8.0, 0.0, 0.0];
+                const D2_ETAETA: [f64; 6] = [4.0, 0.0, 4.0, 0.0, 0.0, -8.0];
+                const D2_XIETA: [f64; 6] = [4.0, 0.0, 0.0, -4.0, 4.0, -4.0];
+
+                let mut d2_xx = [0.0; 6];
+                let mut d2_yy = [0.0; 6];
+                let mut d2_xy = [0.0; 6];
+                for m in 0..6 {
+                    d2_xx[m] = xi_x * xi_x * D2_XIXI[m]
+                        + 2.0 * xi_x * eta_x * D2_XIETA[m]
+                        + eta_x * eta_x * D2_ETAETA[m];
+                    d2_yy[m] = xi_y * xi_y * D2_XIXI[m]
+                        + 2.0 * xi_y * eta_y * D2_XIETA[m]
+                        + eta_y * eta_y * D2_ETAETA[m];
+                    d2_xy[m] = xi_x * xi_y * D2_XIXI[m]
+                        + (xi_x * eta_y + xi_y * eta_x) * D2_XIETA[m]
+                        + eta_x * eta_y * D2_ETAETA[m];
+                }
+
+                // q = [∂M_xx/∂x + ∂M_xy/∂y, ∂M_xy/∂x + ∂M_yy/∂y]^T
+                let mut bq = [[0.0; 9]; 2];
+                for d in 0..9 {
+                    let mut bx_xx = 0.0;
+                    let mut bx_yy = 0.0;
+                    let mut bx_xy = 0.0;
+                    let mut by_xx = 0.0;
+                    let mut by_yy = 0.0;
+                    let mut by_xy = 0.0;
+                    for m in 0..6 {
+                        bx_xx += d2_xx[m] * bx_c[m][d];
+                        bx_yy += d2_yy[m] * bx_c[m][d];
+                        bx_xy += d2_xy[m] * bx_c[m][d];
+                        by_xx += d2_xx[m] * by_c[m][d];
+                        by_yy += d2_yy[m] * by_c[m][d];
+                        by_xy += d2_xy[m] * by_c[m][d];
+                    }
+                    // κ_xx,x = bx_xx; κ_yy,x = by_xy; κ_xy,x = bx_xy + by_xx
+                    // κ_xx,y = bx_xy; κ_yy,y = by_yy; κ_xy,y = bx_yy + by_xy
+                    let dk_dx = [bx_xx, by_xy, bx_xy + by_xx];
+                    let dk_dy = [bx_xy, by_yy, bx_yy + by_xy];
+                    let dm_xx_dx = mat.d_b[0][0] * dk_dx[0]
+                        + mat.d_b[0][1] * dk_dx[1]
+                        + mat.d_b[0][2] * dk_dx[2];
+                    let dm_xy_dy = mat.d_b[2][0] * dk_dy[0]
+                        + mat.d_b[2][1] * dk_dy[1]
+                        + mat.d_b[2][2] * dk_dy[2];
+                    let dm_xy_dx = mat.d_b[2][0] * dk_dx[0]
+                        + mat.d_b[2][1] * dk_dx[1]
+                        + mat.d_b[2][2] * dk_dx[2];
+                    let dm_yy_dy = mat.d_b[1][0] * dk_dy[0]
+                        + mat.d_b[1][1] * dk_dy[1]
+                        + mat.d_b[1][2] * dk_dy[2];
+                    bq[0][d] = dm_xx_dx + dm_xy_dy;
+                    bq[1][d] = dm_xy_dx + dm_yy_dy;
+                }
+                add_bt_d_b_2x2(&mut k_bend, &bq, &inv_ds, geom.area);
+            }
+        }
+
+        // Scatter 9×9 bending+shear stiffness into 18×18 local stiffness
+        for i in 0..9 {
+            for j in 0..9 {
+                k_loc[bend_map[i]][bend_map[j]] += k_bend[i][j];
+            }
+        }
+    }
+
+    // 3. Exact 3-point Hughes-Brezzi relative drilling stabilization (rank 3 on θ_z, exact 0 on RBM)
+    let alpha_d = mat.drilling_alpha();
+    if alpha_d > 0.0 {
+        for &(xi, eta, w_tri) in &TRI_GAUSS_3PT {
+            let n = [1.0 - xi - eta, xi, eta];
+            let mut bd = [0.0; 18];
+            for a in 0..3 {
+                let c = 6 * a;
+                bd[c] = 0.5 * dn1_dy[a];
+                bd[c + 1] = -0.5 * dn1_dx[a];
+                bd[c + 5] = n[a];
+            }
+            add_rank1_sym(&mut k_loc, &bd, alpha_d * geom.area * w_tri);
+        }
+    }
+
+    // Apply ZOFFS offset projection if non-zero (Tri3 is flat, local_z = 0)
+    if mat.z_offset != 0.0 {
+        let dz = [mat.z_offset; 3];
+        apply_rigid_link_stiffness::<3, 18>(&mut k_loc, &dz);
+    }
+
+    transform_stiffness_local_to_global::<3, 18>(&geom.frame, &k_loc)
+}
+
+/// Recovers variationally exact internal forces `f_int = K_glob * u_e` and centroid global-frame
+/// Cauchy stress & engineering strain for a `Tri3` DKT/DST shell element.
+pub fn tri3_shell_recover(
+    geom: &Tri3ShellGeometry,
+    mat: &ShellConstitutive,
+    u_glob: &[f64; 18],
+) -> ([f64; 18], [f64; 3], EngineeringStrain, Stress) {
+    let ke = tri3_shell_stiffness(geom, mat);
+    let f_int = matvec_sym(&ke, u_glob);
+
+    let mut u_loc = transform_vec_global_to_local::<3, 18>(&geom.frame, u_glob);
+    if mat.z_offset != 0.0 {
+        let dz = [mat.z_offset; 3];
+        apply_rigid_link_disp::<3, 18>(&mut u_loc, &dz);
+    }
+
+    let xy = &geom.local_xy;
+    let two_a = 2.0 * geom.area;
+    let xi_x = (xy[2][1] - xy[0][1]) / two_a;
+    let eta_x = (xy[0][1] - xy[1][1]) / two_a;
+    let xi_y = (xy[0][0] - xy[2][0]) / two_a;
+    let eta_y = (xy[1][0] - xy[0][0]) / two_a;
+    let dn1_dx = [-(xi_x + eta_x), xi_x, eta_x];
+    let dn1_dy = [-(xi_y + eta_y), xi_y, eta_y];
+
+    let mut eps_m = [0.0; 3];
+    for a in 0..3 {
+        let c = 6 * a;
+        eps_m[0] += dn1_dx[a] * u_loc[c];
+        eps_m[1] += dn1_dy[a] * u_loc[c + 1];
+        eps_m[2] += dn1_dy[a] * u_loc[c] + dn1_dx[a] * u_loc[c + 1];
+    }
+
+    let mut kappa = [0.0; 3];
+    if mat.has_bending {
+        let (bx_c, by_c) = tri3_dkt_dst_beta_coeffs(xy, &mat.d_b, mat.d_s.as_ref());
+        let bend_map: [usize; 9] = [2, 3, 4, 8, 9, 10, 14, 15, 16];
+        let u_b = [
+            u_loc[bend_map[0]],
+            u_loc[bend_map[1]],
+            u_loc[bend_map[2]],
+            u_loc[bend_map[3]],
+            u_loc[bend_map[4]],
+            u_loc[bend_map[5]],
+            u_loc[bend_map[6]],
+            u_loc[bend_map[7]],
+            u_loc[bend_map[8]],
+        ];
+        // Evaluate curvature at triangle centroid (1/3, 1/3)
+        let (dn_dxi, dn_deta) = tri6_shape_derivs(1.0 / 3.0, 1.0 / 3.0);
+        let mut bx_m = [0.0; 6];
+        let mut by_m = [0.0; 6];
+        for m in 0..6 {
+            for d in 0..9 {
+                bx_m[m] += bx_c[m][d] * u_b[d];
+                by_m[m] += by_c[m][d] * u_b[d];
+            }
+        }
+        for m in 0..6 {
+            let dnx = xi_x * dn_dxi[m] + eta_x * dn_deta[m];
+            let dny = xi_y * dn_dxi[m] + eta_y * dn_deta[m];
+            kappa[0] += dnx * bx_m[m];
+            kappa[1] += dny * by_m[m];
+            kappa[2] += dny * bx_m[m] + dnx * by_m[m];
+        }
+    }
+
+    let g_off = geom.frame.local_to_global_vec([0.0, 0.0, mat.z_offset]);
+    let gp_coord = [
+        geom.frame.origin[0] + g_off[0],
+        geom.frame.origin[1] + g_off[1],
+        geom.frame.origin[2] + g_off[2],
+    ];
+    let (eps_g, sig_g) = recover_shell_fiber_stress(&geom.frame, mat, eps_m, kappa);
+    (f_int, gp_coord, eps_g, sig_g)
+}
+
+/// Consistent 18-DOF global body force vector for a `Tri3` shell under body force per unit volume `b`.
+pub fn tri3_shell_body_forces(
+    geom: &Tri3ShellGeometry,
+    mat: &ShellConstitutive,
+    body_force_per_vol: [f64; 3],
+) -> [f64; 18] {
+    let b_loc = geom.frame.global_to_local_vec(body_force_per_vol);
+    let share = geom.area * mat.thickness / 3.0;
+    let mut f_loc = [0.0; 18];
+    for a in 0..3 {
+        f_loc[6 * a] = share * b_loc[0];
+        f_loc[6 * a + 1] = share * b_loc[1];
+        f_loc[6 * a + 2] = share * b_loc[2];
+    }
+    if mat.z_offset != 0.0 {
+        let dz = [mat.z_offset; 3];
+        apply_rigid_link_force::<3, 18>(&mut f_loc, &dz);
+    }
+    transform_vec_local_to_global::<3, 18>(&geom.frame, &f_loc)
+}
+
+/// Consistent 18-DOF global nodal load vector for a `Tri3` shell under linearly varying surface
+/// tractions `[t0, t1, t2]` (force per unit area in global coordinates).
+pub fn tri3_shell_surface_traction(
+    geom: &Tri3ShellGeometry,
+    mat: &ShellConstitutive,
+    corner_tractions: &[[f64; 3]; 3],
+) -> [f64; 18] {
+    let mut f_glob = [0.0; 18];
+    // Exact integral: ∫ L_a (Σ L_b t_b) dA = (A / 12) * (2 t_a + Σ_{b≠a} t_b)
+    let c = geom.area / 12.0;
+    for a in 0..3 {
+        let b1 = (a + 1) % 3;
+        let b2 = (a + 2) % 3;
+        for k in 0..3 {
+            f_glob[6 * a + k] =
+                c * (2.0 * corner_tractions[a][k] + corner_tractions[b1][k] + corner_tractions[b2][k]);
+        }
+    }
+    if mat.z_offset != 0.0 {
+        let mut f_loc = transform_vec_global_to_local::<3, 18>(&geom.frame, &f_glob);
+        let dz = [mat.z_offset; 3];
+        apply_rigid_link_force::<3, 18>(&mut f_loc, &dz);
+        return transform_vec_local_to_global::<3, 18>(&geom.frame, &f_loc);
+    }
+    f_glob
+}
+
+// ============================================================================
+// Quad8 Mindlin-Reissner Shell (48 × 48 global stiffness, recovery, loads)
+// ============================================================================
+
+/// Computes the symmetric 48×48 global stiffness matrix for a 3D `Quad8` Mindlin-Reissner shell
+/// (3×3 Gauss membrane/bending/drilling + 2×2 reduced Gauss transverse shear).
+pub fn quad8_shell_stiffness(
+    geom: &Quad8ShellGeometry,
+    mat: &ShellConstitutive,
+) -> [[f64; 48]; 48] {
+    let mut k_loc = [[0.0; 48]; 48];
+    let ds = mat.effective_mindlin_ds(geom.area);
+    let alpha_d = mat.drilling_alpha();
+
+    // 1. 3×3 Gauss integration for membrane and bending (+ area-averaged N_bar for drilling stabilization)
+    let mut n_bar = [0.0; 8];
+    for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let s = quad8_shape(xi, eta);
+        let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
+        for a in 0..8 {
+            n_bar[a] += s.n[a] * w / geom.area;
+        }
+
+        let mut dn_dx = [0.0; 8];
+        let mut dn_dy = [0.0; 8];
+        for a in 0..8 {
+            dn_dx[a] = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            dn_dy[a] = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+        }
+
+        if mat.has_membrane {
+            let mut bm = [[0.0; 48]; 3];
+            for a in 0..8 {
+                let c = 6 * a;
+                bm[0][c] = dn_dx[a];
+                bm[1][c + 1] = dn_dy[a];
+                bm[2][c] = dn_dy[a];
+                bm[2][c + 1] = dn_dx[a];
+            }
+            add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, w);
+        }
+
+        if mat.has_bending {
+            let mut bb = [[0.0; 48]; 3];
+            for a in 0..8 {
+                let c = 6 * a;
+                bb[0][c + 4] = dn_dx[a];
+                bb[1][c + 3] = -dn_dy[a];
+                bb[2][c + 3] = -dn_dx[a];
+                bb[2][c + 4] = dn_dy[a];
+            }
+            add_bt_d_b_3x3(&mut k_loc, &bb, &mat.d_b, w);
+        }
+    }
+
+    // 2. 2×2 reduced Gauss integration for transverse shear (zero shear locking on Q8)
+    if mat.has_bending {
+        for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+            let s = quad8_shape(xi, eta);
+            let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+            let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
+            let mut bs = [[0.0; 48]; 2];
+            for a in 0..8 {
+                let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+                let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+                let c = 6 * a;
+                // γ_xz = w,x + θ_y, γ_yz = w,y - θ_x
+                bs[0][c + 2] = dn_dx;
+                bs[0][c + 4] = s.n[a];
+                bs[1][c + 2] = dn_dy;
+                bs[1][c + 3] = -s.n[a];
+            }
+            add_bt_d_b_2x2(&mut k_loc, &bs, &ds, w);
+        }
+    }
+
+    // 2b. 1-point reduced Hughes-Brezzi relative drilling penalty at (0, 0) + 3×3 hourglass stabilization
+    if alpha_d > 0.0 {
+        let s0 = quad8_shape(0.0, 0.0);
+        let (_, inv_j0) = jacobian_2d(&s0.dn_dxi, &s0.dn_deta, &geom.local_xy);
+        let mut bd0 = [0.0; 48];
+        for a in 0..8 {
+            let dn0_dx = inv_j0[0][0] * s0.dn_dxi[a] + inv_j0[0][1] * s0.dn_deta[a];
+            let dn0_dy = inv_j0[1][0] * s0.dn_dxi[a] + inv_j0[1][1] * s0.dn_deta[a];
+            let c = 6 * a;
+            bd0[c] = 0.5 * dn0_dy;
+            bd0[c + 1] = -0.5 * dn0_dx;
+            bd0[c + 5] = n_bar[a];
+        }
+        add_rank1_sym(&mut k_loc, &bd0, alpha_d * geom.area);
+
+        let alpha_h = 1e-3 * alpha_d;
+        for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+            let s = quad8_shape(xi, eta);
+            let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+            let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
+            let mut bh = [0.0; 48];
+            for a in 0..8 {
+                bh[6 * a + 5] = s.n[a] - n_bar[a];
+            }
+            add_rank1_sym(&mut k_loc, &bh, alpha_h * w);
+        }
+    }
+
+    let mut dz = [0.0; 8];
+    for a in 0..8 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_stiffness::<8, 48>(&mut k_loc, &dz);
+
+    transform_stiffness_local_to_global::<8, 48>(&geom.frame, &k_loc)
+}
+
+/// Recovers variationally exact internal forces `f_int = K_glob * u_e` and 9 Gauss-point
+/// global-frame Cauchy stresses & engineering strains for a `Quad8` shell element.
+pub fn quad8_shell_recover(
+    geom: &Quad8ShellGeometry,
+    mat: &ShellConstitutive,
+    u_glob: &[f64; 48],
+) -> ([f64; 48], [[f64; 3]; 9], [EngineeringStrain; 9], [Stress; 9]) {
+    let ke = quad8_shell_stiffness(geom, mat);
+    let f_int = matvec_sym(&ke, u_glob);
+
+    let mut u_loc = transform_vec_global_to_local::<8, 48>(&geom.frame, u_glob);
+    let mut dz = [0.0; 8];
+    for a in 0..8 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_disp::<8, 48>(&mut u_loc, &dz);
+
+    let mut gp_coords = [[0.0; 3]; 9];
+    let mut strains = [EngineeringStrain::ZERO; 9];
+    let mut stresses = [Stress::ZERO; 9];
+
+    for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let s = quad8_shape(xi, eta);
+        let (_, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+
+        let mut x_loc = 0.0;
+        let mut y_loc = 0.0;
+        let mut eps_m = [0.0; 3];
+        let mut kappa = [0.0; 3];
+
+        for a in 0..8 {
+            x_loc += s.n[a] * geom.local_xy[a][0];
+            y_loc += s.n[a] * geom.local_xy[a][1];
+            let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+            let c = 6 * a;
+            let u = u_loc[c];
+            let v = u_loc[c + 1];
+            let rx = u_loc[c + 3];
+            let ry = u_loc[c + 4];
+            eps_m[0] += dn_dx * u;
+            eps_m[1] += dn_dy * v;
+            eps_m[2] += dn_dy * u + dn_dx * v;
+            kappa[0] += dn_dx * ry;
+            kappa[1] -= dn_dy * rx;
+            kappa[2] += dn_dy * ry - dn_dx * rx;
+        }
+
+        let g_pt = geom.frame.local_to_global_vec([x_loc, y_loc, mat.z_offset]);
+        gp_coords[gp] = [
+            geom.frame.origin[0] + g_pt[0],
+            geom.frame.origin[1] + g_pt[1],
+            geom.frame.origin[2] + g_pt[2],
+        ];
+        let (eps_g, sig_g) = recover_shell_fiber_stress(&geom.frame, mat, eps_m, kappa);
+        strains[gp] = eps_g;
+        stresses[gp] = sig_g;
+    }
+
+    (f_int, gp_coords, strains, stresses)
+}
+
+/// Consistent 48-DOF global body force vector for a `Quad8` shell under body force per unit volume `b`.
+pub fn quad8_shell_body_forces(
+    geom: &Quad8ShellGeometry,
+    mat: &ShellConstitutive,
+    body_force_per_vol: [f64; 3],
+) -> [f64; 48] {
+    let b_loc = geom.frame.global_to_local_vec(body_force_per_vol);
+    let t_surf = [
+        b_loc[0] * mat.thickness,
+        b_loc[1] * mat.thickness,
+        b_loc[2] * mat.thickness,
+    ];
+    let mut f_loc = [0.0; 48];
+    for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let s = quad8_shape(xi, eta);
+        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
+        for a in 0..8 {
+            let na_w = s.n[a] * w;
+            f_loc[6 * a] += na_w * t_surf[0];
+            f_loc[6 * a + 1] += na_w * t_surf[1];
+            f_loc[6 * a + 2] += na_w * t_surf[2];
+        }
+    }
+    let mut dz = [0.0; 8];
+    for a in 0..8 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_force::<8, 48>(&mut f_loc, &dz);
+    transform_vec_local_to_global::<8, 48>(&geom.frame, &f_loc)
+}
+
+/// Consistent 48-DOF global nodal load vector for a `Quad8` shell under bilinear corner tractions
+/// (`corner_tractions.len() == 4`) or quadratic 8-node tractions (`corner_tractions.len() == 8`).
+pub fn quad8_shell_surface_traction(
+    coords_3d: &[[f64; 3]; 8],
+    geom: &Quad8ShellGeometry,
+    mat: &ShellConstitutive,
+    tractions: &[[f64; 3]],
+) -> [f64; 48] {
+    let mut f_glob = [0.0; 48];
+    let is_corner_only = tractions.len() == 4;
+    for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
+        let s8 = quad8_shape(xi, eta);
+        let mut dx_dxi = [0.0; 3];
+        let mut dx_deta = [0.0; 3];
+        for a in 0..8 {
+            for k in 0..3 {
+                dx_dxi[k] += s8.dn_dxi[a] * coords_3d[a][k];
+                dx_deta[k] += s8.dn_deta[a] * coords_3d[a][k];
+            }
+        }
+        let mut t_gp = [0.0; 3];
+        if is_corner_only {
+            let s4 = quad4_shape(xi, eta);
+            for a in 0..4 {
+                for k in 0..3 {
+                    t_gp[k] += s4.n[a] * tractions[a][k];
+                }
+            }
+        } else {
+            for a in 0..8 {
+                for k in 0..3 {
+                    t_gp[k] += s8.n[a] * tractions[a][k];
+                }
+            }
+        }
+        let da = norm3(cross3(dx_dxi, dx_deta)) * QUAD8_GAUSS_WEIGHTS[gp];
+        for a in 0..8 {
+            let w = s8.n[a] * da;
+            f_glob[6 * a] += w * t_gp[0];
+            f_glob[6 * a + 1] += w * t_gp[1];
+            f_glob[6 * a + 2] += w * t_gp[2];
+        }
+    }
+    if mat.z_offset != 0.0 {
+        let mut f_loc = transform_vec_global_to_local::<8, 48>(&geom.frame, &f_glob);
+        let dz = [mat.z_offset; 8];
+        apply_rigid_link_force::<8, 48>(&mut f_loc, &dz);
+        return transform_vec_local_to_global::<8, 48>(&geom.frame, &f_loc);
+    }
+    f_glob
+}
+
+// ============================================================================
+// Internal linear-algebra & coordinate transform helpers
+// ============================================================================
+
+fn recover_shell_fiber_stress(
+    frame: &ShellFrame,
+    mat: &ShellConstitutive,
+    eps_m: [f64; 3],
+    kappa: [f64; 3],
+) -> (EngineeringStrain, Stress) {
+    let eval_at_z = |z: f64| -> ([f64; 3], [f64; 3], f64) {
+        let eps = [
+            eps_m[0] + z * kappa[0],
+            eps_m[1] + z * kappa[1],
+            eps_m[2] + z * kappa[2],
+        ];
+        let mut sig = [0.0; 3];
+        if mat.has_membrane {
+            for i in 0..3 {
+                for j in 0..3 {
+                    sig[i] += mat.c_m[i][j] * eps_m[j];
+                }
+            }
+        }
+        if mat.has_bending {
+            for i in 0..3 {
+                for j in 0..3 {
+                    sig[i] += z * mat.c_b[i][j] * kappa[j];
+                }
+            }
+        }
+        let vm = (sig[0] * sig[0] - sig[0] * sig[1] + sig[1] * sig[1] + 3.0 * sig[2] * sig[2])
+            .max(0.0)
+            .sqrt();
+        (eps, sig, vm)
+    };
+
+    let (e2, s2, vm2) = eval_at_z(mat.z2);
+    let (e1, s1, vm1) = eval_at_z(mat.z1);
+    let (eps_loc, sig_loc) = if vm1 > vm2 { (e1, s1) } else { (e2, s2) };
+
+    let s_mat = [
+        [sig_loc[0], sig_loc[2], 0.0],
+        [sig_loc[2], sig_loc[1], 0.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let sg = frame.rotate_sym_tensor_to_global(s_mat);
+    let stress = Stress([sg[0][0], sg[1][1], sg[2][2], sg[0][1], sg[1][2], sg[2][0]]);
+
+    let e_mat = [
+        [eps_loc[0], 0.5 * eps_loc[2], 0.0],
+        [0.5 * eps_loc[2], eps_loc[1], 0.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let eg = frame.rotate_sym_tensor_to_global(e_mat);
+    let strain = EngineeringStrain([
+        eg[0][0],
+        eg[1][1],
+        eg[2][2],
+        2.0 * eg[0][1],
+        2.0 * eg[1][2],
+        2.0 * eg[2][0],
+    ]);
+
+    (strain, stress)
+}
+
+#[inline]
+fn jacobian_2d<const N: usize>(
+    dn_dxi: &[f64; N],
+    dn_deta: &[f64; N],
+    xy: &[[f64; 2]; N],
+) -> (f64, [[f64; 2]; 2]) {
+    let mut j00 = 0.0;
+    let mut j01 = 0.0;
+    let mut j10 = 0.0;
+    let mut j11 = 0.0;
+    for a in 0..N {
+        j00 += dn_dxi[a] * xy[a][0];
+        j01 += dn_dxi[a] * xy[a][1];
+        j10 += dn_deta[a] * xy[a][0];
+        j11 += dn_deta[a] * xy[a][1];
+    }
+    let det = j00 * j11 - j01 * j10;
+    if det.abs() <= 1e-30 {
+        return (det, [[0.0; 2]; 2]);
+    }
+    let inv_det = 1.0 / det;
+    (det, [[j11 * inv_det, -j01 * inv_det], [-j10 * inv_det, j00 * inv_det]])
+}
+
+#[inline]
+fn add_bt_d_b_3x3<const N: usize>(
+    k: &mut [[f64; N]; N],
+    b: &[[f64; N]; 3],
+    d: &[[f64; 3]; 3],
+    w: f64,
+) {
+    let mut db = [[0.0; N]; 3];
+    for r in 0..3 {
+        for col in 0..N {
+            db[r][col] = w * (d[r][0] * b[0][col] + d[r][1] * b[1][col] + d[r][2] * b[2][col]);
+        }
+    }
+    for i in 0..N {
+        let bi0 = b[0][i];
+        let bi1 = b[1][i];
+        let bi2 = b[2][i];
+        if bi0 == 0.0 && bi1 == 0.0 && bi2 == 0.0 {
+            continue;
+        }
+        for j in i..N {
+            let v = bi0 * db[0][j] + bi1 * db[1][j] + bi2 * db[2][j];
+            k[i][j] += v;
+            if i != j {
+                k[j][i] += v;
+            }
+        }
+    }
+}
+
+#[inline]
+fn add_bt_d_b_2x2<const N: usize>(
+    k: &mut [[f64; N]; N],
+    b: &[[f64; N]; 2],
+    d: &[[f64; 2]; 2],
+    w: f64,
+) {
+    let mut db = [[0.0; N]; 2];
+    for r in 0..2 {
+        for col in 0..N {
+            db[r][col] = w * (d[r][0] * b[0][col] + d[r][1] * b[1][col]);
+        }
+    }
+    for i in 0..N {
+        let bi0 = b[0][i];
+        let bi1 = b[1][i];
+        if bi0 == 0.0 && bi1 == 0.0 {
+            continue;
+        }
+        for j in i..N {
+            let v = bi0 * db[0][j] + bi1 * db[1][j];
+            k[i][j] += v;
+            if i != j {
+                k[j][i] += v;
+            }
+        }
+    }
+}
+
+#[inline]
+fn add_rank1_sym<const N: usize>(k: &mut [[f64; N]; N], v: &[f64; N], scale: f64) {
+    for i in 0..N {
+        let vi = v[i] * scale;
+        if vi == 0.0 {
+            continue;
+        }
+        for j in i..N {
+            let val = vi * v[j];
+            k[i][j] += val;
+            if i != j {
+                k[j][i] += val;
+            }
+        }
+    }
+}
+
+/// Applies the rigid-link offset transformation `K <- H^T K H` where at each node `a`:
+/// `u_ref = u_grid + dz[a] * θ_y`, `v_ref = v_grid - dz[a] * θ_x`.
+fn apply_rigid_link_stiffness<const NODES: usize, const DOFS: usize>(
+    k: &mut [[f64; DOFS]; DOFS],
+    dz: &[f64; NODES],
+) {
+    debug_assert_eq!(NODES * 6, DOFS);
+    if dz.iter().all(|&z| z == 0.0) {
+        return;
+    }
+    // Step 1: M = K * H (modify columns 6b+3 and 6b+4)
+    for r in 0..DOFS {
+        for b in 0..NODES {
+            let z = dz[b];
+            if z == 0.0 {
+                continue;
+            }
+            let c = 6 * b;
+            let k_ru = k[r][c];
+            let k_rv = k[r][c + 1];
+            k[r][c + 3] -= z * k_rv;
+            k[r][c + 4] += z * k_ru;
+        }
+    }
+    // Step 2: K_new = H^T * M (modify rows 6a+3 and 6a+4)
+    for a in 0..NODES {
+        let z = dz[a];
+        if z == 0.0 {
+            continue;
+        }
+        let r = 6 * a;
+        for c in 0..DOFS {
+            let m_uc = k[r][c];
+            let m_vc = k[r + 1][c];
+            k[r + 3][c] -= z * m_vc;
+            k[r + 4][c] += z * m_uc;
+        }
+    }
+    // Enforce exact floating-point symmetry
+    for i in 0..DOFS {
+        for j in (i + 1)..DOFS {
+            let avg = 0.5 * (k[i][j] + k[j][i]);
+            k[i][j] = avg;
+            k[j][i] = avg;
+        }
+    }
+}
+
+/// Transforms local grid displacements `d_grid` to reference-plane displacements `d_ref = H * d_grid`.
+fn apply_rigid_link_disp<const NODES: usize, const DOFS: usize>(
+    u_loc: &mut [f64; DOFS],
+    dz: &[f64; NODES],
+) {
+    debug_assert_eq!(NODES * 6, DOFS);
+    for a in 0..NODES {
+        let z = dz[a];
+        if z == 0.0 {
+            continue;
+        }
+        let c = 6 * a;
+        let rx = u_loc[c + 3];
+        let ry = u_loc[c + 4];
+        u_loc[c] += z * ry;
+        u_loc[c + 1] -= z * rx;
+    }
+}
+
+/// Transforms local reference-plane forces `f_ref` to grid forces `f_grid = H^T * f_ref`.
+fn apply_rigid_link_force<const NODES: usize, const DOFS: usize>(
+    f_loc: &mut [f64; DOFS],
+    dz: &[f64; NODES],
+) {
+    debug_assert_eq!(NODES * 6, DOFS);
+    for a in 0..NODES {
+        let z = dz[a];
+        if z == 0.0 {
+            continue;
+        }
+        let c = 6 * a;
+        let fx = f_loc[c];
+        let fy = f_loc[c + 1];
+        f_loc[c + 3] -= z * fy;
+        f_loc[c + 4] += z * fx;
+    }
+}
+
+/// Transforms a local `DOFS × DOFS` stiffness matrix into global coordinates via block-orthogonal
+/// `K_glob = T^T K_loc T`, where each 3×3 block transforms as `Q * K_loc_block * Q^T`.
+fn transform_stiffness_local_to_global<const NODES: usize, const DOFS: usize>(
+    frame: &ShellFrame,
+    k_loc: &[[f64; DOFS]; DOFS],
+) -> [[f64; DOFS]; DOFS] {
+    debug_assert_eq!(NODES * 6, DOFS);
+    let n_blocks = NODES * 2; // 2 blocks of 3 DOFs per node (translations, rotations)
+    let mut k_glob = [[0.0; DOFS]; DOFS];
+
+    for bi in 0..n_blocks {
+        let r0 = 3 * bi;
+        for bj in bi..n_blocks {
+            let c0 = 3 * bj;
+            // tmp = Q * K_loc_block (Q[p][a] = basis[a][p])
+            let mut tmp = [[0.0; 3]; 3];
+            for p in 0..3 {
+                for b in 0..3 {
+                    let mut acc = 0.0;
+                    for a in 0..3 {
+                        acc += frame.basis[a][p] * k_loc[r0 + a][c0 + b];
+                    }
+                    tmp[p][b] = acc;
+                }
+            }
+            // res = tmp * Q^T
+            for p in 0..3 {
+                for q in 0..3 {
+                    let mut acc = 0.0;
+                    for b in 0..3 {
+                        acc += tmp[p][b] * frame.basis[b][q];
+                    }
+                    k_glob[r0 + p][c0 + q] = acc;
+                    if bi != bj {
+                        k_glob[c0 + q][r0 + p] = acc;
+                    }
+                }
+            }
+        }
+    }
+
+    // Symmetrize diagonal 3×3 blocks exactly
+    for bi in 0..n_blocks {
+        let r0 = 3 * bi;
+        for p in 0..3 {
+            for q in (p + 1)..3 {
+                let avg = 0.5 * (k_glob[r0 + p][r0 + q] + k_glob[r0 + q][r0 + p]);
+                k_glob[r0 + p][r0 + q] = avg;
+                k_glob[r0 + q][r0 + p] = avg;
+            }
+        }
+    }
+
+    k_glob
+}
+
+fn transform_vec_global_to_local<const NODES: usize, const DOFS: usize>(
+    frame: &ShellFrame,
+    v_glob: &[f64; DOFS],
+) -> [f64; DOFS] {
+    debug_assert_eq!(NODES * 6, DOFS);
+    let mut out = [0.0; DOFS];
+    for b in 0..(NODES * 2) {
+        let i = 3 * b;
+        let loc = frame.global_to_local_vec([v_glob[i], v_glob[i + 1], v_glob[i + 2]]);
+        out[i] = loc[0];
+        out[i + 1] = loc[1];
+        out[i + 2] = loc[2];
+    }
+    out
+}
+
+fn transform_vec_local_to_global<const NODES: usize, const DOFS: usize>(
+    frame: &ShellFrame,
+    v_loc: &[f64; DOFS],
+) -> [f64; DOFS] {
+    debug_assert_eq!(NODES * 6, DOFS);
+    let mut out = [0.0; DOFS];
+    for b in 0..(NODES * 2) {
+        let i = 3 * b;
+        let glob = frame.local_to_global_vec([v_loc[i], v_loc[i + 1], v_loc[i + 2]]);
+        out[i] = glob[0];
+        out[i + 1] = glob[1];
+        out[i + 2] = glob[2];
+    }
+    out
+}
+
+#[inline]
+fn matvec_sym<const N: usize>(a: &[[f64; N]; N], x: &[f64; N]) -> [f64; N] {
+    let mut y = [0.0; N];
+    for i in 0..N {
+        let mut acc = 0.0;
+        for j in 0..N {
+            acc += a[i][j] * x[j];
+        }
+        y[i] = acc;
+    }
+    y
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn shell_geom_error(
+    msg: impl Into<String>,
+    elem_id: Option<ElemId>,
+    external_elem_id: Option<i64>,
+) -> kernel::telemetry::DiagnosticError {
+    let mut err = domain_error(DOMAIN_FEM, DomainErrorCode::NegativeJacobian, msg);
+    if let Some(eid) = elem_id {
+        err = err.with_context_usize("elem_id", eid.0);
+    }
+    if let Some(ext) = external_elem_id {
+        err = err.with_context_i64("external_elem_id", ext);
+    }
+    err
+}

@@ -48,6 +48,14 @@ use crate::quad8::{
     quad8_element_body_forces, quad8_element_internal_forces, quad8_element_stiffness,
     quad8_gauss_points, quad8_strain_at, Quad8GeometryAtPoint,
 };
+use crate::shell::{
+    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness,
+    quad4_shell_surface_traction, quad8_shell_body_forces, quad8_shell_geometry,
+    quad8_shell_recover, quad8_shell_stiffness, quad8_shell_surface_traction,
+    tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover, tri3_shell_stiffness,
+    tri3_shell_surface_traction, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    Tri3ShellGeometry,
+};
 use crate::tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
     tet10_gauss_points, tet10_strain_at, tri6_face_pressure, tri6_face_traction_linear,
@@ -498,6 +506,88 @@ impl FemAssembler {
         Ok(builder.build_serial())
     }
 
+    /// Builds a deterministic serial `DofLayout` aware of `CaseIR` section physics:
+    /// - `SectionSpec::Shell` blocks activate all 6 DOFs `[Tx, Ty, Tz, Rx, Ry, Rz]`.
+    /// - 2D solid blocks (`Solid2DPlaneStress` / `Solid2DPlaneStrain`) activate `[Tx, Ty]`.
+    /// - 3D solid blocks (`Solid3D`) activate `[Tx, Ty, Tz]`.
+    /// - Internal MPC/RBE2 rows activate any additional referenced DOFs on demand.
+    pub fn build_dof_layout_for_case(
+        case: &CaseIR,
+        constraint_set: Option<&ConstraintSet>,
+    ) -> KernelResult<DofLayout> {
+        case.validate()?;
+        let mut builder = DofLayoutBuilder::new();
+        for block in &case.mesh.blocks {
+            let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing PropertySpec for {:?}", block.property_id),
+                )
+            })?;
+            match prop.section {
+                SectionSpec::Shell { .. } => {
+                    const SHELL_6DOFS: [DofKind; 6] = [
+                        DofKind::Tx,
+                        DofKind::Ty,
+                        DofKind::Tz,
+                        DofKind::Rx,
+                        DofKind::Ry,
+                        DofKind::Rz,
+                    ];
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &SHELL_6DOFS);
+                    }
+                }
+                SectionSpec::Solid2DPlaneStress { .. } | SectionSpec::Solid2DPlaneStrain => {
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
+                    }
+                }
+                SectionSpec::Solid3D => {
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+                    }
+                }
+                SectionSpec::Beam { .. } => {
+                    const BEAM_6DOFS: [DofKind; 6] = [
+                        DofKind::Tx,
+                        DofKind::Ty,
+                        DofKind::Tz,
+                        DofKind::Rx,
+                        DofKind::Ry,
+                        DofKind::Rz,
+                    ];
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &BEAM_6DOFS);
+                    }
+                }
+            }
+        }
+
+        if let Some(cset) = constraint_set {
+            for row in cset.mpc_rows() {
+                for term in &row.terms {
+                    if term.node.0 >= case.mesh.num_nodes() {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "MPC constraint {:?} references out-of-bounds {:?} (num_nodes = {})",
+                                row.id,
+                                term.node,
+                                case.mesh.num_nodes()
+                            ),
+                        ));
+                    }
+                    builder.activate_node_dofs(term.node, &[term.dof]);
+                }
+            }
+        }
+
+        Ok(builder.build_serial())
+    }
+
     /// Allocates a zero-initialized SoA `FemMaterialState` matching every block's registered model.
     pub fn initial_material_state(&self, case: &CaseIR) -> KernelResult<FemMaterialState> {
         case.validate()?;
@@ -620,9 +710,9 @@ impl FemAssembler {
             None => None,
         };
 
-        let dof_layout = Self::build_dof_layout_with_constraints(&case.mesh, constraint_set)?;
+        let dof_layout = Self::build_dof_layout_for_case(case, constraint_set)?;
         let n_dofs = dof_layout.num_dofs();
-        let approx_triplets = estimate_triplet_capacity(&case.mesh, self.config.storage);
+        let approx_triplets = estimate_triplet_capacity_for_case(case, self.config.storage);
 
         let mut builder =
             SparseMatrixBuilder::with_capacity(n_dofs, n_dofs, self.config.storage, approx_triplets);
@@ -672,13 +762,13 @@ impl FemAssembler {
         }
 
         if let Some(ls) = load_set {
-            assemble_nodal_and_surface_loads(case, &dof_layout, &elem_lookup, ls, &mut f_ext)?;
+            self.assemble_nodal_and_surface_loads(case, &dof_layout, &elem_lookup, ls, &mut f_ext)?;
         }
         for lt in &extra_loads.linear_edge_tractions {
             assemble_linear_edge_traction(case, &dof_layout, &elem_lookup, lt, &mut f_ext)?;
         }
         for sp in &extra_loads.surface_pressures {
-            assemble_surface_pressure(case, &dof_layout, &elem_lookup, sp, &mut f_ext)?;
+            self.assemble_surface_pressure(case, &dof_layout, &elem_lookup, sp, &mut f_ext)?;
         }
 
         let (constraints_support, constraints_mpc) = match constraint_set {
@@ -790,7 +880,7 @@ impl FemAssembler {
             ));
         }
 
-        let approx_triplets = estimate_triplet_capacity(&case.mesh, self.config.storage);
+        let approx_triplets = estimate_triplet_capacity_for_case(case, self.config.storage);
         let mut builder =
             SparseMatrixBuilder::with_capacity(n_dofs, n_dofs, self.config.storage, approx_triplets);
         let require_sym = self.config.storage != MatrixStorage::General;
@@ -867,6 +957,60 @@ impl FemAssembler {
         f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
+        let is_shell = case
+            .properties
+            .get(&block.property_id)
+            .map(|p| p.section.is_shell())
+            .unwrap_or(false);
+        if is_shell {
+            return match block.cell_type {
+                CellType::Tri3 => self.eval_shell_tri3_block(
+                    case,
+                    block_index,
+                    block,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    builder,
+                    f_int,
+                    load_set,
+                    f_ext,
+                    want_recovery,
+                ),
+                CellType::Quad4 => self.eval_shell_quad4_block(
+                    case,
+                    block_index,
+                    block,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    builder,
+                    f_int,
+                    load_set,
+                    f_ext,
+                    want_recovery,
+                ),
+                CellType::Quad8 => self.eval_shell_quad8_block(
+                    case,
+                    block_index,
+                    block,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    builder,
+                    f_int,
+                    load_set,
+                    f_ext,
+                    want_recovery,
+                ),
+                other => Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::UnsupportedElement,
+                    format!("SectionSpec::Shell is not supported for {:?}", other),
+                )),
+            };
+        }
+
         match block.cell_type {
             CellType::Tri3 => self.eval_tri3_block(
                 case,
@@ -2431,6 +2575,494 @@ impl FemAssembler {
             trial_state,
         })
     }
+
+    fn resolve_plane_stress_3x3(
+        &self,
+        mat_id: MaterialId,
+        thickness: f64,
+    ) -> KernelResult<[[f64; 3]; 3]> {
+        let model = self.resolve_material(mat_id)?;
+        let strains = [EngineeringStrain::ZERO];
+        let mut stresses = [Stress::ZERO];
+        let mut tangents = [[0.0; 36]];
+        let input = ConstitutiveBatchInput {
+            mode: AnalysisMode::PlaneStress { thickness },
+            strains: &strains,
+            committed_state: None,
+        };
+        let mut output = ConstitutiveBatchOutput {
+            stresses: &mut stresses,
+            tangents: Some(&mut tangents),
+            trial_state: None,
+        };
+        model.evaluate_batch(&input, &mut output)?;
+        Ok(extract_in_plane_tangent_3x3(&tangents[0]))
+    }
+
+    fn resolve_shell_constitutive(
+        &self,
+        case: &CaseIR,
+        property_id: PropertyId,
+    ) -> KernelResult<(ShellConstitutive, MaterialId)> {
+        let prop = case.properties.get(&property_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing PropertySpec for {:?}", property_id),
+            )
+        })?;
+        let SectionSpec::Shell {
+            thickness,
+            membrane_material_id,
+            bending_material_id,
+            bending_inertia_ratio,
+            shear_material_id,
+            shear_thickness_ratio,
+            z1,
+            z2,
+            k6rot,
+            z_offset,
+        } = prop.section
+        else {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::UnsupportedElement,
+                format!("Expected SectionSpec::Shell for {:?}, got {:?}", property_id, prop.section),
+            ));
+        };
+
+        let eff_mem_mid = membrane_material_id.or_else(|| {
+            if bending_material_id.is_none() {
+                Some(prop.material_id)
+            } else {
+                None
+            }
+        });
+        let has_membrane = eff_mem_mid.is_some();
+        let has_bending = bending_material_id.is_some() && bending_inertia_ratio > 0.0;
+
+        let c_m = match eff_mem_mid {
+            Some(mid1) => self.resolve_plane_stress_3x3(mid1, thickness)?,
+            None => [[0.0; 3]; 3],
+        };
+        let mut d_m = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                d_m[i][j] = thickness * c_m[i][j];
+            }
+        }
+
+        let c_b = match bending_material_id {
+            Some(mid2) => self.resolve_plane_stress_3x3(mid2, thickness)?,
+            None => [[0.0; 3]; 3],
+        };
+        let bend_scale = bending_inertia_ratio * (thickness * thickness * thickness) / 12.0;
+        let mut d_b = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                d_b[i][j] = bend_scale * c_b[i][j];
+            }
+        }
+
+        let d_s = match shear_material_id {
+            Some(mid3) if shear_thickness_ratio > 0.0 => {
+                let g3 = case
+                    .materials
+                    .get(&mid3)
+                    .and_then(|m| m.params.get("G").copied())
+                    .filter(|g| g.is_finite() && *g > 0.0)
+                    .unwrap_or(self.resolve_plane_stress_3x3(mid3, thickness)?[2][2]);
+                let ks = shear_thickness_ratio * thickness * g3;
+                Some([[ks, 0.0], [0.0, ks]])
+            }
+            _ => None,
+        };
+
+        let g_ref = if has_membrane && c_m[2][2] > 0.0 {
+            c_m[2][2]
+        } else if has_bending && c_b[2][2] > 0.0 {
+            c_b[2][2]
+        } else {
+            self.resolve_plane_stress_3x3(prop.material_id, thickness)?[2][2]
+        };
+
+        let sc = ShellConstitutive {
+            thickness,
+            has_membrane,
+            has_bending,
+            c_m,
+            d_m,
+            c_b,
+            d_b,
+            d_s,
+            g_ref,
+            k6rot,
+            z1: z1.unwrap_or(-0.5 * thickness),
+            z2: z2.unwrap_or(0.5 * thickness),
+            z_offset,
+        };
+        Ok((sc, prop.material_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shell_tri3_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 1, external_elem_ids, model));
+        }
+
+        let map_geom = |e: usize| -> KernelResult<([usize; 18], Tri3ShellGeometry)> {
+            let nodes = block.nodes_of(e);
+            let dofs = shell_elem_dofs::<3, 18>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<3>(&case.mesh, nodes);
+            let geom = tri3_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            Ok((dofs, geom))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        if let Some(b) = builder.as_deref_mut() {
+            let build_ke = |e: usize| tri3_shell_stiffness(&per_elem[e].1, &mat);
+            let kes: Vec<[[f64; 18]; 18]> = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect()
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        let mut gauss_coords = Vec::new();
+        let mut strains = Vec::new();
+        let mut stresses = Vec::new();
+        if f_int.is_some() || want_recovery {
+            let eval_rec = |e: usize| {
+                let u_e = gather_dofs::<18>(u, &per_elem[e].0);
+                tri3_shell_recover(&per_elem[e].1, &mat, &u_e)
+            };
+            let recs: Vec<_> = if self.config.deterministic {
+                (0..num_elems).map(eval_rec).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(eval_rec).collect()
+            };
+            if want_recovery {
+                gauss_coords.reserve(num_elems);
+                strains.reserve(num_elems);
+                stresses.reserve(num_elems);
+            }
+            for (e, (fe, gp_c, eps, sig)) in recs.into_iter().enumerate() {
+                if let Some(fi) = f_int.as_deref_mut() {
+                    for a in 0..18 {
+                        fi[per_elem[e].0[a]] += fe[a];
+                    }
+                }
+                if want_recovery {
+                    gauss_coords.push(gp_c);
+                    strains.push(eps);
+                    stresses.push(sig);
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, geom) in &per_elem {
+                    let fe = tri3_shell_body_forces(geom, &mat, bf.force_per_vol);
+                    for a in 0..18 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|cb| BlockMaterialState {
+            block_index,
+            num_gp: num_elems,
+            num_vars: cb.num_vars,
+            data: cb.data.clone(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shell_quad4_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 4, external_elem_ids, model));
+        }
+
+        let map_geom = |e: usize| -> KernelResult<([usize; 24], Quad4ShellGeometry)> {
+            let nodes = block.nodes_of(e);
+            let dofs = shell_elem_dofs::<4, 24>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<4>(&case.mesh, nodes);
+            let geom = quad4_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            Ok((dofs, geom))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        if let Some(b) = builder.as_deref_mut() {
+            let build_ke = |e: usize| quad4_shell_stiffness(&per_elem[e].1, &mat);
+            let kes: Vec<[[f64; 24]; 24]> = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect()
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        let mut gauss_coords = Vec::new();
+        let mut strains = Vec::new();
+        let mut stresses = Vec::new();
+        if f_int.is_some() || want_recovery {
+            let eval_rec = |e: usize| {
+                let u_e = gather_dofs::<24>(u, &per_elem[e].0);
+                quad4_shell_recover(&per_elem[e].1, &mat, &u_e)
+            };
+            let recs: Vec<_> = if self.config.deterministic {
+                (0..num_elems).map(eval_rec).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(eval_rec).collect()
+            };
+            if want_recovery {
+                gauss_coords.reserve(num_elems * 4);
+                strains.reserve(num_elems * 4);
+                stresses.reserve(num_elems * 4);
+            }
+            for (e, (fe, gp_c, eps4, sig4)) in recs.into_iter().enumerate() {
+                if let Some(fi) = f_int.as_deref_mut() {
+                    for a in 0..24 {
+                        fi[per_elem[e].0[a]] += fe[a];
+                    }
+                }
+                if want_recovery {
+                    gauss_coords.extend_from_slice(&gp_c);
+                    strains.extend_from_slice(&eps4);
+                    stresses.extend_from_slice(&sig4);
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, geom) in &per_elem {
+                    let fe = quad4_shell_body_forces(geom, &mat, bf.force_per_vol);
+                    for a in 0..24 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|cb| BlockMaterialState {
+            block_index,
+            num_gp: num_elems * 4,
+            num_vars: cb.num_vars,
+            data: cb.data.clone(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 4,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shell_quad8_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 9, external_elem_ids, model));
+        }
+
+        let map_geom = |e: usize| -> KernelResult<([usize; 48], Quad8ShellGeometry)> {
+            let nodes = block.nodes_of(e);
+            let dofs = shell_elem_dofs::<8, 48>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<8>(&case.mesh, nodes);
+            let geom = quad8_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            Ok((dofs, geom))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        if let Some(b) = builder.as_deref_mut() {
+            let build_ke = |e: usize| quad8_shell_stiffness(&per_elem[e].1, &mat);
+            let kes: Vec<[[f64; 48]; 48]> = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect()
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        let mut gauss_coords = Vec::new();
+        let mut strains = Vec::new();
+        let mut stresses = Vec::new();
+        if f_int.is_some() || want_recovery {
+            let eval_rec = |e: usize| {
+                let u_e = gather_dofs::<48>(u, &per_elem[e].0);
+                quad8_shell_recover(&per_elem[e].1, &mat, &u_e)
+            };
+            let recs: Vec<_> = if self.config.deterministic {
+                (0..num_elems).map(eval_rec).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(eval_rec).collect()
+            };
+            if want_recovery {
+                gauss_coords.reserve(num_elems * 9);
+                strains.reserve(num_elems * 9);
+                stresses.reserve(num_elems * 9);
+            }
+            for (e, (fe, gp_c, eps9, sig9)) in recs.into_iter().enumerate() {
+                if let Some(fi) = f_int.as_deref_mut() {
+                    for a in 0..48 {
+                        fi[per_elem[e].0[a]] += fe[a];
+                    }
+                }
+                if want_recovery {
+                    gauss_coords.extend_from_slice(&gp_c);
+                    strains.extend_from_slice(&eps9);
+                    stresses.extend_from_slice(&sig9);
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for (dofs, geom) in &per_elem {
+                    let fe = quad8_shell_body_forces(geom, &mat, bf.force_per_vol);
+                    for a in 0..48 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|cb| BlockMaterialState {
+            block_index,
+            num_gp: num_elems * 9,
+            num_vars: cb.num_vars,
+            data: cb.data.clone(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 9,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
 }
 
 struct BlockEvalOutput {
@@ -2611,11 +3243,18 @@ fn validate_body_force(bf: [f64; 3]) -> KernelResult<()> {
     Ok(())
 }
 
-fn estimate_triplet_capacity(mesh: &MeshIR, storage: MatrixStorage) -> usize {
-    mesh.blocks
+fn estimate_triplet_capacity_for_case(case: &CaseIR, storage: MatrixStorage) -> usize {
+    case.mesh
+        .blocks
         .iter()
         .map(|b| {
-            let edofs = b.cell_type.num_nodes() * b.cell_type.dimension();
+            let is_shell = case
+                .properties
+                .get(&b.property_id)
+                .map(|p| p.section.is_shell())
+                .unwrap_or(false);
+            let dof_per_node = if is_shell { 6 } else { b.cell_type.dimension() };
+            let edofs = b.cell_type.num_nodes() * dof_per_node;
             let per_elem = match storage {
                 MatrixStorage::General => edofs * edofs,
                 MatrixStorage::SymmetricLower | MatrixStorage::SymmetricUpper => {
@@ -2774,321 +3413,716 @@ fn solid3d_elem_dofs<const NODES: usize, const DOFS: usize>(
     Ok(dofs)
 }
 
-fn assemble_nodal_and_surface_loads(
-    case: &CaseIR,
+fn shell_elem_dofs<const NODES: usize, const DOFS: usize>(
     layout: &DofLayout,
-    elem_lookup: &HashMap<ElemId, (usize, usize)>,
-    load_set: &LoadSet,
-    f_ext: &mut [f64],
-) -> KernelResult<()> {
-    for nl in &load_set.nodal_loads {
-        if !nl.value.is_finite() {
-            return Err(domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::NonFiniteValue,
-                "Non-finite nodal load value",
-            ));
-        }
-        let dof = layout.node_dof(nl.node, nl.dof).ok_or_else(|| {
-            domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!("NodalLoad references inactive DOF ({:?}, {:?})", nl.node, nl.dof),
-            )
-        })?;
-        f_ext[dof] += nl.value;
-    }
-
-    for tr in &load_set.tractions {
-        if tr.traction.iter().any(|v| !v.is_finite()) {
-            return Err(domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::NonFiniteValue,
-                "Non-finite surface traction entry",
-            ));
-        }
-        let &(b_idx, local_idx) = elem_lookup.get(&tr.elem).ok_or_else(|| {
-            domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!("SurfaceTraction references unknown {:?}", tr.elem),
-            )
-        })?;
-        let block = &case.mesh.blocks[b_idx];
-        let faces = block.cell_type.canonical_faces();
-        let face = faces.get(tr.face_idx).ok_or_else(|| {
-            domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!(
-                    "SurfaceTraction face_idx {} out of range for {:?}",
-                    tr.face_idx, block.cell_type
-                ),
-            )
-        })?;
-        let nodes = block.nodes_of(local_idx);
-
-        match block.cell_type {
-            CellType::Tri3 | CellType::Quad4 => {
-                let (_, thickness, _) =
-                    resolve_2d_section(case, block.property_id, block.cell_type)?;
-                let f_nodes = [nodes[face[0]], nodes[face[1]]];
-                let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
-                let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
-                let fe =
-                    quad4_edge_traction_uniform(p0, p1, [tr.traction[0], tr.traction[1]], thickness)?;
-                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Quad8 => {
-                let (_, thickness, _) =
-                    resolve_2d_section(case, block.property_id, block.cell_type)?;
-                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-                let coords = [
-                    [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
-                    [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
-                    [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
-                ];
-                let fe = quad8_edge_traction_uniform(
-                    &coords,
-                    [tr.traction[0], tr.traction[1]],
-                    thickness,
-                )?;
-                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Tet4 => {
-                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-                let fe = tri3_face_traction_uniform(
-                    case.mesh.coords[f_nodes[0].0],
-                    case.mesh.coords[f_nodes[1].0],
-                    case.mesh.coords[f_nodes[2].0],
-                    tr.traction,
-                )?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Tet10 => {
-                let f_nodes = [
-                    nodes[face[0]],
-                    nodes[face[1]],
-                    nodes[face[2]],
-                    nodes[face[3]],
-                    nodes[face[4]],
-                    nodes[face[5]],
-                ];
-                let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
-                let fe = tri6_face_traction_uniform(&coords, tr.traction)?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Hex8 => {
-                let f_nodes = [
-                    nodes[face[0]],
-                    nodes[face[1]],
-                    nodes[face[2]],
-                    nodes[face[3]],
-                ];
-                let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
-                let fe = quad4_face_3d_traction_uniform(&coords, tr.traction)?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Hex20 => {
-                let f_nodes = [
-                    nodes[face[0]],
-                    nodes[face[1]],
-                    nodes[face[2]],
-                    nodes[face[3]],
-                    nodes[face[4]],
-                    nodes[face[5]],
-                    nodes[face[6]],
-                    nodes[face[7]],
-                ];
-                let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
-                let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
+    nodes: &[NodeId],
+) -> KernelResult<[usize; DOFS]> {
+    debug_assert_eq!(NODES * 6, DOFS);
+    const KINDS: [DofKind; 6] = [
+        DofKind::Tx,
+        DofKind::Ty,
+        DofKind::Tz,
+        DofKind::Rx,
+        DofKind::Ry,
+        DofKind::Rz,
+    ];
+    let mut dofs = [0usize; DOFS];
+    for a in 0..NODES {
+        for (k, &dk) in KINDS.iter().enumerate() {
+            dofs[6 * a + k] = layout.node_dof(nodes[a], dk).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing {:?} DOF for shell {:?}", dk, nodes[a]),
+                )
+            })?;
         }
     }
+    Ok(dofs)
+}
 
-    for vtr in &load_set.varying_tractions {
-        if vtr
-            .corner_tractions
-            .iter()
-            .any(|t| t.iter().any(|v| !v.is_finite()))
-        {
-            return Err(domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::NonFiniteValue,
-                "Non-finite varying surface traction entry",
-            ));
-        }
-        let &(b_idx, local_idx) = elem_lookup.get(&vtr.elem).ok_or_else(|| {
-            domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!("VaryingSurfaceTraction references unknown {:?}", vtr.elem),
-            )
-        })?;
-        let block = &case.mesh.blocks[b_idx];
-        let faces = block.cell_type.canonical_faces();
-        let face = faces.get(vtr.face_idx).ok_or_else(|| {
-            domain_error(
-                DOMAIN_FEM,
-                DomainErrorCode::InvalidTopology,
-                format!(
-                    "VaryingSurfaceTraction face_idx {} out of range for {:?}",
-                    vtr.face_idx, block.cell_type
-                ),
-            )
-        })?;
-        let nodes = block.nodes_of(local_idx);
-
-        match block.cell_type {
-            CellType::Tri3 | CellType::Quad4 => {
-                if vtr.corner_tractions.len() != 2 {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::InvalidTopology,
-                        format!(
-                            "VaryingSurfaceTraction on {:?} edge expects 2 corner tractions, got {}",
-                            block.cell_type,
-                            vtr.corner_tractions.len()
-                        ),
-                    ));
-                }
-                let (_, thickness, _) =
-                    resolve_2d_section(case, block.property_id, block.cell_type)?;
-                let f_nodes = [nodes[face[0]], nodes[face[1]]];
-                let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
-                let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
-                let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
-                let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
-                let fe = quad4_edge_traction_linear(p0, p1, t0, t1, thickness)?;
-                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+impl FemAssembler {
+    fn assemble_nodal_and_surface_loads(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        elem_lookup: &HashMap<ElemId, (usize, usize)>,
+        load_set: &LoadSet,
+        f_ext: &mut [f64],
+    ) -> KernelResult<()> {
+        for nl in &load_set.nodal_loads {
+            if !nl.value.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite nodal load value",
+                ));
             }
-            CellType::Quad8 => {
-                let (_, thickness, _) =
-                    resolve_2d_section(case, block.property_id, block.cell_type)?;
-                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-                let coords = [
-                    [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
-                    [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
-                    [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
-                ];
-                let edge_t = match vtr.corner_tractions.len() {
-                    2 => {
-                        let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
-                        let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
-                        let tm = [0.5 * (t0[0] + t1[0]), 0.5 * (t0[1] + t1[1])];
-                        [t0, t1, tm]
+            let dof = layout.node_dof(nl.node, nl.dof).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("NodalLoad references inactive DOF ({:?}, {:?})", nl.node, nl.dof),
+                )
+            })?;
+            f_ext[dof] += nl.value;
+        }
+
+        for tr in &load_set.tractions {
+            if tr.traction.iter().any(|v| !v.is_finite()) {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite surface traction entry",
+                ));
+            }
+            let &(b_idx, local_idx) = elem_lookup.get(&tr.elem).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("SurfaceTraction references unknown {:?}", tr.elem),
+                )
+            })?;
+            let block = &case.mesh.blocks[b_idx];
+            let nodes = block.nodes_of(local_idx);
+            let is_shell = case
+                .properties
+                .get(&block.property_id)
+                .map(|p| p.section.is_shell())
+                .unwrap_or(false);
+
+            if is_shell {
+                let (mat, _) = self.resolve_shell_constitutive(case, block.property_id)?;
+                let ext_id = case.mesh.external_ids.external_elem_id(tr.elem);
+                match block.cell_type {
+                    CellType::Tri3 => {
+                        let dofs = shell_elem_dofs::<3, 18>(layout, nodes)?;
+                        let coords = node_coords_3d::<3>(&case.mesh, nodes);
+                        let geom = tri3_shell_geometry(&coords, Some(tr.elem), ext_id)?;
+                        let fe = tri3_shell_surface_traction(&geom, &mat, &[tr.traction; 3]);
+                        for a in 0..18 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
                     }
-                    3 => [
-                        [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]],
-                        [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]],
-                        [vtr.corner_tractions[2][0], vtr.corner_tractions[2][1]],
-                    ],
+                    CellType::Quad4 => {
+                        let dofs = shell_elem_dofs::<4, 24>(layout, nodes)?;
+                        let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                        let geom = quad4_shell_geometry(&coords, Some(tr.elem), ext_id)?;
+                        let fe = quad4_shell_surface_traction(&coords, &geom, &mat, &[tr.traction; 4]);
+                        for a in 0..24 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
+                    CellType::Quad8 => {
+                        let dofs = shell_elem_dofs::<8, 48>(layout, nodes)?;
+                        let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                        let geom = quad8_shell_geometry(&coords, Some(tr.elem), ext_id)?;
+                        let fe = quad8_shell_surface_traction(&coords, &geom, &mat, &[tr.traction; 4]);
+                        for a in 0..48 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
                     other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::UnsupportedElement,
+                            format!("Shell surface traction unsupported for {:?}", other),
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            let faces = block.cell_type.canonical_faces();
+            let face = faces.get(tr.face_idx).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "SurfaceTraction face_idx {} out of range for {:?}",
+                        tr.face_idx, block.cell_type
+                    ),
+                )
+            })?;
+
+            match block.cell_type {
+                CellType::Tri3 | CellType::Quad4 => {
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]]];
+                    let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+                    let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
+                    let fe = quad4_edge_traction_uniform(
+                        p0,
+                        p1,
+                        [tr.traction[0], tr.traction[1]],
+                        thickness,
+                    )?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Quad8 => {
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let coords = [
+                        [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                        [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                        [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                    ];
+                    let fe = quad8_edge_traction_uniform(
+                        &coords,
+                        [tr.traction[0], tr.traction[1]],
+                        thickness,
+                    )?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tet4 => {
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let fe = tri3_face_traction_uniform(
+                        case.mesh.coords[f_nodes[0].0],
+                        case.mesh.coords[f_nodes[1].0],
+                        case.mesh.coords[f_nodes[2].0],
+                        tr.traction,
+                    )?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tet10 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                    ];
+                    let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                    let fe = tri6_face_traction_uniform(&coords, tr.traction)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Hex8 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                    ];
+                    let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                    let fe = quad4_face_3d_traction_uniform(&coords, tr.traction)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Hex20 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                        nodes[face[6]],
+                        nodes[face[7]],
+                    ];
+                    let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                    let fe = quad8_face_3d_traction_uniform(&coords, tr.traction)?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+            }
+        }
+
+        for vtr in &load_set.varying_tractions {
+            if vtr
+                .corner_tractions
+                .iter()
+                .any(|t| t.iter().any(|v| !v.is_finite()))
+            {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::NonFiniteValue,
+                    "Non-finite varying surface traction entry",
+                ));
+            }
+            let &(b_idx, local_idx) = elem_lookup.get(&vtr.elem).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("VaryingSurfaceTraction references unknown {:?}", vtr.elem),
+                )
+            })?;
+            let block = &case.mesh.blocks[b_idx];
+            let nodes = block.nodes_of(local_idx);
+            let is_shell = case
+                .properties
+                .get(&block.property_id)
+                .map(|p| p.section.is_shell())
+                .unwrap_or(false);
+
+            if is_shell {
+                let (mat, _) = self.resolve_shell_constitutive(case, block.property_id)?;
+                let ext_id = case.mesh.external_ids.external_elem_id(vtr.elem);
+                match block.cell_type {
+                    CellType::Tri3 => {
+                        if vtr.corner_tractions.len() != 3 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Tri3 shell expects 3 corner tractions, got {}",
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let dofs = shell_elem_dofs::<3, 18>(layout, nodes)?;
+                        let coords = node_coords_3d::<3>(&case.mesh, nodes);
+                        let geom = tri3_shell_geometry(&coords, Some(vtr.elem), ext_id)?;
+                        let fe = tri3_shell_surface_traction(
+                            &geom,
+                            &mat,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                            ],
+                        );
+                        for a in 0..18 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
+                    CellType::Quad4 => {
+                        if vtr.corner_tractions.len() != 4 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Quad4 shell expects 4 corner tractions, got {}",
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let dofs = shell_elem_dofs::<4, 24>(layout, nodes)?;
+                        let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                        let geom = quad4_shell_geometry(&coords, Some(vtr.elem), ext_id)?;
+                        let fe = quad4_shell_surface_traction(
+                            &coords,
+                            &geom,
+                            &mat,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                                vtr.corner_tractions[3],
+                            ],
+                        );
+                        for a in 0..24 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
+                    CellType::Quad8 => {
+                        if vtr.corner_tractions.len() != 4 && vtr.corner_tractions.len() != 8 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Quad8 shell expects 4 or 8 tractions, got {}",
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let dofs = shell_elem_dofs::<8, 48>(layout, nodes)?;
+                        let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                        let geom = quad8_shell_geometry(&coords, Some(vtr.elem), ext_id)?;
+                        let fe = quad8_shell_surface_traction(
+                            &coords,
+                            &geom,
+                            &mat,
+                            &vtr.corner_tractions,
+                        );
+                        for a in 0..48 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
+                    other => {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::UnsupportedElement,
+                            format!("Shell varying surface traction unsupported for {:?}", other),
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            let faces = block.cell_type.canonical_faces();
+            let face = faces.get(vtr.face_idx).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "VaryingSurfaceTraction face_idx {} out of range for {:?}",
+                        vtr.face_idx, block.cell_type
+                    ),
+                )
+            })?;
+
+            match block.cell_type {
+                CellType::Tri3 | CellType::Quad4 => {
+                    if vtr.corner_tractions.len() != 2 {
                         return Err(domain_error(
                             DOMAIN_FEM,
                             DomainErrorCode::InvalidTopology,
                             format!(
-                                "VaryingSurfaceTraction on Quad8 edge expects 2 or 3 tractions, got {other}"
+                                "VaryingSurfaceTraction on {:?} edge expects 2 corner tractions, got {}",
+                                block.cell_type,
+                                vtr.corner_tractions.len()
                             ),
                         ));
                     }
-                };
-                let fe = quad8_edge_traction_quadratic(&coords, &edge_t, thickness)?;
-                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Tet4 => {
-                if vtr.corner_tractions.len() != 3 {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::InvalidTopology,
-                        format!(
-                            "VaryingSurfaceTraction on Tet4 face expects 3 corner tractions, got {}",
-                            vtr.corner_tractions.len()
-                        ),
-                    ));
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]]];
+                    let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+                    let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
+                    let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
+                    let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
+                    let fe = quad4_edge_traction_linear(p0, p1, t0, t1, thickness)?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
                 }
-                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-                let fe = tri3_face_traction_linear(
-                    case.mesh.coords[f_nodes[0].0],
-                    case.mesh.coords[f_nodes[1].0],
-                    case.mesh.coords[f_nodes[2].0],
-                    vtr.corner_tractions[0],
-                    vtr.corner_tractions[1],
-                    vtr.corner_tractions[2],
-                )?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Tet10 => {
-                let f_nodes = [
-                    nodes[face[0]],
-                    nodes[face[1]],
-                    nodes[face[2]],
-                    nodes[face[3]],
-                    nodes[face[4]],
-                    nodes[face[5]],
-                ];
-                let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
-                let fe = match vtr.corner_tractions.len() {
-                    3 => tri6_face_traction_linear(
-                        &coords,
-                        &[
-                            vtr.corner_tractions[0],
-                            vtr.corner_tractions[1],
-                            vtr.corner_tractions[2],
+                CellType::Quad8 => {
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let coords = [
+                        [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                        [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                        [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                    ];
+                    let edge_t = match vtr.corner_tractions.len() {
+                        2 => {
+                            let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
+                            let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
+                            let tm = [0.5 * (t0[0] + t1[0]), 0.5 * (t0[1] + t1[1])];
+                            [t0, t1, tm]
+                        }
+                        3 => [
+                            [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]],
+                            [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]],
+                            [vtr.corner_tractions[2][0], vtr.corner_tractions[2][1]],
                         ],
-                    )?,
-                    6 => tri6_face_traction_quadratic(
-                        &coords,
-                        &[
-                            vtr.corner_tractions[0],
-                            vtr.corner_tractions[1],
-                            vtr.corner_tractions[2],
-                            vtr.corner_tractions[3],
-                            vtr.corner_tractions[4],
-                            vtr.corner_tractions[5],
-                        ],
-                    )?,
-                    other => {
+                        other => {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Quad8 edge expects 2 or 3 tractions, got {other}"
+                                ),
+                            ));
+                        }
+                    };
+                    let fe = quad8_edge_traction_quadratic(&coords, &edge_t, thickness)?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tet4 => {
+                    if vtr.corner_tractions.len() != 3 {
                         return Err(domain_error(
                             DOMAIN_FEM,
                             DomainErrorCode::InvalidTopology,
                             format!(
-                                "VaryingSurfaceTraction on Tet10 face expects 3 or 6 tractions, got {other}"
+                                "VaryingSurfaceTraction on Tet4 face expects 3 corner tractions, got {}",
+                                vtr.corner_tractions.len()
                             ),
                         ));
                     }
-                };
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
-            }
-            CellType::Hex8 => {
-                if vtr.corner_tractions.len() != 4 {
-                    return Err(domain_error(
-                        DOMAIN_FEM,
-                        DomainErrorCode::InvalidTopology,
-                        format!(
-                            "VaryingSurfaceTraction on Hex8 face expects 4 corner tractions, got {}",
-                            vtr.corner_tractions.len()
-                        ),
-                    ));
-                }
-                let f_nodes = [
-                    nodes[face[0]],
-                    nodes[face[1]],
-                    nodes[face[2]],
-                    nodes[face[3]],
-                ];
-                let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
-                let fe = quad4_face_3d_traction_bilinear(
-                    &coords,
-                    &[
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let fe = tri3_face_traction_linear(
+                        case.mesh.coords[f_nodes[0].0],
+                        case.mesh.coords[f_nodes[1].0],
+                        case.mesh.coords[f_nodes[2].0],
                         vtr.corner_tractions[0],
                         vtr.corner_tractions[1],
                         vtr.corner_tractions[2],
-                        vtr.corner_tractions[3],
-                    ],
+                    )?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tet10 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                    ];
+                    let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                    let fe = match vtr.corner_tractions.len() {
+                        3 => tri6_face_traction_linear(
+                            &coords,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                            ],
+                        )?,
+                        6 => tri6_face_traction_quadratic(
+                            &coords,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                                vtr.corner_tractions[3],
+                                vtr.corner_tractions[4],
+                                vtr.corner_tractions[5],
+                            ],
+                        )?,
+                        other => {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Tet10 face expects 3 or 6 tractions, got {other}"
+                                ),
+                            ));
+                        }
+                    };
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Hex8 => {
+                    if vtr.corner_tractions.len() != 4 {
+                        return Err(domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "VaryingSurfaceTraction on Hex8 face expects 4 corner tractions, got {}",
+                                vtr.corner_tractions.len()
+                            ),
+                        ));
+                    }
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                    ];
+                    let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                    let fe = quad4_face_3d_traction_bilinear(
+                        &coords,
+                        &[
+                            vtr.corner_tractions[0],
+                            vtr.corner_tractions[1],
+                            vtr.corner_tractions[2],
+                            vtr.corner_tractions[3],
+                        ],
+                    )?;
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Hex20 => {
+                    let f_nodes = [
+                        nodes[face[0]],
+                        nodes[face[1]],
+                        nodes[face[2]],
+                        nodes[face[3]],
+                        nodes[face[4]],
+                        nodes[face[5]],
+                        nodes[face[6]],
+                        nodes[face[7]],
+                    ];
+                    let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
+                    let fe = match vtr.corner_tractions.len() {
+                        4 => quad8_face_3d_traction_bilinear(
+                            &coords,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                                vtr.corner_tractions[3],
+                            ],
+                        )?,
+                        8 => quad8_face_3d_traction_quadratic(
+                            &coords,
+                            &[
+                                vtr.corner_tractions[0],
+                                vtr.corner_tractions[1],
+                                vtr.corner_tractions[2],
+                                vtr.corner_tractions[3],
+                                vtr.corner_tractions[4],
+                                vtr.corner_tractions[5],
+                                vtr.corner_tractions[6],
+                                vtr.corner_tractions[7],
+                            ],
+                        )?,
+                        other => {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Hex20 face expects 4 or 8 tractions, got {other}"
+                                ),
+                            ));
+                        }
+                    };
+                    scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn assemble_surface_pressure(
+        &self,
+        case: &CaseIR,
+        layout: &DofLayout,
+        elem_lookup: &HashMap<ElemId, (usize, usize)>,
+        sp: &SurfacePressure,
+        f_ext: &mut [f64],
+    ) -> KernelResult<()> {
+        if !sp.pressure.is_finite() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite surface pressure value",
+            ));
+        }
+        let &(b_idx, local_idx) = elem_lookup.get(&sp.elem).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("SurfacePressure references unknown {:?}", sp.elem),
+            )
+        })?;
+        let block = &case.mesh.blocks[b_idx];
+        let nodes = block.nodes_of(local_idx);
+        let is_shell = case
+            .properties
+            .get(&block.property_id)
+            .map(|p| p.section.is_shell())
+            .unwrap_or(false);
+
+        if is_shell {
+            let (mat, _) = self.resolve_shell_constitutive(case, block.property_id)?;
+            let ext_id = case.mesh.external_ids.external_elem_id(sp.elem);
+            match block.cell_type {
+                CellType::Tri3 => {
+                    let dofs = shell_elem_dofs::<3, 18>(layout, nodes)?;
+                    let coords = node_coords_3d::<3>(&case.mesh, nodes);
+                    let geom = tri3_shell_geometry(&coords, Some(sp.elem), ext_id)?;
+                    let e3 = geom.frame.basis[2];
+                    let t = [sp.pressure * e3[0], sp.pressure * e3[1], sp.pressure * e3[2]];
+                    let fe = tri3_shell_surface_traction(&geom, &mat, &[t; 3]);
+                    for a in 0..18 {
+                        f_ext[dofs[a]] += fe[a];
+                    }
+                    return Ok(());
+                }
+                CellType::Quad4 => {
+                    let dofs = shell_elem_dofs::<4, 24>(layout, nodes)?;
+                    let coords = node_coords_3d::<4>(&case.mesh, nodes);
+                    let geom = quad4_shell_geometry(&coords, Some(sp.elem), ext_id)?;
+                    let e3 = geom.frame.basis[2];
+                    let t = [sp.pressure * e3[0], sp.pressure * e3[1], sp.pressure * e3[2]];
+                    let fe = quad4_shell_surface_traction(&coords, &geom, &mat, &[t; 4]);
+                    for a in 0..24 {
+                        f_ext[dofs[a]] += fe[a];
+                    }
+                    return Ok(());
+                }
+                CellType::Quad8 => {
+                    let dofs = shell_elem_dofs::<8, 48>(layout, nodes)?;
+                    let coords = node_coords_3d::<8>(&case.mesh, nodes);
+                    let geom = quad8_shell_geometry(&coords, Some(sp.elem), ext_id)?;
+                    let e3 = geom.frame.basis[2];
+                    let t = [sp.pressure * e3[0], sp.pressure * e3[1], sp.pressure * e3[2]];
+                    let fe = quad8_shell_surface_traction(&coords, &geom, &mat, &[t; 4]);
+                    for a in 0..48 {
+                        f_ext[dofs[a]] += fe[a];
+                    }
+                    return Ok(());
+                }
+                other => {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::UnsupportedElement,
+                        format!("Shell SurfacePressure unsupported for {:?}", other),
+                    ));
+                }
+            }
+        }
+
+        let faces = block.cell_type.canonical_faces();
+        let face = faces.get(sp.face_idx).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "SurfacePressure face_idx {} out of range for {:?}",
+                    sp.face_idx, block.cell_type
+                ),
+            )
+        })?;
+
+        match block.cell_type {
+            CellType::Tri3 | CellType::Quad4 => {
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]]];
+                let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
+                let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let len = (dx * dx + dy * dy).sqrt();
+                if !len.is_finite() || len <= 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        "Degenerate zero-length 2D edge in SurfacePressure",
+                    ));
+                }
+                let traction = [-sp.pressure * dy / len, sp.pressure * dx / len];
+                let fe = quad4_edge_traction_uniform(p0, p1, traction, thickness)?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
+            }
+            CellType::Quad8 => {
+                let (_, thickness, _) =
+                    resolve_2d_section(case, block.property_id, block.cell_type)?;
+                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                let coords = [
+                    [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                    [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                    [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                ];
+                let fe = quad8_edge_pressure(&coords, sp.pressure, thickness)?;
+                scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
+            }
+            CellType::Tet4 => {
+                let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                let fe = tri3_face_pressure(
+                    case.mesh.coords[f_nodes[0].0],
+                    case.mesh.coords[f_nodes[1].0],
+                    case.mesh.coords[f_nodes[2].0],
+                    sp.pressure,
                 )?;
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+            }
+            CellType::Tet10 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                    nodes[face[4]],
+                    nodes[face[5]],
+                ];
+                let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
+                let fe = tri6_face_pressure(&coords, sp.pressure)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
+            }
+            CellType::Hex8 => {
+                let f_nodes = [
+                    nodes[face[0]],
+                    nodes[face[1]],
+                    nodes[face[2]],
+                    nodes[face[3]],
+                ];
+                let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
+                let fe = quad4_face_3d_pressure(&coords, sp.pressure)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
             }
             CellType::Hex20 => {
                 let f_nodes = [
@@ -3102,45 +4136,11 @@ fn assemble_nodal_and_surface_loads(
                     nodes[face[7]],
                 ];
                 let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
-                let fe = match vtr.corner_tractions.len() {
-                    4 => quad8_face_3d_traction_bilinear(
-                        &coords,
-                        &[
-                            vtr.corner_tractions[0],
-                            vtr.corner_tractions[1],
-                            vtr.corner_tractions[2],
-                            vtr.corner_tractions[3],
-                        ],
-                    )?,
-                    8 => quad8_face_3d_traction_quadratic(
-                        &coords,
-                        &[
-                            vtr.corner_tractions[0],
-                            vtr.corner_tractions[1],
-                            vtr.corner_tractions[2],
-                            vtr.corner_tractions[3],
-                            vtr.corner_tractions[4],
-                            vtr.corner_tractions[5],
-                            vtr.corner_tractions[6],
-                            vtr.corner_tractions[7],
-                        ],
-                    )?,
-                    other => {
-                        return Err(domain_error(
-                            DOMAIN_FEM,
-                            DomainErrorCode::InvalidTopology,
-                            format!(
-                                "VaryingSurfaceTraction on Hex20 face expects 4 or 8 tractions, got {other}"
-                            ),
-                        ));
-                    }
-                };
-                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)?;
+                let fe = quad8_face_3d_pressure(&coords, sp.pressure)?;
+                scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
             }
         }
     }
-
-    Ok(())
 }
 
 fn assemble_linear_edge_traction(
@@ -3186,124 +4186,6 @@ fn assemble_linear_edge_traction(
     let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
     let fe = quad4_edge_traction_linear(p0, p1, tr.traction_n0, tr.traction_n1, thickness)?;
     scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
-}
-
-fn assemble_surface_pressure(
-    case: &CaseIR,
-    layout: &DofLayout,
-    elem_lookup: &HashMap<ElemId, (usize, usize)>,
-    sp: &SurfacePressure,
-    f_ext: &mut [f64],
-) -> KernelResult<()> {
-    if !sp.pressure.is_finite() {
-        return Err(domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::NonFiniteValue,
-            "Non-finite surface pressure value",
-        ));
-    }
-    let &(b_idx, local_idx) = elem_lookup.get(&sp.elem).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!("SurfacePressure references unknown {:?}", sp.elem),
-        )
-    })?;
-    let block = &case.mesh.blocks[b_idx];
-    let faces = block.cell_type.canonical_faces();
-    let face = faces.get(sp.face_idx).ok_or_else(|| {
-        domain_error(
-            DOMAIN_FEM,
-            DomainErrorCode::InvalidTopology,
-            format!(
-                "SurfacePressure face_idx {} out of range for {:?}",
-                sp.face_idx, block.cell_type
-            ),
-        )
-    })?;
-    let nodes = block.nodes_of(local_idx);
-
-    match block.cell_type {
-        CellType::Tri3 | CellType::Quad4 => {
-            let (_, thickness, _) = resolve_2d_section(case, block.property_id, block.cell_type)?;
-            let f_nodes = [nodes[face[0]], nodes[face[1]]];
-            let p0 = [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]];
-            let p1 = [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]];
-            let dx = p1[0] - p0[0];
-            let dy = p1[1] - p0[1];
-            let len = (dx * dx + dy * dy).sqrt();
-            if !len.is_finite() || len <= 0.0 {
-                return Err(domain_error(
-                    DOMAIN_FEM,
-                    DomainErrorCode::InvalidTopology,
-                    "Degenerate zero-length 2D edge in SurfacePressure",
-                ));
-            }
-            let traction = [-sp.pressure * dy / len, sp.pressure * dx / len];
-            let fe = quad4_edge_traction_uniform(p0, p1, traction, thickness)?;
-            scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
-        }
-        CellType::Quad8 => {
-            let (_, thickness, _) = resolve_2d_section(case, block.property_id, block.cell_type)?;
-            let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-            let coords = [
-                [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
-                [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
-                [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
-            ];
-            let fe = quad8_edge_pressure(&coords, sp.pressure, thickness)?;
-            scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
-        }
-        CellType::Tet4 => {
-            let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
-            let fe = tri3_face_pressure(
-                case.mesh.coords[f_nodes[0].0],
-                case.mesh.coords[f_nodes[1].0],
-                case.mesh.coords[f_nodes[2].0],
-                sp.pressure,
-            )?;
-            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
-        }
-        CellType::Tet10 => {
-            let f_nodes = [
-                nodes[face[0]],
-                nodes[face[1]],
-                nodes[face[2]],
-                nodes[face[3]],
-                nodes[face[4]],
-                nodes[face[5]],
-            ];
-            let coords = node_coords_3d::<6>(&case.mesh, &f_nodes);
-            let fe = tri6_face_pressure(&coords, sp.pressure)?;
-            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
-        }
-        CellType::Hex8 => {
-            let f_nodes = [
-                nodes[face[0]],
-                nodes[face[1]],
-                nodes[face[2]],
-                nodes[face[3]],
-            ];
-            let coords = node_coords_3d::<4>(&case.mesh, &f_nodes);
-            let fe = quad4_face_3d_pressure(&coords, sp.pressure)?;
-            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
-        }
-        CellType::Hex20 => {
-            let f_nodes = [
-                nodes[face[0]],
-                nodes[face[1]],
-                nodes[face[2]],
-                nodes[face[3]],
-                nodes[face[4]],
-                nodes[face[5]],
-                nodes[face[6]],
-                nodes[face[7]],
-            ];
-            let coords = node_coords_3d::<8>(&case.mesh, &f_nodes);
-            let fe = quad8_face_3d_pressure(&coords, sp.pressure)?;
-            scatter_face_forces_3d(layout, &f_nodes, &fe, f_ext)
-        }
-    }
 }
 
 fn scatter_face_forces_2d(

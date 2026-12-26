@@ -1224,7 +1224,7 @@ ENDDATA
 }
 
 #[test]
-fn nastran_pshell_bending_mid2_fail_closed_and_membrane_supported() {
+fn nastran_pshell_bending_mid2_supported_mid4_fail_closed_and_membrane_supported() {
     let bdf_bending = "\
 SOL 101
 CEND
@@ -1235,29 +1235,60 @@ GRID,2,,1.,0.,0.
 GRID,3,,1.,1.,0.
 GRID,4,,0.,1.,0.
 CQUAD4,1,1,1,2,3,4
-PSHELL,1,1,0.5,1
+PSHELL,1,1,0.5,1,1.2,1,0.8333333333333334
 MAT1,1,2.0+5,,0.3
 SPC1,1,123456,1,4
 ENDDATA
 ";
-    // Default Fail-Closed blocks bending PSHELL (MID2 > 0)
-    let err = NastranImporter
+    // Bending PSHELL (MID2 > 0, MID3 > 0, MID4 blank) is now supported as 3D 6-DOF SectionSpec::Shell
+    let (case_bend, rep_bend) = NastranImporter
         .import_str(bdf_bending, &ImportOptions::default())
+        .unwrap();
+    assert!(rep_bend.can_solve());
+    assert!(rep_bend.lossless);
+    assert_eq!(rep_bend.unsupported_physics_count, 0);
+    use kits::variational::MaterialId;
+    assert_eq!(
+        case_bend.properties.values().next().unwrap().section,
+        SectionSpec::Shell {
+            thickness: 0.5,
+            membrane_material_id: Some(MaterialId(1)),
+            bending_material_id: Some(MaterialId(1)),
+            bending_inertia_ratio: 1.2,
+            shear_material_id: Some(MaterialId(1)),
+            shear_thickness_ratio: 0.8333333333333334,
+            z1: None,
+            z2: None,
+            k6rot: 100.0,
+            z_offset: 0.0,
+        }
+    );
+
+    // Membrane-bending coupling PSHELL (MID4 > 0) MUST remain Fail-Closed
+    let bdf_mid4 = bdf_bending.replace(
+        "PSHELL,1,1,0.5,1,1.2,1,0.8333333333333334",
+        "PSHELL,1,1,0.5,1,1.0,1,0.8333333,0.0,+\n+,-0.25,0.25,1",
+    );
+    let err = NastranImporter
+        .import_str(&bdf_mid4, &ImportOptions::default())
         .unwrap_err();
     assert!(matches!(err, DeckError::UnsupportedPhysicsBlocked { count: 1, .. }));
 
-    // Inspect mode (fail_on_unsupported_physics: false) reports can_solve == false
+    // Inspect mode (fail_on_unsupported_physics: false) reports can_solve == false for MID4
     let opts = ImportOptions {
         fail_on_unsupported_physics: false,
         ..Default::default()
     };
-    let (_case, report) = NastranImporter.import_str(bdf_bending, &opts).unwrap();
+    let (_case, report) = NastranImporter.import_str(&bdf_mid4, &opts).unwrap();
     assert!(!report.can_solve());
     assert!(!report.lossless);
     assert_eq!(report.unsupported_physics_count, 1);
 
     // Pure membrane PSHELL (blank MID2/MID3/MID4) remains supported as Solid2DPlaneStress
-    let bdf_membrane = bdf_bending.replace("PSHELL,1,1,0.5,1", "PSHELL,1,1,0.5");
+    let bdf_membrane = bdf_bending.replace(
+        "PSHELL,1,1,0.5,1,1.2,1,0.8333333333333334",
+        "PSHELL,1,1,0.5",
+    );
     let (case_mem, rep_mem) = NastranImporter
         .import_str(&bdf_membrane, &ImportOptions::default())
         .unwrap();
@@ -1797,13 +1828,12 @@ ENDDATA
     assert_eq!(report.unsupported_physics_count, 0);
     assert!(report.ignored_non_physical_count >= 40);
 
-    // Every physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
+    // Every unsupported physics-affecting PARAM — and negative BAILOUT (-1) — MUST remain Fail-Closed!
     for bad_param in [
         "PARAM, BAILOUT, -1",
         "PARAM, AUTOSPC, YES",
-        "PARAM, K6ROT, 100.0",
         "PARAM, WTMASS, 0.00259",
-        "PARAM, QUAD4TYP, MIN4",
+        "PARAM, QUAD4TYP, BOGUS",
         "PARAM, COUPMASS, 1",
     ] {
         let mutated = bdf.replace("PARAM, BAILOUT, 0", bad_param);

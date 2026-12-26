@@ -6,6 +6,7 @@ pub mod hex20;
 pub mod hex8;
 pub mod quad4;
 pub mod quad8;
+pub mod shell;
 pub mod smoothing;
 pub mod tet10;
 pub mod tet4;
@@ -47,6 +48,14 @@ pub use quad8::{
     quad8_gauss_points, quad8_geometry_at, quad8_shape, quad8_strain_at, Quad8GeometryAtPoint,
     Quad8Shape, GAUSS_1D_3PT_NODES, GAUSS_1D_3PT_POS, GAUSS_1D_3PT_WEIGHTS, QUAD8_GAUSS_POINTS,
     QUAD8_GAUSS_WEIGHTS,
+};
+pub use shell::{
+    quad4_shell_body_forces, quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness,
+    quad4_shell_surface_traction, quad8_shell_body_forces, quad8_shell_geometry,
+    quad8_shell_recover, quad8_shell_stiffness, quad8_shell_surface_traction,
+    tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover, tri3_shell_stiffness,
+    tri3_shell_surface_traction, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    ShellFrame, Tri3ShellGeometry,
 };
 pub use smoothing::{
     fem_smooth_average_descriptor, fem_smooth_spr_descriptor, smooth_nodal_stresses,

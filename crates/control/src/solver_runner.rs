@@ -1515,6 +1515,7 @@ fn compute_case_equilibrium(
 ) -> KernelResult<EquilibriumMetrics> {
     let mut actions = Vec::with_capacity(case.mesh.num_nodes() * 2);
     let mut max_f = 0.0_f64;
+    let mut max_m = 0.0_f64;
     let mut max_f_ext = 0.0_f64;
     let mut max_m_ext = 0.0_f64;
 
@@ -1555,15 +1556,28 @@ fn compute_case_equilibrium(
             let fe_mag = (fe[0] * fe[0] + fe[1] * fe[1] + fe[2] * fe[2]).sqrt();
             let me_mag = (me[0] * me[0] + me[1] * me[1] + me[2] * me[2]).sqrt();
             max_f = max_f.max(fe_mag);
+            max_m = max_m.max(me_mag);
             max_f_ext = max_f_ext.max(fe_mag);
             max_m_ext = max_m_ext.max(me_mag);
             actions.push((pos, fe, me));
         }
         if has_re {
-            max_f = max_f.max((re[0] * re[0] + re[1] * re[1] + re[2] * re[2]).sqrt());
+            let re_mag = (re[0] * re[0] + re[1] * re[1] + re[2] * re[2]).sqrt();
+            let mr_mag = (mr[0] * mr[0] + mr[1] * mr[1] + mr[2] * mr[2]).sqrt();
+            max_f = max_f.max(re_mag);
+            max_m = max_m.max(mr_mag);
             actions.push((pos, re, mr));
         }
     }
+
+    let char_len = crate::registry::BoundingBox::from_mesh(&case.mesh)
+        .map(|bb| {
+            let dx = bb.max[0] - bb.min[0];
+            let dy = bb.max[1] - bb.min[1];
+            let dz = bb.max[2] - bb.min[2];
+            (dx * dx + dy * dy + dz * dz).sqrt().max(1.0)
+        })
+        .unwrap_or(1.0);
 
     // For zero-external-load rigid-body motion (where both f_ext == 0 and exact reactions == 0,
     // so numerical reactions are purely floating-point cancellation noise of order
@@ -1578,16 +1592,8 @@ fn compute_case_equilibrium(
     {
         k_u_scale.max(1.0)
     } else {
-        max_f.max(1.0)
+        max_f.max(max_m / char_len).max(1.0)
     };
-    let char_len = crate::registry::BoundingBox::from_mesh(&case.mesh)
-        .map(|bb| {
-            let dx = bb.max[0] - bb.min[0];
-            let dy = bb.max[1] - bb.min[1];
-            let dz = bb.max[2] - bb.min[2];
-            (dx * dx + dy * dy + dz * dz).sqrt().max(1.0)
-        })
-        .unwrap_or(1.0);
 
     compute_equilibrium_metrics([0.0, 0.0, 0.0], &actions, char_force, char_len)
 }

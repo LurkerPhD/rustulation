@@ -230,7 +230,7 @@ impl DeckExporter for AbaqusExporter {
             writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
             match pspec.section {
                 SectionSpec::Solid2DPlaneStress { thickness }
-                | SectionSpec::Shell { thickness } => {
+                | SectionSpec::Shell { thickness, .. } => {
                     writeln!(out, "{thickness:.15e},").unwrap();
                 }
                 SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid3D => {}

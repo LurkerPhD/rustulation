@@ -2,7 +2,7 @@
 //!
 //! Operates directly on `kits::variational::MeshIR` with zero dependency on `plugin-fem`.
 
-use kits::variational::{CellType, MeshIR, NodeId};
+use kits::variational::{CaseIR, CellType, MeshIR, NodeId};
 
 use crate::report::MeshQualitySummary;
 
@@ -11,6 +11,17 @@ const DEGENERATE_JAC_TOL: f64 = 1e-15;
 
 /// Computes comprehensive mesh geometry and positive-Jacobian quality summary.
 pub fn inspect_mesh_quality(mesh: &MeshIR) -> MeshQualitySummary {
+    inspect_mesh_quality_impl(mesh, None)
+}
+
+/// Computes mesh quality using `CaseIR` section physics: 3D `SectionSpec::Shell` elements
+/// define their own local normal `+e3` (so XY-planar shells with `-z` normal are valid),
+/// while 2D solid blocks retain strict CCW signed XY-plane Jacobian checks.
+pub fn inspect_mesh_quality_for_case(case: &CaseIR) -> MeshQualitySummary {
+    inspect_mesh_quality_impl(&case.mesh, Some(case))
+}
+
+fn inspect_mesh_quality_impl(mesh: &MeshIR, case: Option<&CaseIR>) -> MeshQualitySummary {
     let mut summary = MeshQualitySummary {
         num_nodes: mesh.num_nodes(),
         num_elements: mesh.num_elements(),
@@ -38,6 +49,10 @@ pub fn inspect_mesh_quality(mesh: &MeshIR) -> MeshQualitySummary {
     for block in &mesh.blocks {
         let type_key = format!("{:?}", block.cell_type);
         *summary.elements_by_type.entry(type_key).or_insert(0) += block.num_elems();
+        let is_shell = case
+            .and_then(|c| c.properties.get(&block.property_id))
+            .map(|p| p.section.is_shell())
+            .unwrap_or(false);
 
         for local_idx in 0..block.num_elems() {
             let elem_id = block.elem_ids[local_idx];
@@ -46,7 +61,8 @@ pub fn inspect_mesh_quality(mesh: &MeshIR) -> MeshQualitySummary {
                 .external_elem_id(elem_id)
                 .unwrap_or((elem_id.0 + 1) as i64);
             let nodes = block.nodes_of(local_idx);
-            let (emin, emax) = element_jacobian_bounds(block.cell_type, nodes, &mesh.coords);
+            let (emin, emax) =
+                element_jacobian_bounds_impl(block.cell_type, nodes, &mesh.coords, is_shell);
 
             summary.min_jacobian = Some(match summary.min_jacobian {
                 Some(cur) => cur.min(emin),
@@ -76,9 +92,23 @@ pub fn element_jacobian_bounds(
     nodes: &[NodeId],
     coords: &[[f64; 3]],
 ) -> (f64, f64) {
+    element_jacobian_bounds_impl(cell_type, nodes, coords, false)
+}
+
+fn element_jacobian_bounds_impl(
+    cell_type: CellType,
+    nodes: &[NodeId],
+    coords: &[[f64; 3]],
+    is_shell: bool,
+) -> (f64, f64) {
     match cell_type {
         CellType::Tri3 => {
-            let j = tri3_jacobian(coords[nodes[0].0], coords[nodes[1].0], coords[nodes[2].0]);
+            let j = tri3_jacobian(
+                coords[nodes[0].0],
+                coords[nodes[1].0],
+                coords[nodes[2].0],
+                is_shell,
+            );
             (j, j)
         }
         CellType::Quad4 => {
@@ -92,7 +122,7 @@ pub fn element_jacobian_bounds(
             let mut max_j = f64::NEG_INFINITY;
             for &xi in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
                 for &eta in &[-GAUSS_1D_2PT, GAUSS_1D_2PT] {
-                    let j = quad4_jacobian(&pts, xi, eta);
+                    let j = quad4_jacobian(&pts, xi, eta, is_shell);
                     min_j = min_j.min(j);
                     max_j = max_j.max(j);
                 }
@@ -109,7 +139,7 @@ pub fn element_jacobian_bounds(
             let mut max_j = f64::NEG_INFINITY;
             for &xi in &g3 {
                 for &eta in &g3 {
-                    let j = quad8_jacobian(&pts, xi, eta);
+                    let j = quad8_jacobian(&pts, xi, eta, is_shell);
                     min_j = min_j.min(j);
                     max_j = max_j.max(j);
                 }
@@ -205,21 +235,26 @@ fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
         + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
 }
 
-fn surface_jacobian_2d(pts: &[[f64; 3]], dx_dxi: [f64; 3], dx_deta: [f64; 3]) -> f64 {
-    if is_xy_planar(pts) {
+fn surface_jacobian_2d(
+    pts: &[[f64; 3]],
+    dx_dxi: [f64; 3],
+    dx_deta: [f64; 3],
+    is_shell: bool,
+) -> f64 {
+    if !is_shell && is_xy_planar(pts) {
         dx_dxi[0] * dx_deta[1] - dx_dxi[1] * dx_deta[0]
     } else {
         norm3(cross3(dx_dxi, dx_deta))
     }
 }
 
-fn tri3_jacobian(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> f64 {
+fn tri3_jacobian(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], is_shell: bool) -> f64 {
     let dx_dxi = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let dx_deta = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    surface_jacobian_2d(&[p0, p1, p2], dx_dxi, dx_deta)
+    surface_jacobian_2d(&[p0, p1, p2], dx_dxi, dx_deta, is_shell)
 }
 
-fn quad4_jacobian(pts: &[[f64; 3]; 4], xi: f64, eta: f64) -> f64 {
+fn quad4_jacobian(pts: &[[f64; 3]; 4], xi: f64, eta: f64, is_shell: bool) -> f64 {
     let dn_dxi = [
         -0.25 * (1.0 - eta),
         0.25 * (1.0 - eta),
@@ -240,10 +275,10 @@ fn quad4_jacobian(pts: &[[f64; 3]; 4], xi: f64, eta: f64) -> f64 {
             dx_deta[k] += dn_deta[a] * pts[a][k];
         }
     }
-    surface_jacobian_2d(pts, dx_dxi, dx_deta)
+    surface_jacobian_2d(pts, dx_dxi, dx_deta, is_shell)
 }
 
-fn quad8_jacobian(pts: &[[f64; 3]; 8], xi: f64, eta: f64) -> f64 {
+fn quad8_jacobian(pts: &[[f64; 3]; 8], xi: f64, eta: f64, is_shell: bool) -> f64 {
     // Canonical VTK Quad8 Serendipity shape derivatives:
     // corners 0..3: 0.25*(1+si*xi)*(1+ti*eta)*(si*xi + ti*eta - 1)
     // midsides:
@@ -275,7 +310,7 @@ fn quad8_jacobian(pts: &[[f64; 3]; 8], xi: f64, eta: f64) -> f64 {
             dx_deta[k] += dn_deta[a] * pts[a][k];
         }
     }
-    surface_jacobian_2d(pts, dx_dxi, dx_deta)
+    surface_jacobian_2d(pts, dx_dxi, dx_deta, is_shell)
 }
 
 fn tet4_jacobian(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> f64 {

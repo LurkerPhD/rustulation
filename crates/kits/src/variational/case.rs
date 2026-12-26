@@ -22,17 +22,115 @@ pub struct MaterialSpec {
     pub aliases: Vec<String>,
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_shear_thickness_ratio() -> f64 {
+    5.0 / 6.0
+}
+
+fn default_k6rot() -> f64 {
+    100.0
+}
+
 /// Section definition carried by `PropertySpec`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SectionSpec {
-    Solid2DPlaneStress { thickness: f64 },
+    Solid2DPlaneStress {
+        thickness: f64,
+    },
     Solid2DPlaneStrain,
     Solid3D,
-    Shell { thickness: f64 },
-    Beam { area: f64, iy: f64, iz: f64 },
+    Shell {
+        thickness: f64,
+        /// Optional membrane material ID (`PSHELL` `MID1`). `None` with `bending_material_id: Some(_)`
+        /// models a pure bending plate with zero membrane stiffness.
+        #[serde(default)]
+        membrane_material_id: Option<MaterialId>,
+        /// Optional bending material ID (`PSHELL` `MID2`). `None` = membrane-only shell.
+        #[serde(default)]
+        bending_material_id: Option<MaterialId>,
+        /// Bending moment of inertia ratio `12I / T^3` (default `1.0`).
+        #[serde(default = "default_one")]
+        bending_inertia_ratio: f64,
+        /// Optional transverse shear material ID (`PSHELL` `MID3`).
+        /// `None` = Kirchhoff thin-plate limit; `Some(id)` = Mindlin-Reissner shear flexibility.
+        #[serde(default)]
+        shear_material_id: Option<MaterialId>,
+        /// Transverse shear thickness ratio `TS / T` (default `5.0 / 6.0`).
+        #[serde(default = "default_shear_thickness_ratio")]
+        shear_thickness_ratio: f64,
+        /// Bottom fiber distance `Z1` for stress recovery (default `-T/2`).
+        #[serde(default)]
+        z1: Option<f64>,
+        /// Top fiber distance `Z2` for stress recovery (default `+T/2`).
+        #[serde(default)]
+        z2: Option<f64>,
+        /// Drilling stiffness scaling factor (`PARAM,K6ROT`, default `100.0`).
+        #[serde(default = "default_k6rot")]
+        k6rot: f64,
+        /// Mid-surface normal offset `ZOFFS` along element `+e3` (default `0.0`).
+        #[serde(default)]
+        z_offset: f64,
+    },
+    Beam {
+        area: f64,
+        iy: f64,
+        iz: f64,
+    },
 }
 
 impl SectionSpec {
+    /// Convenience constructor for a standard isotropic Mindlin-Reissner bending shell
+    /// (`MID1 = MID2 = MID3 = mat_id`, `12I/T^3 = 1.0`, `TS/T = 5/6`, `K6ROT = 100.0`).
+    pub fn shell_mindlin(thickness: f64, mat_id: MaterialId) -> Self {
+        Self::Shell {
+            thickness,
+            membrane_material_id: Some(mat_id),
+            bending_material_id: Some(mat_id),
+            bending_inertia_ratio: 1.0,
+            shear_material_id: Some(mat_id),
+            shear_thickness_ratio: 5.0 / 6.0,
+            z1: None,
+            z2: None,
+            k6rot: 100.0,
+            z_offset: 0.0,
+        }
+    }
+
+    /// Convenience constructor for a Kirchhoff thin-plate bending shell (`MID3 = None`).
+    pub fn shell_kirchhoff(thickness: f64, mat_id: MaterialId) -> Self {
+        Self::Shell {
+            thickness,
+            membrane_material_id: Some(mat_id),
+            bending_material_id: Some(mat_id),
+            bending_inertia_ratio: 1.0,
+            shear_material_id: None,
+            shear_thickness_ratio: 5.0 / 6.0,
+            z1: None,
+            z2: None,
+            k6rot: 100.0,
+            z_offset: 0.0,
+        }
+    }
+
+    /// Returns `true` when this section defines a 3D 6-DOF bending shell element.
+    pub fn is_bending_shell(&self) -> bool {
+        matches!(
+            self,
+            Self::Shell {
+                bending_material_id: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Returns `true` for any `SectionSpec::Shell` variant (membrane-only or bending).
+    pub fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell { .. })
+    }
+
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
         match *self {
             Self::Solid2DPlaneStress { thickness } => Some(AnalysisMode::PlaneStress { thickness }),
@@ -250,6 +348,75 @@ impl CaseIR {
                         prop.id, prop.material_id
                     ),
                 ));
+            }
+            if let SectionSpec::Shell {
+                thickness,
+                membrane_material_id,
+                bending_material_id,
+                bending_inertia_ratio,
+                shear_material_id,
+                shear_thickness_ratio,
+                k6rot,
+                z_offset,
+                ..
+            } = prop.section
+            {
+                if !thickness.is_finite() || thickness <= 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Shell Property {:?} has invalid thickness {}", prop.id, thickness),
+                    ));
+                }
+                if !bending_inertia_ratio.is_finite() || bending_inertia_ratio < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "Shell Property {:?} has invalid bending_inertia_ratio {}",
+                            prop.id, bending_inertia_ratio
+                        ),
+                    ));
+                }
+                if !shear_thickness_ratio.is_finite() || shear_thickness_ratio < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "Shell Property {:?} has invalid shear_thickness_ratio {}",
+                            prop.id, shear_thickness_ratio
+                        ),
+                    ));
+                }
+                if !k6rot.is_finite() || k6rot < 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Shell Property {:?} has invalid k6rot {}", prop.id, k6rot),
+                    ));
+                }
+                if !z_offset.is_finite() {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Shell Property {:?} has non-finite z_offset", prop.id),
+                    ));
+                }
+                for extra_mid in [membrane_material_id, bending_material_id, shear_material_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !self.materials.contains_key(&extra_mid) {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidMaterialParams,
+                            format!(
+                                "Shell Property {:?} references missing MaterialId {:?}",
+                                prop.id, extra_mid
+                            ),
+                        ));
+                    }
+                }
             }
         }
 

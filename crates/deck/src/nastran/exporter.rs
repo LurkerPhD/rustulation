@@ -389,18 +389,49 @@ impl DeckExporter for NastranExporter {
                         "Solid2DPlaneStress exported as membrane PSHELL (MID2 blank)",
                     ));
                 }
-                SectionSpec::Shell { thickness } => {
-                    write_card(
-                        &mut out,
-                        "PSHELL",
-                        &[
-                            pid_ext.to_string(),
-                            mid_ext.to_string(),
-                            fmt_f64(thickness, options.nastran_field_format),
-                            mid_ext.to_string(),
-                        ],
-                        options.nastran_field_format,
-                    );
+                SectionSpec::Shell {
+                    thickness,
+                    membrane_material_id,
+                    bending_material_id,
+                    bending_inertia_ratio,
+                    shear_material_id,
+                    shear_thickness_ratio,
+                    ..
+                } => {
+                    let mid1_str = match membrane_material_id {
+                        Some(m) => ext_mat(m).to_string(),
+                        None if bending_material_id.is_none() => mid_ext.to_string(),
+                        None => String::new(),
+                    };
+                    let mid2_str = bending_material_id
+                        .map(|m| ext_mat(m).to_string())
+                        .unwrap_or_default();
+                    let r12_str = if (bending_inertia_ratio - 1.0).abs() > 1e-14 {
+                        fmt_f64(bending_inertia_ratio, options.nastran_field_format)
+                    } else {
+                        String::new()
+                    };
+                    let mid3_str = shear_material_id
+                        .map(|m| ext_mat(m).to_string())
+                        .unwrap_or_default();
+                    let tst_str = if (shear_thickness_ratio - 5.0 / 6.0).abs() > 1e-12 {
+                        fmt_f64(shear_thickness_ratio, options.nastran_field_format)
+                    } else {
+                        String::new()
+                    };
+                    let mut fields = vec![
+                        pid_ext.to_string(),
+                        mid1_str,
+                        fmt_f64(thickness, options.nastran_field_format),
+                        mid2_str,
+                        r12_str,
+                        mid3_str,
+                        tst_str,
+                    ];
+                    while fields.len() > 3 && fields.last().map(|s| s.is_empty()).unwrap_or(false) {
+                        fields.pop();
+                    }
+                    write_card(&mut out, "PSHELL", &fields, options.nastran_field_format);
                     report.record(ReportItem::exact(
                         "PSHELL",
                         Some(format!("Property({pid_ext})")),

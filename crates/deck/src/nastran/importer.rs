@@ -22,7 +22,7 @@ use crate::nastran::lexer::{
     RawCaseLine, SemanticName,
 };
 use crate::protocol::{DeckFormat, DeckImporter, ImportOptions};
-use crate::quality::inspect_mesh_quality;
+use crate::quality::inspect_mesh_quality_for_case;
 use crate::report::{ImportReport, ReportItem};
 use crate::topology::{apply_permutation, nastran_to_vtk_perm};
 
@@ -80,6 +80,7 @@ struct RawGrid {
     cp: i64,
     coords: [f64; 3],
     cd: i64,
+    ps: Vec<DofKind>,
     file: Option<String>,
     line: usize,
 }
@@ -90,7 +91,46 @@ struct RawElement {
     pid: i64,
     cell_type: CellType,
     nodes_ext: Vec<i64>,
+    z_offset: f64,
+    is_kirchhoff: bool,
     card_name: String,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawPshellSpec {
+    mid1: Option<i64>,
+    thickness: f64,
+    mid2: Option<i64>,
+    bending_inertia_ratio: f64,
+    mid3: Option<i64>,
+    shear_thickness_ratio: f64,
+    nsm: f64,
+    z1: Option<f64>,
+    z2: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct RawPload2 {
+    sid: i64,
+    pressure: f64,
+    eids: Vec<i64>,
+    eid_ranges: Vec<(i64, i64, i64)>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawDirectedForceMoment {
+    sid: i64,
+    gid: i64,
+    scale: f64,
+    g1: i64,
+    g2: i64,
+    g3_g4: Option<(i64, i64)>,
+    is_moment: bool,
+    card_name: &'static str,
     file: Option<String>,
     line: usize,
 }
@@ -295,6 +335,7 @@ fn build_case_ir(
     let mut raw_materials: BTreeMap<i64, MaterialSpec> = BTreeMap::new();
     let mut incomplete_mat1s: BTreeMap<i64, (&'static str, Option<String>, usize)> = BTreeMap::new();
     let mut raw_properties: BTreeMap<i64, (i64, SectionSpec, Option<String>)> = BTreeMap::new();
+    let mut raw_pshells: BTreeMap<i64, RawPshellSpec> = BTreeMap::new();
     let mut raw_psolid_formulations: BTreeMap<i64, Solid3DFormulation> = BTreeMap::new();
     let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
     let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
@@ -303,6 +344,8 @@ fn build_case_ir(
     let mut raw_mpcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     let mut raw_rbe2s: Vec<RawRbe2> = Vec::new();
     let mut raw_forces: Vec<RawForceMoment> = Vec::new();
+    let mut raw_directed_forces: Vec<RawDirectedForceMoment> = Vec::new();
+    let mut raw_pload2s: Vec<RawPload2> = Vec::new();
     let mut raw_pload4s: Vec<RawPload4> = Vec::new();
     let mut raw_gravs: Vec<RawGrav> = Vec::new();
     let mut raw_load_combos: Vec<RawLoadCombo> = Vec::new();
@@ -329,7 +372,7 @@ fn build_case_ir(
                         .with_source(card.file.clone(), Some(card.line)),
                 );
             }
-            "CTRIA3" | "CQUAD4" | "CQUAD8" | "CTETRA" | "CHEXA" => {
+            "CTRIA3" | "CTRIA3K" | "CQUAD4" | "CQUAD4K" | "CQUAD8" | "CTETRA" | "CHEXA" => {
                 match parse_element(card)? {
                     ElementParseOutcome::Supported { elem, item } => {
                         report.record(item.with_source(card.file.clone(), Some(card.line)));
@@ -425,37 +468,145 @@ fn build_case_ir(
             }
             "PSHELL" => {
                 let pid = req_i64(card, 0, "PID")?;
-                let mid1_opt = opt_i64(card, 1)?;
+                let mid1_opt = opt_i64(card, 1)?.filter(|&m| m > 0);
                 let t = opt_f64(card, 2)?.unwrap_or(1.0);
-                let mid2 = opt_i64(card, 3)?;
-                let mid3 = opt_i64(card, 5)?;
-                let mid4 = opt_i64(card, 10)?;
-                let has_bending_or_shear = mid2.map(|m| m > 0).unwrap_or(false)
-                    || mid3.map(|m| m > 0).unwrap_or(false)
-                    || mid4.map(|m| m > 0).unwrap_or(false);
-                if has_bending_or_shear || mid1_opt.map(|m| m <= 0).unwrap_or(true) {
-                    let fallback_mid = mid1_opt.or(mid2).or(mid3).or(mid4).unwrap_or(0);
-                    raw_properties.insert(pid, (fallback_mid, SectionSpec::Shell { thickness: t }, None));
+                let mid2_opt = opt_i64(card, 3)?.filter(|&m| m > 0);
+                let r12 = opt_f64(card, 4)?.unwrap_or(1.0);
+                let mid3_opt = opt_i64(card, 5)?.filter(|&m| m > 0);
+                let tst = opt_f64(card, 6)?.unwrap_or(5.0 / 6.0);
+                let nsm = opt_f64(card, 7)?.unwrap_or(0.0);
+                let z1 = opt_f64(card, 8)?;
+                let z2 = opt_f64(card, 9)?;
+                let mid4_opt = opt_i64(card, 10)?.filter(|&m| m > 0);
+
+                if !t.is_finite() || t <= 0.0 {
                     report.record(
                         ReportItem::unsupported_physics(
                             "PSHELL",
                             format!(
-                                "Bending/shear PSHELL (PID={pid}, t={t}, MID1={mid1_opt:?}, MID2={mid2:?}, MID3={mid3:?}, MID4={mid4:?}) requires v0.2 bending shell elements (Fail-Closed)"
+                                "PSHELL (PID={pid}) specifies non-positive thickness T={t} (variable element thickness T1..T4 unsupported, Fail-Closed)"
                             ),
                         )
                         .with_source(card.file.clone(), Some(card.line)),
                     );
-                } else {
-                    let mid1 = mid1_opt.expect("checked Some(>0)");
+                } else if let Some(m4) = mid4_opt {
+                    let fallback_mid = mid1_opt.or(mid2_opt).or(mid3_opt).unwrap_or(m4);
                     raw_properties.insert(
                         pid,
-                        (mid1, SectionSpec::Solid2DPlaneStress { thickness: t }, None),
+                        (
+                            fallback_mid,
+                            SectionSpec::Shell {
+                                thickness: t,
+                                membrane_material_id: None,
+                                bending_material_id: None,
+                                bending_inertia_ratio: r12,
+                                shear_material_id: None,
+                                shear_thickness_ratio: tst,
+                                z1,
+                                z2,
+                                k6rot: 100.0,
+                                z_offset: 0.0,
+                            },
+                            None,
+                        ),
                     );
                     report.record(
-                        ReportItem::equivalent(
+                        ReportItem::unsupported_physics(
+                            "PSHELL",
+                            format!(
+                                "PSHELL (PID={pid}) specifies membrane-bending coupling MID4={m4}, which is unsupported (Fail-Closed)"
+                            ),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else if mid2_opt.is_some() {
+                    let primary_mid = mid1_opt.or(mid2_opt).unwrap_or(0);
+                    raw_pshells.insert(
+                        pid,
+                        RawPshellSpec {
+                            mid1: mid1_opt,
+                            thickness: t,
+                            mid2: mid2_opt,
+                            bending_inertia_ratio: r12,
+                            mid3: mid3_opt,
+                            shear_thickness_ratio: tst,
+                            nsm,
+                            z1,
+                            z2,
+                        },
+                    );
+                    raw_properties.insert(
+                        pid,
+                        (
+                            primary_mid,
+                            SectionSpec::Shell {
+                                thickness: t,
+                                membrane_material_id: None,
+                                bending_material_id: None,
+                                bending_inertia_ratio: r12,
+                                shear_material_id: None,
+                                shear_thickness_ratio: tst,
+                                z1,
+                                z2,
+                                k6rot: 100.0,
+                                z_offset: 0.0,
+                            },
+                            None,
+                        ),
+                    );
+                    let shear_desc = if mid3_opt.is_some() {
+                        format!("Mindlin-Reissner shear (TS/T={tst:.4})")
+                    } else {
+                        "Kirchhoff thin-plate limit (MID3 blank)".to_string()
+                    };
+                    report.record(
+                        ReportItem::exact(
                             "PSHELL",
                             Some(format!("Property({pid})")),
-                            format!("Membrane PSHELL (no MID2/MID3/MID4) mapped to Solid2DPlaneStress (t={t})"),
+                            format!(
+                                "3D 6-DOF bending shell PSHELL (t={t}, MID1={mid1_opt:?}, MID2={mid2_opt:?}, 12I/T^3={r12}, {shear_desc})"
+                            ),
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                } else if let Some(mid1) = mid1_opt {
+                    if mid3_opt.is_some() {
+                        raw_properties.insert(
+                            pid,
+                            (mid1, SectionSpec::Solid2DPlaneStress { thickness: t }, None),
+                        );
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                "PSHELL",
+                                format!(
+                                    "PSHELL (PID={pid}) specifies MID3={mid3_opt:?} without bending MID2 (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    } else {
+                        raw_properties.insert(
+                            pid,
+                            (mid1, SectionSpec::Solid2DPlaneStress { thickness: t }, None),
+                        );
+                        report.record(
+                            ReportItem::equivalent(
+                                "PSHELL",
+                                Some(format!("Property({pid})")),
+                                format!(
+                                    "Membrane PSHELL (no MID2/MID3/MID4) mapped to Solid2DPlaneStress (t={t})"
+                                ),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                } else {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "PSHELL",
+                            format!(
+                                "PSHELL (PID={pid}) defines neither MID1 nor MID2 (Fail-Closed)"
+                            ),
                         )
                         .with_source(card.file.clone(), Some(card.line)),
                     );
@@ -533,6 +684,22 @@ fn build_case_ir(
                         .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "FORCE1" => {
+                let f = parse_directed_force_or_moment(card, false, false)?;
+                raw_directed_forces.push(f);
+                report.record(
+                    ReportItem::exact("FORCE1", None, "Node-directed concentrated nodal force")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "FORCE2" => {
+                let f = parse_directed_force_or_moment(card, false, true)?;
+                raw_directed_forces.push(f);
+                report.record(
+                    ReportItem::exact("FORCE2", None, "Cross-product-directed concentrated nodal force")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
             "MOMENT" => {
                 let m = parse_force_or_moment(card, true)?;
                 raw_forces.push(m);
@@ -540,6 +707,26 @@ fn build_case_ir(
                     ReportItem::exact("MOMENT", None, "Concentrated nodal moment")
                         .with_source(card.file.clone(), Some(card.line)),
                 );
+            }
+            "MOMENT1" => {
+                let m = parse_directed_force_or_moment(card, true, false)?;
+                raw_directed_forces.push(m);
+                report.record(
+                    ReportItem::exact("MOMENT1", None, "Node-directed concentrated nodal moment")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MOMENT2" => {
+                let m = parse_directed_force_or_moment(card, true, true)?;
+                raw_directed_forces.push(m);
+                report.record(
+                    ReportItem::exact("MOMENT2", None, "Cross-product-directed concentrated nodal moment")
+                        .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PLOAD2" => {
+                let p = parse_pload2(card)?;
+                raw_pload2s.push(p);
             }
             "PLOAD4" => {
                 let p = parse_pload4(card)?;
@@ -631,10 +818,17 @@ fn build_case_ir(
     // Per NASTRAN QRG, single-constant MAT1 is valid for 1D rods/bars or shear panels,
     // but 2D/3D continuum properties (PSOLID/PSHELL) require both (E, nu) — Fail-Closed!
     for (mid, (reason, file, line)) in incomplete_mat1s {
-        let continuum_pids: Vec<i64> = raw_properties
+        let mut continuum_pids: Vec<i64> = raw_properties
             .iter()
             .filter_map(|(&pid, (prop_mid, _, _))| if *prop_mid == mid { Some(pid) } else { None })
             .collect();
+        for (&pid, ps) in &raw_pshells {
+            if (ps.mid1 == Some(mid) || ps.mid2 == Some(mid) || ps.mid3 == Some(mid))
+                && !continuum_pids.contains(&pid)
+            {
+                continuum_pids.push(pid);
+            }
+        }
         if !continuum_pids.is_empty() {
             report.record(
                 ReportItem::unsupported_physics(
@@ -657,14 +851,69 @@ fn build_case_ir(
         }
     }
 
+    // Build element type + property lookup for deferred PLOAD2 / PLOAD4 classification.
+    let raw_elem_info: BTreeMap<i64, (CellType, i64)> = raw_elems
+        .iter()
+        .map(|e| (e.eid, (e.cell_type, e.pid)))
+        .collect();
+    let is_bending_shell_elem = |eid: i64| -> bool {
+        raw_elem_info
+            .get(&eid)
+            .map(|&(ct, pid)| ct.dimension() == 2 && raw_pshells.contains_key(&pid))
+            .unwrap_or(false)
+    };
+
+    // Classify deferred PLOAD2 cards (expanding `THRU` ranges) now that all elements & PSHELLs are known.
+    let mut supported_pload2s: Vec<(i64, f64, i64, Option<String>, usize)> = Vec::new();
+    for pl2 in raw_pload2s {
+        let mut target_eids: Vec<i64> = Vec::new();
+        let mut seen_eids: BTreeSet<i64> = BTreeSet::new();
+        for &eid in &pl2.eids {
+            if seen_eids.insert(eid) {
+                target_eids.push(eid);
+            }
+        }
+        for &(start_e, end_e, step) in &pl2.eid_ranges {
+            for (&eid, _) in raw_elem_info.range(start_e..=end_e) {
+                if (eid - start_e) % step == 0 && seen_eids.insert(eid) {
+                    target_eids.push(eid);
+                }
+            }
+        }
+        let non_shell_eid = target_eids.iter().copied().find(|&eid| {
+            raw_elem_info
+                .get(&eid)
+                .map(|&(ct, pid)| ct.dimension() != 2 || !raw_pshells.contains_key(&pid))
+                .unwrap_or(false)
+        });
+        if let Some(bad_eid) = non_shell_eid {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "PLOAD2",
+                    format!(
+                        "PLOAD2 {} targets non-bending-shell element {} (requires bending PSHELL, Fail-Closed)",
+                        pl2.sid, bad_eid
+                    ),
+                )
+                .with_source(pl2.file.clone(), Some(pl2.line)),
+            );
+        } else {
+            report.record(
+                ReportItem::exact("PLOAD2", None, "Uniform shell normal surface pressure")
+                    .with_source(pl2.file.clone(), Some(pl2.line)),
+            );
+            for eid in target_eids {
+                supported_pload2s.push((pl2.sid, pl2.pressure, eid, pl2.file.clone(), pl2.line));
+            }
+        }
+    }
+
     // Classify deferred PLOAD4 cards (expanding Format 2 `THRU EID2` ranges) now that all elements
     // (order-independent) are known.
-    let raw_elem_types: BTreeMap<i64, CellType> =
-        raw_elems.iter().map(|e| (e.eid, e.cell_type)).collect();
     let mut supported_pload4s: Vec<RawPload4> = Vec::with_capacity(raw_pload4s.len());
     for pl in raw_pload4s {
         let target_eids: Vec<i64> = if let Some(eid2) = pl.eid_end {
-            let matched: Vec<i64> = raw_elem_types
+            let matched: Vec<i64> = raw_elem_info
                 .range(pl.eid..=eid2)
                 .map(|(&eid, _)| eid)
                 .collect();
@@ -677,18 +926,23 @@ fn build_case_ir(
             vec![pl.eid]
         };
 
-        let first_2d_surface = target_eids.iter().copied().find(|eid| {
-            raw_elem_types
-                .get(eid)
-                .map(|ct| ct.dimension() == 2 && pl.g1.is_none() && pl.g34.is_none())
+        let first_unsupported_2d = target_eids.iter().copied().find(|&eid| {
+            raw_elem_info
+                .get(&eid)
+                .map(|&(ct, _)| {
+                    ct.dimension() == 2
+                        && pl.g1.is_none()
+                        && pl.g34.is_none()
+                        && !is_bending_shell_elem(eid)
+                })
                 .unwrap_or(false)
         });
-        if let Some(eid_2d) = first_2d_surface {
+        if let Some(eid_2d) = first_unsupported_2d {
             report.record(
                 ReportItem::unsupported_physics(
                     "PLOAD4",
                     format!(
-                        "PLOAD4 {} applies out-of-plane surface pressure to 2D element {} (requires bending shell, Fail-Closed)",
+                        "PLOAD4 {} applies out-of-plane surface pressure to 2D membrane element {} (requires bending PSHELL, Fail-Closed)",
                         pl.sid, eid_2d
                     ),
                 )
@@ -699,9 +953,9 @@ fn build_case_ir(
                 && pl.pressures[1] == pl.pressures[2]
                 && pl.pressures[2] == pl.pressures[3]);
             let msg = if is_non_uniform {
-                "Exact corner-varying isoparametric face pressure traction"
+                "Exact corner-varying isoparametric face/shell pressure traction"
             } else {
-                "Face pressure traction"
+                "Face/shell pressure traction"
             };
             report.record(
                 ReportItem::exact("PLOAD4", None, msg)
@@ -744,11 +998,12 @@ fn build_case_ir(
         ext_cid_to_frame.insert(cid, fid);
     }
 
-    // --- 7. Resolve GRID nodes (CP transform -> global coords, CD -> node_frames) ---
+    // --- 7. Resolve GRID nodes (CP transform -> global coords, CD -> node_frames, PS -> perm SPCs) ---
     raw_grids.sort_by_key(|g| g.gid);
     let mut coords = Vec::with_capacity(raw_grids.len());
     let mut external_ids = ExternalIdMap::default();
     let mut node_frames: BTreeMap<NodeId, FrameId> = BTreeMap::new();
+    let mut raw_grid_ps: Vec<(NodeId, DofKind)> = Vec::new();
 
     for g in &raw_grids {
         if external_ids.node_ext_to_int.contains_key(&g.gid) {
@@ -786,6 +1041,9 @@ fn build_case_ir(
             })?;
             node_frames.insert(nid, cd_fid);
         }
+        for &dof in &g.ps {
+            raw_grid_ps.push((nid, dof));
+        }
     }
 
     // --- 8. Resolve Materials & Properties ---
@@ -800,8 +1058,15 @@ fn build_case_ir(
         materials.insert(mid, mat);
     }
 
+    let k6rot_value: f64 = metadata
+        .get("nastran.param.K6ROT")
+        .and_then(|s| parse_nastran_f64(s).ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(100.0);
+
     let mut properties: BTreeMap<PropertyId, PropertySpec> = BTreeMap::new();
-    for (ext_pid, (ext_mid, section, _)) in raw_properties {
+    let mut prop_nsm: BTreeMap<PropertyId, f64> = BTreeMap::new();
+    for (ext_pid, (ext_mid, mut section, _)) in raw_properties {
         let pid = PropertyId(u32::try_from(ext_pid).map_err(|_| {
             DeckError::InvalidModel(format!("Property PID {ext_pid} must be non-negative u32"))
         })?);
@@ -810,6 +1075,47 @@ fn build_case_ir(
                 "Property PID {ext_pid} references undefined MAT1 MID {ext_mid}"
             ))
         })?;
+        if let Some(ps) = raw_pshells.get(&ext_pid) {
+            let m1 = match ps.mid1 {
+                Some(m) => Some(*external_ids.mat_ext_to_int.get(&m).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "PSHELL PID {ext_pid} references undefined MID1 {m}"
+                    ))
+                })?),
+                None => None,
+            };
+            let m2 = match ps.mid2 {
+                Some(m) => Some(*external_ids.mat_ext_to_int.get(&m).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "PSHELL PID {ext_pid} references undefined MID2 {m}"
+                    ))
+                })?),
+                None => None,
+            };
+            let m3 = match ps.mid3 {
+                Some(m) => Some(*external_ids.mat_ext_to_int.get(&m).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "PSHELL PID {ext_pid} references undefined MID3 {m}"
+                    ))
+                })?),
+                None => None,
+            };
+            section = SectionSpec::Shell {
+                thickness: ps.thickness,
+                membrane_material_id: m1,
+                bending_material_id: m2,
+                bending_inertia_ratio: ps.bending_inertia_ratio,
+                shear_material_id: m3,
+                shear_thickness_ratio: ps.shear_thickness_ratio,
+                z1: ps.z1,
+                z2: ps.z2,
+                k6rot: k6rot_value,
+                z_offset: 0.0,
+            };
+            if ps.nsm > 0.0 {
+                prop_nsm.insert(pid, ps.nsm);
+            }
+        }
         let names = prop_names.get(&ext_pid);
         let (name, aliases) = match names {
             Some(list) if !list.is_empty() => (list[0].clone(), list[1..].to_vec()),
@@ -832,8 +1138,13 @@ fn build_case_ir(
     // --- 9. Resolve Elements into (CellType, PropertyId) SoA ElementBlocks with VTK permutation ---
     raw_elems.sort_by_key(|e| e.eid);
     let mut blocks_map: BTreeMap<(CellType, PropertyId), ElementBlock> = BTreeMap::new();
-    let mut elem_lookup: HashMap<i64, (ElemId, CellType, Vec<NodeId>)> = HashMap::new();
+    let mut elem_lookup: HashMap<i64, (ElemId, CellType, PropertyId, Vec<NodeId>)> = HashMap::new();
     let mut prop_elems: BTreeMap<PropertyId, Vec<ElemId>> = BTreeMap::new();
+    // Track per-(ext_pid, z_offset_bits, is_kirchhoff) property variants cleanly without mutating
+    // base PropertyIds when all elements share the same (z_offset, is_kirchhoff).
+    let mut next_synth_pid = properties.keys().map(|p| p.0).max().unwrap_or(0) + 1;
+    let mut base_pid_first_variant: HashMap<PropertyId, (u64, bool)> = HashMap::new();
+    let mut shell_variant_pids: HashMap<(PropertyId, u64, bool), PropertyId> = HashMap::new();
 
     for el in &raw_elems {
         if external_ids.elem_ext_to_int.contains_key(&el.eid) {
@@ -844,7 +1155,7 @@ fn build_case_ir(
                 format!("duplicate element ID {}", el.eid),
             ));
         }
-        let pid = *external_ids.prop_ext_to_int.get(&el.pid).ok_or_else(|| {
+        let base_pid = *external_ids.prop_ext_to_int.get(&el.pid).ok_or_else(|| {
             DeckError::parse_error(
                 el.file.as_deref(),
                 el.line,
@@ -855,6 +1166,65 @@ fn build_case_ir(
                 ),
             )
         })?;
+
+        let pid = if properties[&base_pid].section.is_shell()
+            && (el.z_offset != 0.0 || el.is_kirchhoff)
+        {
+            let key_variant = (el.z_offset.to_bits(), el.is_kirchhoff);
+            if let Some(&first_v) = base_pid_first_variant.get(&base_pid) {
+                if first_v == key_variant {
+                    base_pid
+                } else {
+                    *shell_variant_pids
+                        .entry((base_pid, key_variant.0, key_variant.1))
+                        .or_insert_with(|| {
+                            let spid = PropertyId(next_synth_pid);
+                            next_synth_pid += 1;
+                            let mut pspec = properties[&base_pid].clone();
+                            pspec.id = spid;
+                            if let SectionSpec::Shell {
+                                ref mut z_offset,
+                                ref mut shear_material_id,
+                                ..
+                            } = pspec.section
+                            {
+                                *z_offset = el.z_offset;
+                                if el.is_kirchhoff {
+                                    *shear_material_id = None;
+                                }
+                            }
+                            if let Some(&nsm_v) = prop_nsm.get(&base_pid) {
+                                prop_nsm.insert(spid, nsm_v);
+                            }
+                            properties.insert(spid, pspec);
+                            spid
+                        })
+                }
+            } else {
+                base_pid_first_variant.insert(base_pid, key_variant);
+                if let Some(pspec) = properties.get_mut(&base_pid) {
+                    if let SectionSpec::Shell {
+                        ref mut z_offset,
+                        ref mut shear_material_id,
+                        ..
+                    } = pspec.section
+                    {
+                        *z_offset = el.z_offset;
+                        if el.is_kirchhoff {
+                            *shear_material_id = None;
+                        }
+                    }
+                }
+                base_pid
+            }
+        } else {
+            if properties[&base_pid].section.is_shell() {
+                base_pid_first_variant
+                    .entry(base_pid)
+                    .or_insert((0.0_f64.to_bits(), false));
+            }
+            base_pid
+        };
 
         let mut raw_node_ids = Vec::with_capacity(el.nodes_ext.len());
         for &gid in &el.nodes_ext {
@@ -872,6 +1242,41 @@ fn build_case_ir(
         let perm = nastran_to_vtk_perm(el.cell_type);
         let vtk_nodes = apply_permutation(&raw_node_ids, perm);
 
+        // Fail-Closed on curved 3D CQUAD8 shells (out-of-plane node deviation > 0.1% of span):
+        // flat-plane Mindlin projection is only exact for planar CQUAD8 plates, whereas curved
+        // 3D CQUAD8 shells require a 3D degenerated continuum / MITC8 curved-director formulation.
+        if el.cell_type == CellType::Quad8 && properties[&pid].section.is_shell() {
+            let p0 = coords[vtk_nodes[0].0];
+            let p1 = coords[vtk_nodes[1].0];
+            let p2 = coords[vtk_nodes[2].0];
+            let p3 = coords[vtk_nodes[3].0];
+            let xc = [
+                0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
+                0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
+                0.25 * (p0[2] + p1[2] + p2[2] + p3[2]),
+            ];
+            let e3 = compute_shell_element_normal(CellType::Quad8, &vtk_nodes, &coords);
+            let mut max_z = 0.0_f64;
+            let mut max_span = 0.0_f64;
+            for &nid in &vtk_nodes {
+                let d = sub3(coords[nid.0], xc);
+                max_z = max_z.max(dot3(d, e3).abs());
+                max_span = max_span.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            }
+            if max_span > 1e-15 && max_z / max_span > 1e-3 {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        "CQUAD8",
+                        format!(
+                            "Curved 3D CQUAD8 shell EID {} (out-of-plane deviation {:.3e} / span {:.3e}) requires curved MITC8/continuum shell (Fail-Closed)",
+                            el.eid, max_z, max_span
+                        ),
+                    )
+                    .with_source(el.file.clone(), Some(el.line)),
+                );
+            }
+        }
+
         let elem_id = ElemId(external_ids.elem_int_to_ext.len());
         external_ids.elem_int_to_ext.push(el.eid);
         external_ids.elem_ext_to_int.insert(el.eid, elem_id);
@@ -888,10 +1293,16 @@ fn build_case_ir(
         block.push_element(elem_id, &vtk_nodes)?;
 
         prop_elems.entry(pid).or_default().push(elem_id);
-        elem_lookup.insert(el.eid, (elem_id, el.cell_type, vtk_nodes));
+        elem_lookup.insert(el.eid, (elem_id, el.cell_type, pid, vtk_nodes));
     }
 
     let blocks: Vec<ElementBlock> = blocks_map.into_values().collect();
+
+    // Re-check Fail-Closed gate for geometry-dependent UnsupportedPhysics (e.g. curved 3D CQUAD8).
+    let unconfirmed_geom = report.evaluate_unsupported_physics(&options.downgrade_confirmations);
+    if !unconfirmed_geom.is_empty() && options.fail_on_unsupported_physics {
+        return Err(DeckError::unsupported_physics_blocked(unconfirmed_geom));
+    }
 
     // Build PhysicalGroups from named properties ($ HMNAME COMP / $ ANSA_NAME) + extra groups.
     let mut groups: Vec<PhysicalGroup> = Vec::new();
@@ -1170,7 +1581,24 @@ fn build_case_ir(
         }
     }
 
-    // --- 11. Resolve Loads (FORCE, MOMENT, PLOAD4, GRAV, LOAD combinations) ---
+    // Permanent single-point constraints from GRID field 8 (`PS`) apply to all subcases.
+    let mut perm_spc_rows: Vec<LinearConstraintRow> = Vec::with_capacity(raw_grid_ps.len());
+    for (nid, dof) in raw_grid_ps {
+        perm_spc_rows.push(LinearConstraintRow {
+            id: ConstraintId(next_cid),
+            kind: ConstraintRowKind::Support,
+            terms: vec![ConstraintTerm {
+                node: nid,
+                dof,
+                coeff: 1.0,
+            }],
+            rhs: 0.0,
+            label: Some("GRID:PS".to_string()),
+        });
+        next_cid += 1;
+    }
+
+    // --- 11. Resolve Loads (FORCE/1/2, MOMENT/1/2, PLOAD2, PLOAD4, GRAV, LOAD combinations) ---
     let mut base_loads: BTreeMap<i64, LoadSet> = BTreeMap::new();
 
     for fm in &raw_forces {
@@ -1225,8 +1653,125 @@ fn build_case_ir(
         }
     }
 
+    for dfm in &raw_directed_forces {
+        let nid = mesh.external_ids.internal_node_id(dfm.gid).ok_or_else(|| {
+            DeckError::parse_error(
+                dfm.file.as_deref(),
+                dfm.line,
+                Some(dfm.card_name),
+                format!("{} {} references undefined GRID {}", dfm.card_name, dfm.sid, dfm.gid),
+            )
+        })?;
+        let n1 = mesh.external_ids.internal_node_id(dfm.g1).ok_or_else(|| {
+            DeckError::parse_error(
+                dfm.file.as_deref(),
+                dfm.line,
+                Some(dfm.card_name),
+                format!("{} {} references undefined G1 {}", dfm.card_name, dfm.sid, dfm.g1),
+            )
+        })?;
+        let n2 = mesh.external_ids.internal_node_id(dfm.g2).ok_or_else(|| {
+            DeckError::parse_error(
+                dfm.file.as_deref(),
+                dfm.line,
+                Some(dfm.card_name),
+                format!("{} {} references undefined G2 {}", dfm.card_name, dfm.sid, dfm.g2),
+            )
+        })?;
+        let v12 = sub3(mesh.coord(n2), mesh.coord(n1));
+        let raw_dir = if let Some((g3, g4)) = dfm.g3_g4 {
+            let n3 = mesh.external_ids.internal_node_id(g3).ok_or_else(|| {
+                DeckError::parse_error(
+                    dfm.file.as_deref(),
+                    dfm.line,
+                    Some(dfm.card_name),
+                    format!("{} {} references undefined G3 {}", dfm.card_name, dfm.sid, g3),
+                )
+            })?;
+            let n4 = mesh.external_ids.internal_node_id(g4).ok_or_else(|| {
+                DeckError::parse_error(
+                    dfm.file.as_deref(),
+                    dfm.line,
+                    Some(dfm.card_name),
+                    format!("{} {} references undefined G4 {}", dfm.card_name, dfm.sid, g4),
+                )
+            })?;
+            cross3(v12, sub3(mesh.coord(n4), mesh.coord(n3)))
+        } else {
+            v12
+        };
+        let unit = normalize3(raw_dir).ok_or_else(|| {
+            DeckError::parse_error(
+                dfm.file.as_deref(),
+                dfm.line,
+                Some(dfm.card_name),
+                format!("{} {} has degenerate zero direction vector", dfm.card_name, dfm.sid),
+            )
+        })?;
+        let vec_g = [
+            dfm.scale * unit[0],
+            dfm.scale * unit[1],
+            dfm.scale * unit[2],
+        ];
+        let dofs = if dfm.is_moment {
+            [DofKind::Rx, DofKind::Ry, DofKind::Rz]
+        } else {
+            [DofKind::Tx, DofKind::Ty, DofKind::Tz]
+        };
+        let lset = base_loads.entry(dfm.sid).or_insert_with(|| {
+            let name = load_names
+                .get(&dfm.sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{}", dfm.sid));
+            LoadSet {
+                id: dfm.sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        for k in 0..3 {
+            if vec_g[k].abs() > 0.0 {
+                lset.nodal_loads.push(NodalLoad {
+                    node: nid,
+                    dof: dofs[k],
+                    value: vec_g[k],
+                });
+            }
+        }
+    }
+
+    for (sid, pressure, eid, file, line) in &supported_pload2s {
+        let (elem_id, cell_type, _pid, vtk_nodes) = elem_lookup.get(eid).ok_or_else(|| {
+            DeckError::parse_error(
+                file.as_deref(),
+                *line,
+                Some("PLOAD2"),
+                format!("PLOAD2 {sid} references undefined element {eid}"),
+            )
+        })?;
+        let e3 = compute_shell_element_normal(*cell_type, vtk_nodes, &mesh.coords);
+        let lset = base_loads.entry(*sid).or_insert_with(|| {
+            let name = load_names
+                .get(sid)
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| format!("LOAD_{sid}"));
+            LoadSet {
+                id: *sid as u32,
+                name,
+                ..Default::default()
+            }
+        });
+        lset.tractions.push(SurfaceTraction {
+            elem: *elem_id,
+            face_idx: 0,
+            traction: [*pressure * e3[0], *pressure * e3[1], *pressure * e3[2]],
+        });
+    }
+
     for pl in &supported_pload4s {
-        let (elem_id, cell_type, vtk_nodes) = elem_lookup.get(&pl.eid).ok_or_else(|| {
+        let (elem_id, cell_type, pid, vtk_nodes) = elem_lookup.get(&pl.eid).ok_or_else(|| {
             DeckError::parse_error(
                 pl.file.as_deref(),
                 pl.line,
@@ -1234,6 +1779,85 @@ fn build_case_ir(
                 format!("PLOAD4 {} references undefined element {}", pl.sid, pl.eid),
             )
         })?;
+        let is_shell_surface = cell_type.dimension() == 2
+            && pl.g1.is_none()
+            && pl.g34.is_none()
+            && properties
+                .get(pid)
+                .map(|p| p.section.is_shell())
+                .unwrap_or(false);
+
+        if is_shell_surface {
+            let n_corners = match *cell_type {
+                CellType::Tri3 => 3usize,
+                CellType::Quad4 | CellType::Quad8 => 4usize,
+                _ => unreachable!(),
+            };
+            let corner_pressures: Vec<f64> = (0..n_corners).map(|c| pl.pressures[c]).collect();
+            let pressures_uniform = corner_pressures
+                .iter()
+                .all(|&p| (p - corner_pressures[0]).abs() <= 0.0);
+
+            let lset = base_loads.entry(pl.sid).or_insert_with(|| {
+                let name = load_names
+                    .get(&pl.sid)
+                    .and_then(|v| v.first())
+                    .cloned()
+                    .unwrap_or_else(|| format!("LOAD_{}", pl.sid));
+                LoadSet {
+                    id: pl.sid as u32,
+                    name,
+                    ..Default::default()
+                }
+            });
+
+            let mut corner_tractions: Vec<[f64; 3]> = Vec::with_capacity(n_corners);
+            if let Some(dir_vec) = pl.dir {
+                let fid = *ext_cid_to_frame.get(&pl.cid).ok_or_else(|| {
+                    DeckError::parse_error(
+                        pl.file.as_deref(),
+                        pl.line,
+                        Some("PLOAD4"),
+                        format!("PLOAD4 {} references undefined CID {}", pl.sid, pl.cid),
+                    )
+                })?;
+                let frame = mesh.frames[&fid];
+                let unit = normalize3(dir_vec).unwrap_or([0.0, 0.0, 0.0]);
+                for (c, &p_c) in corner_pressures.iter().enumerate() {
+                    let basis = frame.basis_at(mesh.coord(vtk_nodes[c]));
+                    let g_dir = rotate_vector(&basis, unit);
+                    corner_tractions.push([p_c * g_dir[0], p_c * g_dir[1], p_c * g_dir[2]]);
+                }
+            } else {
+                // NASTRAN 2D shell PLOAD4 positive pressure acts in the positive element normal +e3.
+                let e3 = compute_shell_element_normal(*cell_type, vtk_nodes, &mesh.coords);
+                for &p_c in &corner_pressures {
+                    corner_tractions.push([p_c * e3[0], p_c * e3[1], p_c * e3[2]]);
+                }
+            }
+
+            let tractions_uniform = pressures_uniform
+                && corner_tractions.iter().all(|t| {
+                    (t[0] - corner_tractions[0][0]).abs() <= 1e-14
+                        && (t[1] - corner_tractions[0][1]).abs() <= 1e-14
+                        && (t[2] - corner_tractions[0][2]).abs() <= 1e-14
+                });
+            if tractions_uniform {
+                lset.tractions.push(SurfaceTraction {
+                    elem: *elem_id,
+                    face_idx: 0,
+                    traction: corner_tractions[0],
+                });
+            } else {
+                lset.varying_tractions.push(VaryingSurfaceTraction {
+                    elem: *elem_id,
+                    face_idx: 0,
+                    corner_tractions,
+                });
+            }
+            continue;
+        }
+
         let g1_nid = pl.g1.and_then(|g| mesh.external_ids.internal_node_id(g));
         let g34_nid = pl.g34.and_then(|g| mesh.external_ids.internal_node_id(g));
         let face_idx = resolve_pload4_face(*cell_type, vtk_nodes, g1_nid, g34_nid, pl)?;
@@ -1362,10 +1986,17 @@ fn build_case_ir(
             });
         } else {
             for (&pid, pspec) in &properties {
-                let rho = materials
+                let mut rho = materials
                     .get(&pspec.material_id)
                     .and_then(|m| m.params.get("rho").copied())
                     .unwrap_or(0.0);
+                if let SectionSpec::Shell { thickness, .. } = pspec.section {
+                    if let Some(&nsm) = prop_nsm.get(&pid) {
+                        if thickness > 0.0 {
+                            rho += nsm / thickness;
+                        }
+                    }
+                }
                 lset.body_forces.push(BodyForce {
                     property_id: Some(pid),
                     force_per_vol: [rho * accel_g[0], rho * accel_g[1], rho * accel_g[2]],
@@ -1520,7 +2151,10 @@ fn build_case_ir(
             None => None,
         };
 
-        let needs_cset = sc.spc.is_some() || sc.mpc.is_some() || !rbe2_rows.is_empty();
+        let needs_cset = sc.spc.is_some()
+            || sc.mpc.is_some()
+            || !rbe2_rows.is_empty()
+            || !perm_spc_rows.is_empty();
         let constraint_set_id = if !needs_cset {
             None
         } else {
@@ -1538,6 +2172,7 @@ fn build_case_ir(
                     })?;
                     rows.extend(srows.clone());
                 }
+                rows.extend(perm_spc_rows.clone());
                 if let Some(mpc_sid) = sc.mpc {
                     let mrows = mpc_sets.get(&mpc_sid).ok_or_else(|| {
                         DeckError::InvalidModel(format!(
@@ -1549,7 +2184,7 @@ fn build_case_ir(
                 }
                 rows.extend(rbe2_rows.clone());
 
-                let chosen_id = if sc.mpc.is_none() && rbe2_rows.is_empty() {
+                let chosen_id = if sc.mpc.is_none() && rbe2_rows.is_empty() && sc.spc.is_some() {
                     sc.spc.unwrap() as u32
                 } else if sc.spc.is_some() && sc.mpc.is_none() && !rbe2_rows.is_empty() {
                     let uid = sc.spc.unwrap() as u32;
@@ -1571,7 +2206,13 @@ fn build_case_ir(
                         .cloned()
                         .unwrap_or_else(|| format!("SPC_{s}")),
                     (None, Some(m)) => format!("MPC_{m}"),
-                    (None, None) => "RBE2_CONSTRAINTS".to_string(),
+                    (None, None) => {
+                        if !rbe2_rows.is_empty() {
+                            "RBE2_CONSTRAINTS".to_string()
+                        } else {
+                            "GRID_PS_CONSTRAINTS".to_string()
+                        }
+                    }
                 };
                 let mut cs = ConstraintSet::new(chosen_id, name);
                 cs.rows = rows;
@@ -1606,7 +2247,7 @@ fn build_case_ir(
     case.validate()?;
 
     if options.check_mesh_quality {
-        report.mesh_quality = inspect_mesh_quality(&case.mesh);
+        report.mesh_quality = inspect_mesh_quality_for_case(&case);
     }
 
     if case.mesh.num_nodes() == 0 || case.mesh.num_elements() == 0 {
@@ -1817,6 +2458,87 @@ fn classify_param_card(
         .unwrap_or_default();
     let card_tag = format!("PARAM,{param_name}");
     metadata.insert(format!("nastran.param.{param_name}"), param_val.clone());
+
+    if param_name == "K6ROT" {
+        let parsed_val = if param_val.is_empty() {
+            Ok(100.0)
+        } else {
+            parse_nastran_f64(&param_val)
+        };
+        match parsed_val {
+            Ok(v) if v.is_finite() && v > 0.0 => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some(format!("Shell.k6rot({v})")),
+                        format!("Shell drilling stiffness parameter PARAM,K6ROT,{v}"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            Ok(v) if v == 0.0 => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        "PARAM,K6ROT,0.0 disables shell drilling stiffness and requires AUTOSPC for coplanar shell nodes (Fail-Closed)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!(
+                            "Invalid PARAM,K6ROT,{param_val} (expected finite positive value, Fail-Closed)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
+    if param_name == "QUAD4TYP" {
+        let val_upper = param_val.to_ascii_uppercase();
+        match val_upper.as_str() {
+            "MITC4" => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some("Quad4(MITC4)".to_string()),
+                        "Quad4 shell formulation PARAM,QUAD4TYP,MITC4",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MITC4+" | "MIN4" | "MIN4T" => {
+                report.record(
+                    ReportItem::approximate(
+                        card_tag,
+                        Some("Quad4(MITC4)".to_string()),
+                        format!("Quad4 shell formulation PARAM,QUAD4TYP,{val_upper}"),
+                        "MITC4 (Bathe & Dvorkin 1985) Mindlin-Reissner shell with rigid-link warping projection is used",
+                        "Coarse-mesh warped/distorted quad displacements may differ slightly from MYSTRAN MIN4T/MITC4+",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            _ => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!(
+                            "Unsupported PARAM,QUAD4TYP,{param_val} (expected MITC4/MITC4+/MIN4/MIN4T, Fail-Closed)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
 
     if param_name == "BAILOUT" {
         let is_default_abort = if param_val.is_empty() {
@@ -2031,11 +2753,14 @@ fn parse_grid(card: &RawBulkCard) -> Result<RawGrid, DeckError> {
     let x2 = opt_f64(card, 3)?.unwrap_or(0.0);
     let x3 = opt_f64(card, 4)?.unwrap_or(0.0);
     let cd = opt_i64(card, 5)?.unwrap_or(0);
+    let ps_raw = card.fields.get(6).map(|s| s.as_str()).unwrap_or("");
+    let ps = parse_nastran_dofs(ps_raw, card)?;
     Ok(RawGrid {
         gid,
         cp,
         coords: [x1, x2, x3],
         cd,
+        ps,
         file: card.file.clone(),
         line: card.line,
     })
@@ -2044,9 +2769,10 @@ fn parse_grid(card: &RawBulkCard) -> Result<RawGrid, DeckError> {
 fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
     let eid = req_i64(card, 0, "EID")?;
     let pid = req_i64(card, 1, "PID")?;
+    let is_kirchhoff = matches!(card.name.as_str(), "CTRIA3K" | "CQUAD4K");
     let (corner_count, max_nodes) = match card.name.as_str() {
-        "CTRIA3" => (3usize, 3usize),
-        "CQUAD4" => (4, 4),
+        "CTRIA3" | "CTRIA3K" => (3usize, 3usize),
+        "CQUAD4" | "CQUAD4K" => (4, 4),
         "CQUAD8" => (4, 8),
         "CTETRA" => (4, 10),
         "CHEXA" => (8, 20),
@@ -2099,6 +2825,13 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
         });
     }
 
+    let z_offset = match card.name.as_str() {
+        "CTRIA3" | "CTRIA3K" => opt_f64(card, 6)?.unwrap_or(0.0),
+        "CQUAD4" | "CQUAD4K" => opt_f64(card, 7)?.unwrap_or(0.0),
+        "CQUAD8" => opt_f64(card, 15)?.unwrap_or(0.0),
+        _ => 0.0,
+    };
+
     let mut nodes = corners;
     nodes.extend(midsides);
     let (cell_type, item) = match (card.name.as_str(), nodes.len()) {
@@ -2110,12 +2843,28 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 format!("Element {eid} -> Tri3"),
             ),
         ),
+        ("CTRIA3K", 3) => (
+            CellType::Tri3,
+            ReportItem::exact(
+                "CTRIA3K",
+                Some("Tri3(Kirchhoff)".to_string()),
+                format!("Element {eid} -> Tri3 DKT Kirchhoff shell"),
+            ),
+        ),
         ("CQUAD4", 4) => (
             CellType::Quad4,
             ReportItem::exact(
                 "CQUAD4",
                 Some("Quad4".to_string()),
                 format!("Element {eid} -> Quad4"),
+            ),
+        ),
+        ("CQUAD4K", 4) => (
+            CellType::Quad4,
+            ReportItem::exact(
+                "CQUAD4K",
+                Some("Quad4(Kirchhoff)".to_string()),
+                format!("Element {eid} -> Quad4 Kirchhoff shell"),
             ),
         ),
         ("CQUAD8", 4) => (
@@ -2181,6 +2930,8 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
             pid,
             cell_type,
             nodes_ext: nodes,
+            z_offset,
+            is_kirchhoff,
             card_name: card.name.clone(),
             file: card.file.clone(),
             line: card.line,
@@ -2522,6 +3273,100 @@ fn parse_force_or_moment(
         file: card.file.clone(),
         line: card.line,
     })
+}
+
+fn parse_directed_force_or_moment(
+    card: &RawBulkCard,
+    is_moment: bool,
+    is_cross_product: bool,
+) -> Result<RawDirectedForceMoment, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let gid = req_i64(card, 1, "G")?;
+    let scale = opt_f64(card, 2)?.unwrap_or(0.0);
+    let g1 = req_i64(card, 3, "G1")?;
+    let g2 = req_i64(card, 4, "G2")?;
+    let g3_g4 = if is_cross_product {
+        let g3 = req_i64(card, 5, "G3")?;
+        let g4 = req_i64(card, 6, "G4")?;
+        Some((g3, g4))
+    } else {
+        None
+    };
+    let card_name = match (is_moment, is_cross_product) {
+        (false, false) => "FORCE1",
+        (false, true) => "FORCE2",
+        (true, false) => "MOMENT1",
+        (true, true) => "MOMENT2",
+    };
+    Ok(RawDirectedForceMoment {
+        sid,
+        gid,
+        scale,
+        g1,
+        g2,
+        g3_g4,
+        is_moment,
+        card_name,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+fn parse_pload2(card: &RawBulkCard) -> Result<RawPload2, DeckError> {
+    let sid = req_i64(card, 0, "SID")?;
+    let pressure = opt_f64(card, 1)?.unwrap_or(0.0);
+    let tail = card.fields.get(2..).unwrap_or(&[]);
+    let (eids, eid_ranges) = parse_int_list_with_thru(tail, card, false)?;
+    if eids.is_empty() && eid_ranges.is_empty() {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some("PLOAD2"),
+            format!("PLOAD2 {sid} specifies no element IDs"),
+        ));
+    }
+    Ok(RawPload2 {
+        sid,
+        pressure,
+        eids,
+        eid_ranges,
+        file: card.file.clone(),
+        line: card.line,
+    })
+}
+
+/// Computes the positive shell element unit normal `+e3` matching `plugin_fem::shell`.
+fn compute_shell_element_normal(
+    cell_type: CellType,
+    vtk_nodes: &[NodeId],
+    coords: &[[f64; 3]],
+) -> [f64; 3] {
+    match cell_type {
+        CellType::Tri3 => {
+            let p0 = coords[vtk_nodes[0].0];
+            let p1 = coords[vtk_nodes[1].0];
+            let p2 = coords[vtk_nodes[2].0];
+            normalize3(cross3(sub3(p1, p0), sub3(p2, p0))).unwrap_or([0.0, 0.0, 1.0])
+        }
+        CellType::Quad4 | CellType::Quad8 => {
+            let p0 = coords[vtk_nodes[0].0];
+            let p1 = coords[vtk_nodes[1].0];
+            let p2 = coords[vtk_nodes[2].0];
+            let p3 = coords[vtk_nodes[3].0];
+            let v1 = [
+                0.5 * ((p1[0] + p2[0]) - (p0[0] + p3[0])),
+                0.5 * ((p1[1] + p2[1]) - (p0[1] + p3[1])),
+                0.5 * ((p1[2] + p2[2]) - (p0[2] + p3[2])),
+            ];
+            let v2 = [
+                0.5 * ((p2[0] + p3[0]) - (p0[0] + p1[0])),
+                0.5 * ((p2[1] + p3[1]) - (p0[1] + p1[1])),
+                0.5 * ((p2[2] + p3[2]) - (p0[2] + p1[2])),
+            ];
+            normalize3(cross3(v1, v2)).unwrap_or([0.0, 0.0, 1.0])
+        }
+        _ => [0.0, 0.0, 1.0],
+    }
 }
 
 fn parse_pload4(card: &RawBulkCard) -> Result<RawPload4, DeckError> {
