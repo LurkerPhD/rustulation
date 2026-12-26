@@ -1,0 +1,1399 @@
+//! Git-style `SnapshotTree`, deduplicated memory governance with cache eviction &
+//! spill-to-disk via `DirectoryCheckpointStore`, `ControlSession`, `race_parallel`,
+//! and parallel `batch_evaluate` (§3.4, §6.2).
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use kernel::data_plane::{DType, FieldBuffer};
+use kernel::pass::VersionChain;
+use kernel::session::{
+    compute_thread_budget, Budget, CancellationToken, RetentionPolicy, SnapshotId,
+    ThreadBudgetPlan,
+};
+use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, EventSink, KernelResult};
+use kits::variational::CaseIR;
+use plugin_io::{CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore, MemoryProbeSink};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{control_error, control_error_code};
+use crate::evaluation::{
+    evaluate_target, BatchCandidate, BatchTrialRow, GoldenTarget, TrialStatus, TrialTable,
+};
+use crate::mutation::{
+    apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
+    MutationPreview, SnapshotDiff,
+};
+use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
+use crate::solver_runner::{run_sol101, Sol101RunResult, SolverCache, SubcaseSolveConfig};
+
+/// Residency state of a snapshot node in `SnapshotTree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotStorageState {
+    /// Full `CaseIR` and `FieldBuffer`s are resident in memory.
+    Resident,
+    /// Payload has been spilled losslessly to `DirectoryCheckpointStore` and released from RAM.
+    SpilledToDisk { checkpoint_id: SnapshotId },
+    /// Unpinned payload was evicted from RAM without a checkpoint store; unrecoverable.
+    Evicted,
+}
+
+/// Snapshot node stored in `SnapshotTree`.
+#[derive(Debug, Clone)]
+pub struct SnapshotNode {
+    pub id: SnapshotId,
+    pub parent_id: Option<SnapshotId>,
+    pub branch_id: String,
+    pub versions: VersionChain,
+    pub message: String,
+    pub created_at_ms: u64,
+    pub retention: RetentionPolicy,
+    pub pinned: bool,
+    pub state: SnapshotStorageState,
+    pub case: Option<Arc<CaseIR>>,
+    pub solve_configs: BTreeMap<u32, SubcaseSolveConfig>,
+    pub field_buffers: Vec<FieldBuffer>,
+    pub last_result: Option<Arc<Sol101RunResult>>,
+    pub tags: BTreeMap<String, String>,
+}
+
+/// Deduplicated memory accounting summary for `SnapshotTree` + `SolverCache` (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUsageReport {
+    pub total_bytes: usize,
+    pub snapshot_case_bytes: usize,
+    pub snapshot_buffer_bytes: usize,
+    pub rebuildable_cache_bytes: usize,
+    pub unique_case_arcs: usize,
+    pub unique_buffer_arcs: usize,
+    pub resident_snapshots: usize,
+    pub spilled_snapshots: usize,
+    pub evicted_snapshots: usize,
+}
+
+/// Specification for one branch inside `race_parallel`.
+#[derive(Debug, Clone)]
+pub struct BranchSpec {
+    pub branch_id: String,
+    pub message: String,
+    pub mutations: Vec<ModelMutation>,
+    pub solve: bool,
+    pub subcase_ids: Option<Vec<u32>>,
+}
+
+/// Outcome of one branch inside `race_parallel`.
+#[derive(Debug, Clone)]
+pub struct BranchOutcome {
+    pub branch_id: String,
+    pub status: TrialStatus,
+    pub snapshot_id: Option<SnapshotId>,
+    pub versions: Option<VersionChain>,
+    pub result: Option<Arc<Sol101RunResult>>,
+    pub error: Option<DiagnosticError>,
+    pub threads_allocated: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Summary report returned by `race_parallel`.
+#[derive(Debug, Clone)]
+pub struct RaceParallelReport {
+    pub base_snapshot: SnapshotId,
+    pub thread_plan: ThreadBudgetPlan,
+    pub max_observed_concurrent: usize,
+    pub branches: Vec<BranchOutcome>,
+}
+
+/// Git-style immutable-lineage snapshot tree with deduplicated `Arc` memory accounting,
+/// retention governance, rebuildable-cache-first eviction, and lossless disk spilling.
+pub struct SnapshotTree {
+    next_id: AtomicU64,
+    nodes: BTreeMap<SnapshotId, SnapshotNode>,
+    insertion_order: Vec<SnapshotId>,
+    current: SnapshotId,
+    default_retention: RetentionPolicy,
+    checkpoint_store: Option<DirectoryCheckpointStore>,
+    memory_limit_bytes_override: Option<usize>,
+}
+
+impl SnapshotTree {
+    /// Creates a new `SnapshotTree` rooted at `base_case` (pinned by default as base anchor).
+    pub fn new(
+        base_case: CaseIR,
+        message: impl Into<String>,
+        default_retention: RetentionPolicy,
+    ) -> Self {
+        let root_id = SnapshotId(1);
+        let root = SnapshotNode {
+            id: root_id,
+            parent_id: None,
+            branch_id: "main".to_string(),
+            versions: VersionChain::new(),
+            message: message.into(),
+            created_at_ms: now_epoch_ms(),
+            retention: RetentionPolicy::Pinned,
+            pinned: true,
+            state: SnapshotStorageState::Resident,
+            case: Some(Arc::new(base_case)),
+            solve_configs: BTreeMap::new(),
+            field_buffers: Vec::new(),
+            last_result: None,
+            tags: BTreeMap::new(),
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(root_id, root);
+        Self {
+            next_id: AtomicU64::new(2),
+            nodes,
+            insertion_order: vec![root_id],
+            current: root_id,
+            default_retention,
+            checkpoint_store: None,
+            memory_limit_bytes_override: None,
+        }
+    }
+
+    pub fn with_checkpoint_store(mut self, store: DirectoryCheckpointStore) -> Self {
+        self.checkpoint_store = Some(store);
+        self
+    }
+
+    pub fn set_checkpoint_store(&mut self, store: DirectoryCheckpointStore) {
+        self.checkpoint_store = Some(store);
+    }
+
+    pub fn checkpoint_store(&self) -> Option<&DirectoryCheckpointStore> {
+        self.checkpoint_store.as_ref()
+    }
+
+    /// Overrides memory governance threshold in exact bytes (useful alongside `Budget.max_memory_mb`).
+    pub fn set_memory_limit_bytes_override(&mut self, limit_bytes: Option<usize>) {
+        self.memory_limit_bytes_override = limit_bytes;
+    }
+
+    pub fn set_default_retention(&mut self, policy: RetentionPolicy) {
+        self.default_retention = policy;
+    }
+
+    pub fn current_id(&self) -> SnapshotId {
+        self.current
+    }
+
+    pub fn current(&self) -> &SnapshotNode {
+        &self.nodes[&self.current]
+    }
+
+    pub fn get(&self, id: SnapshotId) -> Option<&SnapshotNode> {
+        self.nodes.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: SnapshotId) -> Option<&mut SnapshotNode> {
+        self.nodes.get_mut(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn snapshot_ids(&self) -> &[SnapshotId] {
+        &self.insertion_order
+    }
+
+    /// Marks or unmarks a snapshot as `Pinned` (exempt from eviction and spilling).
+    pub fn set_pinned(&mut self, id: SnapshotId, pinned: bool) -> KernelResult<()> {
+        let node = self.nodes.get_mut(&id).ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", id),
+            )
+        })?;
+        node.pinned = pinned;
+        if pinned {
+            node.retention = RetentionPolicy::Pinned;
+        } else if node.retention == RetentionPolicy::Pinned {
+            node.retention = self.default_retention;
+        }
+        Ok(())
+    }
+
+    /// Sets a specific retention policy on a snapshot node.
+    pub fn set_retention(&mut self, id: SnapshotId, policy: RetentionPolicy) -> KernelResult<()> {
+        let node = self.nodes.get_mut(&id).ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", id),
+            )
+        })?;
+        node.retention = policy;
+        node.pinned = policy == RetentionPolicy::Pinned;
+        Ok(())
+    }
+
+    /// Returns the lineage path from root down to `id`.
+    pub fn lineage(&self, id: SnapshotId) -> KernelResult<Vec<SnapshotId>> {
+        if !self.nodes.contains_key(&id) {
+            return Err(control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", id),
+            ));
+        }
+        let mut path = Vec::new();
+        let mut cur = Some(id);
+        while let Some(sid) = cur {
+            path.push(sid);
+            cur = self.nodes.get(&sid).and_then(|n| n.parent_id);
+        }
+        path.reverse();
+        Ok(path)
+    }
+
+    /// Commits a new child snapshot under `parent_id`, returning its new `SnapshotId`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_child(
+        &mut self,
+        parent_id: SnapshotId,
+        branch_id: impl Into<String>,
+        versions: VersionChain,
+        message: impl Into<String>,
+        case: Arc<CaseIR>,
+        solve_configs: BTreeMap<u32, SubcaseSolveConfig>,
+        field_buffers: Vec<FieldBuffer>,
+        last_result: Option<Arc<Sol101RunResult>>,
+        retention: Option<RetentionPolicy>,
+    ) -> KernelResult<SnapshotId> {
+        if !self.nodes.contains_key(&parent_id) {
+            return Err(control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Parent snapshot {:?} not found", parent_id),
+            ));
+        }
+        let id = SnapshotId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let eff_retention = retention.unwrap_or(self.default_retention);
+        let node = SnapshotNode {
+            id,
+            parent_id: Some(parent_id),
+            branch_id: branch_id.into(),
+            versions,
+            message: message.into(),
+            created_at_ms: now_epoch_ms(),
+            retention: eff_retention,
+            pinned: eff_retention == RetentionPolicy::Pinned,
+            state: SnapshotStorageState::Resident,
+            case: Some(case),
+            solve_configs,
+            field_buffers,
+            last_result,
+            tags: BTreeMap::new(),
+        };
+        self.nodes.insert(id, node);
+        self.insertion_order.push(id);
+        Ok(id)
+    }
+
+    /// Attaches `FieldBuffer`s (e.g. via CoW update or solver output) to an existing resident snapshot.
+    pub fn attach_buffers(
+        &mut self,
+        id: SnapshotId,
+        buffers: Vec<FieldBuffer>,
+    ) -> KernelResult<()> {
+        let node = self.nodes.get_mut(&id).ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", id),
+            )
+        })?;
+        if node.state != SnapshotStorageState::Resident {
+            return Err(control_error(
+                control_error_code::SNAPSHOT_EVICTED,
+                format!("Cannot attach buffers to non-resident snapshot {:?}", id),
+            ));
+        }
+        node.field_buffers = buffers;
+        Ok(())
+    }
+
+    /// Computes deduplicated memory usage across all resident snapshots and rebuildable `SolverCache`.
+    ///
+    /// Shared `Arc` backing buffers (`FieldBuffer` and `Arc<CaseIR>`) are counted ONCE per unique
+    /// allocation pointer; CoW copies have distinct pointers and are counted separately (§3.4).
+    pub fn memory_usage(&self, solver_cache: &SolverCache) -> MemoryUsageReport {
+        let mut seen_case_ptrs: HashSet<usize> = HashSet::new();
+        let mut seen_buf_ptrs: HashSet<usize> = HashSet::new();
+
+        let mut snapshot_case_bytes = 0usize;
+        let mut snapshot_buffer_bytes = 0usize;
+        let mut resident_snapshots = 0usize;
+        let mut spilled_snapshots = 0usize;
+        let mut evicted_snapshots = 0usize;
+
+        for node in self.nodes.values() {
+            match node.state {
+                SnapshotStorageState::Resident => {
+                    resident_snapshots += 1;
+                    if let Some(case_arc) = &node.case {
+                        let ptr = Arc::as_ptr(case_arc) as usize;
+                        if seen_case_ptrs.insert(ptr) {
+                            snapshot_case_bytes += estimate_case_bytes(case_arc);
+                        }
+                    }
+                    for buf in &node.field_buffers {
+                        if let Some((ptr, bytes)) = buffer_arc_identity_and_bytes(buf) {
+                            if seen_buf_ptrs.insert(ptr) {
+                                snapshot_buffer_bytes += bytes;
+                            }
+                        }
+                    }
+                    if let Some(res) = &node.last_result {
+                        for sc in res.subcases.values() {
+                            for buf in sc.field_buffers() {
+                                if let Some((ptr, bytes)) = buffer_arc_identity_and_bytes(&buf) {
+                                    if seen_buf_ptrs.insert(ptr) {
+                                        snapshot_buffer_bytes += bytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SnapshotStorageState::SpilledToDisk { .. } => {
+                    spilled_snapshots += 1;
+                }
+                SnapshotStorageState::Evicted => {
+                    evicted_snapshots += 1;
+                }
+            }
+        }
+
+        let rebuildable_cache_bytes = solver_cache.estimated_bytes();
+        let total_bytes = snapshot_case_bytes + snapshot_buffer_bytes + rebuildable_cache_bytes;
+
+        MemoryUsageReport {
+            total_bytes,
+            snapshot_case_bytes,
+            snapshot_buffer_bytes,
+            rebuildable_cache_bytes,
+            unique_case_arcs: seen_case_ptrs.len(),
+            unique_buffer_arcs: seen_buf_ptrs.len(),
+            resident_snapshots,
+            spilled_snapshots,
+            evicted_snapshots,
+        }
+    }
+
+    /// Ensures `id` is resident in RAM (reloading from `DirectoryCheckpointStore` if spilled).
+    ///
+    /// Returns an explicit `DiagnosticError` if `id` is missing, evicted, or its checkpoint is
+    /// corrupt — NEVER silently falls back to another snapshot (§3.4)!
+    pub fn ensure_resident(&mut self, id: SnapshotId) -> KernelResult<()> {
+        let state = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::SNAPSHOT_NOT_FOUND,
+                    format!("Snapshot {:?} does not exist in SnapshotTree", id),
+                )
+            })?
+            .state;
+
+        match state {
+            SnapshotStorageState::Resident => Ok(()),
+            SnapshotStorageState::Evicted => Err(control_error(
+                control_error_code::SNAPSHOT_EVICTED,
+                format!(
+                    "Snapshot {:?} was evicted from memory and has no persisted checkpoint; cannot recover",
+                    id
+                ),
+            )
+            .with_context_u64("snapshot_id", id.0)),
+            SnapshotStorageState::SpilledToDisk { checkpoint_id } => {
+                let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+                    control_error(
+                        control_error_code::SNAPSHOT_EVICTED,
+                        format!(
+                            "Snapshot {:?} was spilled to disk but no DirectoryCheckpointStore is attached",
+                            id
+                        ),
+                    )
+                    .with_context_u64("snapshot_id", id.0)
+                })?;
+
+                let bundle = store.load(checkpoint_id)?;
+                let case_json = bundle
+                    .metadata
+                    .tags
+                    .get("case_ir_json")
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::SNAPSHOT_CORRUPT,
+                            format!(
+                                "Checkpoint for snapshot {:?} is missing serialized case_ir_json",
+                                id
+                            ),
+                        )
+                    })?;
+                let case: CaseIR = serde_json::from_str(case_json).map_err(|e| {
+                    control_error(
+                        control_error_code::SNAPSHOT_CORRUPT,
+                        format!("Failed to deserialize CaseIR for snapshot {:?}: {e}", id),
+                    )
+                })?;
+                let solve_configs: BTreeMap<u32, SubcaseSolveConfig> = bundle
+                    .metadata
+                    .tags
+                    .get("solve_configs_json")
+                    .map(|raw| serde_json::from_str(raw))
+                    .transpose()
+                    .map_err(|e| {
+                        control_error(
+                            control_error_code::SNAPSHOT_CORRUPT,
+                            format!(
+                                "Failed to deserialize solve_configs for snapshot {:?}: {e}",
+                                id
+                            ),
+                        )
+                    })?
+                    .unwrap_or_default();
+
+                let node = self.nodes.get_mut(&id).expect("node exists");
+                node.case = Some(Arc::new(case));
+                node.solve_configs = solve_configs;
+                node.field_buffers = bundle.buffers;
+                node.last_result = None;
+                node.state = SnapshotStorageState::Resident;
+                Ok(())
+            }
+        }
+    }
+
+    /// Spills or releases a single unpinned resident snapshot node.
+    fn spill_or_evict_node(&mut self, id: SnapshotId) -> KernelResult<SnapshotStorageState> {
+        let node = self.nodes.get_mut(&id).ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_NOT_FOUND,
+                format!("Snapshot {:?} not found", id),
+            )
+        })?;
+
+        if node.pinned || node.retention == RetentionPolicy::Pinned || id == self.current {
+            return Ok(node.state);
+        }
+        if node.state != SnapshotStorageState::Resident {
+            return Ok(node.state);
+        }
+
+        if let Some(store) = &self.checkpoint_store {
+            let mut tags = node.tags.clone();
+            if let Some(case) = &node.case {
+                let case_json = serde_json::to_string(case.as_ref()).map_err(|e| {
+                    control_error(
+                        control_error_code::SNAPSHOT_CORRUPT,
+                        format!("Failed to serialize CaseIR while spilling snapshot {:?}: {e}", id),
+                    )
+                })?;
+                tags.insert("case_ir_json".to_string(), case_json);
+            }
+            let cfg_json = serde_json::to_string(&node.solve_configs).map_err(|e| {
+                control_error(
+                    control_error_code::SNAPSHOT_CORRUPT,
+                    format!(
+                        "Failed to serialize solve_configs while spilling snapshot {:?}: {e}",
+                        id
+                    ),
+                )
+            })?;
+            tags.insert("solve_configs_json".to_string(), cfg_json);
+
+            let bundle = CheckpointBundle {
+                metadata: CheckpointMetadata {
+                    snapshot_id: node.id,
+                    parent_id: node.parent_id,
+                    branch_id: node.branch_id.clone(),
+                    label: node.message.clone(),
+                    versions: Some(node.versions),
+                    retention: node.retention,
+                    created_at_ms: node.created_at_ms,
+                    tags,
+                    buffers: Vec::new(),
+                },
+                buffers: node.field_buffers.clone(),
+            };
+            store.save(&bundle)?;
+
+            node.case = None;
+            node.field_buffers.clear();
+            node.last_result = None;
+            node.state = SnapshotStorageState::SpilledToDisk {
+                checkpoint_id: node.id,
+            };
+        } else {
+            node.case = None;
+            node.field_buffers.clear();
+            node.last_result = None;
+            node.state = SnapshotStorageState::Evicted;
+        }
+
+        Ok(node.state)
+    }
+
+    /// Enforces `RetentionPolicy::KeepLast(k)` and `Budget.max_memory_mb` (or byte override):
+    /// 1. Enforces `KeepLast(k)` window on unpinned non-current snapshots.
+    /// 2. If memory still exceeds budget, evicts rebuildable `SolverCache` entries FIRST.
+    /// 3. If memory STILL exceeds budget, spills (via `DirectoryCheckpointStore`) or releases
+    ///    oldest unpinned non-current snapshots until within budget.
+    pub fn enforce_governance(
+        &mut self,
+        budget: &Budget,
+        solver_cache: &SolverCache,
+    ) -> KernelResult<MemoryUsageReport> {
+        // Step 1: Enforce RetentionPolicy::KeepLast(k) window if active.
+        if let RetentionPolicy::KeepLast(keep) = self.default_retention {
+            let unpinned_resident: Vec<SnapshotId> = self
+                .insertion_order
+                .iter()
+                .copied()
+                .filter(|&sid| {
+                    self.nodes.get(&sid).is_some_and(|n| {
+                        n.state == SnapshotStorageState::Resident
+                            && !n.pinned
+                            && n.retention != RetentionPolicy::Pinned
+                            && sid != self.current
+                    })
+                })
+                .collect();
+            if unpinned_resident.len() > keep {
+                let to_drop = unpinned_resident.len() - keep;
+                for &sid in &unpinned_resident[..to_drop] {
+                    self.spill_or_evict_node(sid)?;
+                }
+            }
+        }
+
+        let limit_bytes = self.memory_limit_bytes_override.or_else(|| {
+            budget
+                .max_memory_mb
+                .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+        });
+
+        let Some(limit) = limit_bytes else {
+            return Ok(self.memory_usage(solver_cache));
+        };
+
+        let mut report = self.memory_usage(solver_cache);
+        if report.total_bytes <= limit {
+            return Ok(report);
+        }
+
+        // Step 2: Evict rebuildable SolverCache FIRST (§3.4).
+        if report.rebuildable_cache_bytes > 0 {
+            solver_cache.evict_all();
+            report = self.memory_usage(solver_cache);
+            if report.total_bytes <= limit {
+                return Ok(report);
+            }
+        }
+
+        // Step 3: Spill to disk or release oldest unpinned non-current snapshots.
+        let candidates: Vec<SnapshotId> = self
+            .insertion_order
+            .iter()
+            .copied()
+            .filter(|&sid| {
+                self.nodes.get(&sid).is_some_and(|n| {
+                    n.state == SnapshotStorageState::Resident
+                        && !n.pinned
+                        && n.retention != RetentionPolicy::Pinned
+                        && sid != self.current
+                })
+            })
+            .collect();
+
+        for sid in candidates {
+            self.spill_or_evict_node(sid)?;
+            report = self.memory_usage(solver_cache);
+            if report.total_bytes <= limit {
+                return Ok(report);
+            }
+        }
+
+        // If memory still exceeds limit after evicting all caches and unpinned snapshots, report BudgetExhausted.
+        if report.total_bytes > limit {
+            return Err(DiagnosticError::new(
+                ErrorDomain::BUDGET,
+                ErrorCode::BUDGET_EXHAUSTED,
+                format!(
+                    "Memory usage {} bytes still exceeds limit {} bytes after evicting rebuildable caches and all unpinned snapshots",
+                    report.total_bytes, limit
+                ),
+            )
+            .with_context_usize("used_bytes", report.total_bytes)
+            .with_context_usize("limit_bytes", limit));
+        }
+
+        Ok(report)
+    }
+
+    /// Forks a new child snapshot from `parent_id` and switches `current` to the fork.
+    pub fn fork(
+        &mut self,
+        parent_id: SnapshotId,
+        branch_id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> KernelResult<SnapshotId> {
+        self.ensure_resident(parent_id)?;
+        let parent = self.nodes.get(&parent_id).expect("parent resident").clone();
+        let case = parent.case.expect("resident node has CaseIR");
+        let new_id = self.commit_child(
+            parent_id,
+            branch_id,
+            parent.versions,
+            message,
+            case,
+            parent.solve_configs,
+            parent.field_buffers,
+            parent.last_result,
+            None,
+        )?;
+        self.current = new_id;
+        Ok(new_id)
+    }
+
+    /// Rolls back `current` to `target_id` (reloading from disk if spilled; explicit error if
+    /// evicted or missing — NEVER silently falling back to another snapshot!).
+    pub fn rollback(&mut self, target_id: SnapshotId) -> KernelResult<SnapshotId> {
+        self.ensure_resident(target_id)?;
+        self.current = target_id;
+        Ok(target_id)
+    }
+}
+
+/// Unified stateful control-plane session owning `SnapshotTree`, `EntityRegistry`,
+/// `SolverCache`, `Budget`, and optional `EventSink`.
+pub struct ControlSession {
+    tree: SnapshotTree,
+    registry: EntityRegistry,
+    solver_cache: Arc<SolverCache>,
+    default_solve_config: SubcaseSolveConfig,
+    budget: Budget,
+    event_sink: Option<Arc<dyn EventSink>>,
+}
+
+impl ControlSession {
+    /// Creates a new `ControlSession` initialized with a pinned root snapshot of `base_case`.
+    pub fn new(base_case: CaseIR) -> KernelResult<Self> {
+        base_case.validate()?;
+        let registry = EntityRegistry::from_case(&base_case);
+        let tree = SnapshotTree::new(base_case, "initial base model", RetentionPolicy::KeepAll);
+        Ok(Self {
+            tree,
+            registry,
+            solver_cache: Arc::new(SolverCache::new()),
+            default_solve_config: SubcaseSolveConfig::default(),
+            budget: Budget::default(),
+            event_sink: None,
+        })
+    }
+
+    pub fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    pub fn with_retention(mut self, policy: RetentionPolicy) -> Self {
+        self.tree.set_default_retention(policy);
+        self
+    }
+
+    pub fn with_checkpoint_store(mut self, store: DirectoryCheckpointStore) -> Self {
+        self.tree.set_checkpoint_store(store);
+        self
+    }
+
+    pub fn with_default_solve_config(mut self, config: SubcaseSolveConfig) -> Self {
+        self.default_solve_config = config;
+        self
+    }
+
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    pub fn set_budget(&mut self, budget: Budget) {
+        self.budget = budget;
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    pub fn set_memory_limit_bytes_override(&mut self, limit_bytes: Option<usize>) {
+        self.tree.set_memory_limit_bytes_override(limit_bytes);
+    }
+
+    pub fn tree(&self) -> &SnapshotTree {
+        &self.tree
+    }
+
+    pub fn tree_mut(&mut self) -> &mut SnapshotTree {
+        &mut self.tree
+    }
+
+    pub fn registry(&self) -> &EntityRegistry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut EntityRegistry {
+        &mut self.registry
+    }
+
+    pub fn solver_cache(&self) -> &SolverCache {
+        &self.solver_cache
+    }
+
+    pub fn current_snapshot_id(&self) -> SnapshotId {
+        self.tree.current_id()
+    }
+
+    pub fn current_versions(&self) -> VersionChain {
+        self.tree.current().versions
+    }
+
+    pub fn current_case(&self) -> KernelResult<&CaseIR> {
+        self.tree
+            .current()
+            .case
+            .as_deref()
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::SNAPSHOT_EVICTED,
+                    "Current snapshot CaseIR is not resident",
+                )
+            })
+    }
+
+    /// Registers a dynamic business alias (e.g. `"边界条件A"`) on an entity.
+    pub fn register_alias(
+        &mut self,
+        kind: EntityKind,
+        selector: &EntitySelector,
+        alias: impl Into<String>,
+    ) -> KernelResult<()> {
+        self.registry.register_alias(kind, selector, alias)
+    }
+
+    /// Builds a compact low-token `ModelCatalog` for the active snapshot.
+    pub fn catalog(&self) -> KernelResult<ModelCatalog> {
+        let case = self.current_case()?;
+        Ok(ModelCatalog::from_case(case, &self.registry))
+    }
+
+    /// Returns deduplicated memory usage across `SnapshotTree` and `SolverCache`.
+    pub fn memory_usage(&self) -> MemoryUsageReport {
+        self.tree.memory_usage(&self.solver_cache)
+    }
+
+    /// Manually triggers memory governance enforcement.
+    pub fn enforce_memory_budget(&mut self) -> KernelResult<MemoryUsageReport> {
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)
+    }
+
+    /// Forks a new child snapshot from `snapshot_id` and switches HEAD to the new child.
+    pub fn fork(
+        &mut self,
+        snapshot_id: SnapshotId,
+        branch_id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> KernelResult<SnapshotId> {
+        let id = self.tree.fork(snapshot_id, branch_id, message)?;
+        if let Some(case) = self.tree.current().case.clone() {
+            self.registry.sync_from_case(&case);
+        }
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+        Ok(id)
+    }
+
+    /// Rolls back HEAD to `snapshot_id` (reloading from checkpoint store if spilled;
+    /// explicit error if evicted or missing).
+    pub fn rollback(&mut self, snapshot_id: SnapshotId) -> KernelResult<SnapshotId> {
+        let id = self.tree.rollback(snapshot_id)?;
+        if let Some(case) = self.tree.current().case.clone() {
+            self.registry.sync_from_case(&case);
+        }
+        Ok(id)
+    }
+
+    /// Read-only dry-run impact preview of `mutation` on the active snapshot.
+    pub fn preview_mutation(&self, mutation: &ModelMutation) -> KernelResult<MutationPreview> {
+        let node = self.tree.current();
+        let case = node.case.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_EVICTED,
+                "Active snapshot CaseIR is not resident",
+            )
+        })?;
+        preview_case_mutation(
+            case,
+            &node.solve_configs,
+            &self.default_solve_config,
+            &self.registry,
+            mutation,
+        )
+    }
+
+    /// Transactionally applies `mutation` to the active snapshot, bumps `VersionChain`,
+    /// commits a new child `SnapshotId`, and enforces memory governance.
+    pub fn apply_mutation(
+        &mut self,
+        mutation: ModelMutation,
+        message: impl Into<String>,
+    ) -> KernelResult<(SnapshotId, MutationPreview)> {
+        let cur_id = self.tree.current_id();
+        self.apply_mutation_on(cur_id, None, mutation, message)
+    }
+
+    /// Transactionally applies `mutation` on an explicit `base_snapshot`, committing a child
+    /// snapshot (optionally on a new `branch_id`) and switching HEAD to it.
+    pub fn apply_mutation_on(
+        &mut self,
+        base_snapshot: SnapshotId,
+        branch_override: Option<String>,
+        mutation: ModelMutation,
+        message: impl Into<String>,
+    ) -> KernelResult<(SnapshotId, MutationPreview)> {
+        self.tree.ensure_resident(base_snapshot)?;
+        let base_node = self.tree.get(base_snapshot).expect("resident").clone();
+        let base_case = base_node.case.as_deref().expect("resident has CaseIR");
+
+        let (new_case, new_configs, new_versions, preview) = apply_case_mutation(
+            base_case,
+            &base_node.solve_configs,
+            &self.default_solve_config,
+            base_node.versions,
+            &self.registry,
+            &mutation,
+        )?;
+
+        let branch = branch_override.unwrap_or(base_node.branch_id);
+        let new_case_arc = Arc::new(new_case);
+        let new_id = self.tree.commit_child(
+            base_snapshot,
+            branch,
+            new_versions,
+            message,
+            Arc::clone(&new_case_arc),
+            new_configs,
+            base_node.field_buffers,
+            None,
+            None,
+        )?;
+        self.tree.current = new_id;
+        self.registry.sync_from_case(&new_case_arc);
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+        Ok((new_id, preview))
+    }
+
+    /// Solves SOL 101 on the active snapshot (using `SolverCache` and cooperative cancellation),
+    /// attaches resulting `FieldBuffer`s to the active snapshot, and enforces memory governance.
+    pub fn solve_sol101(
+        &mut self,
+        subcase_ids: Option<&[u32]>,
+        cancel: Option<&CancellationToken>,
+    ) -> KernelResult<Arc<Sol101RunResult>> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let node = self.tree.get(cur_id).expect("resident").clone();
+        let case = node.case.as_deref().expect("resident CaseIR");
+
+        let owned_token = CancellationToken::with_budget(&self.budget);
+        let tok = cancel.unwrap_or(&owned_token);
+
+        let result = run_sol101(
+            case,
+            node.versions,
+            subcase_ids,
+            &node.solve_configs,
+            &self.default_solve_config,
+            &self.solver_cache,
+            self.budget.max_threads.max(1),
+            tok,
+            self.event_sink.as_deref(),
+        )?;
+
+        let mut all_bufs = Vec::new();
+        for sc in result.subcases.values() {
+            all_bufs.extend(sc.field_buffers());
+        }
+        let res_arc = Arc::new(result);
+        if let Some(n) = self.tree.get_mut(cur_id) {
+            n.field_buffers = all_bufs;
+            n.last_result = Some(Arc::clone(&res_arc));
+        }
+
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+        Ok(res_arc)
+    }
+
+    /// Computes quantitative differences between two solved snapshots for `subcase_id`.
+    pub fn diff_snapshots(
+        &self,
+        snap_a: SnapshotId,
+        snap_b: SnapshotId,
+        subcase_id: u32,
+    ) -> KernelResult<SnapshotDiff> {
+        let res_a = self
+            .tree
+            .get(snap_a)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::SNAPSHOT_NOT_FOUND,
+                    format!("Snapshot {:?} not found", snap_a),
+                )
+            })?
+            .last_result
+            .as_ref()
+            .and_then(|r| r.subcases.get(&subcase_id))
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::UNSOLVED_SNAPSHOT,
+                    format!("Snapshot {:?} has no solved result for subcase {subcase_id}", snap_a),
+                )
+            })?;
+
+        let res_b = self
+            .tree
+            .get(snap_b)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::SNAPSHOT_NOT_FOUND,
+                    format!("Snapshot {:?} not found", snap_b),
+                )
+            })?
+            .last_result
+            .as_ref()
+            .and_then(|r| r.subcases.get(&subcase_id))
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::UNSOLVED_SNAPSHOT,
+                    format!("Snapshot {:?} has no solved result for subcase {subcase_id}", snap_b),
+                )
+            })?;
+
+        diff_subcase_results(snap_a, res_a, snap_b, res_b)
+    }
+
+    /// Executes `branches` in parallel forked from `base_snapshot`, strictly obeying thread budget
+    /// `A = min(B, N)`, `threads_per_branch = max(1, N / A)`, and cooperative `CancellationToken` (§3.4).
+    pub fn race_parallel(
+        &mut self,
+        base_snapshot: SnapshotId,
+        branches: Vec<BranchSpec>,
+        budget: &Budget,
+        cancel: &CancellationToken,
+    ) -> KernelResult<RaceParallelReport> {
+        self.tree.ensure_resident(base_snapshot)?;
+        let plan = compute_thread_budget(budget.max_threads, branches.len())?;
+
+        if branches.is_empty() {
+            return Ok(RaceParallelReport {
+                base_snapshot,
+                thread_plan: plan,
+                max_observed_concurrent: 0,
+                branches: Vec::new(),
+            });
+        }
+
+        let base_node = self.tree.get(base_snapshot).expect("resident").clone();
+        let base_case = base_node.case.expect("resident CaseIR");
+        let base_configs = base_node.solve_configs;
+        let base_versions = base_node.versions;
+        let registry_snapshot = self.registry.clone();
+        let default_cfg = self.default_solve_config.clone();
+        let shared_cache = Arc::clone(&self.solver_cache);
+        let event_sink = self.event_sink.clone();
+
+        let next_idx = AtomicUsize::new(0);
+        let active_now = AtomicUsize::new(0);
+        let max_observed = AtomicUsize::new(0);
+
+        struct WorkerResult {
+            idx: usize,
+            outcome: BranchOutcome,
+            committed_case: Option<Arc<CaseIR>>,
+            committed_configs: BTreeMap<u32, SubcaseSolveConfig>,
+            committed_buffers: Vec<FieldBuffer>,
+            message: String,
+        }
+
+        let collected: Mutex<Vec<WorkerResult>> = Mutex::new(Vec::with_capacity(branches.len()));
+        let worker_count = plan.active_branches;
+        let threads_per_branch = plan.threads_per_branch;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::AcqRel);
+                    if idx >= branches.len() {
+                        break;
+                    }
+                    let spec = &branches[idx];
+                    let t0 = Instant::now();
+
+                    if let Err(err) = cancel.check() {
+                        collected.lock().unwrap().push(WorkerResult {
+                            idx,
+                            outcome: BranchOutcome {
+                                branch_id: spec.branch_id.clone(),
+                                status: TrialStatus::Cancelled,
+                                snapshot_id: None,
+                                versions: None,
+                                result: None,
+                                error: Some(err),
+                                threads_allocated: threads_per_branch,
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            },
+                            committed_case: None,
+                            committed_configs: BTreeMap::new(),
+                            committed_buffers: Vec::new(),
+                            message: spec.message.clone(),
+                        });
+                        continue;
+                    }
+
+                    // Track active concurrent workers to guarantee <= plan.active_branches.
+                    let prev_active = active_now.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_observed.fetch_max(prev_active, Ordering::AcqRel);
+
+                    let run_res = (|| -> KernelResult<(
+                        Arc<CaseIR>,
+                        BTreeMap<u32, SubcaseSolveConfig>,
+                        VersionChain,
+                        Option<Arc<Sol101RunResult>>,
+                        Vec<FieldBuffer>,
+                    )> {
+                        let mut cur_case = (*base_case).clone();
+                        let mut cur_cfgs = base_configs.clone();
+                        let mut cur_vers = base_versions;
+                        let mut local_reg = registry_snapshot.clone();
+
+                        for m in &spec.mutations {
+                            cancel.check()?;
+                            let (nc, ncfgs, nvers, _) = apply_case_mutation(
+                                &cur_case,
+                                &cur_cfgs,
+                                &default_cfg,
+                                cur_vers,
+                                &local_reg,
+                                m,
+                            )?;
+                            cur_case = nc;
+                            cur_cfgs = ncfgs;
+                            cur_vers = nvers;
+                            local_reg.sync_from_case(&cur_case);
+                        }
+
+                        let mut buffers = Vec::new();
+                        let res_opt = if spec.solve {
+                            cancel.check()?;
+                            let solved = run_sol101(
+                                &cur_case,
+                                cur_vers,
+                                spec.subcase_ids.as_deref(),
+                                &cur_cfgs,
+                                &default_cfg,
+                                &shared_cache,
+                                threads_per_branch,
+                                cancel,
+                                event_sink.as_deref(),
+                            )?;
+                            for sc in solved.subcases.values() {
+                                buffers.extend(sc.field_buffers());
+                            }
+                            Some(Arc::new(solved))
+                        } else {
+                            None
+                        };
+
+                        Ok((Arc::new(cur_case), cur_cfgs, cur_vers, res_opt, buffers))
+                    })();
+
+                    active_now.fetch_sub(1, Ordering::AcqRel);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    match run_res {
+                        Ok((case_arc, cfgs, vers, res_opt, bufs)) => {
+                            collected.lock().unwrap().push(WorkerResult {
+                                idx,
+                                outcome: BranchOutcome {
+                                    branch_id: spec.branch_id.clone(),
+                                    status: TrialStatus::Succeeded,
+                                    snapshot_id: None,
+                                    versions: Some(vers),
+                                    result: res_opt,
+                                    error: None,
+                                    threads_allocated: threads_per_branch,
+                                    elapsed_ms,
+                                },
+                                committed_case: Some(case_arc),
+                                committed_configs: cfgs,
+                                committed_buffers: bufs,
+                                message: spec.message.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            let status = if err.code.as_str() == ErrorCode::BUDGET_EXHAUSTED {
+                                TrialStatus::Cancelled
+                            } else {
+                                TrialStatus::Failed
+                            };
+                            collected.lock().unwrap().push(WorkerResult {
+                                idx,
+                                outcome: BranchOutcome {
+                                    branch_id: spec.branch_id.clone(),
+                                    status,
+                                    snapshot_id: None,
+                                    versions: None,
+                                    result: None,
+                                    error: Some(err),
+                                    threads_allocated: threads_per_branch,
+                                    elapsed_ms,
+                                },
+                                committed_case: None,
+                                committed_configs: BTreeMap::new(),
+                                committed_buffers: Vec::new(),
+                                message: spec.message.clone(),
+                            });
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut results = collected.into_inner().unwrap();
+        results.sort_by_key(|r| r.idx);
+
+        let mut outcomes = Vec::with_capacity(results.len());
+        for mut wr in results {
+            if wr.outcome.status == TrialStatus::Succeeded {
+                if let (Some(case_arc), Some(vers)) = (wr.committed_case, wr.outcome.versions) {
+                    let sid = self.tree.commit_child(
+                        base_snapshot,
+                        wr.outcome.branch_id.clone(),
+                        vers,
+                        wr.message,
+                        case_arc,
+                        wr.committed_configs,
+                        wr.committed_buffers,
+                        wr.outcome.result.clone(),
+                        None,
+                    )?;
+                    wr.outcome.snapshot_id = Some(sid);
+                }
+            }
+            outcomes.push(wr.outcome);
+        }
+
+        self.tree
+            .enforce_governance(&self.budget, &self.solver_cache)?;
+
+        Ok(RaceParallelReport {
+            base_snapshot,
+            thread_plan: plan,
+            max_observed_concurrent: max_observed.load(Ordering::Acquire),
+            branches: outcomes,
+        })
+    }
+
+    /// Runs K parameter-override candidates in parallel from `base_snapshot`, strictly obeying
+    /// thread budget (`A = min(B, N)`, `max(1, N/A)` per candidate) and `CancellationToken`,
+    /// reusing valid symbolic/numeric stages via `VersionChain` and capturing fields in
+    /// `MemoryProbeSink` (zero disk I/O by default) (§6.2).
+    pub fn batch_evaluate(
+        &mut self,
+        base_snapshot: SnapshotId,
+        candidates: Vec<BatchCandidate>,
+        target: Option<&GoldenTarget>,
+        budget: &Budget,
+        cancel: &CancellationToken,
+    ) -> KernelResult<TrialTable> {
+        self.tree.ensure_resident(base_snapshot)?;
+        let ext_ids = self
+            .tree
+            .get(base_snapshot)
+            .and_then(|n| n.case.as_ref())
+            .map(|c| c.mesh.external_ids.clone())
+            .unwrap_or_default();
+
+        let branches: Vec<BranchSpec> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| BranchSpec {
+                branch_id: format!("trial_{i}_{}", c.label),
+                message: format!("batch_evaluate candidate '{}'", c.label),
+                mutations: c.mutations.clone(),
+                solve: true,
+                subcase_ids: None,
+            })
+            .collect();
+
+        let race = self.race_parallel(base_snapshot, branches, budget, cancel)?;
+        let mut probe = MemoryProbeSink::with_external_ids(ext_ids);
+        let mut rows = Vec::with_capacity(candidates.len());
+
+        for (idx, (cand, outcome)) in candidates.into_iter().zip(race.branches.into_iter()).enumerate() {
+            match outcome.status {
+                TrialStatus::Succeeded => {
+                    let sol_opt = outcome.result.as_deref();
+                    let sc_opt = sol_opt.and_then(|r| {
+                        target
+                            .and_then(|t| t.quantities.first().map(|q| q.context.subcase_id))
+                            .and_then(|sid| r.subcases.get(&sid))
+                            .or_else(|| r.first_subcase())
+                    });
+
+                    if let Some(sc) = sc_opt {
+                        sc.write_to_sink(&outcome.branch_id, 0, &mut probe)?;
+                    }
+
+                    let eval_res = match (target, sc_opt) {
+                        (Some(gt), Some(sc)) => Some(evaluate_target(sc, gt)?),
+                        _ => None,
+                    };
+
+                    rows.push(BatchTrialRow {
+                        index: idx,
+                        label: cand.label,
+                        status: TrialStatus::Succeeded,
+                        snapshot_id: outcome.snapshot_id,
+                        versions: outcome.versions,
+                        subcase_id: sc_opt.map(|s| s.subcase_id),
+                        max_displacement: sc_opt.map(|s| s.max_displacement),
+                        max_von_mises: sc_opt.map(|s| s.max_von_mises),
+                        equilibrium_force_error: sc_opt.map(|s| s.equilibrium.force_error),
+                        equilibrium_moment_error: sc_opt.map(|s| s.equilibrium.moment_error),
+                        backward_error: sc_opt.map(|s| s.backward_error),
+                        symbolic_reused: sc_opt.map(|s| s.symbolic_reused).unwrap_or(false),
+                        factorization_reused: sc_opt
+                            .map(|s| s.factorization_reused)
+                            .unwrap_or(false),
+                        target_eval: eval_res,
+                        error: None,
+                        elapsed_ms: outcome.elapsed_ms,
+                    });
+                }
+                status => {
+                    rows.push(BatchTrialRow {
+                        index: idx,
+                        label: cand.label,
+                        status,
+                        snapshot_id: outcome.snapshot_id,
+                        versions: outcome.versions,
+                        subcase_id: None,
+                        max_displacement: None,
+                        max_von_mises: None,
+                        equilibrium_force_error: None,
+                        equilibrium_moment_error: None,
+                        backward_error: None,
+                        symbolic_reused: false,
+                        factorization_reused: false,
+                        target_eval: None,
+                        error: outcome.error,
+                        elapsed_ms: outcome.elapsed_ms,
+                    });
+                }
+            }
+        }
+
+        Ok(TrialTable {
+            base_snapshot,
+            thread_plan: race.thread_plan,
+            max_observed_concurrent: race.max_observed_concurrent,
+            rows,
+            probe,
+        })
+    }
+}
+
+/// Top-level free function helper matching §6.2 API surface: `preview_mutation(&session, &mutation)`.
+pub fn preview_mutation(
+    session: &ControlSession,
+    mutation: &ModelMutation,
+) -> KernelResult<MutationPreview> {
+    session.preview_mutation(mutation)
+}
+
+/// Top-level free function helper matching §6.2 API surface: `diff_snapshots(&session, snap_a, snap_b, subcase_id)`.
+pub fn diff_snapshots(
+    session: &ControlSession,
+    snap_a: SnapshotId,
+    snap_b: SnapshotId,
+    subcase_id: u32,
+) -> KernelResult<SnapshotDiff> {
+    session.diff_snapshots(snap_a, snap_b, subcase_id)
+}
+
+/// Top-level free function helper matching §6.2 API surface: `batch_evaluate(...)`.
+pub fn batch_evaluate(
+    session: &mut ControlSession,
+    base_snapshot: SnapshotId,
+    candidates: Vec<BatchCandidate>,
+    target: Option<&GoldenTarget>,
+    budget: &Budget,
+    cancel: &CancellationToken,
+) -> KernelResult<TrialTable> {
+    session.batch_evaluate(base_snapshot, candidates, target, budget, cancel)
+}
+
+fn buffer_arc_identity_and_bytes(buf: &FieldBuffer) -> Option<(usize, usize)> {
+    match buf.meta().dtype {
+        DType::F64 => buf
+            .as_f64_arc()
+            .ok()
+            .map(|a| (Arc::as_ptr(&a) as *const () as usize, a.len() * std::mem::size_of::<f64>())),
+        DType::Usize => buf
+            .as_usize_arc()
+            .ok()
+            .map(|a| (Arc::as_ptr(&a) as *const () as usize, a.len() * std::mem::size_of::<usize>())),
+    }
+}
+
+fn estimate_case_bytes(case: &CaseIR) -> usize {
+    let coords = case.mesh.coords.len() * std::mem::size_of::<[f64; 3]>();
+    let blocks: usize = case
+        .mesh
+        .blocks
+        .iter()
+        .map(|b| {
+            b.elem_ids.len() * std::mem::size_of::<usize>()
+                + b.connectivity.len() * std::mem::size_of::<usize>()
+        })
+        .sum();
+    let constraints: usize = case
+        .constraint_sets
+        .values()
+        .map(|cs| cs.rows.len() * 64)
+        .sum();
+    let loads: usize = case
+        .load_sets
+        .values()
+        .map(|ls| (ls.nodal_loads.len() + ls.tractions.len() + ls.body_forces.len()) * 48)
+        .sum();
+    coords + blocks + constraints + loads + 256
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

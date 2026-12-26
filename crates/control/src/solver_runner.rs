@@ -1,0 +1,1373 @@
+//! Built-in SOL 101 runner integrated with `plugin-fem`, `plugin-materials`, `plugin-solvers`,
+//! and `plugin-io`, plus version-keyed `SolverCache` supporting symbolic reuse and safe
+//! multi-subcase / RHS-only factorization reuse (§3.3, §4.3, §6.2).
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
+use kernel::pass::{NumericVersion, PatternVersion, SolverConfigVersion, VersionChain};
+use kernel::plugin::PluginRegistry;
+use kernel::session::CancellationToken;
+use kernel::telemetry::{Event, EventKind, EventSink, KernelResult};
+use kits::continuum::{ConstitutiveModel, Stress};
+use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
+use kits::variational::{
+    compute_equilibrium_metrics, AnalysisSequence, CaseIR, ConstraintRowKind, ConstraintSet,
+    DofKind, DofLayout, EquilibriumMetrics, ExternalIdMap, IndependentLoadCase, NodeId,
+    PropertyId, RecoveryStack, ResultKey, ResultSink, SystemPass, SystemSolution, UndoToken,
+};
+use plugin_fem::{FemAssembler, FemAssemblyConfig};
+use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
+use plugin_materials::Elastic;
+use plugin_solvers::{
+    AutoSpcPass, EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
+    FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
+    JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver, KrystPcgConfig, KrystPcgSolver,
+    LagrangeConstraintPass, LocalFrameRotationPass, OxiblasMinresConfig, OxiblasMinresSolver,
+    PenaltyConstraintPass, ReorderingPass, SpcEliminationPass, SOLVER_FAER_LLT_ID,
+    SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
+};
+use kits::variational::solver::{
+    IdentityPreconditioner, IterativeLinearSolver, NumericFactor, Preconditioner,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{control_error, control_error_code};
+
+/// Constraint enforcement strategy for SOL 101 subcases.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum ConstraintMethod {
+    /// Exact DOF elimination (`SpcEliminationPass` for pure SPCs, `EliminationConstraintPass` when MPCs exist).
+    Elimination,
+    /// Penalty method (`K + alpha C^T C`, `f + alpha C^T g`).
+    Penalty {
+        alpha: f64,
+        cond_warn_threshold: f64,
+    },
+    /// Exact Lagrange multiplier saddle-point augmentation.
+    Lagrange,
+}
+
+impl Default for ConstraintMethod {
+    fn default() -> Self {
+        Self::Elimination
+    }
+}
+
+/// Orthogonal preconditioner selection for iterative Krylov solvers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecondChoice {
+    #[default]
+    Identity,
+    Jacobi,
+    Ic0,
+    Ilu0,
+}
+
+impl PrecondChoice {
+    pub fn plugin_id(&self) -> &'static str {
+        match self {
+            Self::Identity => "precond.identity",
+            Self::Jacobi => plugin_solvers::PRECOND_JACOBI_ID,
+            Self::Ic0 => plugin_solvers::PRECOND_IC0_ID,
+            Self::Ilu0 => plugin_solvers::PRECOND_ILU0_ID,
+        }
+    }
+}
+
+/// Linear solver selection for SOL 101 subcases.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "solver", rename_all = "snake_case")]
+pub enum LinearSolverChoice {
+    FaerLlt,
+    FaerLu,
+    Pcg {
+        tol: f64,
+        max_iters: usize,
+        precond: PrecondChoice,
+    },
+    Gmres {
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        precond: PrecondChoice,
+    },
+    Minres {
+        tol: f64,
+        max_iters: usize,
+        precond: PrecondChoice,
+    },
+}
+
+impl Default for LinearSolverChoice {
+    fn default() -> Self {
+        Self::FaerLlt
+    }
+}
+
+impl LinearSolverChoice {
+    pub fn plugin_id(&self) -> &'static str {
+        match self {
+            Self::FaerLlt => SOLVER_FAER_LLT_ID,
+            Self::FaerLu => SOLVER_FAER_LU_ID,
+            Self::Pcg { .. } => SOLVER_PCG_ID,
+            Self::Gmres { .. } => SOLVER_GMRES_ID,
+            Self::Minres { .. } => SOLVER_MINRES_ID,
+        }
+    }
+
+    pub fn precond_id(&self) -> Option<&'static str> {
+        match self {
+            Self::FaerLlt | Self::FaerLu => None,
+            Self::Pcg { precond, .. }
+            | Self::Gmres { precond, .. }
+            | Self::Minres { precond, .. } => Some(precond.plugin_id()),
+        }
+    }
+}
+
+/// Per-subcase solver and pass pipeline configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubcaseSolveConfig {
+    pub constraint_method: ConstraintMethod,
+    pub solver: LinearSolverChoice,
+    pub storage: MatrixStorage,
+    pub deterministic: bool,
+    pub enable_local_rotation: bool,
+    pub enable_auto_spc: bool,
+    pub auto_spc_tol: f64,
+    pub enable_scaling: bool,
+    pub enable_reordering: bool,
+}
+
+impl Default for SubcaseSolveConfig {
+    fn default() -> Self {
+        Self {
+            constraint_method: ConstraintMethod::Elimination,
+            solver: LinearSolverChoice::FaerLlt,
+            storage: MatrixStorage::SymmetricLower,
+            deterministic: false,
+            enable_local_rotation: true,
+            enable_auto_spc: false,
+            auto_spc_tol: 1e-12,
+            enable_scaling: false,
+            enable_reordering: false,
+        }
+    }
+}
+
+/// Telemetry counters describing `SolverCache` hit/miss and eviction activity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverCacheStats {
+    pub symbolic_hits: usize,
+    pub symbolic_misses: usize,
+    pub numeric_hits: usize,
+    pub numeric_misses: usize,
+    pub evictions: usize,
+}
+
+/// Cache key for numeric factorizations strictly keyed by
+/// `(PatternVersion, NumericVersion, SolverConfigVersion)` plus structural/config discriminants.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NumericCacheKey {
+    pub pattern: PatternVersion,
+    pub numeric: NumericVersion,
+    pub solver_config: SolverConfigVersion,
+    pub solver_id: String,
+    pub storage: MatrixStorage,
+    pub constraint_signature: u64,
+    pub deterministic: bool,
+    pub thread_budget: usize,
+}
+
+/// Cache key for symbolic factorizations keyed by `PatternVersion` plus backend/storage/constraint
+/// structure and solver options (intentionally omitting `NumericVersion`-coupled `SolverConfigVersion`
+/// so numeric-only updates like changing `E` or `nu` reuse the cached AMD symbolic analysis per §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SymbolicCacheKey {
+    pub pattern: PatternVersion,
+    pub solver_id: String,
+    pub storage: MatrixStorage,
+    pub constraint_signature: u64,
+    pub deterministic: bool,
+    pub thread_budget: usize,
+}
+
+enum CachedSolverBackend {
+    Llt(Arc<FaerLltSolver>),
+    Lu(Arc<FaerLuSolver>),
+}
+
+struct CachedFactorization {
+    factor: Arc<dyn NumericFactor>,
+    reduced_matrix: CscMatrix,
+    physical_k: CscMatrix,
+    physical_dof_layout: DofLayout,
+    base_spc_token: Option<UndoToken>,
+    estimated_bytes: usize,
+}
+
+/// Thread-safe rebuildable `SolverCache` keyed by `(PatternVersion, NumericVersion, SolverConfigVersion)`.
+///
+/// Supports:
+/// - Symbolic analysis reuse across numeric updates (`NumericVersion` bumps with unchanged `PatternVersion`).
+/// - Numeric factorization reuse across multiple `SUBCASE`s or RHS-only mutations when
+///   `(PatternVersion, NumericVersion, SolverConfigVersion)` and active constraint structure match.
+/// - Complete eviction (`evict_all`) by `SnapshotTree` memory governance before spilling snapshots.
+#[derive(Default)]
+pub struct SolverCache {
+    backends: RwLock<HashMap<SymbolicCacheKey, CachedSolverBackend>>,
+    factors: RwLock<HashMap<NumericCacheKey, Arc<CachedFactorization>>>,
+    symbolic_hits: AtomicUsize,
+    symbolic_misses: AtomicUsize,
+    numeric_hits: AtomicUsize,
+    numeric_misses: AtomicUsize,
+    evictions: AtomicUsize,
+}
+
+impl SolverCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns an approximate memory footprint in bytes of all rebuildable solver caches.
+    pub fn estimated_bytes(&self) -> usize {
+        let f_bytes: usize = self
+            .factors
+            .read()
+            .map(|m| m.values().map(|v| v.estimated_bytes).sum())
+            .unwrap_or(0);
+        let b_bytes: usize = self
+            .backends
+            .read()
+            .map(|m| m.len() * 4096)
+            .unwrap_or(0);
+        f_bytes + b_bytes
+    }
+
+    pub fn numeric_entry_count(&self) -> usize {
+        self.factors.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn symbolic_entry_count(&self) -> usize {
+        self.backends.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn stats(&self) -> SolverCacheStats {
+        SolverCacheStats {
+            symbolic_hits: self.symbolic_hits.load(Ordering::Acquire),
+            symbolic_misses: self.symbolic_misses.load(Ordering::Acquire),
+            numeric_hits: self.numeric_hits.load(Ordering::Acquire),
+            numeric_misses: self.numeric_misses.load(Ordering::Acquire),
+            evictions: self.evictions.load(Ordering::Acquire),
+        }
+    }
+
+    /// Evicts all rebuildable symbolic and numeric caches (returns bytes freed).
+    pub fn evict_all(&self) -> usize {
+        let before = self.estimated_bytes();
+        let mut count = 0usize;
+        if let Ok(mut f) = self.factors.write() {
+            count += f.len();
+            f.clear();
+        }
+        if let Ok(mut b) = self.backends.write() {
+            count += b.len();
+            b.clear();
+        }
+        if count > 0 {
+            self.evictions.fetch_add(count, Ordering::AcqRel);
+        }
+        before
+    }
+}
+
+/// Complete physical-space results for a single solved SOL 101 subcase.
+#[derive(Debug, Clone)]
+pub struct SubcaseResult {
+    pub subcase_id: u32,
+    pub versions: VersionChain,
+    pub units_tag: Option<String>,
+    pub coord_frame: String,
+    pub dof_layout: DofLayout,
+    pub external_ids: ExternalIdMap,
+    /// Full physical-space nodal displacement vector matching `dof_layout`.
+    pub u_full: Arc<[f64]>,
+    /// Full physical-space recovered support reactions matching `dof_layout`.
+    pub reactions: Arc<[f64]>,
+    /// Nodal displacement field buffer (`LocationKind::Node`, shape `[num_nodes, 3]`, `[Tx, Ty, Tz]`).
+    pub displacement_field: FieldBuffer,
+    /// Nodal support reaction field buffer (`LocationKind::Node`, shape `[num_nodes, 3]`, `[Fx, Fy, Fz]`).
+    pub reaction_field: FieldBuffer,
+    /// Raw Gauss-point Cauchy stress buffer (`LocationKind::GaussPoint`, shape `[total_gp, 6]`).
+    pub stress_gp_field: FieldBuffer,
+    /// Raw Gauss-point engineering strain buffer (`LocationKind::GaussPoint`, shape `[total_gp, 6]`).
+    pub strain_gp_field: FieldBuffer,
+    /// Element-center averaged Cauchy stress (`LocationKind::ElementCenter`, shape `[num_elems, 6]`).
+    pub stress_elem_field: FieldBuffer,
+    /// Element-center von Mises equivalent stress (`LocationKind::ElementCenter`, shape `[num_elems]`).
+    pub von_mises_elem_field: FieldBuffer,
+    /// Per-property-group smoothed nodal Cauchy stress (never averaged across property boundaries).
+    pub smoothed_stress_by_property: BTreeMap<PropertyId, FieldBuffer>,
+    /// Global static force and moment equilibrium self-check (§4.3 & §7.2).
+    pub equilibrium: EquilibriumMetrics,
+    /// Linear solver backward error `||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)`.
+    pub backward_error: f64,
+    /// Maximum Euclidean nodal displacement magnitude and its external node ID.
+    pub max_displacement: f64,
+    pub max_displacement_ext_node: Option<i64>,
+    /// Maximum element-center von Mises stress and its external element ID.
+    pub max_von_mises: f64,
+    pub max_von_mises_ext_elem: Option<i64>,
+    /// Cache reuse telemetry for this solve.
+    pub symbolic_reused: bool,
+    pub factorization_reused: bool,
+}
+
+impl SubcaseResult {
+    /// Collects all primary `FieldBuffer`s for checkpointing or memory accounting.
+    pub fn field_buffers(&self) -> Vec<FieldBuffer> {
+        let mut out = vec![
+            self.displacement_field.clone(),
+            self.reaction_field.clone(),
+            self.stress_gp_field.clone(),
+            self.strain_gp_field.clone(),
+            self.stress_elem_field.clone(),
+            self.von_mises_elem_field.clone(),
+        ];
+        for buf in self.smoothed_stress_by_property.values() {
+            out.push(buf.clone());
+        }
+        out
+    }
+
+    /// Writes all fields of this subcase into a `ResultSink` (e.g., `MemoryProbeSink`, `VtuPvdSink`, `CsvSink`).
+    pub fn write_to_sink(&self, branch_id: &str, step_id: u32, sink: &mut dyn ResultSink) -> KernelResult<()> {
+        let node_key = ResultKey {
+            branch_id: branch_id.to_string(),
+            subcase_id: self.subcase_id,
+            step_id,
+            location: LocationKind::Node.to_tag(),
+        };
+        sink.write_field(&node_key, &self.displacement_field)?;
+        sink.write_field(&node_key, &self.reaction_field)?;
+
+        let elem_key = ResultKey {
+            branch_id: branch_id.to_string(),
+            subcase_id: self.subcase_id,
+            step_id,
+            location: LocationKind::ElementCenter.to_tag(),
+        };
+        sink.write_field(&elem_key, &self.stress_elem_field)?;
+        sink.write_field(&elem_key, &self.von_mises_elem_field)?;
+
+        let gp_key = ResultKey {
+            branch_id: branch_id.to_string(),
+            subcase_id: self.subcase_id,
+            step_id,
+            location: LocationKind::GaussPoint.to_tag(),
+        };
+        sink.write_field(&gp_key, &self.stress_gp_field)?;
+        sink.write_field(&gp_key, &self.strain_gp_field)?;
+
+        for (&pid, buf) in &self.smoothed_stress_by_property {
+            let sm_key = ResultKey {
+                branch_id: branch_id.to_string(),
+                subcase_id: self.subcase_id,
+                step_id,
+                location: LocationTag::new(format!("{LOC_NODE_SMOOTHED}:prop_{}", pid.0)),
+            };
+            sink.write_field(&sm_key, buf)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Aggregated result for a SOL 101 run across one or more subcases.
+#[derive(Debug, Clone)]
+pub struct Sol101RunResult {
+    pub versions: VersionChain,
+    pub subcases: BTreeMap<u32, SubcaseResult>,
+    pub elapsed_ms: f64,
+}
+
+impl Sol101RunResult {
+    pub fn first_subcase(&self) -> Option<&SubcaseResult> {
+        self.subcases.values().next()
+    }
+}
+
+/// Builds a `PluginRegistry` populated with all built-in material, FEM, solver, and IO plugins.
+pub fn build_default_plugin_registry() -> KernelResult<PluginRegistry> {
+    let mut registry = PluginRegistry::new();
+    plugin_materials::register_plugins(&mut registry)?;
+    plugin_fem::register_plugins(&mut registry)?;
+    plugin_solvers::register_plugins(&mut registry)?;
+    plugin_io::register_plugins(&mut registry)?;
+    registry.register(IdentityPreconditioner.descriptor())?;
+    Ok(registry)
+}
+
+/// Computes a deterministic hash of a constraint set's structure (rows, terms, coefficients,
+/// and constraint method) while ignoring RHS values so pure RHS changes share the same signature,
+/// whereas any change to constrained DOFs / constraint equations produces a different signature.
+fn constraint_structure_signature(
+    cset: Option<&ConstraintSet>,
+    config: &SubcaseSolveConfig,
+    has_local_frames: bool,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match config.constraint_method {
+        ConstraintMethod::Elimination => 1u8.hash(&mut hasher),
+        ConstraintMethod::Penalty { alpha, .. } => {
+            2u8.hash(&mut hasher);
+            alpha.to_bits().hash(&mut hasher);
+        }
+        ConstraintMethod::Lagrange => 3u8.hash(&mut hasher),
+    }
+    config.enable_local_rotation.hash(&mut hasher);
+    has_local_frames.hash(&mut hasher);
+    config.enable_auto_spc.hash(&mut hasher);
+    config.auto_spc_tol.to_bits().hash(&mut hasher);
+    config.enable_scaling.hash(&mut hasher);
+    config.enable_reordering.hash(&mut hasher);
+
+    if let Some(cs) = cset {
+        cs.rows.len().hash(&mut hasher);
+        for row in &cs.rows {
+            (row.kind == ConstraintRowKind::Support).hash(&mut hasher);
+            row.terms.len().hash(&mut hasher);
+            for term in &row.terms {
+                term.node.0.hash(&mut hasher);
+                term.dof.hash(&mut hasher);
+                term.coeff.to_bits().hash(&mut hasher);
+            }
+        }
+    } else {
+        0usize.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Executes SOL 101 across requested subcases (or all subcases if `subcase_ids` is `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_sol101(
+    case: &CaseIR,
+    versions: VersionChain,
+    subcase_ids: Option<&[u32]>,
+    subcase_configs: &BTreeMap<u32, SubcaseSolveConfig>,
+    default_config: &SubcaseSolveConfig,
+    cache: &SolverCache,
+    thread_budget: usize,
+    cancel: &CancellationToken,
+    event_sink: Option<&dyn EventSink>,
+) -> KernelResult<Sol101RunResult> {
+    let start = Instant::now();
+    cancel.check()?;
+    case.validate()?;
+
+    let registry = build_default_plugin_registry()?;
+    let load_cases = resolve_subcases_to_run(case, subcase_ids)?;
+
+    let mut subcases = BTreeMap::new();
+    let mut seq = 1u64;
+
+    for lc in load_cases {
+        cancel.check()?;
+        let cfg = subcase_configs
+            .get(&lc.id)
+            .cloned()
+            .unwrap_or_else(|| default_config.clone());
+
+        let sc_res = solve_single_subcase(
+            case,
+            &lc,
+            versions,
+            &cfg,
+            cache,
+            &registry,
+            thread_budget.max(1),
+            cancel,
+            event_sink,
+            &mut seq,
+        )?;
+        subcases.insert(lc.id, sc_res);
+    }
+
+    Ok(Sol101RunResult {
+        versions,
+        subcases,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn resolve_subcases_to_run(
+    case: &CaseIR,
+    requested: Option<&[u32]>,
+) -> KernelResult<Vec<IndependentLoadCase>> {
+    let all_cases: Vec<IndependentLoadCase> = match &case.analysis {
+        AnalysisSequence::IndependentCases(cases) => cases.clone(),
+        AnalysisSequence::SequentialSteps(steps) => steps
+            .iter()
+            .map(|s| IndependentLoadCase {
+                id: s.id,
+                name: s.name.clone(),
+                load_set_id: s.load_set_id,
+                constraint_set_id: s.constraint_set_id,
+            })
+            .collect(),
+    };
+
+    if all_cases.is_empty() {
+        return Err(control_error(
+            control_error_code::INVALID_WORKFLOW,
+            "CaseIR contains no analysis load cases or steps to solve",
+        ));
+    }
+
+    match requested {
+        None => Ok(all_cases),
+        Some(ids) => {
+            let mut selected = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let lc = all_cases
+                    .iter()
+                    .find(|c| c.id == id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        control_error(
+                            control_error_code::ENTITY_NOT_FOUND,
+                            format!("Subcase {id} not found in CaseIR"),
+                        )
+                    })?;
+                selected.push(lc);
+            }
+            Ok(selected)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_subcase(
+    case: &CaseIR,
+    lc: &IndependentLoadCase,
+    versions: VersionChain,
+    cfg: &SubcaseSolveConfig,
+    cache: &SolverCache,
+    registry: &PluginRegistry,
+    thread_budget: usize,
+    cancel: &CancellationToken,
+    event_sink: Option<&dyn EventSink>,
+    event_seq: &mut u64,
+) -> KernelResult<SubcaseResult> {
+    cancel.check()?;
+    let sc_start = Instant::now();
+
+    // Build material models from CaseIR specs.
+    let mut assembler = FemAssembler::new(FemAssemblyConfig {
+        storage: cfg.storage,
+        deterministic: cfg.deterministic || thread_budget <= 1,
+        subcase_id: lc.id,
+    });
+    for (&mat_id, spec) in &case.materials {
+        let elastic = Arc::new(Elastic::from_spec(spec)?);
+        assembler.register_material(mat_id, elastic as Arc<dyn ConstitutiveModel>);
+    }
+
+    let cset = match lc.constraint_set_id {
+        Some(cid) => Some(case.constraint_sets.get(&cid).ok_or_else(|| {
+            domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!("ConstraintSet {cid} not found"),
+            )
+        })?),
+        None => None,
+    };
+
+    let has_local_frames = !case.mesh.node_frames.is_empty();
+    let is_pure_spc = cset
+        .map(|cs| cs.rows.iter().all(|r| r.kind == ConstraintRowKind::Support && r.terms.len() == 1))
+        .unwrap_or(true);
+    let can_use_rhs_only_fast_path = matches!(cfg.constraint_method, ConstraintMethod::Elimination)
+        && matches!(
+            cfg.solver,
+            LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu
+        )
+        && is_pure_spc
+        && !has_local_frames
+        && !cfg.enable_auto_spc
+        && !cfg.enable_scaling
+        && !cfg.enable_reordering;
+
+    let c_sig = constraint_structure_signature(cset, cfg, has_local_frames);
+    let num_key = NumericCacheKey {
+        pattern: versions.pattern,
+        numeric: versions.numeric,
+        solver_config: versions.solver_config,
+        solver_id: cfg.solver.plugin_id().to_string(),
+        storage: cfg.storage,
+        constraint_signature: c_sig,
+        deterministic: cfg.deterministic || thread_budget <= 1,
+        thread_budget,
+    };
+    let sym_key = SymbolicCacheKey {
+        pattern: versions.pattern,
+        solver_id: cfg.solver.plugin_id().to_string(),
+        storage: cfg.storage,
+        constraint_signature: c_sig,
+        deterministic: cfg.deterministic || thread_budget <= 1,
+        thread_budget,
+    };
+
+    // Fast path: reuse cached numeric factorization when (PatternVersion, NumericVersion,
+    // SolverConfigVersion) and constraint structure match!
+    let cached_hit = if can_use_rhs_only_fast_path {
+        cache
+            .factors
+            .read()
+            .ok()
+            .and_then(|map| map.get(&num_key).cloned())
+    } else {
+        None
+    };
+
+    let (physical, u_full_vec, lambda_mpc, backward_error, symbolic_reused, factorization_reused, support_dof_mask) =
+        if let Some(entry) = cached_hit {
+            cancel.check()?;
+            cache.numeric_hits.fetch_add(1, Ordering::AcqRel);
+            cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
+
+            // Re-assemble physical system RHS/constraints cleanly (or reuse physical_k + new f_ext).
+            // Building the physical system guarantees exact f_ext for this subcase's load_set_id.
+            let mut phys_sub = assembler.assemble_physical_system(
+                case,
+                lc.load_set_id,
+                lc.constraint_set_id,
+                versions,
+            )?;
+            // Preserve identical stiffness Arc from cached entry.
+            phys_sub.stiffness = entry.physical_k.clone();
+            phys_sub.dof_layout = entry.physical_dof_layout.clone();
+
+            let base_token = entry.base_spc_token.as_ref().expect("fast path has base token");
+            let current_spc = match cset {
+                Some(cs) => Arc::new(SpcEliminationPass::from_constraint_set(
+                    cs,
+                    &phys_sub.dof_layout,
+                )?),
+                None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
+            };
+
+            let mut mask = vec![false; phys_sub.dof_layout.num_dofs()];
+            for &(d, _) in current_spc.prescribed() {
+                mask[d] = true;
+            }
+
+            let (rhs_f, sc_token) = current_spc.transform_rhs_only(
+                &phys_sub.stiffness,
+                &phys_sub.f_ext,
+                base_token,
+                lc.id,
+                phys_sub.versions,
+            )?;
+
+            let mut u_free = vec![0.0; rhs_f.len()];
+            entry.factor.solve(&rhs_f, &mut u_free)?;
+            let berr = kits::variational::linear_backward_error(
+                &entry.reduced_matrix,
+                &u_free,
+                &rhs_f,
+            )?;
+
+            let mut stack = RecoveryStack::new();
+            stack.push(current_spc, sc_token.clone());
+            let recovered = stack.recover(SystemSolution {
+                versions: sc_token.after_versions,
+                subcase_id: lc.id,
+                u: u_free,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+
+            (phys_sub, recovered.u, None, berr, true, true, mask)
+        } else {
+            cancel.check()?;
+            let physical = assembler.assemble_physical_system(
+                case,
+                lc.load_set_id,
+                lc.constraint_set_id,
+                versions,
+            )?;
+            cancel.check()?;
+
+            let n_dofs = physical.dof_layout.num_dofs();
+            let mut support_dof_mask = vec![false; n_dofs];
+            if let Some(cs) = cset {
+                for row in cs.support_rows() {
+                    for term in &row.terms {
+                        if let Some(idx) = physical.dof_layout.node_dof(term.node, term.dof) {
+                            support_dof_mask[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut reduced = physical.into_initial_reduced();
+            let mut stack = RecoveryStack::new();
+
+            // 1. Optional local coordinate frame rotation pass.
+            if cfg.enable_local_rotation && !case.mesh.node_frames.is_empty() {
+                let mut rot_blocks = Vec::new();
+                for (&nid, &fid) in &case.mesh.node_frames {
+                    let frame = case.mesh.frames.get(&fid).ok_or_else(|| {
+                        domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidTopology,
+                            format!("Missing LocalFrame {:?}", fid),
+                        )
+                    })?;
+                    let basis = frame.basis_at(case.mesh.coord(nid));
+                    let tx = physical.dof_layout.node_dof(nid, DofKind::Tx);
+                    let ty = physical.dof_layout.node_dof(nid, DofKind::Ty);
+                    let tz = physical.dof_layout.node_dof(nid, DofKind::Tz);
+                    match (tx, ty, tz) {
+                        (Some(dx), Some(dy), Some(dz)) => {
+                            // LocalFrame::basis_at returns [e1, e2, e3] as column vectors of R:
+                            // u_global = e1 * u1 + e2 * u2 + e3 * u3 => R[row][col] = basis[col][row].
+                            let r = vec![
+                                basis[0][0], basis[1][0], basis[2][0],
+                                basis[0][1], basis[1][1], basis[2][1],
+                                basis[0][2], basis[1][2], basis[2][2],
+                            ];
+                            rot_blocks.push((vec![dx, dy, dz], r));
+                        }
+                        (Some(dx), Some(dy), None) => {
+                            let r = vec![
+                                basis[0][0], basis[1][0],
+                                basis[0][1], basis[1][1],
+                            ];
+                            rot_blocks.push((vec![dx, dy], r));
+                        }
+                        _ => {}
+                    }
+                }
+                if !rot_blocks.is_empty() {
+                    let rot_pass = Arc::new(LocalFrameRotationPass::try_new(rot_blocks)?);
+                    let (next, tok) = rot_pass.forward(reduced)?;
+                    reduced = next;
+                    stack.push(rot_pass, tok);
+                }
+            }
+
+            // 2. Constraint pass (Elimination / Penalty / Lagrange).
+            let mut spc_pass_for_cache: Option<(Arc<SpcEliminationPass>, UndoToken)> = None;
+            let mut elim_mpc_for_mult: Option<(Arc<EliminationConstraintPass>, UndoToken)> = None;
+
+            match cfg.constraint_method {
+                ConstraintMethod::Elimination => {
+                    if is_pure_spc {
+                        let pass = match cset {
+                            Some(cs) => Arc::new(SpcEliminationPass::from_constraint_set(
+                                cs,
+                                &physical.dof_layout,
+                            )?),
+                            None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
+                        };
+                        let (next, tok) = pass.forward(reduced)?;
+                        reduced = next;
+                        spc_pass_for_cache = Some((Arc::clone(&pass), tok.clone()));
+                        stack.push(pass, tok);
+                    } else {
+                        let pass = Arc::new(EliminationConstraintPass::try_new(
+                            physical.constraints_support.clone(),
+                            physical.constraints_mpc.clone(),
+                        )?);
+                        let (next, tok) = pass.forward(reduced)?;
+                        reduced = next;
+                        elim_mpc_for_mult = Some((Arc::clone(&pass), tok.clone()));
+                        stack.push(pass, tok);
+                    }
+                }
+                ConstraintMethod::Penalty {
+                    alpha,
+                    cond_warn_threshold,
+                } => {
+                    let pass = Arc::new(PenaltyConstraintPass::with_threshold(
+                        alpha,
+                        cond_warn_threshold,
+                        physical.constraints_support.clone(),
+                        physical.constraints_mpc.clone(),
+                    )?);
+                    let (next, tok) = pass.forward(reduced)?;
+                    reduced = next;
+                    stack.push(pass, tok);
+                }
+                ConstraintMethod::Lagrange => {
+                    let pass = Arc::new(LagrangeConstraintPass::try_new(
+                        physical.constraints_support.clone(),
+                        physical.constraints_mpc.clone(),
+                    )?);
+                    let (next, tok) = pass.forward(reduced)?;
+                    reduced = next;
+                    stack.push(pass, tok);
+                }
+            }
+
+            // 3. Optional AutoSPC, scaling, reordering passes.
+            if cfg.enable_auto_spc {
+                let pass = Arc::new(AutoSpcPass::try_new(cfg.auto_spc_tol)?);
+                let (next, tok) = pass.forward(reduced)?;
+                reduced = next;
+                stack.push(pass, tok);
+            }
+            if cfg.enable_scaling {
+                let pass = Arc::new(EquilibrationScalingPass::try_new(1e-30)?);
+                let (next, tok) = pass.forward(reduced)?;
+                reduced = next;
+                stack.push(pass, tok);
+            }
+            if cfg.enable_reordering {
+                let pass = Arc::new(ReorderingPass::new());
+                let (next, tok) = pass.forward(reduced)?;
+                reduced = next;
+                stack.push(pass, tok);
+            }
+
+            // 4. Explicit ExpandSymmetryPass when backend requires General storage (§3.2).
+            let needs_general = matches!(
+                cfg.solver,
+                LinearSolverChoice::FaerLu | LinearSolverChoice::Gmres { .. }
+            );
+            if needs_general && reduced.matrix.storage() != MatrixStorage::General {
+                let exp = Arc::new(ExpandSymmetryPass::new());
+                let (next, tok) = exp.forward(reduced)?;
+                reduced = next;
+                stack.push(exp, tok);
+            }
+
+            // 5. Stage 2 capability negotiation (§3.1).
+            registry.validate_solver_compatibility(
+                &reduced.properties,
+                cfg.solver.plugin_id(),
+                cfg.solver.precond_id(),
+            )?;
+
+            cancel.check()?;
+
+            // 6. Solve reduced linear system.
+            let mut u_red = vec![0.0; reduced.active_dof_count];
+            let (berr, sym_reused, cached_factor_opt) = solve_reduced_system(
+                &reduced,
+                versions,
+                cfg,
+                &sym_key,
+                cache,
+                thread_budget,
+                &mut u_red,
+            )?;
+
+            // Cache numeric factorization for RHS-only / multi-subcase reuse!
+            if can_use_rhs_only_fast_path {
+                if let (Some(factor_arc), Some((_spc_arc, base_tok))) =
+                    (cached_factor_opt, spc_pass_for_cache)
+                {
+                    let est_bytes = reduced.matrix.nnz() * 24 + physical.stiffness.nnz() * 16 + 4096;
+                    let entry = Arc::new(CachedFactorization {
+                        factor: factor_arc,
+                        reduced_matrix: reduced.matrix.clone(),
+                        physical_k: physical.stiffness.clone(),
+                        physical_dof_layout: physical.dof_layout.clone(),
+                        base_spc_token: Some(base_tok),
+                        estimated_bytes: est_bytes,
+                    });
+                    if let Ok(mut map) = cache.factors.write() {
+                        map.insert(num_key, entry);
+                    }
+                }
+            }
+
+            // 7. Recover full physical-space displacements & multipliers via RecoveryStack.
+            let recovered = stack.recover(SystemSolution {
+                versions: reduced.versions,
+                subcase_id: reduced.subcase_id,
+                u: u_red,
+                lambda_support: None,
+                lambda_mpc: None,
+            })?;
+
+            // If EliminationConstraintPass handled MPCs, recover exact multipliers for reaction separation.
+            let lambda_mpc = if let Some((elim_pass, tok)) = elim_mpc_for_mult {
+                let rec_tmp = assembler.compute_internal_forces(case, &physical, &recovered.u)?;
+                let (_ls, lm) = elim_pass.recover_multipliers(&rec_tmp.f_int, &physical.f_ext, &tok)?;
+                lm
+            } else {
+                recovered.lambda_mpc
+            };
+
+            (
+                physical,
+                recovered.u,
+                lambda_mpc,
+                berr,
+                sym_reused,
+                false,
+                support_dof_mask,
+            )
+        };
+
+    cancel.check()?;
+
+    // Physical-space internal force, Gauss-point stress/strain, and reaction recovery.
+    let recovery = assembler.compute_internal_forces(case, &physical, &u_full_vec)?;
+    let reactions_vec = recovery.support_reactions(&physical, lambda_mpc.as_deref())?;
+
+    // Global static equilibrium self-check (§4.3 & §7.2).
+    let equilibrium = compute_case_equilibrium(
+        case,
+        &physical.dof_layout,
+        &physical.f_ext,
+        &reactions_vec,
+        &support_dof_mask,
+    )?;
+
+    // Build zero-copy self-describing FieldBuffers & extrema summaries.
+    let (displacement_field, max_displacement, max_displacement_ext_node) =
+        build_nodal_vector_field(
+            "displacement",
+            case,
+            &physical.dof_layout,
+            &u_full_vec,
+            &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+        )?;
+    let (reaction_field, _, _) = build_nodal_vector_field(
+        "reaction",
+        case,
+        &physical.dof_layout,
+        &reactions_vec,
+        &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+    )?;
+
+    let (
+        stress_gp_field,
+        strain_gp_field,
+        stress_elem_field,
+        von_mises_elem_field,
+        max_von_mises,
+        max_von_mises_ext_elem,
+    ) = build_stress_and_strain_fields(case, &recovery)?;
+
+    // Per-property-group smoothed nodal stresses (never crossing material/property boundaries!).
+    let smoothed = smooth_element_field_per_property(&case.mesh, &stress_elem_field)?;
+    let mut smoothed_stress_by_property = BTreeMap::new();
+    for (pid, sm) in smoothed {
+        smoothed_stress_by_property.insert(pid, sm.field);
+    }
+
+    if let Some(sink) = event_sink {
+        let now_ms = sc_start.elapsed().as_millis() as u64;
+        sink.emit(Event {
+            seq: *event_seq,
+            timestamp_ms: now_ms,
+            source: "control.sol101".to_string(),
+            kind: EventKind::Metric {
+                name: "equilibrium.force_error".to_string(),
+                value: equilibrium.force_error,
+                unit: None,
+                tags: BTreeMap::from([("subcase".to_string(), lc.id.to_string())]),
+            },
+        });
+        *event_seq += 1;
+        sink.emit(Event {
+            seq: *event_seq,
+            timestamp_ms: now_ms,
+            source: "control.sol101".to_string(),
+            kind: EventKind::Timing {
+                name: format!("sol101.subcase_{}", lc.id),
+                duration_ms: sc_start.elapsed().as_secs_f64() * 1000.0,
+            },
+        });
+        *event_seq += 1;
+    }
+
+    Ok(SubcaseResult {
+        subcase_id: lc.id,
+        versions,
+        units_tag: case.mesh.units_tag.clone(),
+        coord_frame: "Global".to_string(),
+        dof_layout: physical.dof_layout,
+        external_ids: case.mesh.external_ids.clone(),
+        u_full: Arc::from(u_full_vec),
+        reactions: Arc::from(reactions_vec),
+        displacement_field,
+        reaction_field,
+        stress_gp_field,
+        strain_gp_field,
+        stress_elem_field,
+        von_mises_elem_field,
+        smoothed_stress_by_property,
+        equilibrium,
+        backward_error,
+        max_displacement,
+        max_displacement_ext_node,
+        max_von_mises,
+        max_von_mises_ext_elem,
+        symbolic_reused,
+        factorization_reused,
+    })
+}
+
+fn solve_reduced_system(
+    reduced: &kits::variational::ReducedSystem,
+    case_versions: VersionChain,
+    cfg: &SubcaseSolveConfig,
+    sym_key: &SymbolicCacheKey,
+    cache: &SolverCache,
+    thread_budget: usize,
+    u_out: &mut [f64],
+) -> KernelResult<(f64, bool, Option<Arc<dyn NumericFactor>>)> {
+    let deterministic = cfg.deterministic || thread_budget <= 1;
+    match cfg.solver {
+        LinearSolverChoice::FaerLlt => {
+            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+            let solver = get_or_create_llt_solver(cache, sym_key, deterministic, thread_budget)?;
+            let before_analyze = solver.symbolic_analyze_count();
+            let sym = solver.analyze_typed(&reduced.matrix.pattern(), case_versions.pattern)?;
+            let after_analyze = solver.symbolic_analyze_count();
+            let sym_reused = after_analyze == before_analyze;
+            if sym_reused {
+                cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
+            } else {
+                cache.symbolic_misses.fetch_add(1, Ordering::AcqRel);
+            }
+            let fac = solver.factorize_typed(&sym, &reduced.matrix, case_versions.numeric)?;
+            let stats = fac.solve_with_stats(&reduced.rhs, u_out)?;
+            let fac_arc: Arc<dyn NumericFactor> = Arc::new(fac);
+            Ok((stats.backward_error, sym_reused, Some(fac_arc)))
+        }
+        LinearSolverChoice::FaerLu => {
+            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+            let solver = get_or_create_lu_solver(cache, sym_key, deterministic, thread_budget)?;
+            let before_analyze = solver.symbolic_analyze_count();
+            let sym = solver.analyze_typed(&reduced.matrix.pattern(), case_versions.pattern)?;
+            let after_analyze = solver.symbolic_analyze_count();
+            let sym_reused = after_analyze == before_analyze;
+            if sym_reused {
+                cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
+            } else {
+                cache.symbolic_misses.fetch_add(1, Ordering::AcqRel);
+            }
+            let fac = solver.factorize_typed(&sym, &reduced.matrix, case_versions.numeric)?;
+            let stats = fac.solve_with_stats(&reduced.rhs, u_out)?;
+            let fac_arc: Arc<dyn NumericFactor> = Arc::new(fac);
+            Ok((stats.backward_error, sym_reused, Some(fac_arc)))
+        }
+        LinearSolverChoice::Pcg {
+            tol,
+            max_iters,
+            precond,
+        } => {
+            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+            let solver = KrystPcgSolver::new(KrystPcgConfig { deterministic });
+            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
+            solver.solve(
+                &reduced.matrix,
+                precond_box.as_deref(),
+                &reduced.rhs,
+                u_out,
+                tol,
+                max_iters,
+            )?;
+            let berr = kits::variational::linear_backward_error(
+                &reduced.matrix,
+                u_out,
+                &reduced.rhs,
+            )?;
+            Ok((berr, false, None))
+        }
+        LinearSolverChoice::Gmres {
+            tol,
+            max_iters,
+            restart,
+            precond,
+        } => {
+            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+            let solver = KrystGmresSolver::try_new(KrystGmresConfig {
+                restart,
+                deterministic,
+            })?;
+            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
+            solver.solve(
+                &reduced.matrix,
+                precond_box.as_deref(),
+                &reduced.rhs,
+                u_out,
+                tol,
+                max_iters,
+            )?;
+            let berr = kits::variational::linear_backward_error(
+                &reduced.matrix,
+                u_out,
+                &reduced.rhs,
+            )?;
+            Ok((berr, false, None))
+        }
+        LinearSolverChoice::Minres {
+            tol,
+            max_iters,
+            precond,
+        } => {
+            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+            let solver = OxiblasMinresSolver::try_new(OxiblasMinresConfig::default())?;
+            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
+            solver.solve(
+                &reduced.matrix,
+                precond_box.as_deref(),
+                &reduced.rhs,
+                u_out,
+                tol,
+                max_iters,
+            )?;
+            let berr = kits::variational::linear_backward_error(
+                &reduced.matrix,
+                u_out,
+                &reduced.rhs,
+            )?;
+            Ok((berr, false, None))
+        }
+    }
+}
+
+fn get_or_create_llt_solver(
+    cache: &SolverCache,
+    key: &SymbolicCacheKey,
+    deterministic: bool,
+    thread_budget: usize,
+) -> KernelResult<Arc<FaerLltSolver>> {
+    if let Ok(map) = cache.backends.read() {
+        if let Some(CachedSolverBackend::Llt(s)) = map.get(key) {
+            return Ok(Arc::clone(s));
+        }
+    }
+    let solver = Arc::new(FaerLltSolver::new(FaerLltConfig {
+        deterministic,
+        thread_budget,
+        ..Default::default()
+    })?);
+    if let Ok(mut map) = cache.backends.write() {
+        map.insert(key.clone(), CachedSolverBackend::Llt(Arc::clone(&solver)));
+    }
+    Ok(solver)
+}
+
+fn get_or_create_lu_solver(
+    cache: &SolverCache,
+    key: &SymbolicCacheKey,
+    deterministic: bool,
+    thread_budget: usize,
+) -> KernelResult<Arc<FaerLuSolver>> {
+    if let Ok(map) = cache.backends.read() {
+        if let Some(CachedSolverBackend::Lu(s)) = map.get(key) {
+            return Ok(Arc::clone(s));
+        }
+    }
+    let solver = Arc::new(FaerLuSolver::new(FaerLuConfig {
+        deterministic,
+        thread_budget,
+        ..Default::default()
+    })?);
+    if let Ok(mut map) = cache.backends.write() {
+        map.insert(key.clone(), CachedSolverBackend::Lu(Arc::clone(&solver)));
+    }
+    Ok(solver)
+}
+
+fn build_preconditioner(
+    choice: PrecondChoice,
+    matrix: &CscMatrix,
+) -> KernelResult<Option<Box<dyn Preconditioner>>> {
+    match choice {
+        PrecondChoice::Identity => Ok(Some(Box::new(IdentityPreconditioner))),
+        PrecondChoice::Jacobi => Ok(Some(Box::new(JacobiPrecondPlugin::try_from_csc(matrix)?))),
+        PrecondChoice::Ic0 => Ok(Some(Box::new(Ic0PrecondPlugin::try_from_csc(matrix)?))),
+        PrecondChoice::Ilu0 => Ok(Some(Box::new(Ilu0PrecondPlugin::try_from_csc(matrix)?))),
+    }
+}
+
+fn compute_case_equilibrium(
+    case: &CaseIR,
+    layout: &DofLayout,
+    f_ext: &[f64],
+    reactions: &[f64],
+    support_dof_mask: &[bool],
+) -> KernelResult<EquilibriumMetrics> {
+    let mut actions = Vec::with_capacity(case.mesh.num_nodes() * 2);
+    let mut max_f = 0.0_f64;
+
+    for nid in 0..case.mesh.num_nodes() {
+        let pos = case.mesh.coords[nid];
+        let mut fe = [0.0; 3];
+        let mut re = [0.0; 3];
+        let mut has_fe = false;
+        let mut has_re = false;
+
+        for (k, dof_kind) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+            if let Some(idx) = layout.node_dof(NodeId(nid), *dof_kind) {
+                if f_ext[idx] != 0.0 {
+                    fe[k] = f_ext[idx];
+                    has_fe = true;
+                }
+                if support_dof_mask[idx] {
+                    re[k] = reactions[idx];
+                    has_re = true;
+                }
+            }
+        }
+        if has_fe {
+            max_f = max_f.max((fe[0] * fe[0] + fe[1] * fe[1] + fe[2] * fe[2]).sqrt());
+            actions.push((pos, fe, [0.0; 3]));
+        }
+        if has_re {
+            max_f = max_f.max((re[0] * re[0] + re[1] * re[1] + re[2] * re[2]).sqrt());
+            actions.push((pos, re, [0.0; 3]));
+        }
+    }
+
+    let char_force = max_f.max(1.0);
+    let char_len = crate::registry::BoundingBox::from_mesh(&case.mesh)
+        .map(|bb| {
+            let dx = bb.max[0] - bb.min[0];
+            let dy = bb.max[1] - bb.min[1];
+            let dz = bb.max[2] - bb.min[2];
+            (dx * dx + dy * dy + dz * dz).sqrt().max(1.0)
+        })
+        .unwrap_or(1.0);
+
+    compute_equilibrium_metrics([0.0, 0.0, 0.0], &actions, char_force, char_len)
+}
+
+fn build_nodal_vector_field(
+    name: &str,
+    case: &CaseIR,
+    layout: &DofLayout,
+    vec: &[f64],
+    dofs: &[DofKind; 3],
+) -> KernelResult<(FieldBuffer, f64, Option<i64>)> {
+    let n_nodes = case.mesh.num_nodes();
+    let mut flat = vec![0.0_f64; n_nodes * 3];
+    let mut max_mag = -1.0_f64;
+    let mut max_ext_node = None;
+
+    for nid in 0..n_nodes {
+        let mut comp = [0.0_f64; 3];
+        for (k, &dk) in dofs.iter().enumerate() {
+            if let Some(idx) = layout.node_dof(NodeId(nid), dk) {
+                comp[k] = vec[idx];
+            }
+        }
+        flat[nid * 3] = comp[0];
+        flat[nid * 3 + 1] = comp[1];
+        flat[nid * 3 + 2] = comp[2];
+        let mag = (comp[0] * comp[0] + comp[1] * comp[1] + comp[2] * comp[2]).sqrt();
+        if mag > max_mag {
+            max_mag = mag;
+            max_ext_node = case.mesh.external_ids.external_node_id(NodeId(nid));
+        }
+    }
+
+    let field = FieldBuffer::new_f64(
+        name,
+        vec![n_nodes, 3],
+        LocationKind::Node.to_tag(),
+        case.mesh.units_tag.clone(),
+        flat,
+    )?;
+    Ok((field, max_mag.max(0.0), max_ext_node))
+}
+
+fn build_stress_and_strain_fields(
+    case: &CaseIR,
+    recovery: &plugin_fem::InternalForceRecovery,
+) -> KernelResult<(FieldBuffer, FieldBuffer, FieldBuffer, FieldBuffer, f64, Option<i64>)> {
+    let total_gp: usize = recovery.blocks.iter().map(|b| b.stresses.len()).sum();
+    let total_elems: usize = case.mesh.num_elements();
+
+    let mut gp_stress_flat = Vec::with_capacity(total_gp * 6);
+    let mut gp_strain_flat = Vec::with_capacity(total_gp * 6);
+    let mut elem_stress_flat = Vec::with_capacity(total_elems * 6);
+    let mut elem_vm_flat = Vec::with_capacity(total_elems);
+
+    let mut max_vm = -1.0_f64;
+    let mut max_vm_ext_elem = None;
+
+    for blk in &recovery.blocks {
+        for s in &blk.stresses {
+            gp_stress_flat.extend_from_slice(&s.0);
+        }
+        for e in &blk.strains {
+            gp_strain_flat.extend_from_slice(&e.0);
+        }
+        let gpe = blk.gauss_points_per_elem.max(1);
+        for local_e in 0..blk.elem_ids.len() {
+            let (_eps_slice, sig_slice) = blk.element_slice(local_e);
+            let mut avg = [0.0_f64; 6];
+            for s in sig_slice {
+                for k in 0..6 {
+                    avg[k] += s.0[k] / (gpe as f64);
+                }
+            }
+            elem_stress_flat.extend_from_slice(&avg);
+            let vm = Stress(avg).q();
+            elem_vm_flat.push(vm);
+            if vm > max_vm {
+                max_vm = vm;
+                max_vm_ext_elem = blk.external_elem_ids[local_e];
+            }
+        }
+    }
+
+    let stress_gp = FieldBuffer::new_f64(
+        "stress",
+        vec![total_gp, 6],
+        LocationKind::GaussPoint.to_tag(),
+        case.mesh.units_tag.clone(),
+        gp_stress_flat,
+    )?;
+    let strain_gp = FieldBuffer::new_f64(
+        "strain",
+        vec![total_gp, 6],
+        LocationKind::GaussPoint.to_tag(),
+        case.mesh.units_tag.clone(),
+        gp_strain_flat,
+    )?;
+    let stress_elem = FieldBuffer::new_f64(
+        "stress_elem",
+        vec![total_elems, 6],
+        LocationKind::ElementCenter.to_tag(),
+        case.mesh.units_tag.clone(),
+        elem_stress_flat,
+    )?;
+    let vm_elem = FieldBuffer::new_f64(
+        "von_mises",
+        vec![total_elems],
+        LocationKind::ElementCenter.to_tag(),
+        case.mesh.units_tag.clone(),
+        elem_vm_flat,
+    )?;
+
+    Ok((
+        stress_gp,
+        strain_gp,
+        stress_elem,
+        vm_elem,
+        max_vm.max(0.0),
+        max_vm_ext_elem,
+    ))
+}

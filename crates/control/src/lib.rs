@@ -1,5 +1,53 @@
-//! Unified control-plane engine: fine-grained session API, `EntityRegistry`, `ModelCatalog`,
-//! `ModelMutation`/`preview_mutation`, snapshot governance, target evaluation, and batch trials.
+//! Unified control-plane engine (M4 + M6):
+//! - Git-style `SnapshotTree` & `ControlSession` with deduplicated memory governance,
+//!   rebuildable-cache-first eviction, and lossless disk spilling via `DirectoryCheckpointStore`
+//! - `EntityRegistry` (auto-ingesting `$ HMNAME` / `$ ANSA_NAME`) & compact low-token `ModelCatalog`
+//! - Declarative strong-typed `ModelMutation`, `preview_mutation`, transactional `apply_mutation`,
+//!   and `diff_snapshots`
+//! - Full-context `evaluate_target` (strictly validating units, frame, subcase/step, location,
+//!   component order, smoothing mode, and property group) & parallel `batch_evaluate` (`TrialTable`)
+//! - Built-in SOL 101 runner with version-keyed `SolverCache`
+//! - M6 `ExecutionTier` (`Eager`/`Traceable`/`Portable`), `WorkflowSpec`, `WorkflowValidator`,
+//!   and pure-Rust `PortableExecutor` for Python-free replay.
+
+pub mod error;
+pub mod evaluation;
+pub mod mutation;
+pub mod registry;
+pub mod snapshot;
+pub mod solver_runner;
+pub mod workflow;
+
+pub use error::{control_error, control_error_code, DOMAIN_CONTROL};
+pub use evaluation::{
+    evaluate_target, evaluate_target_for_step, BatchCandidate, BatchTrialRow, DeviationDirection,
+    EvaluationContext, GoldenTarget, QuantityEvalReport, QuantityTarget, SmoothingMode,
+    TargetEvalReport, TargetSample, ToleranceSpec, ToleranceTier, TopDeviation, TrialStatus,
+    TrialTable,
+};
+pub use mutation::{
+    apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
+    MutationDiffEntry, MutationPreview, MutationWarning, SnapshotDiff, WarningSeverity,
+};
+pub use registry::{
+    BoundaryCatalogEntry, BoundingBox, EntityKind, EntityRecord, EntityRegistry, EntitySelector,
+    LoadCatalogEntry, MaterialCatalogEntry, ModelCatalog, PropertyCatalogEntry, RegionCatalogEntry,
+    SubcaseCatalogEntry,
+};
+pub use snapshot::{
+    batch_evaluate, diff_snapshots, preview_mutation, BranchOutcome, BranchSpec, ControlSession,
+    MemoryUsageReport, RaceParallelReport, SnapshotNode, SnapshotStorageState, SnapshotTree,
+};
+pub use solver_runner::{
+    build_default_plugin_registry, run_sol101, ConstraintMethod, LinearSolverChoice,
+    NumericCacheKey, PrecondChoice, Sol101RunResult, SolverCache, SolverCacheStats,
+    SubcaseResult, SubcaseSolveConfig, SymbolicCacheKey,
+};
+pub use workflow::{
+    build_builtin_case, BuiltinModelSpec, ExecutionTier, PortableExecutor, SourceLocation,
+    WorkflowExportFormat, WorkflowNode, WorkflowNodeKind, WorkflowRunReport, WorkflowSpec,
+    WorkflowValidationReport, WorkflowValidator,
+};
 
 /// Returns the crate version string.
 pub fn crate_version() -> &'static str {
