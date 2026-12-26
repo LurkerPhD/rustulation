@@ -9,6 +9,8 @@ members = [
     "crates/plugin-solvers",
     "crates/plugin-io",
     "crates/plugin-tui",
+    "crates/plugin-mpm",
+    "crates/plugin-fvm",
     "crates/control",
     "crates/mcp",
     "crates/benchmarks",
