@@ -15,7 +15,7 @@ use kits::variational::{
     FrameKind, FrequencySpec, FrequencyTable, GroupId, IndependentLoadCase, Line2ElementAux,
     LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
     LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NlparmSpec, NodalLoad, NodeId,
-    PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Rload1, Rload2,
+    PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Quad4Formulation, Rload1, Rload2,
     RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
     ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SurfaceTraction,
     TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, Tload1, Tload2, TstepSpec,
@@ -2166,6 +2166,18 @@ fn build_case_ir(
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(100.0);
 
+    let quad4_formulation = match metadata
+        .get("nastran.param.QUAD4TYP")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("MITC4") => Quad4Formulation::Mitc4,
+        Some("MITC4+") => Quad4Formulation::Mitc4Plus,
+        Some("MIN4") => Quad4Formulation::Min4,
+        Some("MIN4T") => Quad4Formulation::Min4T,
+        _ => Quad4Formulation::Default,
+    };
+
     let mut properties: BTreeMap<PropertyId, PropertySpec> = BTreeMap::new();
     let mut prop_nsm: BTreeMap<PropertyId, f64> = BTreeMap::new();
     for (ext_pid, (ext_mid, mut section, _)) in raw_properties {
@@ -2504,10 +2516,13 @@ fn build_case_ir(
 
         let block = blocks_map.entry((el.cell_type, pid)).or_insert_with(|| {
             let mut blk = ElementBlock::new(el.cell_type, pid);
-            if el.cell_type == CellType::Hex8 {
+            if matches!(el.cell_type, CellType::Hex8 | CellType::Wedge6) {
                 if let Some(&formulation) = raw_psolid_formulations.get(&el.pid) {
                     blk.solid3d_formulation = formulation;
                 }
+            }
+            if el.cell_type == CellType::Quad4 {
+                blk.quad4_formulation = quad4_formulation;
             }
             if let Some(fid) = cordm_fid {
                 blk.material_frame_id = Some(fid);

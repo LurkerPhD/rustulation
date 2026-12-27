@@ -132,6 +132,7 @@ fn isotropic_shell_constitutive(
         alpha_b: [0.0; 3],
         tref_m: 0.0,
         tref_b: 0.0,
+        quad4_formulation: kits::variational::Quad4Formulation::Default,
     }
 }
 

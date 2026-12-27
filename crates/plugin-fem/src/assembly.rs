@@ -22,7 +22,8 @@ use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM}
 use kits::variational::{
     compute_support_reactions, AnalysisSequence, CaseIR, CellType, CompositePly, ConstraintSet,
     DofKind, DofLayout, DofLayoutBuilder, ElemId, ElementBlock, FrameId, LoadSet, LocalFrame,
-    MaterialId, MeshIR, NodeId, PhysicalSystem, PropertyId, SectionSpec, Solid3DFormulation,
+    MaterialId, MeshIR, NodeId, PhysicalSystem, PropertyId, Quad4Formulation, SectionSpec,
+    Solid3DFormulation,
     ThermalLoadSet,
 };
 use rayon::prelude::*;
@@ -105,8 +106,10 @@ use crate::wedge15::{
     Wedge15GeometryAtPoint,
 };
 use crate::wedge6::{
+    wedge6_bubble_ba, wedge6_condensed_stiffness, wedge6_condensed_thermal_loads, wedge6_eas9_ba,
     wedge6_element_body_forces, wedge6_element_internal_forces, wedge6_element_stiffness,
-    wedge6_gauss_points, wedge6_shape, wedge6_strain_at, Wedge6GeometryAtPoint,
+    wedge6_enhanced_residual_and_kaa, wedge6_enhanced_strain_at, wedge6_gauss_points, wedge6_shape,
+    wedge6_strain_at, Wedge6GeometryAtPoint, WEDGE6_BUBBLE_MODES, WEDGE6_EAS9_MODES,
     WEDGE6_GAUSS_POINTS, WEDGE6_GAUSS_WEIGHTS,
 };
 
@@ -3523,6 +3526,52 @@ impl FemAssembler {
             ));
         }
 
+        match block.solid3d_formulation {
+            Solid3DFormulation::IncompatibleBubble => {
+                return self.eval_wedge6_enhanced_block::<WEDGE6_BUBBLE_MODES>(
+                    case,
+                    block_index,
+                    block,
+                    mat_id,
+                    model,
+                    &external_elem_ids,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    require_sym,
+                    builder,
+                    f_int,
+                    load_set,
+                    thermal_ctx,
+                    f_ext,
+                    want_recovery,
+                    wedge6_bubble_ba,
+                );
+            }
+            Solid3DFormulation::Eas21 => {
+                return self.eval_wedge6_enhanced_block::<WEDGE6_EAS9_MODES>(
+                    case,
+                    block_index,
+                    block,
+                    mat_id,
+                    model,
+                    &external_elem_ids,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    require_sym,
+                    builder,
+                    f_int,
+                    load_set,
+                    thermal_ctx,
+                    f_ext,
+                    want_recovery,
+                    wedge6_eas9_ba,
+                );
+            }
+            Solid3DFormulation::Standard | Solid3DFormulation::SelectiveBBar => {}
+        }
+
         let map_elem =
             |e: usize| -> KernelResult<([usize; 18], [Wedge6GeometryAtPoint; 6], [EngineeringStrain; 6])> {
                 let nodes = block.nodes_of(e);
@@ -3662,6 +3711,517 @@ impl FemAssembler {
                 strains,
                 stresses,
             }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_wedge6_enhanced_block<const M: usize>(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        mat_id: MaterialId,
+        model: &dyn ConstitutiveModel,
+        external_elem_ids: &[Option<i64>],
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+        build_ba: fn(
+            &[[f64; 3]; 6],
+            &[Wedge6GeometryAtPoint; 6],
+            Option<ElemId>,
+            Option<i64>,
+        ) -> KernelResult<[[[f64; M]; 6]; 6]>,
+    ) -> KernelResult<BlockEvalOutput> {
+        let num_elems = block.num_elems();
+        let num_gp = num_elems * 6;
+        let num_vars = model.state_layout().num_vars();
+
+        if let Some(cb) = committed_block {
+            if cb.num_gp != num_gp || cb.num_vars != num_vars || cb.data.len() != num_vars * num_gp
+            {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Block {block_index} committed_state mismatch: got ({} gp, {} vars, len {}), expected ({} gp, {} vars, len {})",
+                        cb.num_gp,
+                        cb.num_vars,
+                        cb.data.len(),
+                        num_gp,
+                        num_vars,
+                        num_vars * num_gp
+                    ),
+                ));
+            }
+        }
+
+        let is_zero_u = f_int.is_none()
+            && !want_recovery
+            && committed_block.is_none()
+            && u.iter().all(|&v| v == 0.0);
+
+        if is_zero_u {
+            let map_geom = |e: usize| -> KernelResult<(
+                [usize; 18],
+                [Wedge6GeometryAtPoint; 6],
+                [[[f64; M]; 6]; 6],
+            )> {
+                let nodes = block.nodes_of(e);
+                let dofs = solid3d_elem_dofs::<6, 18>(dof_layout, nodes)?;
+                let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                let gauss =
+                    wedge6_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                let ba = build_ba(&coords, &gauss, Some(block.elem_ids[e]), external_elem_ids[e])?;
+                Ok((dofs, gauss, ba))
+            };
+            let per_elem = if self.config.deterministic {
+                (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems)
+                    .into_par_iter()
+                    .map(map_geom)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+
+            let mut gauss_coords = Vec::with_capacity(num_gp);
+            for (_, g6, _) in &per_elem {
+                for gp in 0..6 {
+                    gauss_coords.push(g6[gp].coords);
+                }
+            }
+            let zero_strains = vec![EngineeringStrain::ZERO; num_gp];
+            let (stresses, tangents, _) = eval_constitutive_block(
+                case,
+                mat_id,
+                model,
+                AnalysisMode::Solid3D,
+                &gauss_coords,
+                &zero_strains,
+                None,
+                block_index,
+                block,
+                external_elem_ids,
+                thermal_ctx,
+                true,
+            )?;
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+
+            let mut block_is_sym = true;
+            if let Some(b) = builder.as_deref_mut() {
+                let build_ke = |e: usize| -> KernelResult<([[f64; 18]; 18], bool)> {
+                    let gp_t: [[f64; 36]; 6] = tangents_ref[6 * e..6 * e + 6]
+                        .try_into()
+                        .expect("6 tangents");
+                    wedge6_condensed_stiffness::<M>(
+                        &per_elem[e].1,
+                        &per_elem[e].2,
+                        &gp_t,
+                        require_sym,
+                    )
+                };
+                let kes = if self.config.deterministic {
+                    (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+                } else {
+                    (0..num_elems)
+                        .into_par_iter()
+                        .map(build_ke)
+                        .collect::<KernelResult<Vec<_>>>()?
+                };
+                for (e, (ke, sym)) in kes.iter().enumerate() {
+                    block_is_sym &= *sym;
+                    b.add_element_matrix(&per_elem[e].0, ke);
+                }
+            }
+
+            if thermal_ctx.is_some() {
+                if let Some(fext) = f_ext.as_deref_mut() {
+                    for e in 0..num_elems {
+                        let gp_t: [[f64; 36]; 6] = tangents_ref[6 * e..6 * e + 6]
+                            .try_into()
+                            .expect("6 tangents");
+                        let mut sigma_th = [Stress::ZERO; 6];
+                        for gp in 0..6 {
+                            let s = stresses[6 * e + gp].0;
+                            sigma_th[gp] = Stress([-s[0], -s[1], -s[2], -s[3], -s[4], -s[5]]);
+                        }
+                        if sigma_th.iter().any(|s| s.0.iter().any(|&v| v != 0.0)) {
+                            let f_th_e = wedge6_condensed_thermal_loads::<M>(
+                                &per_elem[e].1,
+                                &per_elem[e].2,
+                                &gp_t,
+                                &sigma_th,
+                            )?;
+                            for a in 0..18 {
+                                fext[per_elem[e].0[a]] += f_th_e[a];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, g6, _) in &per_elem {
+                        let fe = wedge6_element_body_forces(g6, bf.force_per_vol);
+                        for a in 0..18 {
+                            fext[dofs[a]] += fe[a];
+                        }
+                    }
+                }
+            }
+
+            return Ok(BlockEvalOutput {
+                is_symmetric: block_is_sym,
+                recovery: None,
+                trial_state: None,
+            });
+        }
+
+        struct WedgeEnhancedOut {
+            dofs: [usize; 18],
+            gauss: [Wedge6GeometryAtPoint; 6],
+            strains: [EngineeringStrain; 6],
+            stresses: [Stress; 6],
+            f_int_e: [f64; 18],
+            ke: Option<([[f64; 18]; 18], bool)>,
+            trial_elem_state: Option<Vec<f64>>,
+        }
+
+        let need_ke = builder.is_some();
+        let eval_elem = |e: usize| -> KernelResult<WedgeEnhancedOut> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid3d_elem_dofs::<6, 18>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<6>(&case.mesh, nodes);
+            let gauss =
+                wedge6_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let ba = build_ba(&coords, &gauss, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<18>(u, &dofs);
+
+            let committed_elem: Option<Vec<f64>> = committed_block.and_then(|cb| {
+                if num_vars == 0 {
+                    None
+                } else {
+                    let mut buf = vec![0.0; num_vars * 6];
+                    for v in 0..num_vars {
+                        let src_off = v * num_gp + 6 * e;
+                        buf[v * 6..v * 6 + 6].copy_from_slice(&cb.data[src_off..src_off + 6]);
+                    }
+                    Some(buf)
+                }
+            });
+
+            let mut alpha = [0.0; M];
+            let mut strains_6 = [EngineeringStrain::ZERO; 6];
+            let mut stresses_6 = [Stress::ZERO; 6];
+            let mut tangents_6 = [[0.0; 36]; 6];
+            let mut trial_elem_buf = committed_block.map(|_| vec![0.0; num_vars * 6]);
+
+            let mut g0_inf = 0.0_f64;
+            let mut converged = false;
+            const MAX_LOCAL_ITERS: usize = 20;
+
+            let mat_spec = case.materials.get(&mat_id);
+            let alpha_voigt = mat_spec
+                .map(|m| m.thermal_expansion_voigt())
+                .unwrap_or([0.0; 6]);
+            let mat_tref = mat_spec.map(|m| m.tref()).unwrap_or(0.0);
+            let has_alpha = alpha_voigt.iter().any(|&v| v != 0.0);
+            let cordm_frame = resolve_block_material_frame(case, block)?;
+            let mut gp_dt = [0.0; 6];
+            if let Some(tctx) = thermal_ctx {
+                if has_alpha {
+                    let mut node_dt = [0.0; 6];
+                    for a in 0..6 {
+                        if let Some(t_load) = tctx.load_set.node_temp(nodes[a]) {
+                            let t_ref = tctx
+                                .init_set
+                                .and_then(|is| is.node_temp(nodes[a]))
+                                .unwrap_or(mat_tref);
+                            node_dt[a] = t_load - t_ref;
+                        }
+                    }
+                    for gp in 0..6 {
+                        let [r, s, zeta] = WEDGE6_GAUSS_POINTS[gp];
+                        let sh = wedge6_shape(r, s, zeta);
+                        let mut dt = 0.0;
+                        for a in 0..6 {
+                            dt += sh.n[a] * node_dt[a];
+                        }
+                        gp_dt[gp] = dt;
+                    }
+                }
+            }
+            let gp_bases: Option<[[[f64; 3]; 3]; 6]> = cordm_frame.map(|frame| {
+                let mut bs = [[[0.0; 3]; 3]; 6];
+                for gp in 0..6 {
+                    bs[gp] = frame.basis_at(gauss[gp].coords);
+                }
+                bs
+            });
+
+            for iter in 0..MAX_LOCAL_ITERS {
+                let mut eval_strains_6 = [EngineeringStrain::ZERO; 6];
+                for gp in 0..6 {
+                    strains_6[gp] =
+                        wedge6_enhanced_strain_at(&gauss[gp].b, &ba[gp], &u_e, &alpha);
+                    let mut e_loc = if let Some(ref bs) = gp_bases {
+                        rotate_strain_3d_global_to_local(strains_6[gp], &bs[gp])
+                    } else {
+                        strains_6[gp]
+                    };
+                    if has_alpha && gp_dt[gp] != 0.0 {
+                        for k in 0..6 {
+                            e_loc.0[k] -= alpha_voigt[k] * gp_dt[gp];
+                        }
+                    }
+                    eval_strains_6[gp] = e_loc;
+                }
+
+                if let Some(ref mut tb) = trial_elem_buf {
+                    tb.fill(0.0);
+                }
+                let input = ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &eval_strains_6,
+                    committed_state: committed_elem.as_deref(),
+                };
+                let mut output = ConstitutiveBatchOutput {
+                    stresses: &mut stresses_6,
+                    tangents: Some(&mut tangents_6),
+                    trial_state: if num_vars == 0 {
+                        None
+                    } else {
+                        trial_elem_buf.as_deref_mut()
+                    },
+                };
+                model.evaluate_batch(&input, &mut output).map_err(|mut err| {
+                    err = err.with_context_usize("elem_id", block.elem_ids[e].0);
+                    if let Some(ext_id) = external_elem_ids[e] {
+                        err = err.with_context_i64("external_elem_id", ext_id);
+                    }
+                    err
+                })?;
+
+                if let Some(ref bs) = gp_bases {
+                    for gp in 0..6 {
+                        stresses_6[gp] = rotate_stress_3d_local_to_global(stresses_6[gp], &bs[gp]);
+                        tangents_6[gp] = rotate_stiffness_3d(&tangents_6[gp], &bs[gp]);
+                    }
+                }
+
+                if stresses_6
+                    .iter()
+                    .any(|s| s.0.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::NonFiniteValue,
+                        format!(
+                            "Constitutive model '{}' returned non-finite stress in enhanced Wedge6 elem {:?}",
+                            model.id(),
+                            block.elem_ids[e]
+                        ),
+                    ));
+                }
+
+                let (g, kaa) =
+                    wedge6_enhanced_residual_and_kaa(&gauss, &ba, &stresses_6, &tangents_6);
+                let g_inf = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                let f_u_tmp = wedge6_element_internal_forces(&gauss, &stresses_6);
+                let f_u_inf = f_u_tmp.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                let mut d_eps_scale = 0.0_f64;
+                for gp in 0..6 {
+                    let mut d_inf = 0.0_f64;
+                    for r in 0..6 {
+                        let mut rs = 0.0_f64;
+                        for c in 0..6 {
+                            rs += tangents_6[gp][r * 6 + c].abs();
+                        }
+                        d_inf = d_inf.max(rs);
+                    }
+                    let mut e_inf = 0.0_f64;
+                    for k in 0..6 {
+                        e_inf = e_inf.max(strains_6[gp].0[k].abs());
+                        if has_alpha && gp_dt[gp] != 0.0 {
+                            e_inf = e_inf.max((alpha_voigt[k] * gp_dt[gp]).abs());
+                        }
+                    }
+                    d_eps_scale = d_eps_scale.max(d_inf * e_inf * gauss[gp].det_j.abs());
+                }
+
+                if iter == 0 {
+                    g0_inf = g_inf;
+                    let init_scale = f_u_inf.max(d_eps_scale);
+                    if g_inf == 0.0 || (init_scale > 0.0 && g_inf <= 1e-12 * init_scale) {
+                        converged = true;
+                        break;
+                    }
+                } else {
+                    let scale = g0_inf.max(f_u_inf).max(d_eps_scale).max(1e-30);
+                    if g_inf <= 1e-12 * scale {
+                        converged = true;
+                        break;
+                    }
+                }
+
+                let mut neg_g = [0.0; M];
+                for m in 0..M {
+                    neg_g[m] = -g[m];
+                }
+                let da = solve_dense_linear_system(&kaa, &neg_g)?;
+                let mut da_inf = 0.0_f64;
+                let mut alpha_inf = 0.0_f64;
+                for m in 0..M {
+                    alpha[m] += da[m];
+                    da_inf = da_inf.max(da[m].abs());
+                    alpha_inf = alpha_inf.max(alpha[m].abs());
+                }
+                if iter > 0
+                    && da_inf <= 1e-13 * alpha_inf.max(1.0)
+                    && g_inf <= 1e-10 * g0_inf.max(f_u_inf).max(d_eps_scale).max(1e-30)
+                {
+                    converged = true;
+                    break;
+                }
+            }
+
+            if !converged {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "Enhanced Wedge6 internal-mode condensation failed to converge in {MAX_LOCAL_ITERS} iterations for elem {:?}",
+                        block.elem_ids[e]
+                    ),
+                ));
+            }
+
+            let f_int_e = wedge6_element_internal_forces(&gauss, &stresses_6);
+            let ke = if need_ke {
+                Some(wedge6_condensed_stiffness::<M>(
+                    &gauss,
+                    &ba,
+                    &tangents_6,
+                    require_sym,
+                )?)
+            } else {
+                None
+            };
+
+            Ok(WedgeEnhancedOut {
+                dofs,
+                gauss,
+                strains: strains_6,
+                stresses: stresses_6,
+                f_int_e,
+                ke,
+                trial_elem_state: trial_elem_buf,
+            })
+        };
+
+        let elem_outs = if self.config.deterministic {
+            (0..num_elems)
+                .map(eval_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems)
+                .into_par_iter()
+                .map(eval_elem)
+                .collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut block_is_sym = true;
+        if let Some(b) = builder.as_deref_mut() {
+            for out in &elem_outs {
+                if let Some((ref ke, sym)) = out.ke {
+                    block_is_sym &= sym;
+                    b.add_element_matrix(&out.dofs, ke);
+                }
+            }
+        }
+        if let Some(fi) = f_int.as_deref_mut() {
+            for out in &elem_outs {
+                for a in 0..18 {
+                    fi[out.dofs[a]] += out.f_int_e[a];
+                }
+            }
+        }
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                for out in &elem_outs {
+                    let fe = wedge6_element_body_forces(&out.gauss, bf.force_per_vol);
+                    for a in 0..18 {
+                        fext[out.dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|_| {
+            let mut data = vec![0.0; num_vars * num_gp];
+            if num_vars > 0 {
+                for (e, out) in elem_outs.iter().enumerate() {
+                    if let Some(ref buf) = out.trial_elem_state {
+                        for v in 0..num_vars {
+                            let dst_off = v * num_gp + 6 * e;
+                            data[dst_off..dst_off + 6].copy_from_slice(&buf[v * 6..v * 6 + 6]);
+                        }
+                    }
+                }
+            }
+            BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars,
+                data,
+            }
+        });
+
+        let recovery = want_recovery.then(|| {
+            let mut gauss_coords = Vec::with_capacity(num_gp);
+            let mut strains = Vec::with_capacity(num_gp);
+            let mut stresses = Vec::with_capacity(num_gp);
+            for out in &elem_outs {
+                for gp in 0..6 {
+                    gauss_coords.push(out.gauss[gp].coords);
+                    strains.push(out.strains[gp]);
+                    stresses.push(out.stresses[gp]);
+                }
+            }
+            BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 6,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids: external_elem_ids.to_vec(),
+                gauss_coords,
+                strains,
+                stresses,
+            }
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: block_is_sym,
+            recovery,
             trial_state,
         })
     }
@@ -4260,6 +4820,7 @@ impl FemAssembler {
                     z1: z1.unwrap_or(-0.5 * thickness),
                     z2: z2.unwrap_or(0.5 * thickness),
                     z_offset,
+                    quad4_formulation: Quad4Formulation::Default,
                 };
                 Ok((sc, prop.material_id))
             }
@@ -4292,13 +4853,18 @@ impl FemAssembler {
                 let mut a_mat = [[0.0; 3]; 3];
                 let mut b_mat = [[0.0; 3]; 3];
                 let mut d_mat = [[0.0; 3]; 3];
-                let mut as_mat = [[0.0; 2]; 2];
+                let mut as_naive = [[0.0; 2]; 2];
                 let mut a_alpha = [0.0; 3];
                 let mut b_alpha = [0.0; 3];
                 let mut d_alpha = [0.0; 3];
                 let mut n_th_tref_offset = [0.0; 3];
                 let mut m_th_tref_offset = [0.0; 3];
                 const PCOMP_SHEAR_CORR: f64 = 5.0 / 6.0;
+
+                // Store per-ply (z_bot, z_top, Q_bar, Gs_bar) for exact Whitney-Pagano
+                // through-thickness transverse shear flexibility integration.
+                let mut ply_data: Vec<(f64, f64, [[f64; 3]; 3], [[f64; 2]; 2])> =
+                    Vec::with_capacity(full_plies.len());
 
                 for ply in &full_plies {
                     let z_bot = z_cur;
@@ -4326,9 +4892,10 @@ impl FemAssembler {
                     }
                     for i in 0..2 {
                         for j in 0..2 {
-                            as_mat[i][j] += PCOMP_SHEAR_CORR * dz * gs_bar[i][j];
+                            as_naive[i][j] += PCOMP_SHEAR_CORR * dz * gs_bar[i][j];
                         }
                     }
+                    ply_data.push((z_bot, z_top, q_bar, gs_bar));
 
                     let mat_spec = case.materials.get(&ply.material_id);
                     let alpha_local = mat_spec
@@ -4346,6 +4913,15 @@ impl FemAssembler {
                         m_th_tref_offset[i] += dz2 * ply_tref * q_alpha_bar[i];
                     }
                 }
+
+                // Exact Whitney-Pagano / NASTRAN PCOMP transverse shear stiffness A_s = S_s^{-1}.
+                // Integrates parabolic through-thickness shear stress distribution T(z) from ply
+                // bending stiffness Q_bar_k (about the neutral plane A^{-1} B) against ply shear
+                // compliance G_{s,k}^{-1} via exact 3-point Gauss-Legendre per ply (degree 4 exact).
+                // Reduces identically to (5/6) * G_s * t for any homogeneous plate and captures
+                // soft-core sandwich laminates and unsymmetric multi-ply layups accurately.
+                let as_mat = compute_whitney_pagano_shear(&a_mat, &b_mat, &d_mat, &ply_data)
+                    .unwrap_or(as_naive);
 
                 let a_scale = a_mat
                     .iter()
@@ -4404,6 +4980,7 @@ impl FemAssembler {
                     z1: z0_val,
                     z2: z0_val + total_t,
                     z_offset: *z_offset,
+                    quad4_formulation: Quad4Formulation::Default,
                 };
                 Ok((sc, primary_mid))
             }
@@ -4832,7 +5409,8 @@ impl FemAssembler {
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (mut base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        base_mat.quad4_formulation = block.quad4_formulation;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -4985,7 +5563,8 @@ impl FemAssembler {
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (mut base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        base_mat.quad4_formulation = block.quad4_formulation;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -5138,7 +5717,8 @@ impl FemAssembler {
         mut f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
-        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let (mut base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        base_mat.quad4_formulation = block.quad4_formulation;
         let model = self.resolve_material(mat_id)?;
         let num_elems = block.num_elems();
         let external_elem_ids = collect_external_ids(case, block);
@@ -5329,6 +5909,152 @@ fn mat3_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
+}
+
+#[inline]
+fn invert_3x3_sym(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let a = m[0][0];
+    let b = m[0][1];
+    let c = m[0][2];
+    let d = m[1][0];
+    let e = m[1][1];
+    let f = m[1][2];
+    let g = m[2][0];
+    let h = m[2][1];
+    let i = m[2][2];
+
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+    let scale = a.abs().max(e.abs()).max(i.abs());
+    if !det.is_finite() || scale <= 0.0 || det.abs() <= 1e-24 * scale * scale * scale {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let c10 = -(b * i - c * h);
+    let c11 = a * i - c * g;
+    let c12 = -(a * h - b * g);
+    let c20 = b * f - c * e;
+    let c21 = -(a * f - c * d);
+    let c22 = a * e - b * d;
+    Some([
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ])
+}
+
+#[inline]
+fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
+}
+
+/// Exact Whitney-Pagano / NASTRAN `PCOMP` 2×2 transverse shear stiffness matrix `A_s = S_s^{-1}`.
+///
+/// Integrates the equilibrium-consistent parabolic through-thickness shear stress distribution
+/// `R(z) = -∫_{z_0}^z Q_bar(s) (s I - A^{-1} B) (D^*)^{-1} ds` (with `D^* = D - B A^{-1} B`)
+/// against ply transverse shear compliance `G_{s,k}^{-1}` using exact 3-point Gauss-Legendre
+/// quadrature per ply (integrating degree-4 polynomials identically).
+///
+/// - Reduces identically to `(5/6) * G_s * t` for any homogeneous isotropic or rotated orthotropic plate.
+/// - Captures soft-core sandwich laminates (`A_s ≈ G_c d^2 / t_c`) and unsymmetric multi-ply layups.
+fn compute_whitney_pagano_shear(
+    a_mat: &[[f64; 3]; 3],
+    b_mat: &[[f64; 3]; 3],
+    d_mat: &[[f64; 3]; 3],
+    plies: &[(f64, f64, [[f64; 3]; 3], [[f64; 2]; 2])],
+) -> Option<[[f64; 2]; 2]> {
+    let inv_a = invert_3x3_sym(a_mat)?;
+    let a_inv_b = mat3_mul(&inv_a, b_mat);
+    let b_ainv_b = mat3_mul(b_mat, &a_inv_b);
+    let mut d_star = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            d_star[i][j] = d_mat[i][j] - b_ainv_b[i][j];
+        }
+    }
+    let inv_d = invert_3x3_sym(&d_star)?;
+    let a_inv_b_inv_d = mat3_mul(&a_inv_b, &inv_d);
+
+    const GL_X: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+    const GL_W: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+
+    let mut r_prev = [[0.0; 3]; 3];
+    let mut s_s = [[0.0; 2]; 2];
+
+    for &(z_bot, z_top, ref q_bar, ref gs_bar) in plies {
+        let det_gs = gs_bar[0][0] * gs_bar[1][1] - gs_bar[0][1] * gs_bar[1][0];
+        let gs_scale = gs_bar[0][0].abs().max(gs_bar[1][1].abs());
+        if !det_gs.is_finite() || gs_scale <= 0.0 || det_gs <= 1e-24 * gs_scale * gs_scale {
+            return None;
+        }
+        let inv_gs = [
+            [gs_bar[1][1] / det_gs, -gs_bar[0][1] / det_gs],
+            [-gs_bar[1][0] / det_gs, gs_bar[0][0] / det_gs],
+        ];
+        let m_k = mat3_mul(q_bar, &inv_d);
+        let n_k = mat3_mul(q_bar, &a_inv_b_inv_d);
+
+        let half = 0.5 * (z_top - z_bot);
+        let mid = 0.5 * (z_top + z_bot);
+        for (&xi, &wt) in GL_X.iter().zip(GL_W.iter()) {
+            let z = mid + half * xi;
+            let c1 = 0.5 * (z * z - z_bot * z_bot);
+            let c0 = z - z_bot;
+            // T(z) = [[R_{0,0}, R_{2,1}], [R_{2,0}, R_{1,1}]]
+            let t00 = r_prev[0][0] - (c1 * m_k[0][0] - c0 * n_k[0][0]);
+            let t01 = r_prev[2][1] - (c1 * m_k[2][1] - c0 * n_k[2][1]);
+            let t10 = r_prev[2][0] - (c1 * m_k[2][0] - c0 * n_k[2][0]);
+            let t11 = r_prev[1][1] - (c1 * m_k[1][1] - c0 * n_k[1][1]);
+            let t = [[t00, t01], [t10, t11]];
+
+            let mut inv_gs_t = [[0.0; 2]; 2];
+            for r in 0..2 {
+                for c in 0..2 {
+                    inv_gs_t[r][c] = inv_gs[r][0] * t[0][c] + inv_gs[r][1] * t[1][c];
+                }
+            }
+            let w_z = half * wt;
+            for i in 0..2 {
+                for j in 0..2 {
+                    s_s[i][j] += w_z * (t[0][i] * inv_gs_t[0][j] + t[1][i] * inv_gs_t[1][j]);
+                }
+            }
+        }
+
+        let c1_top = 0.5 * (z_top * z_top - z_bot * z_bot);
+        let c0_top = z_top - z_bot;
+        for i in 0..3 {
+            for j in 0..3 {
+                r_prev[i][j] -= c1_top * m_k[i][j] - c0_top * n_k[i][j];
+            }
+        }
+    }
+
+    let off = 0.5 * (s_s[0][1] + s_s[1][0]);
+    s_s[0][1] = off;
+    s_s[1][0] = off;
+    let det_s = s_s[0][0] * s_s[1][1] - s_s[0][1] * s_s[1][0];
+    let s_scale = s_s[0][0].abs().max(s_s[1][1].abs());
+    if !det_s.is_finite() || s_scale <= 0.0 || det_s <= 1e-24 * s_scale * s_scale {
+        return None;
+    }
+    let a_s = [
+        [s_s[1][1] / det_s, -s_s[0][1] / det_s],
+        [-s_s[1][0] / det_s, s_s[0][0] / det_s],
+    ];
+    if a_s[0][0] > 0.0 && a_s[1][1] > 0.0 && a_s.iter().flatten().all(|v| v.is_finite()) {
+        Some(a_s)
+    } else {
+        None
+    }
 }
 
 fn resolve_thermal_context<'a>(

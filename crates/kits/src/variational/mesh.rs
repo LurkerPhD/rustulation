@@ -310,6 +310,58 @@ impl Solid3DFormulation {
     }
 }
 
+/// Element formulation controlling 4-node quadrilateral shell (`Quad4`) membrane and transverse
+/// shear behavior (mapped from NASTRAN `PARAM,QUAD4TYP`).
+///
+/// Carried per `ElementBlock` with `#[serde(default)]` for full backward compatibility
+/// with existing serialized `CaseIR` JSON payloads. Non-`Quad4` element blocks ignore this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quad4Formulation {
+    /// Default MSC NASTRAN `CQUAD4`: Taylor-corrected 4-DOF QM6 incompatible membrane modes
+    /// + MITC4 covariant transverse shear with MacNeal (1978) residual bending flexibility (RBF).
+    #[default]
+    Default,
+    /// Bathe & Dvorkin (1985) pure MITC4 (`PARAM,QUAD4TYP,MITC4`): bilinear isoparametric Q4
+    /// membrane + pure MITC4 transverse shear (no QM6, no RBF).
+    Mitc4,
+    /// Ko, Lee & Bathe (2017) MITC4+ (`PARAM,QUAD4TYP,MITC4+`): bilinear isoparametric Q4
+    /// membrane + pure MITC4 transverse shear (no QM6, no RBF).
+    Mitc4Plus,
+    /// MYSTRAN `MIN4` (`PARAM,QUAD4TYP,MIN4`): selective-reduced-shear `QMEM1` membrane
+    /// + MITC4 transverse shear with MacNeal (1978) residual bending flexibility.
+    Min4,
+    /// MYSTRAN `MIN4T` (`PARAM,QUAD4TYP,MIN4T`): selective-reduced-shear `QMEM1` membrane
+    /// + MITC4 transverse shear with MacNeal (1978) residual bending flexibility.
+    Min4T,
+}
+
+impl Quad4Formulation {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// Returns `true` when Taylor-corrected 4-DOF QM6 incompatible membrane modes are enabled.
+    #[inline]
+    pub fn uses_qm6(self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// Returns `true` when Hughes / MYSTRAN `QMEM1` selective reduced membrane shear (`B_bar_xy`)
+    /// is used instead of full 2×2 membrane shear integration.
+    #[inline]
+    pub fn uses_sri_shear(self) -> bool {
+        matches!(self, Self::Min4 | Self::Min4T)
+    }
+
+    /// Returns `true` when MacNeal (1978) residual bending flexibility (RBF) is added to
+    /// transverse shear compliance `C_s = D_s^{-1} + F_RBF`.
+    #[inline]
+    pub fn uses_rbf(self) -> bool {
+        false
+    }
+}
+
 /// Per-element 1D structural member orientation, end pin releases, and rigid end offsets
 /// (for `CellType::Line2` `CBAR` / `CBEAM` elements).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -367,9 +419,12 @@ pub struct ElementBlock {
     pub elem_ids: Vec<ElemId>,
     /// Flat row-major connectivity of length `elem_ids.len() * cell_type.num_nodes()`.
     pub connectivity: Vec<NodeId>,
-    /// 3D solid element formulation (used for `Hex8` blocks; defaults to `Standard`).
+    /// 3D solid element formulation (used for `Hex8` and `Wedge6` blocks; defaults to `Standard`).
     #[serde(default, skip_serializing_if = "Solid3DFormulation::is_default")]
     pub solid3d_formulation: Solid3DFormulation,
+    /// 4-node shell element formulation (used for `Quad4` blocks; defaults to MSC `CQUAD4`).
+    #[serde(default, skip_serializing_if = "Quad4Formulation::is_default")]
+    pub quad4_formulation: Quad4Formulation,
     /// Optional per-element 1D orientation/release/offset metadata for `CellType::Line2` blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line2_aux: Vec<Line2ElementAux>,
@@ -389,6 +444,7 @@ impl ElementBlock {
             elem_ids: Vec::new(),
             connectivity: Vec::new(),
             solid3d_formulation: Solid3DFormulation::Standard,
+            quad4_formulation: Quad4Formulation::Default,
             line2_aux: Vec::new(),
             shell_mat_orient: Vec::new(),
             material_frame_id: None,

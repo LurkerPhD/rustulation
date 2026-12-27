@@ -26,7 +26,7 @@ use plugin_fem::{
 use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_solvers::{
     AutoSpcPass, ComplexHarmonicSweep, ComplexSolverConfig, EigenConfig, EigenNormalization,
-    EigenSolution, EigenWindow, EliminationConstraintPass, EquilibrationScalingPass,
+    EigenSolution, EigenTarget, EigenWindow, EliminationConstraintPass, EquilibrationScalingPass,
     ExpandSymmetryPass, FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver,
     LagrangeConstraintPass, LocalFrameRotationPass, PenaltyConstraintPass, ReorderingPass,
     ShiftInvertLanczosSolver, SpcEliminationPass,
@@ -2649,7 +2649,26 @@ impl WorkflowOperator for SolverEigenOperator {
                 eigen_cfg.deterministic = det;
                 eigen_cfg.thread_budget = eff_threads;
 
-                solver.solve_buckling(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
+                // In SOL 105 linear buckling, when no negative lower bound V1 is specified
+                // (V1 blank or V1 >= 0) and V2 is not negative, prioritize positive compressive
+                // buckling load factors λ > 0 first (matching NASTRAN/MYSTRAN EIGRL/EIGB
+                // conventions on symmetric ±λ problems such as lateral-torsional buckling),
+                // falling back to SmallestMagnitude only if the structure has no positive modes.
+                let prefer_positive = v1.map_or(true, |lo| lo >= 0.0)
+                    && v2.map_or(true, |hi| hi > 0.0)
+                    && shift.map_or(true, |s| s >= 0.0);
+                if prefer_positive {
+                    let mut pos_cfg = eigen_cfg.clone().with_target(EigenTarget::SmallestPositive);
+                    pos_cfg.require_convergence = false;
+                    match solver.solve_buckling(&alg.reduced.matrix, reduced_b, &pos_cfg) {
+                        Ok(pos_sol) if !pos_sol.modes.is_empty() && pos_sol.stats.converged => {
+                            pos_sol
+                        }
+                        _ => solver.solve_buckling(&alg.reduced.matrix, reduced_b, &eigen_cfg)?,
+                    }
+                } else {
+                    solver.solve_buckling(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
+                }
             }
             other => {
                 return Err(control_error(

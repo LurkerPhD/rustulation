@@ -31,7 +31,7 @@ use plugin_fem::{ExtraNeumannLoads, FemAssembler, FemAssemblyConfig};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
 use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
-    AutoSpcPass, EigenConfig, EigenNormalization, EigenStats, EigenWindow,
+    AutoSpcPass, EigenConfig, EigenNormalization, EigenStats, EigenTarget, EigenWindow,
     EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass, FaerLltConfig,
     FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
     JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver, KrystPcgConfig, KrystPcgSolver,
@@ -3174,7 +3174,19 @@ pub fn run_sol105(
         eigen_cfg.thread_budget = eff_threads;
 
         let solver = ShiftInvertLanczosSolver::new();
-        let sol = solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?;
+        let prefer_positive = v1.map_or(true, |lo| lo >= 0.0)
+            && v2.map_or(true, |hi| hi > 0.0)
+            && config.shift.map_or(true, |s| s >= 0.0);
+        let sol = if prefer_positive {
+            let mut pos_cfg = eigen_cfg.clone().with_target(EigenTarget::SmallestPositive);
+            pos_cfg.require_convergence = false;
+            match solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &pos_cfg) {
+                Ok(pos_sol) if !pos_sol.modes.is_empty() && pos_sol.stats.converged => pos_sol,
+                _ => solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?,
+            }
+        } else {
+            solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?
+        };
 
         let mut recovered_modes = Vec::with_capacity(sol.modes.len());
         for (idx, m) in sol.modes.into_iter().enumerate() {

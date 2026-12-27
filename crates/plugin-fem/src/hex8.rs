@@ -451,7 +451,7 @@ pub fn hex8_enhanced_strain_at<const M: usize>(
 
 /// Solves a small dense `M x M` linear system `A * X = B` with `NRHS` right-hand-side columns
 /// via Gaussian elimination with partial pivoting.
-fn solve_dense_multi<const M: usize, const NRHS: usize>(
+pub(crate) fn solve_dense_multi<const M: usize, const NRHS: usize>(
     a_in: &[[f64; M]; M],
     b_in: &[[f64; NRHS]; M],
 ) -> KernelResult<[[f64; NRHS]; M]> {

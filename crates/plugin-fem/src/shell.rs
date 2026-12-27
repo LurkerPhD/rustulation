@@ -23,7 +23,9 @@ use kits::continuum::{
     EngineeringStrain, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{ElemId, FrameId, LocalFrame, ShellMaterialOrientation, ShellThermalLoad};
+use kits::variational::{
+    ElemId, FrameId, LocalFrame, Quad4Formulation, ShellMaterialOrientation, ShellThermalLoad,
+};
 
 use crate::quad4::{quad4_shape, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS};
 use crate::quad8::{quad8_shape, QUAD8_GAUSS_POINTS, QUAD8_GAUSS_WEIGHTS};
@@ -168,6 +170,8 @@ pub struct ShellConstitutive {
     pub z2: f64,
     /// Mid-surface normal offset `ZOFFS` along `+e3` (default `0.0`).
     pub z_offset: f64,
+    /// 4-node quadrilateral shell formulation (`PARAM,QUAD4TYP`, ignored by `Tri3`/`Quad8`).
+    pub quad4_formulation: Quad4Formulation,
 }
 
 impl ShellConstitutive {
@@ -249,6 +253,7 @@ impl ShellConstitutive {
             z1: self.z1,
             z2: self.z2,
             z_offset: self.z_offset,
+            quad4_formulation: self.quad4_formulation,
         }
     }
 
@@ -288,12 +293,13 @@ impl ShellConstitutive {
     }
     /// Drilling penalty coefficient `α_d` (energy per unit area per rad^2).
     ///
-    /// Uses MSC NASTRAN / Hughes-Brezzi scaling `k6rot * 1e-6 * G_ref * T` when membrane stiffness
-    /// and `k6rot > 0` are active; zero when `k6rot == 0` or membrane is disabled.
+    /// Uses Hughes-Brezzi scaling `k6rot * 1e-4 * G_ref * T` when membrane stiffness
+    /// and `k6rot > 0` are active (`0.01 * G_ref * T` at default `K6ROT=100`); zero when
+    /// `k6rot == 0` or membrane is disabled.
     #[inline]
     pub fn drilling_alpha(&self) -> f64 {
         if self.has_membrane && self.k6rot > 0.0 && self.g_ref > 0.0 {
-            self.k6rot * 1e-3 * self.g_ref * self.thickness
+            self.k6rot * 1e-4 * self.g_ref * self.thickness
         } else {
             0.0
         }
@@ -333,6 +339,35 @@ pub struct ShellElemThermal<const N: usize> {
     pub t_init_nodes: Option<[f64; N]>,
     /// Optional `TEMPP1` element-level `(T_avg, T_prime)` override.
     pub tempp1: Option<ShellThermalLoad>,
+}
+
+impl<const N: usize> ShellElemThermal<N> {
+    /// Resolves NASTRAN element-average temperature `(T_avg, T_init_avg, T_prime)` for shell
+    /// elements: uses `TEMPP1` when provided, otherwise averages corner/nodal `TEMP` cards
+    /// `(1/N) Σ T_a` per the MSC NASTRAN / MYSTRAN shell thermal load specification.
+    #[inline]
+    pub(crate) fn element_thermal(&self) -> Option<(f64, Option<f64>, f64)> {
+        let inv_n = 1.0 / (N as f64);
+        let (t_val, t_prime) = if let Some(tp1) = self.tempp1 {
+            (tp1.t_avg, tp1.t_prime)
+        } else if let Some(tn) = self.t_nodes {
+            let mut sum = 0.0;
+            for a in 0..N {
+                sum += tn[a];
+            }
+            (sum * inv_n, 0.0)
+        } else {
+            return None;
+        };
+        let t_init = self.t_init_nodes.map(|tin| {
+            let mut sum = 0.0;
+            for a in 0..N {
+                sum += tin[a];
+            }
+            sum * inv_n
+        });
+        Some((t_val, t_init, t_prime))
+    }
 }
 
 /// Computes the angle `theta_rad` (CCW about element `+e3` from element local x-axis `e1` to
@@ -654,15 +689,375 @@ fn mitc4_tying_rows(xy: &[[f64; 2]; 4]) -> [[f64; 24]; 4] {
     rows
 }
 
-/// Computes the symmetric 24×24 global stiffness matrix for a 3D `Quad4` MITC4 shell element.
+/// Taylor-corrected 4-DOF QM6 incompatible membrane modes (`1 - ξ²`, `1 - η²` for local `u, v`)
+/// evaluated at all 4 Gauss points using center Jacobian `J_0` scaled by `det(J_0)/det(J(ξ,η))`
+/// so `∫ B_α^T σ_const dA = 0` identically on arbitrarily distorted quadrilaterals.
+struct Quad4Qm6Data {
+    /// `B_α` at each of the 4 Gauss points (`3 × 4` strain-displacement for `[α_u1, α_u2, α_v1, α_v2]`).
+    ba: [[[f64; 4]; 3]; 4],
+    /// Coupling matrix `K_{uα} = ∫ (B_m^T D_m + B_b^T D_{mb}^T) B_α dA` (`24 × 4`).
+    k_ua: [[f64; 4]; 24],
+    /// Symmetric positive-definite internal stiffness `K_{αα} = ∫ B_α^T D_m B_α dA` (`4 × 4`).
+    k_aa: [[f64; 4]; 4],
+}
+
+/// Builds QM6 incompatible membrane matrices `(B_α, K_{uα}, K_{αα})` for a `Quad4` shell element.
+/// Returns `None` when QM6 is disabled by `Quad4Formulation`, membrane stiffness is inactive,
+/// or `J_0` is degenerate.
+fn quad4_qm6_data(geom: &Quad4ShellGeometry, mat: &ShellConstitutive) -> Option<Quad4Qm6Data> {
+    if !mat.has_membrane || !mat.quad4_formulation.uses_qm6() {
+        return None;
+    }
+    let s0 = quad4_shape(0.0, 0.0);
+    let (det_j0, inv_j0) = jacobian_2d(&s0.dn_dxi, &s0.dn_deta, &geom.local_xy);
+    if !det_j0.is_finite() || det_j0 <= DEGENERATE_SHELL_TOL {
+        return None;
+    }
+
+    let mut ba = [[[0.0; 4]; 3]; 4];
+    let mut k_ua = [[0.0; 4]; 24];
+    let mut k_aa = [[0.0; 4]; 4];
+
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
+        let scale = det_j0 / det_j;
+
+        // Taylor patch-test consistent derivatives of M_1 = 1 - ξ² (d/dξ = -2ξ), M_2 = 1 - η² (d/dη = -2η)
+        let dm1_dx = scale * (inv_j0[0][0] * (-2.0 * xi));
+        let dm1_dy = scale * (inv_j0[1][0] * (-2.0 * xi));
+        let dm2_dx = scale * (inv_j0[0][1] * (-2.0 * eta));
+        let dm2_dy = scale * (inv_j0[1][1] * (-2.0 * eta));
+
+        // Columns: [α_u1, α_u2, α_v1, α_v2]
+        let b_a = [
+            [dm1_dx, dm2_dx, 0.0, 0.0],
+            [0.0, 0.0, dm1_dy, dm2_dy],
+            [dm1_dy, dm2_dy, dm1_dx, dm2_dx],
+        ];
+        ba[gp] = b_a;
+
+        // D_m * B_α (3×4)
+        let mut dm_ba = [[0.0; 4]; 3];
+        for r in 0..3 {
+            for m in 0..4 {
+                dm_ba[r][m] = w
+                    * (mat.d_m[r][0] * b_a[0][m]
+                        + mat.d_m[r][1] * b_a[1][m]
+                        + mat.d_m[r][2] * b_a[2][m]);
+            }
+        }
+        // D_{mb}^T * B_α (3×4) when membrane-bending coupling is present
+        let mut dmb_ba = [[0.0; 4]; 3];
+        if mat.has_coupling {
+            for r in 0..3 {
+                for m in 0..4 {
+                    dmb_ba[r][m] = w
+                        * (mat.d_mb[0][r] * b_a[0][m]
+                            + mat.d_mb[1][r] * b_a[1][m]
+                            + mat.d_mb[2][r] * b_a[2][m]);
+                }
+            }
+        }
+
+        // Accumulate K_{αα} = Σ w B_α^T D_m B_α
+        for i in 0..4 {
+            for j in 0..4 {
+                k_aa[i][j] += b_a[0][i] * dm_ba[0][j]
+                    + b_a[1][i] * dm_ba[1][j]
+                    + b_a[2][i] * dm_ba[2][j];
+            }
+        }
+
+        // Accumulate K_{uα} = Σ w (B_m^T D_m B_α + B_b^T D_{mb}^T B_α)
+        for a in 0..4 {
+            let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+            let c = 6 * a;
+            for m in 0..4 {
+                k_ua[c][m] += dn_dx * dm_ba[0][m] + dn_dy * dm_ba[2][m];
+                k_ua[c + 1][m] += dn_dy * dm_ba[1][m] + dn_dx * dm_ba[2][m];
+                if mat.has_coupling {
+                    k_ua[c + 3][m] += -dn_dy * dmb_ba[1][m] - dn_dx * dmb_ba[2][m];
+                    k_ua[c + 4][m] += dn_dx * dmb_ba[0][m] + dn_dy * dmb_ba[2][m];
+                }
+            }
+        }
+    }
+
+    // Symmetrize K_{αα}
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let avg = 0.5 * (k_aa[i][j] + k_aa[j][i]);
+            k_aa[i][j] = avg;
+            k_aa[j][i] = avg;
+        }
+    }
+
+    Some(Quad4Qm6Data { ba, k_ua, k_aa })
+}
+
+/// Solves a small symmetric/general `N × N` system `A X = B` with diagonal equilibration
+/// (`D^{-1/2} A D^{-1/2}`) and partial pivoting so extreme orthotropy (`E/G = 1e12`) retains
+/// full floating-point precision. Returns `None` if `A` is singular.
+fn solve_equilibrated_small<const N: usize, const NRHS: usize>(
+    a_in: &[[f64; N]; N],
+    b_in: &[[f64; NRHS]; N],
+) -> Option<[[f64; NRHS]; N]> {
+    let mut scale = [1.0; N];
+    for i in 0..N {
+        let d = a_in[i][i].abs();
+        if !d.is_finite() || d <= 0.0 {
+            let row_max = a_in[i].iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if !row_max.is_finite() || row_max <= 1e-30 {
+                return None;
+            }
+            scale[i] = 1.0 / row_max.sqrt();
+        } else {
+            scale[i] = 1.0 / d.sqrt();
+        }
+    }
+
+    let mut a = [[0.0; N]; N];
+    let mut b = [[0.0; NRHS]; N];
+    let mut max_a = 0.0_f64;
+    for i in 0..N {
+        for j in 0..N {
+            let v = a_in[i][j] * scale[i] * scale[j];
+            if !v.is_finite() {
+                return None;
+            }
+            a[i][j] = v;
+            max_a = max_a.max(v.abs());
+        }
+        for c in 0..NRHS {
+            b[i][c] = b_in[i][c] * scale[i];
+        }
+    }
+    let piv_tol = 1e-13 * max_a.max(1.0);
+
+    for k in 0..N {
+        let mut piv_row = k;
+        let mut piv_abs = a[k][k].abs();
+        for i in (k + 1)..N {
+            let v = a[i][k].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_row = i;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs <= piv_tol {
+            return None;
+        }
+        if piv_row != k {
+            a.swap(k, piv_row);
+            b.swap(k, piv_row);
+        }
+        let inv_piv = 1.0 / a[k][k];
+        for i in (k + 1)..N {
+            let factor = a[i][k] * inv_piv;
+            if factor == 0.0 {
+                continue;
+            }
+            a[i][k] = 0.0;
+            for j in (k + 1)..N {
+                a[i][j] -= factor * a[k][j];
+            }
+            for c in 0..NRHS {
+                b[i][c] -= factor * b[k][c];
+            }
+        }
+    }
+
+    let mut x = [[0.0; NRHS]; N];
+    for i in (0..N).rev() {
+        let inv_diag = 1.0 / a[i][i];
+        for c in 0..NRHS {
+            let mut sum = b[i][c];
+            for j in (i + 1)..N {
+                sum -= a[i][j] * x[j][c];
+            }
+            let val = sum * inv_diag;
+            if !val.is_finite() {
+                return None;
+            }
+            x[i][c] = val;
+        }
+    }
+
+    for i in 0..N {
+        for c in 0..NRHS {
+            x[i][c] *= scale[i];
+        }
+    }
+    Some(x)
+}
+
+/// Evaluates the 4 QM6 incompatible membrane strain additions `B_α(gp) * α` at all 4 Gauss points
+/// for a `Quad4` shell element given local reference-plane displacements `u_loc` (after rigid-link
+/// offset projection) and optional thermal load. Used by stress recovery and geometric stiffness.
+pub(crate) fn quad4_qm6_gauss_strain_additions(
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+    u_loc: &[f64; 24],
+    thermal: Option<&ShellElemThermal<4>>,
+) -> [[f64; 3]; 4] {
+    let Some(qm6) = quad4_qm6_data(geom, mat) else {
+        return [[0.0; 3]; 4];
+    };
+
+    // rhs = f_th_α - K_{uα}^T u_loc
+    let mut rhs = [[0.0; 1]; 4];
+    for m in 0..4 {
+        let mut ku_u = 0.0;
+        for i in 0..24 {
+            ku_u += qm6.k_ua[i][m] * u_loc[i];
+        }
+        rhs[m][0] = -ku_u;
+    }
+
+    if let Some(th) = thermal {
+        if mat.has_thermal_expansion() {
+            if let Some((t_val, t_init, t_prime)) = th.element_thermal() {
+                let (n_th, _) = mat.thermal_resultants(t_val, t_init, t_prime);
+                for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+                    let s = quad4_shape(xi, eta);
+                    let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+                    let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
+                    let b_a = &qm6.ba[gp];
+                    for m in 0..4 {
+                        rhs[m][0] += w
+                            * (b_a[0][m] * n_th[0]
+                                + b_a[1][m] * n_th[1]
+                                + b_a[2][m] * n_th[2]);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(alpha_col) = solve_equilibrated_small::<4, 1>(&qm6.k_aa, &rhs) else {
+        return [[0.0; 3]; 4];
+    };
+    let alpha = [
+        alpha_col[0][0],
+        alpha_col[1][0],
+        alpha_col[2][0],
+        alpha_col[3][0],
+    ];
+
+    let mut out = [[0.0; 3]; 4];
+    for gp in 0..4 {
+        let b_a = &qm6.ba[gp];
+        for r in 0..3 {
+            out[gp][r] = b_a[r][0] * alpha[0]
+                + b_a[r][1] * alpha[1]
+                + b_a[r][2] * alpha[2]
+                + b_a[r][3] * alpha[3];
+        }
+    }
+    out
+}
+
+/// Area-averaged in-plane shear strain-displacement row `\bar{B}_{m,2} = (1/A) ∫ B_{m,2} dA`
+/// for `Quad4Formulation::Min4` / `Min4T` (`QMEM1` selective reduced membrane shear).
+/// Preserves exact constant-strain patch test and 6 zero-energy rigid-body modes on distorted quads.
+pub(crate) fn quad4_sri_shear_row(geom: &Quad4ShellGeometry) -> [f64; 24] {
+    let mut row = [0.0; 24];
+    let inv_area = 1.0 / geom.area;
+    for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+        let s = quad4_shape(xi, eta);
+        let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
+        let w = det_j * QUAD4_GAUSS_WEIGHTS[gp] * inv_area;
+        for a in 0..4 {
+            let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+            let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
+            let c = 6 * a;
+            row[c] += w * dn_dy;
+            row[c + 1] += w * dn_dx;
+        }
+    }
+    row
+}
+
+/// Effective 2×2 transverse shear stiffness for a `Quad4` shell element, optionally augmented
+/// with frame-invariant MacNeal (1978) residual bending flexibility (RBF) when enabled by
+/// `mat.quad4_formulation`.
+///
+/// `C_{s,eff} = D_s^{-1} + (L_ξ^2 / (12 D_{b,ξ})) t_ξ t_ξ^T + (L_η^2 / (12 D_{b,η})) t_η t_η^T`,
+/// `D_{s,eff} = C_{s,eff}^{-1}`.
+/// Preserves exact constant-curvature Kirchhoff patch test (`γ ≡ 0`), 6 zero-energy rigid-body
+/// modes, and `O(h^2)` convergence to Mindlin-Reissner theory while eliminating 1-element
+/// clamped-guided / cantilever bending locking.
+fn effective_quad4_ds(geom: &Quad4ShellGeometry, mat: &ShellConstitutive) -> [[f64; 2]; 2] {
+    let ds = mat.effective_mindlin_ds(geom.area);
+    if !mat.has_bending || !mat.quad4_formulation.uses_rbf() {
+        return ds;
+    }
+    let det_ds = ds[0][0] * ds[1][1] - ds[0][1] * ds[1][0];
+    if !det_ds.is_finite() || det_ds <= 1e-30 {
+        return ds;
+    }
+    let mut cs = [
+        [ds[1][1] / det_ds, -ds[0][1] / det_ds],
+        [-ds[1][0] / det_ds, ds[0][0] / det_ds],
+    ];
+    let xy = &geom.local_xy;
+    let a_xi = [
+        0.5 * ((xy[1][0] + xy[2][0]) - (xy[0][0] + xy[3][0])),
+        0.5 * ((xy[1][1] + xy[2][1]) - (xy[0][1] + xy[3][1])),
+    ];
+    let a_eta = [
+        0.5 * ((xy[2][0] + xy[3][0]) - (xy[0][0] + xy[1][0])),
+        0.5 * ((xy[2][1] + xy[3][1]) - (xy[0][1] + xy[1][1])),
+    ];
+    for span in [a_xi, a_eta] {
+        let l2 = span[0] * span[0] + span[1] * span[1];
+        if l2 <= 1e-30 {
+            continue;
+        }
+        let l = l2.sqrt();
+        let c = span[0] / l;
+        let s = span[1] / l;
+        let q = [c * c, s * s, 2.0 * c * s];
+        let mut db_dir = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                db_dir += q[i] * mat.d_b[i][j] * q[j];
+            }
+        }
+        if db_dir > 1e-30 {
+            let f_rbf = l2 / (12.0 * db_dir);
+            cs[0][0] += f_rbf * c * c;
+            cs[0][1] += f_rbf * c * s;
+            cs[1][0] += f_rbf * c * s;
+            cs[1][1] += f_rbf * s * s;
+        }
+    }
+    let det_cs = cs[0][0] * cs[1][1] - cs[0][1] * cs[1][0];
+    if !det_cs.is_finite() || det_cs <= 1e-30 {
+        return ds;
+    }
+    [
+        [cs[1][1] / det_cs, -cs[0][1] / det_cs],
+        [-cs[1][0] / det_cs, cs[0][0] / det_cs],
+    ]
+}
+
+/// Computes the symmetric 24×24 global stiffness matrix for a 3D `Quad4` shell element.
 pub fn quad4_shell_stiffness(
     geom: &Quad4ShellGeometry,
     mat: &ShellConstitutive,
 ) -> [[f64; 24]; 24] {
     let mut k_loc = [[0.0; 24]; 24];
     let tying = mitc4_tying_rows(&geom.local_xy);
-    let ds = mat.effective_mindlin_ds(geom.area);
+    let ds = effective_quad4_ds(geom, mat);
     let alpha_d = mat.drilling_alpha();
+    let sri_shear = mat
+        .quad4_formulation
+        .uses_sri_shear()
+        .then(|| quad4_sri_shear_row(geom));
 
     for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
         let s = quad4_shape(xi, eta);
@@ -676,7 +1071,7 @@ pub fn quad4_shell_stiffness(
             dn_dy[a] = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
         }
 
-        // 1. Membrane (2×2 plane stress)
+        // 1. Membrane (2×2 plane stress, with optional B-bar selective reduced shear for MIN4)
         let mut bm = [[0.0; 24]; 3];
         if mat.has_membrane || mat.has_coupling {
             for a in 0..4 {
@@ -685,6 +1080,9 @@ pub fn quad4_shell_stiffness(
                 bm[1][c + 1] = dn_dy[a];
                 bm[2][c] = dn_dy[a];
                 bm[2][c + 1] = dn_dx[a];
+            }
+            if let Some(ref bar_xy) = sri_shear {
+                bm[2] = *bar_xy;
             }
             if mat.has_membrane {
                 add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, w);
@@ -737,6 +1135,31 @@ pub fn quad4_shell_stiffness(
         }
     }
 
+    // 1b. Static condensation of Taylor-corrected 4-DOF QM6 incompatible membrane modes:
+    // K_loc <- K_loc - K_{uα} K_{αα}^{-1} K_{uα}^T
+    if let Some(qm6) = quad4_qm6_data(geom, mat) {
+        let mut k_au = [[0.0; 24]; 4];
+        for m in 0..4 {
+            for i in 0..24 {
+                k_au[m][i] = qm6.k_ua[i][m];
+            }
+        }
+        if let Some(x) = solve_equilibrated_small::<4, 24>(&qm6.k_aa, &k_au) {
+            for i in 0..24 {
+                for j in i..24 {
+                    let sub = qm6.k_ua[i][0] * x[0][j]
+                        + qm6.k_ua[i][1] * x[1][j]
+                        + qm6.k_ua[i][2] * x[2][j]
+                        + qm6.k_ua[i][3] * x[3][j];
+                    k_loc[i][j] -= sub;
+                    if i != j {
+                        k_loc[j][i] = k_loc[i][j];
+                    }
+                }
+            }
+        }
+    }
+
     // 4b. Hughes-Brezzi 1-point reduced relative drilling penalty at element center (0, 0):
     // α_d * A * (θ_z_avg - ω_z(0, 0))^2 — zero membrane locking, exact 6 RBMs, prevents curved-shell hinges.
     if alpha_d > 0.0 {
@@ -766,6 +1189,7 @@ pub fn quad4_shell_stiffness(
 }
 
 /// Consistent 24-DOF global thermal load vector `f_th = ∫ (B_m^T N_th + B_b^T M_th) dA`
+/// statically condensed with QM6 incompatible membrane modes (`f_th - K_{uα} K_{αα}^{-1} f_{th,α}`)
 /// for a `Quad4` shell element.
 pub fn quad4_shell_thermal_loads(
     geom: &Quad4ShellGeometry,
@@ -775,43 +1199,55 @@ pub fn quad4_shell_thermal_loads(
     if !mat.has_thermal_expansion() {
         return [0.0; 24];
     }
+    let Some((t_val, t_init, t_prime)) = thermal.element_thermal() else {
+        return [0.0; 24];
+    };
+    let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
+    let qm6 = quad4_qm6_data(geom, mat);
+    let sri_shear = mat
+        .quad4_formulation
+        .uses_sri_shear()
+        .then(|| quad4_sri_shear_row(geom));
     let mut f_loc = [0.0; 24];
+    let mut f_a = [[0.0; 1]; 4];
     for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
         let s = quad4_shape(xi, eta);
         let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
         let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
-
-        let (t_val, t_prime) = if let Some(tp1) = thermal.tempp1 {
-            (tp1.t_avg, tp1.t_prime)
-        } else if let Some(tn) = thermal.t_nodes {
-            let mut tv = 0.0;
-            for a in 0..4 {
-                tv += s.n[a] * tn[a];
-            }
-            (tv, 0.0)
-        } else {
-            continue;
-        };
-        let t_init = thermal.t_init_nodes.map(|tin| {
-            let mut ti = 0.0;
-            for a in 0..4 {
-                ti += s.n[a] * tin[a];
-            }
-            ti
-        });
-        let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
 
         for a in 0..4 {
             let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
             let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
             let c = 6 * a;
             if mat.has_membrane || mat.has_coupling {
-                f_loc[c] += w * (dn_dx * n_th[0] + dn_dy * n_th[2]);
-                f_loc[c + 1] += w * (dn_dy * n_th[1] + dn_dx * n_th[2]);
+                if let Some(ref bar_xy) = sri_shear {
+                    f_loc[c] += w * (dn_dx * n_th[0] + bar_xy[c] * n_th[2]);
+                    f_loc[c + 1] += w * (dn_dy * n_th[1] + bar_xy[c + 1] * n_th[2]);
+                } else {
+                    f_loc[c] += w * (dn_dx * n_th[0] + dn_dy * n_th[2]);
+                    f_loc[c + 1] += w * (dn_dy * n_th[1] + dn_dx * n_th[2]);
+                }
             }
             if mat.has_bending || mat.has_coupling {
                 f_loc[c + 3] += w * (-dn_dy * m_th[1] - dn_dx * m_th[2]);
                 f_loc[c + 4] += w * (dn_dx * m_th[0] + dn_dy * m_th[2]);
+            }
+        }
+        if let Some(ref q) = qm6 {
+            let b_a = &q.ba[gp];
+            for m in 0..4 {
+                f_a[m][0] += w * (b_a[0][m] * n_th[0] + b_a[1][m] * n_th[1] + b_a[2][m] * n_th[2]);
+            }
+        }
+    }
+
+    if let Some(ref q) = qm6 {
+        if let Some(alpha_th) = solve_equilibrated_small::<4, 1>(&q.k_aa, &f_a) {
+            for i in 0..24 {
+                f_loc[i] -= q.k_ua[i][0] * alpha_th[0][0]
+                    + q.k_ua[i][1] * alpha_th[1][0]
+                    + q.k_ua[i][2] * alpha_th[2][0]
+                    + q.k_ua[i][3] * alpha_th[3][0];
             }
         }
     }
@@ -862,6 +1298,16 @@ pub fn quad4_shell_recover_with_thermal(
     let mut gp_coords = [[0.0; 3]; 4];
     let mut strains = [EngineeringStrain::ZERO; 4];
     let mut stresses = [Stress::ZERO; 4];
+    let qm6_eps = quad4_qm6_gauss_strain_additions(geom, mat, &u_loc, thermal);
+    let sri_gamma_xy = mat.quad4_formulation.uses_sri_shear().then(|| {
+        let row = quad4_sri_shear_row(geom);
+        let mut g = 0.0;
+        for i in 0..24 {
+            g += row[i] * u_loc[i];
+        }
+        g
+    });
+    let pt_thermal = thermal.and_then(|th| th.element_thermal());
 
     for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
         let s = quad4_shape(xi, eta);
@@ -869,7 +1315,7 @@ pub fn quad4_shell_recover_with_thermal(
 
         let mut x_loc = 0.0;
         let mut y_loc = 0.0;
-        let mut eps_m = [0.0; 3];
+        let mut eps_m = qm6_eps[gp];
         let mut kappa = [0.0; 3];
 
         for a in 0..4 {
@@ -889,6 +1335,9 @@ pub fn quad4_shell_recover_with_thermal(
             kappa[1] -= dn_dy * rx;
             kappa[2] += dn_dy * ry - dn_dx * rx;
         }
+        if let Some(g_bar) = sri_gamma_xy {
+            eps_m[2] = g_bar;
+        }
 
         let g_pt = geom.frame.local_to_global_vec([x_loc, y_loc, mat.z_offset]);
         gp_coords[gp] = [
@@ -896,27 +1345,6 @@ pub fn quad4_shell_recover_with_thermal(
             geom.frame.origin[1] + g_pt[1],
             geom.frame.origin[2] + g_pt[2],
         ];
-        let pt_thermal = thermal.and_then(|th| {
-            let (tv, tp) = if let Some(tp1) = th.tempp1 {
-                (tp1.t_avg, tp1.t_prime)
-            } else if let Some(tn) = th.t_nodes {
-                let mut v = 0.0;
-                for a in 0..4 {
-                    v += s.n[a] * tn[a];
-                }
-                (v, 0.0)
-            } else {
-                return None;
-            };
-            let ti = th.t_init_nodes.map(|tin| {
-                let mut v = 0.0;
-                for a in 0..4 {
-                    v += s.n[a] * tin[a];
-                }
-                v
-            });
-            Some((tv, ti, tp))
-        });
         let (eps_g, sig_g) =
             recover_shell_fiber_stress(&geom.frame, mat, eps_m, kappa, pt_thermal);
         strains[gp] = eps_g;
@@ -1002,11 +1430,19 @@ pub fn quad4_shell_surface_traction(
 // ============================================================================
 
 /// Builds the 6-node quadratic rotation interpolation coefficients `(bx_coeff, by_coeff)`
-/// for DKT (Batoz, Bathe & Ho 1980) / DST (Batoz & Lardeur 1989).
+/// for DKT (Batoz, Bathe & Ho 1980) / directional anisotropic DST (Batoz & Lardeur 1989).
 ///
 /// The 9 bending DOFs are ordered `[w0, rx0, ry0, w1, rx1, ry1, w2, rx2, ry2]`, where
 /// `β_x = +θ_y` and `β_y = -θ_x`.
 /// Indices `0..3` are vertices `0, 1, 2`; indices `3, 4, 5` are edge midpoints `0-1, 1-2, 2-0`.
+///
+/// Along each edge `k` with unit tangent `t = (c, s)`, the directional shear parameter
+/// `φ_k = 12 * D_{b,s} * (t^T D_s^{-1} t) / L_k^2` depends strictly on the shared edge
+/// `(L_k, ±t)` and material `(D_b, D_s)`. Consequently:
+/// - Adjacent triangles sharing an edge have identical `φ_k`, preserving the exact constant-
+///   curvature patch test (`< 1e-13`) on arbitrarily distorted 3D meshes.
+/// - Strongly orthotropic/composite laminates (`G_1z != G_2z`, `E / G_12 >> 1`) resolve their
+///   directional transverse shear stiffness along every edge accurately without isotropic averaging.
 fn tri3_dkt_dst_beta_coeffs(
     xy: &[[f64; 2]; 3],
     d_b: &[[f64; 3]; 3],
@@ -1021,8 +1457,17 @@ fn tri3_dkt_dst_beta_coeffs(
         by[a][3 * a + 1] = -1.0;
     }
 
-    let d_b_avg = 0.5 * (d_b[0][0] + d_b[1][1]);
-    let d_s_avg = d_s.map(|ds| 0.5 * (ds[0][0] + ds[1][1])).unwrap_or(0.0);
+    let inv_ds = d_s.and_then(|ds| {
+        let det = ds[0][0] * ds[1][1] - ds[0][1] * ds[1][0];
+        if det > 1e-30 {
+            Some([
+                [ds[1][1] / det, -ds[0][1] / det],
+                [-ds[1][0] / det, ds[0][0] / det],
+            ])
+        } else {
+            None
+        }
+    });
 
     // Midpoints on edges: 3 -> (0,1), 4 -> (1,2), 5 -> (2,0)
     let edges = [(3usize, 0usize, 1usize), (4, 1, 2), (5, 2, 0)];
@@ -1034,8 +1479,21 @@ fn tri3_dkt_dst_beta_coeffs(
         let c = dx / l;
         let s = dy / l;
 
-        let phi = if d_s.is_some() && d_s_avg > 0.0 && l2 > 0.0 {
-            12.0 * d_b_avg / (d_s_avg * l2)
+        let phi = if let Some(ids) = inv_ds {
+            if l2 > 0.0 {
+                // Directional bending rigidity D_{b,s} = v^T D_b v for curvature along t = (c, s)
+                let v = [c * c, s * s, 2.0 * c * s];
+                let mut db_s = 0.0;
+                for r in 0..3 {
+                    db_s += v[r] * (d_b[r][0] * v[0] + d_b[r][1] * v[1] + d_b[r][2] * v[2]);
+                }
+                // Directional transverse shear compliance t^T D_s^{-1} t along t = (c, s)
+                let inv_ds_s =
+                    c * (ids[0][0] * c + ids[0][1] * s) + s * (ids[1][0] * c + ids[1][1] * s);
+                (12.0 * db_s * inv_ds_s / l2).max(0.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -1299,23 +1757,13 @@ pub fn tri3_shell_thermal_loads(
         None
     };
 
+    let Some((t_val, t_init, t_prime)) = thermal.element_thermal() else {
+        return [0.0; 18];
+    };
+    let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
     let mut f_loc = [0.0; 18];
     for &(xi, eta, w_tri) in &TRI_GAUSS_3PT {
-        let l0 = 1.0 - xi - eta;
-        let n = [l0, xi, eta];
         let w = geom.area * w_tri;
-
-        let (t_val, t_prime) = if let Some(tp1) = thermal.tempp1 {
-            (tp1.t_avg, tp1.t_prime)
-        } else if let Some(tn) = thermal.t_nodes {
-            (n[0] * tn[0] + n[1] * tn[1] + n[2] * tn[2], 0.0)
-        } else {
-            continue;
-        };
-        let t_init = thermal
-            .t_init_nodes
-            .map(|tin| n[0] * tin[0] + n[1] * tin[1] + n[2] * tin[2]);
-        let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
 
         if mat.has_membrane || mat.has_coupling {
             for a in 0..3 {
@@ -1640,31 +2088,15 @@ pub fn quad8_shell_thermal_loads(
     if !mat.has_thermal_expansion() {
         return [0.0; 48];
     }
+    let Some((t_val, t_init, t_prime)) = thermal.element_thermal() else {
+        return [0.0; 48];
+    };
+    let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
     let mut f_loc = [0.0; 48];
     for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
         let s = quad8_shape(xi, eta);
         let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
         let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
-
-        let (t_val, t_prime) = if let Some(tp1) = thermal.tempp1 {
-            (tp1.t_avg, tp1.t_prime)
-        } else if let Some(tn) = thermal.t_nodes {
-            let mut tv = 0.0;
-            for a in 0..8 {
-                tv += s.n[a] * tn[a];
-            }
-            (tv, 0.0)
-        } else {
-            continue;
-        };
-        let t_init = thermal.t_init_nodes.map(|tin| {
-            let mut ti = 0.0;
-            for a in 0..8 {
-                ti += s.n[a] * tin[a];
-            }
-            ti
-        });
-        let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
 
         for a in 0..8 {
             let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
@@ -1759,27 +2191,7 @@ pub fn quad8_shell_recover_with_thermal(
             geom.frame.origin[1] + g_pt[1],
             geom.frame.origin[2] + g_pt[2],
         ];
-        let pt_thermal = thermal.and_then(|th| {
-            let (tv, tp) = if let Some(tp1) = th.tempp1 {
-                (tp1.t_avg, tp1.t_prime)
-            } else if let Some(tn) = th.t_nodes {
-                let mut v = 0.0;
-                for a in 0..8 {
-                    v += s.n[a] * tn[a];
-                }
-                (v, 0.0)
-            } else {
-                return None;
-            };
-            let ti = th.t_init_nodes.map(|tin| {
-                let mut v = 0.0;
-                for a in 0..8 {
-                    v += s.n[a] * tin[a];
-                }
-                v
-            });
-            Some((tv, ti, tp))
-        });
+        let pt_thermal = thermal.and_then(|th| th.element_thermal());
         let (eps_g, sig_g) =
             recover_shell_fiber_stress(&geom.frame, mat, eps_m, kappa, pt_thermal);
         strains[gp] = eps_g;

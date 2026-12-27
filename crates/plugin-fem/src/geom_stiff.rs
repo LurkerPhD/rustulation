@@ -44,7 +44,8 @@ use crate::pyramid5::{pyramid5_gauss_points, PYRAMID5_GAUSS_WEIGHTS};
 use crate::quad4::{quad4_gauss_points, quad4_shape, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS};
 use crate::quad8::{quad8_gauss_points, quad8_shape, QUAD8_GAUSS_POINTS, QUAD8_GAUSS_WEIGHTS};
 use crate::shell::{
-    apply_rigid_link_disp, apply_rigid_link_stiffness, jacobian_2d, quad4_shell_geometry,
+    apply_rigid_link_disp, apply_rigid_link_stiffness, jacobian_2d,
+    quad4_qm6_gauss_strain_additions, quad4_shell_geometry, quad4_sri_shear_row,
     quad8_shell_geometry, shell_element_theta_rad, transform_stiffness_local_to_global,
     transform_vec_global_to_local, tri3_shell_geometry, Quad4ShellGeometry, Quad8ShellGeometry,
     ShellConstitutive, ShellElemThermal, Tri3ShellGeometry,
@@ -322,6 +323,16 @@ fn quad4_shell_geom_stiffness(
     }
     apply_rigid_link_disp::<4, 24>(&mut u_loc, &dz);
 
+    let qm6_eps = quad4_qm6_gauss_strain_additions(geom, mat, &u_loc, thermal);
+    let sri_gamma_xy = mat.quad4_formulation.uses_sri_shear().then(|| {
+        let row = quad4_sri_shear_row(geom);
+        let mut g = 0.0;
+        for i in 0..24 {
+            g += row[i] * u_loc[i];
+        }
+        g
+    });
+    let pt_thermal = thermal.and_then(|th| th.element_thermal());
     let mut kg_loc = [[0.0; 24]; 24];
     for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
         let s = quad4_shape(xi, eta);
@@ -334,7 +345,7 @@ fn quad4_shell_geom_stiffness(
             dn_dy[a] = j_inv[1][0] * s.dn_dxi[a] + j_inv[1][1] * s.dn_deta[a];
         }
 
-        let mut eps_m = [0.0; 3];
+        let mut eps_m = qm6_eps[gp];
         let mut kappa = [0.0; 3];
         for a in 0..4 {
             let dax = dn_dx[a];
@@ -351,28 +362,10 @@ fn quad4_shell_geom_stiffness(
             kappa[1] -= day * rx;
             kappa[2] += day * ry - dax * rx;
         }
+        if let Some(g_bar) = sri_gamma_xy {
+            eps_m[2] = g_bar;
+        }
 
-        let pt_thermal = thermal.and_then(|th| {
-            let (tv, tp) = if let Some(tp1) = th.tempp1 {
-                (tp1.t_avg, tp1.t_prime)
-            } else if let Some(tn) = th.t_nodes {
-                let mut v = 0.0;
-                for a in 0..4 {
-                    v += s.n[a] * tn[a];
-                }
-                (v, 0.0)
-            } else {
-                return None;
-            };
-            let ti = th.t_init_nodes.map(|tin| {
-                let mut v = 0.0;
-                for a in 0..4 {
-                    v += s.n[a] * tin[a];
-                }
-                v
-            });
-            Some((tv, ti, tp))
-        });
         let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
 
         for a in 0..4 {
@@ -881,7 +874,8 @@ pub fn assemble_geometric_stiffness_matrix(
                 CellType::Quad4,
                 SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. },
             ) => {
-                let (base_mat, _) = assembler.resolve_shell_constitutive_pub(case, block.property_id)?;
+                let (mut base_mat, _) = assembler.resolve_shell_constitutive_pub(case, block.property_id)?;
+                base_mat.quad4_formulation = block.quad4_formulation;
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
                     let dofs_vec = collect_dofs(layout, nodes, &ALL_6_DOFS)?;
