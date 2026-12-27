@@ -3,11 +3,13 @@
 pub mod assembly;
 pub mod beam;
 pub mod constraints;
+pub mod contact;
 pub mod discrete;
 pub mod geom_stiff;
 pub mod hex20;
 pub mod hex8;
 pub mod mass;
+pub mod nlgeom;
 pub mod pyramid5;
 pub mod quad4;
 pub mod quad8;
@@ -44,6 +46,14 @@ pub use mass::{
 pub use constraints::{
     assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count, expand_rbe3_rows,
     AssembledConstraints, MpcBuilder, Rbe2Spec, Rbe3IndependentDof, Rbe3Spec,
+};
+pub use contact::{
+    assemble_contact_contributions, ContactAssemblyOutput, ContactPairState, ContactPointState,
+    ContactState,
+};
+pub use nlgeom::{
+    assemble_total_lagrangian, assemble_total_lagrangian_into, deformed_node_coords,
+    validate_nlgeom_supported_case, TotalLagrangianResult,
 };
 pub use discrete::{
     bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
@@ -689,6 +699,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         }
     }
 
@@ -1293,6 +1305,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -1481,6 +1495,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
 
         let mat = Arc::new(TestElastic { e: 210e3, nu: 0.3 });
@@ -1694,6 +1710,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig {
@@ -2091,6 +2109,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
@@ -2208,6 +2228,8 @@ coupled_mass: false,
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
 
         let asm = FemAssembler::new(FemAssemblyConfig::default())

@@ -3682,6 +3682,7 @@ impl WorkflowOperator for SolverNonlinearLoopOperator {
                 deterministic: param_bool(ctx.params, "deterministic", false),
                 use_bbar: param_bool(ctx.params, "use_bbar", false),
                 max_anchors: param_usize(ctx.params, "max_anchors", 3),
+                nlgeom: param_bool(ctx.params, "nlgeom", false),
             }
         };
 

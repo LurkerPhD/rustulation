@@ -813,6 +813,8 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     // Serde JSON round-trip preserves all new Wave 7 protocol fields.

@@ -739,6 +739,215 @@ pub trait ConstitutiveModel: Send + Sync {
     ) -> KernelResult<()>;
 }
 
+// ============================================================================
+// Finite-Strain Kinematics & Constitutive Protocol (Total Lagrangian NLGEOM)
+// ============================================================================
+
+/// 3×3 deformation gradient tensor `F = I + ∇_X u` stored in row-major order:
+/// `[F_00, F_01, F_02, F_10, F_11, F_12, F_20, F_21, F_22]`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DeformationGradient(pub [f64; 9]);
+
+impl Default for DeformationGradient {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl DeformationGradient {
+    pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
+    #[inline]
+    pub fn from_rows(rows: [[f64; 3]; 3]) -> Self {
+        Self([
+            rows[0][0], rows[0][1], rows[0][2], rows[1][0], rows[1][1], rows[1][2], rows[2][0],
+            rows[2][1], rows[2][2],
+        ])
+    }
+
+    #[inline]
+    pub fn to_matrix(&self) -> [[f64; 3]; 3] {
+        let f = &self.0;
+        [
+            [f[0], f[1], f[2]],
+            [f[3], f[4], f[5]],
+            [f[6], f[7], f[8]],
+        ]
+    }
+
+    #[inline]
+    pub fn at(&self, r: usize, c: usize) -> f64 {
+        self.0[3 * r + c]
+    }
+
+    /// Volume ratio Jacobian `J = det(F)`.
+    #[inline]
+    pub fn det(&self) -> f64 {
+        let f = &self.0;
+        f[0] * (f[4] * f[8] - f[5] * f[7])
+            - f[1] * (f[3] * f[8] - f[5] * f[6])
+            + f[2] * (f[3] * f[7] - f[4] * f[6])
+    }
+
+    /// Matrix transpose `F^T`.
+    #[inline]
+    pub fn transpose(&self) -> Self {
+        let f = &self.0;
+        Self([f[0], f[3], f[6], f[1], f[4], f[7], f[2], f[5], f[8]])
+    }
+
+    /// Matrix multiplication `self * rhs`.
+    #[inline]
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let a = &self.0;
+        let b = &rhs.0;
+        let mut out = [0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[3 * i + j] =
+                    a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+            }
+        }
+        Self(out)
+    }
+
+    /// Matrix inverse `F^{-1}`. Rejects non-finite entries or singular `|det(F)| <= 1e-30`.
+    pub fn inv(&self) -> KernelResult<Self> {
+        if self.0.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_CONTINUUM,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite component in DeformationGradient::inv",
+            ));
+        }
+        let f = &self.0;
+        let c00 = f[4] * f[8] - f[5] * f[7];
+        let c01 = -(f[3] * f[8] - f[5] * f[6]);
+        let c02 = f[3] * f[7] - f[4] * f[6];
+        let det = f[0] * c00 + f[1] * c01 + f[2] * c02;
+        if !det.is_finite() || det.abs() <= 1e-30 {
+            return Err(domain_error(
+                DOMAIN_CONTINUUM,
+                DomainErrorCode::NegativeJacobian,
+                format!("Singular DeformationGradient in inv(): det(F) = {det}"),
+            ));
+        }
+        let inv_det = 1.0 / det;
+        let c10 = -(f[1] * f[8] - f[2] * f[7]);
+        let c11 = f[0] * f[8] - f[2] * f[6];
+        let c12 = -(f[0] * f[7] - f[1] * f[6]);
+        let c20 = f[1] * f[5] - f[2] * f[4];
+        let c21 = -(f[0] * f[5] - f[2] * f[3]);
+        let c22 = f[0] * f[4] - f[1] * f[3];
+        Ok(Self([
+            c00 * inv_det,
+            c10 * inv_det,
+            c20 * inv_det,
+            c01 * inv_det,
+            c11 * inv_det,
+            c21 * inv_det,
+            c02 * inv_det,
+            c12 * inv_det,
+            c22 * inv_det,
+        ]))
+    }
+
+    /// Symmetric right Cauchy-Green deformation tensor `C = F^T F` in Voigt tensor order
+    /// `[C_xx, C_yy, C_zz, C_xy, C_yz, C_zx]` (off-diagonals are true tensor components `C_ij`, NOT doubled).
+    #[inline]
+    pub fn right_cauchy_green(&self) -> [f64; 6] {
+        let f = &self.0;
+        let c00 = f[0] * f[0] + f[3] * f[3] + f[6] * f[6];
+        let c11 = f[1] * f[1] + f[4] * f[4] + f[7] * f[7];
+        let c22 = f[2] * f[2] + f[5] * f[5] + f[8] * f[8];
+        let c01 = f[0] * f[1] + f[3] * f[4] + f[6] * f[7];
+        let c12 = f[1] * f[2] + f[4] * f[5] + f[7] * f[8];
+        let c20 = f[2] * f[0] + f[5] * f[3] + f[8] * f[6];
+        [c00, c11, c22, c01, c12, c20]
+    }
+
+    /// Symmetric right Cauchy-Green deformation tensor `C = F^T F` as a 3×3 matrix.
+    #[inline]
+    pub fn right_cauchy_green_matrix(&self) -> [[f64; 3]; 3] {
+        let [c00, c11, c22, c01, c12, c20] = self.right_cauchy_green();
+        [[c00, c01, c20], [c01, c11, c12], [c20, c12, c22]]
+    }
+
+    /// Green-Lagrange finite strain tensor `E = 1/2 (F^T F - I)` in work-conjugate engineering
+    /// Voigt order `[E_xx, E_yy, E_zz, 2*E_xy, 2*E_yz, 2*E_zx]` matching `EngineeringStrain`.
+    #[inline]
+    pub fn green_lagrange_strain(&self) -> EngineeringStrain {
+        let [c00, c11, c22, c01, c12, c20] = self.right_cauchy_green();
+        EngineeringStrain([
+            0.5 * (c00 - 1.0),
+            0.5 * (c11 - 1.0),
+            0.5 * (c22 - 1.0),
+            c01,
+            c12,
+            c20,
+        ])
+    }
+
+    /// Pushes 2nd Piola-Kirchhoff stress `S` forward to Cauchy stress `σ = (1/J) F S F^T`.
+    pub fn push_forward_pk2_to_cauchy(&self, pk2: Stress) -> KernelResult<Stress> {
+        let j = self.det();
+        if !j.is_finite() || j <= 1e-30 {
+            return Err(domain_error(
+                DOMAIN_CONTINUUM,
+                DomainErrorCode::NegativeJacobian,
+                format!("Invalid Jacobian det(F) = {j} in push_forward_pk2_to_cauchy"),
+            ));
+        }
+        let f = self.to_matrix();
+        let s = pk2.to_matrix();
+        let mut fs = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for k in 0..3 {
+                fs[i][k] = f[i][0] * s[0][k] + f[i][1] * s[1][k] + f[i][2] * s[2][k];
+            }
+        }
+        let inv_j = 1.0 / j;
+        let mut sig = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for m in 0..3 {
+                sig[i][m] =
+                    inv_j * (fs[i][0] * f[m][0] + fs[i][1] * f[m][1] + fs[i][2] * f[m][2]);
+            }
+        }
+        Ok(Stress([
+            sig[0][0],
+            sig[1][1],
+            sig[2][2],
+            0.5 * (sig[0][1] + sig[1][0]),
+            0.5 * (sig[1][2] + sig[2][1]),
+            0.5 * (sig[2][0] + sig[0][2]),
+        ]))
+    }
+}
+
+/// Finite-strain constitutive model protocol operating on contiguous SoA batches of
+/// deformation gradients `F = I + ∇_X u`.
+pub trait FiniteStrainConstitutiveModel: Send + Sync {
+    fn id(&self) -> &str;
+
+    /// Evaluates a contiguous SoA batch of deformation gradients `f_batch`, returning
+    /// `(S_voigt_batch, D_material_6x6_batch)` where `S` is 2nd Piola-Kirchhoff stress in
+    /// Voigt order `[xx, yy, zz, xy, yz, zx]` and `D = ∂S / ∂E^eng` is the exact symmetric
+    /// 6×6 material tangent (row-major `[f64; 36]`).
+    fn evaluate_finite_batch(
+        &self,
+        f_batch: &[DeformationGradient],
+        mode: AnalysisMode,
+    ) -> KernelResult<(Vec<Stress>, Vec<[f64; 36]>)>;
+
+    /// Returns the out-of-plane stretch `F_33` satisfying `S_33 = 0` under `AnalysisMode::PlaneStress`
+    /// so Cauchy stress push-forward uses the true deformed thickness ratio.
+    fn plane_stress_f33(&self, f: DeformationGradient) -> KernelResult<f64> {
+        Ok(f.0[8])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

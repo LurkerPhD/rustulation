@@ -4525,6 +4525,15 @@ fn build_case_ir(
         .get("nastran.param.EPZERO")
         .and_then(|v| parse_nastran_f64(v).ok())
         .filter(|v| v.is_finite() && *v >= 0.0);
+    let lgdisp_enabled = metadata
+        .get("nastran.param.LGDISP")
+        .and_then(|v| {
+            parse_nastran_i64(v)
+                .ok()
+                .or_else(|| parse_nastran_f64(v).ok().map(|f| if f > 0.0 { 1 } else { -1 }))
+        })
+        .is_some_and(|v| v > 0);
+    let nlgeom = lgdisp_enabled && sol_type == SolutionType::NonlinearStatic106;
 
     let case = CaseIR {
         name: model_name,
@@ -4562,6 +4571,8 @@ fn build_case_ir(
         tload1s,
         tload2s,
         nlparms,
+        nlgeom,
+        contact_pairs: Vec::new(),
     };
 
     case.validate()?;
@@ -5120,6 +5131,63 @@ fn classify_param_card(
                     ReportItem::unsupported_physics(
                         card_tag,
                         format!("Invalid PARAM,COUPMASS,{param_val} (expected integer, Fail-Closed)"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+        }
+        return;
+    }
+
+    if param_name == "LGDISP" {
+        let parsed_val = if param_val.is_empty() {
+            Ok(-1)
+        } else {
+            parse_nastran_i64(&param_val)
+                .or_else(|_| parse_nastran_f64(&param_val).map(|f| if f > 0.0 { 1 } else { -1 }))
+        };
+        let is_sol106 = metadata
+            .get("nastran.sol")
+            .is_some_and(|s| s == "106" || s.eq_ignore_ascii_case("NLSTATIC"));
+        match parsed_val {
+            Ok(v) if v <= 0 => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some("CaseIR.nlgeom(false)".to_string()),
+                        format!("Small displacement linear geometry PARAM,LGDISP,{v}"),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            Ok(v) if is_sol106 => {
+                report.record(
+                    ReportItem::exact(
+                        card_tag,
+                        Some("CaseIR.nlgeom(true)".to_string()),
+                        format!(
+                            "Geometric nonlinearity PARAM,LGDISP,{v} (Total Lagrangian large displacement enabled for SOL 106)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            Ok(v) => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!(
+                            "PARAM,LGDISP,{v} requires SOL 106 (large displacement cannot be silently ignored in linear SOL, Fail-Closed)"
+                        ),
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            Err(_) => {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        card_tag,
+                        format!("Invalid PARAM,LGDISP,{param_val} (expected integer, Fail-Closed)"),
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );

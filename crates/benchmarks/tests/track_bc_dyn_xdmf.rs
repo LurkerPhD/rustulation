@@ -380,6 +380,8 @@ fn build_3d_hex8_cantilever_case(e: f64, nu: f64) -> CaseIR {
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     }
 }
 

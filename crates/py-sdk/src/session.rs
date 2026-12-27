@@ -1241,7 +1241,8 @@ impl PySession {
         subcase_id=None,
         deterministic=false,
         use_bbar=false,
-        max_anchors=3
+        max_anchors=3,
+        nlgeom=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve_sol106(
@@ -1263,6 +1264,7 @@ impl PySession {
         deterministic: bool,
         use_bbar: bool,
         max_anchors: usize,
+        nlgeom: bool,
     ) -> PyResult<PySol106Result> {
         let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
         let thread_budget = self.inner.budget().max_threads.max(1);
@@ -1286,6 +1288,7 @@ impl PySession {
                 thread_budget,
                 use_bbar,
                 max_anchors,
+                nlgeom,
             )
         })
         .map_err(diag_to_pyerr)
@@ -1302,7 +1305,8 @@ impl PySession {
         line_search=true,
         subcase_id=None,
         deterministic=false,
-        use_bbar=false
+        use_bbar=false,
+        nlgeom=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn create_sol106_stepper(
@@ -1316,6 +1320,7 @@ impl PySession {
         subcase_id: Option<u32>,
         deterministic: bool,
         use_bbar: bool,
+        nlgeom: bool,
     ) -> PyResult<PySol106Stepper> {
         let case = self.inner.current_case().map_err(diag_to_pyerr)?;
         let thread_budget = self.inner.budget().max_threads.max(1);
@@ -1331,6 +1336,7 @@ impl PySession {
             deterministic,
             thread_budget,
             use_bbar,
+            nlgeom,
         )
     }
 

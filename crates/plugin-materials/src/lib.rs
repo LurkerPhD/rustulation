@@ -5,6 +5,7 @@ pub mod c_abi;
 pub mod drucker_prager;
 pub mod dynamic_loader;
 pub mod elastic;
+pub mod hyperelastic;
 pub mod j2_plastic;
 
 pub use anisotropic::{
@@ -27,6 +28,11 @@ pub use dynamic_loader::{
     SYMBOL_CONSTITUTIVE_EVAL, SYMBOL_PLUGIN_HEADER,
 };
 pub use elastic::{elastic_plugin_descriptor, Elastic, ELASTIC_PLUGIN_ID};
+pub use hyperelastic::{
+    finite_strain_model_from_spec, neo_hookean_plugin_descriptor, svk_plugin_descriptor,
+    NeoHookean, SaintVenantKirchhoff, NEO_HOOKEAN_PLUGIN_ALIAS, NEO_HOOKEAN_PLUGIN_ID,
+    SVK_PLUGIN_ALIAS, SVK_PLUGIN_ID,
+};
 pub use j2_plastic::{
     j2_plastic_plugin_descriptor, J2Plastic, J2PointResult, J2PointState,
     J2_PLASTIC_NUM_STATE_VARS, J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
@@ -48,6 +54,8 @@ pub fn register_plugins(registry: &mut PluginRegistry) -> KernelResult<()> {
     registry.register(anisotropic3d_plugin_descriptor())?;
     registry.register(drucker_prager_plugin_descriptor())?;
     registry.register(j2_plastic_plugin_descriptor())?;
+    registry.register(svk_plugin_descriptor())?;
+    registry.register(neo_hookean_plugin_descriptor())?;
     Ok(())
 }
 

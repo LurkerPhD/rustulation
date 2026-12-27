@@ -914,6 +914,75 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_contact_al_tol() -> f64 {
+    1e-9
+}
+
+fn default_contact_al_max_iters() -> usize {
+    25
+}
+
+/// Contact enforcement formulation for `SOL 106`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ContactFormulation {
+    /// Normal/tangential penalty enforcement.
+    #[default]
+    Penalty,
+    /// Augmented-Lagrange (Uzawa outer multiplier updates driving penetration below tolerance).
+    AugmentedLagrange,
+}
+
+/// Master contact surface geometry specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ContactSurfaceSpec {
+    /// Analytic rigid half-space passing through `origin` with outward unit normal `normal`
+    /// pointing into the admissible (non-penetrating) region: `g_n = (x_s - origin) · normal >= 0`.
+    RigidPlane {
+        origin: [f64; 3],
+        normal: [f64; 3],
+    },
+    /// Deformable 2D master line segments `[n0, n1]` ordered so the outward normal (pointing
+    /// toward the slave) is `n = [y1 - y0, -(x1 - x0)] / L` (matching CCW element boundaries).
+    DeformableSegments2D { segments: Vec<[NodeId; 2]> },
+    /// Deformable 3D triangular master facets `[n0, n1, n2]` ordered so `(x1 - x0) × (x2 - x0)` points outward.
+    DeformableTriFaces3D { faces: Vec<[NodeId; 3]> },
+    /// Deformable 3D quadrilateral master facets `[n0, n1, n2, n3]` ordered so `(x1 - x0) × (x3 - x0)` points outward.
+    DeformableQuadFaces3D { faces: Vec<[NodeId; 4]> },
+    /// Element-face master surface resolved from `MeshIR` canonical outward faces `(ElemId, face_idx)`.
+    ElementFaces { faces: Vec<(ElemId, usize)> },
+}
+
+/// Contact pair linking slave nodes to a rigid or deformable master surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactPairSpec {
+    pub name: String,
+    /// Slave nodes checked against `master`.
+    pub slave_nodes: Vec<NodeId>,
+    /// Rigid or deformable master contact surface.
+    pub master: ContactSurfaceSpec,
+    /// Penalty or Augmented-Lagrange contact enforcement.
+    #[serde(default)]
+    pub formulation: ContactFormulation,
+    /// Normal penalty stiffness `ε_n > 0`.
+    pub normal_penalty: f64,
+    /// Coulomb friction coefficient `μ >= 0.0` (`0.0` = frictionless).
+    #[serde(default)]
+    pub friction_coeff: f64,
+    /// Tangential penalty stiffness `ε_t > 0` (defaults to `normal_penalty` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangential_penalty: Option<f64>,
+    /// Maximum allowed penetration `max(-g_n)` for Augmented-Lagrange convergence.
+    #[serde(default = "default_contact_al_tol")]
+    pub al_penetration_tol: f64,
+    /// Maximum Uzawa outer augmentation iterations per converged step.
+    #[serde(default = "default_contact_al_max_iters")]
+    pub al_max_augments: usize,
+}
+
 /// Frequency sweep entry (`FREQ`, `FREQ1`, `FREQ2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrequencySpec {
@@ -1424,6 +1493,12 @@ pub struct CaseIR {
     /// Nonlinear static iteration control cards (`NLPARM`) keyed by `ID`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nlparms: BTreeMap<u32, NlparmSpec>,
+    /// Total Lagrangian finite-strain geometric nonlinearity flag (`PARAM,LGDISP,1` / `*STEP, NLGEOM`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nlgeom: bool,
+    /// Node-to-surface / node-to-segment contact pairs for `SOL 106`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact_pairs: Vec<ContactPairSpec>,
 }
 
 impl CaseIR {
@@ -2043,6 +2118,149 @@ impl CaseIR {
             }
         }
 
+        for cp in &self.contact_pairs {
+            if !cp.normal_penalty.is_finite() || cp.normal_penalty <= 0.0 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "ContactPair '{}' requires finite positive normal_penalty, got {}",
+                        cp.name, cp.normal_penalty
+                    ),
+                ));
+            }
+            if !cp.friction_coeff.is_finite() || cp.friction_coeff < 0.0 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "ContactPair '{}' requires finite non-negative friction_coeff, got {}",
+                        cp.name, cp.friction_coeff
+                    ),
+                ));
+            }
+            if let Some(et) = cp.tangential_penalty {
+                if !et.is_finite() || et <= 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!(
+                            "ContactPair '{}' requires finite positive tangential_penalty, got {}",
+                            cp.name, et
+                        ),
+                    ));
+                }
+            }
+            if !cp.al_penetration_tol.is_finite() || cp.al_penetration_tol <= 0.0 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!(
+                        "ContactPair '{}' requires finite positive al_penetration_tol, got {}",
+                        cp.name, cp.al_penetration_tol
+                    ),
+                ));
+            }
+            for &sn in &cp.slave_nodes {
+                if sn.0 >= n_nodes {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "ContactPair '{}' slave node {:?} out of bounds (num_nodes = {})",
+                            cp.name, sn, n_nodes
+                        ),
+                    ));
+                }
+            }
+            match &cp.master {
+                ContactSurfaceSpec::RigidPlane { origin, normal } => {
+                    if origin.iter().any(|v| !v.is_finite())
+                        || normal.iter().any(|v| !v.is_finite())
+                    {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!("ContactPair '{}' RigidPlane has non-finite values", cp.name),
+                        ));
+                    }
+                    let n_len =
+                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                            .sqrt();
+                    if n_len <= 1e-15 {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::InvalidMaterialParams,
+                            format!("ContactPair '{}' RigidPlane normal must be non-zero", cp.name),
+                        ));
+                    }
+                }
+                ContactSurfaceSpec::DeformableSegments2D { segments } => {
+                    for seg in segments {
+                        for &nid in seg {
+                            if nid.0 >= n_nodes {
+                                return Err(domain_error(
+                                    DOMAIN_VARIATIONAL,
+                                    DomainErrorCode::InvalidTopology,
+                                    format!(
+                                        "ContactPair '{}' master segment node {:?} out of bounds",
+                                        cp.name, nid
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ContactSurfaceSpec::DeformableTriFaces3D { faces } => {
+                    for face in faces {
+                        for &nid in face {
+                            if nid.0 >= n_nodes {
+                                return Err(domain_error(
+                                    DOMAIN_VARIATIONAL,
+                                    DomainErrorCode::InvalidTopology,
+                                    format!(
+                                        "ContactPair '{}' master tri face node {:?} out of bounds",
+                                        cp.name, nid
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ContactSurfaceSpec::DeformableQuadFaces3D { faces } => {
+                    for face in faces {
+                        for &nid in face {
+                            if nid.0 >= n_nodes {
+                                return Err(domain_error(
+                                    DOMAIN_VARIATIONAL,
+                                    DomainErrorCode::InvalidTopology,
+                                    format!(
+                                        "ContactPair '{}' master quad face node {:?} out of bounds",
+                                        cp.name, nid
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ContactSurfaceSpec::ElementFaces { faces } => {
+                    let n_elems = self.mesh.num_elements();
+                    for &(eid, _) in faces {
+                        if eid.0 >= n_elems {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "ContactPair '{}' master element {:?} out of bounds (num_elements = {})",
+                                    cp.name, eid, n_elems
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         match &self.analysis {
             AnalysisSequence::IndependentCases(cases) => {
                 for lc in cases {
@@ -2320,6 +2538,8 @@ mod tests {
             tload1s: Vec::new(),
             tload2s: Vec::new(),
             nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
         };
         assert!(good_case.validate().is_ok());
 

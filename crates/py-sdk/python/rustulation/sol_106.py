@@ -79,6 +79,7 @@ def run_sol_106(
     deterministic: bool = False,
     use_bbar: bool = False,
     max_anchors: int = 3,
+    nlgeom: bool = False,
     on_step_converged: StepCallback | None = None,
 ) -> Sol106Result | Sol106StepOutput | TracedValue:
     """Unified white-box SOL 106 elastoplastic incremental static analysis (Eager + Trace)."""
@@ -108,6 +109,7 @@ def run_sol_106(
                 "max_step_size": max_step_size,
                 "method": method,
                 "min_step_size": min_step_size,
+                "nlgeom": nlgeom,
                 "rel_tol": rel_tol,
                 "solver": solver,
                 "subcase_id": subcase_id,
@@ -160,6 +162,7 @@ def run_sol_106(
         subcase_id=subcase_id,
         deterministic=deterministic,
         use_bbar=use_bbar,
+        nlgeom=nlgeom,
     )
 
     increments: list[dict[str, Any]] = []

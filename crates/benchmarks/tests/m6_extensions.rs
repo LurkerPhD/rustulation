@@ -133,6 +133,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     }
 }
 
@@ -1565,6 +1567,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     let (_, _, rec, _, _, berr) = solve_spc_llt(&case, false, None);

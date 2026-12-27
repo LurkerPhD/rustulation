@@ -15,7 +15,8 @@ use kernel::telemetry::KernelResult;
 use kits::continuum::{
     rotate_shear_2x2, rotate_stiffness_2d, rotate_stiffness_3d, rotate_strain_3d_global_to_local,
     rotate_stress_3d_local_to_global, rotate_stress_vec_2d, AnalysisMode, ConstitutiveBatchInput,
-    ConstitutiveBatchOutput, ConstitutiveModel, EngineeringStrain, Stress,
+    ConstitutiveBatchOutput, ConstitutiveModel, EngineeringStrain, FiniteStrainConstitutiveModel,
+    Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM};
 use kits::variational::{
@@ -35,6 +36,8 @@ use crate::beam::{
     RodProperties,
 };
 use crate::constraints::assemble_constraint_matrices;
+use crate::contact::{assemble_contact_contributions, ContactAssemblyOutput, ContactState};
+use crate::nlgeom::assemble_total_lagrangian_into;
 use crate::discrete::{
     bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
     point_mass_rforce_load, rforce_acceleration_at, scalar_spring_vector,
@@ -279,6 +282,8 @@ pub struct BlockMaterialState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FemMaterialState {
     pub blocks: Vec<BlockMaterialState>,
+    /// Committed contact state (Augmented-Lagrange multipliers, tangential slip history, committed `u`).
+    pub contact: ContactState,
 }
 
 /// Result of one nonlinear incremental assembly call (`assemble_tangent_and_internal_forces`).
@@ -294,6 +299,8 @@ pub struct NonlinearAssemblyResult {
     pub blocks: Vec<BlockGaussRecovery>,
     /// Observed algorithmic tangent symmetry (`Symmetry::Symmetric` vs `Symmetry::Unsymmetric`).
     pub symmetry: Symmetry,
+    /// Contact assembly diagnostics and rigid-plane contact reactions.
+    pub contact: ContactAssemblyOutput,
 }
 
 impl NonlinearAssemblyResult {
@@ -436,8 +443,10 @@ impl InternalForceRecovery {
 pub struct FemAssembler {
     config: FemAssemblyConfig,
     use_bbar: bool,
+    nlgeom: bool,
     hex8_formulation_override: Option<Solid3DFormulation>,
     materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
+    finite_materials: BTreeMap<MaterialId, Arc<dyn FiniteStrainConstitutiveModel>>,
 }
 
 impl FemAssembler {
@@ -445,9 +454,36 @@ impl FemAssembler {
         Self {
             config,
             use_bbar: false,
+            nlgeom: false,
             hex8_formulation_override: None,
             materials: BTreeMap::new(),
+            finite_materials: BTreeMap::new(),
         }
+    }
+
+    /// Enables or disables Total Lagrangian finite-strain (`NLGEOM`) nonlinear assembly.
+    pub fn with_nlgeom(mut self, nlgeom: bool) -> Self {
+        self.nlgeom = nlgeom;
+        self
+    }
+
+    /// Registers a finite-strain constitutive model (`FiniteStrainConstitutiveModel`) for `NLGEOM`.
+    pub fn register_finite_material(
+        &mut self,
+        mat_id: MaterialId,
+        model: Arc<dyn FiniteStrainConstitutiveModel>,
+    ) {
+        self.finite_materials.insert(mat_id, model);
+    }
+
+    /// Builder-style finite-strain material registration.
+    pub fn with_finite_material(
+        mut self,
+        mat_id: MaterialId,
+        model: Arc<dyn FiniteStrainConstitutiveModel>,
+    ) -> Self {
+        self.finite_materials.insert(mat_id, model);
+        self
     }
 
     /// Enables or disables Hughes selective B-bar volumetric projection for `Quad4` (PlaneStrain)
@@ -776,7 +812,26 @@ impl FemAssembler {
                 data: vec![0.0; num_vars * num_gp],
             });
         }
-        Ok(FemMaterialState { blocks })
+        let n_dofs = if case.contact_pairs.is_empty() {
+            0
+        } else {
+            Self::build_dof_layout_for_case(case, None)?.num_dofs()
+        };
+        Ok(FemMaterialState {
+            blocks,
+            contact: ContactState::initial_for_case(case, n_dofs),
+        })
+    }
+
+    /// Allocates a zero-initialized SoA `FemMaterialState` with exact `n_dofs` for contact history.
+    pub fn initial_material_state_for_dofs(
+        &self,
+        case: &CaseIR,
+        n_dofs: usize,
+    ) -> KernelResult<FemMaterialState> {
+        let mut st = self.initial_material_state(case)?;
+        st.contact = ContactState::initial_for_case(case, n_dofs);
+        Ok(st)
     }
 
     /// Assembles a `PhysicalSystem` for the specified `IndependentLoadCase` ID in `case.analysis`.
@@ -810,8 +865,10 @@ impl FemAssembler {
         let sub_assembler = FemAssembler {
             config: cfg,
             use_bbar: self.use_bbar,
+            nlgeom: self.nlgeom,
             hex8_formulation_override: self.hex8_formulation_override,
             materials: self.materials.clone(),
+            finite_materials: self.finite_materials.clone(),
         };
         sub_assembler.assemble_physical_system_with_thermal(
             case,
@@ -1366,27 +1423,49 @@ impl FemAssembler {
         let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
         let mut trial_blocks = Vec::with_capacity(case.mesh.blocks.len());
         let mut all_symmetric = true;
+        let use_nlgeom = self.nlgeom || case.nlgeom;
 
-        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
-            let committed_block = &committed_state.blocks[block_index];
-            let res = self.eval_block_dispatch(
+        if use_nlgeom {
+            let (nl_blocks, _, _) = assemble_total_lagrangian_into(
                 case,
-                block_index,
-                block,
                 &physical.dof_layout,
                 u_trial,
-                Some(committed_block),
-                require_sym,
-                Some(&mut builder),
-                Some(&mut f_int),
-                None,
-                None,
-                None,
-                true,
+                &self.finite_materials,
+                &mut builder,
+                &mut f_int,
             )?;
-            all_symmetric &= res.is_symmetric;
-            recovered_blocks.push(res.recovery.expect("recovery requested"));
-            trial_blocks.push(res.trial_state.expect("trial state produced"));
+            for (block_index, blk) in nl_blocks.into_iter().enumerate() {
+                let num_gp = blk.stresses.len();
+                recovered_blocks.push(blk);
+                trial_blocks.push(BlockMaterialState {
+                    block_index,
+                    num_gp,
+                    num_vars: 0,
+                    data: Vec::new(),
+                });
+            }
+        } else {
+            for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+                let committed_block = &committed_state.blocks[block_index];
+                let res = self.eval_block_dispatch(
+                    case,
+                    block_index,
+                    block,
+                    &physical.dof_layout,
+                    u_trial,
+                    Some(committed_block),
+                    require_sym,
+                    Some(&mut builder),
+                    Some(&mut f_int),
+                    None,
+                    None,
+                    None,
+                    true,
+                )?;
+                all_symmetric &= res.is_symmetric;
+                recovered_blocks.push(res.recovery.expect("recovery requested"));
+                trial_blocks.push(res.trial_state.expect("trial state produced"));
+            }
         }
 
         self.assemble_discrete_elements(
@@ -1396,6 +1475,16 @@ impl FemAssembler {
             Some(&mut builder),
             Some(&mut f_int),
         )?;
+
+        let contact_out = assemble_contact_contributions(
+            case,
+            &physical.dof_layout,
+            u_trial,
+            &committed_state.contact,
+            Some(&mut builder),
+            &mut f_int,
+        )?;
+        all_symmetric &= contact_out.is_symmetric;
 
         let tangent = builder.freeze()?;
         let symmetry = if all_symmetric {
@@ -1409,9 +1498,11 @@ impl FemAssembler {
             f_int,
             trial_state: FemMaterialState {
                 blocks: trial_blocks,
+                contact: contact_out.trial_state.clone(),
             },
             blocks: recovered_blocks,
             symmetry,
+            contact: contact_out,
         })
     }
 

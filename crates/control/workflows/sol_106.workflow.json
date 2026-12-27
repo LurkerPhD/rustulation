@@ -37,6 +37,7 @@
           "max_step_size": 1.0,
           "method": "full_newton",
           "min_step_size": 0.0001,
+          "nlgeom": false,
           "rel_tol": 1e-8,
           "solver": "faer_lu",
           "subcase_id": null,

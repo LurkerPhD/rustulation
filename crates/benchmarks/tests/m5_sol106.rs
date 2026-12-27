@@ -388,6 +388,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     }
 }
 
@@ -803,6 +805,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     let asm_ps = FemAssembler::new(FemAssemblyConfig {
@@ -987,6 +991,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
         };
         let asm = FemAssembler::new(FemAssemblyConfig {
             storage,

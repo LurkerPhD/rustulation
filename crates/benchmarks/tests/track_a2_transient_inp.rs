@@ -458,8 +458,10 @@ ENDDATA
 
 #[test]
 fn track_a2_abaqus_inp_i1_i2_i3_i4_fixes_and_keyword_unlocks() {
-    // I1: Bare `*STEP, NLGEOM` MUST fail closed (`UnsupportedPhysics`), NOT solve linearly!
-    let inp_nlgeom = "\
+    // I1: Bare `*STEP, NLGEOM` MUST NEVER silently solve linearly (`Static101`):
+    // - On supported 2D/3D solids (`CPS4`), Wave 13 routes to Total Lagrangian `SOL 106` (`nlgeom == true`)!
+    // - On unsupported element types under `NLGEOM` (e.g. `S4` shell), it MUST still fail closed!
+    let inp_nlgeom_solid = "\
 *NODE
 1, 0.0, 0.0, 0.0
 2, 1.0, 0.0, 0.0
@@ -481,8 +483,40 @@ fn track_a2_abaqus_inp_i1_i2_i3_i4_fixes_and_keyword_unlocks() {
 2, 1, 100.0
 *END STEP
 ";
-    let err_i1 = import_deck_str(DeckFormat::AbaqusInp, inp_nlgeom, &ImportOptions::default());
-    assert!(err_i1.is_err(), "I1: bare *STEP, NLGEOM must fail closed");
+    let (case_i1, rep_i1) =
+        import_deck_str(DeckFormat::AbaqusInp, inp_nlgeom_solid, &ImportOptions::default())
+            .expect("I1 solid *STEP, NLGEOM should import for Total Lagrangian SOL 106");
+    assert!(rep_i1.can_solve());
+    assert!(case_i1.nlgeom, "I1: bare *STEP, NLGEOM must set case.nlgeom = true");
+    assert_eq!(
+        case_i1.sol_type,
+        kits::variational::SolutionType::NonlinearStatic106,
+        "I1: bare *STEP, NLGEOM must route to SOL 106, never Static101"
+    );
+
+    let inp_nlgeom_shell = "\
+*NODE
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 1.0, 1.0, 0.0
+4, 0.0, 1.0, 0.0
+*ELEMENT, TYPE=S4, ELSET=EALL
+1, 1, 2, 3, 4
+*MATERIAL, NAME=EL
+*ELASTIC
+210000.0, 0.3
+*SHELL SECTION, ELSET=EALL, MATERIAL=EL
+0.1
+*BOUNDARY
+1, 1, 6
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+2, 3, 10.0
+*END STEP
+";
+    let err_i1 = import_deck_str(DeckFormat::AbaqusInp, inp_nlgeom_shell, &ImportOptions::default());
+    assert!(err_i1.is_err(), "I1: unsupported *STEP, NLGEOM on shell must still fail closed");
 
     // I2: Plane-strain `CPE4` with `*SOLID SECTION` thickness = 0.01 must match exact analytical
     // displacement & stress (NOT 100x too stiff)!

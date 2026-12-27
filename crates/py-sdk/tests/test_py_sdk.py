@@ -2444,6 +2444,148 @@ def test_w12_sol109_and_sol112_unified_eager_session_and_portable_replay(tmp_pat
     assert abs(rep112["sol112"][0]["peak_displacement"] - rep109["sol109"][0]["peak_displacement"]) < 1e-11
 
 
+def test_w13_nlgeom_neohookean_and_contact_via_run_sol_106(tmp_path: Path):
+    """Wave 13: Verify large-deformation Neo-Hookean 50% stretch and contact solve via `run_sol_106`."""
+    import math
+    # (a) Neo-Hookean C3D8 50% uniaxial stretch via Abaqus .inp + run_sol_106(nlgeom=True)
+    mu = 10.0
+    lam = 15.0
+    c10 = mu / 2.0
+    d1 = 2.0 / (lam + 2.0 * mu / 3.0)
+    inp_nh = tmp_path / "w13_neohooke.inp"
+    inp_nh.write_text(
+        "\n".join(
+            [
+                "*HEADING",
+                "Neo-Hookean 50pct Uniaxial Stretch",
+                "*NODE",
+                "1, 0.0, 0.0, 0.0",
+                "2, 1.0, 0.0, 0.0",
+                "3, 1.0, 1.0, 0.0",
+                "4, 0.0, 1.0, 0.0",
+                "5, 0.0, 0.0, 1.0",
+                "6, 1.0, 0.0, 1.0",
+                "7, 1.0, 1.0, 1.0",
+                "8, 0.0, 1.0, 1.0",
+                "*ELEMENT, TYPE=C3D8, ELSET=EALL",
+                "1, 1, 2, 3, 4, 5, 6, 7, 8",
+                "*MATERIAL, NAME=RUBBER",
+                "*HYPERELASTIC, NEO HOOKE",
+                f"{c10:.15f}, {d1:.15f}",
+                "*SOLID SECTION, ELSET=EALL, MATERIAL=RUBBER",
+                "*BOUNDARY",
+                "1, 1, 3",
+                "4, 1, 1",
+                "5, 1, 1",
+                "8, 1, 1",
+                "2, 2, 3",
+                "3, 3, 3",
+                "5, 2, 2",
+                "6, 2, 2",
+                "*STEP, NLGEOM",
+                "*STATIC",
+                "*BOUNDARY",
+                "2, 1, 1, 0.5",
+                "3, 1, 1, 0.5",
+                "6, 1, 1, 0.5",
+                "7, 1, 1, 0.5",
+                "*END STEP",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sess_nh = Session.from_inp(str(inp_nh))
+    res_nh = run_sol_106(
+        sess_nh,
+        load_targets=[1.0],
+        initial_step_size=1.0,
+        rel_tol=1e-12,
+        abs_tol=1e-13,
+        nlgeom=True,
+    )
+    # Exact analytical Cauchy stress at lambda = 1.5
+    lam_t = 0.85
+    for _ in range(40):
+        f_val = mu * (lam_t * lam_t - 1.0) + lam * (math.log(1.5) + 2.0 * math.log(lam_t))
+        fp_val = 2.0 * mu * lam_t + 2.0 * lam / lam_t
+        lam_t -= f_val / fp_val
+    j_ex = 1.5 * lam_t * lam_t
+    sig_xx_ex = (mu / j_ex) * (1.5 * 1.5 - 1.0) + (lam / j_ex) * math.log(j_ex)
+    mean_s = res_nh.mean_stress()
+    assert abs(mean_s[0] - sig_xx_ex) / sig_xx_ex < 1e-11
+    assert res_nh.equilibrium()["force_error"] < 1e-12
+
+    # Also verify solve_sol106(..., nlgeom=True) and create_sol106_stepper(..., nlgeom=True)
+    res_nh2 = sess_nh.solve_sol106(load_targets=[1.0], initial_step_size=1.0, rel_tol=1e-12, nlgeom=True)
+    assert abs(res_nh2.mean_stress()[0] - sig_xx_ex) / sig_xx_ex < 1e-11
+    stepper = sess_nh.create_sol106_stepper(rel_tol=1e-12, nlgeom=True)
+    st_info = stepper.step_increment(1.0, commit=True)
+    assert st_info["converged"] is True
+    assert abs(st_info["mean_stress"][0] - sig_xx_ex) / sig_xx_ex < 1e-11
+
+    # (b) Two-block deformable contact with gap closure via Abaqus .inp + run_sol_106
+    inp_c = tmp_path / "w13_contact.inp"
+    inp_c.write_text(
+        "\n".join(
+            [
+                "*HEADING",
+                "Two-Block Contact Gap Closure",
+                "*NODE",
+                "1, 0.0, 0.0, 0.0",
+                "2, 1.0, 0.0, 0.0",
+                "3, 1.0, 1.0, 0.0",
+                "4, 0.0, 1.0, 0.0",
+                "5, 0.0, 1.01, 0.0",
+                "6, 1.0, 1.01, 0.0",
+                "7, 1.0, 2.01, 0.0",
+                "8, 0.0, 2.01, 0.0",
+                "*ELEMENT, TYPE=CPS4, ELSET=EALL",
+                "1, 1, 2, 3, 4",
+                "2, 5, 6, 7, 8",
+                "*MATERIAL, NAME=EL",
+                "*ELASTIC",
+                "10000.0, 0.0",
+                "*SOLID SECTION, ELSET=EALL, MATERIAL=EL",
+                "1.0",
+                "*SURFACE, NAME=SMAST",
+                "1, S3",
+                "*SURFACE, NAME=SSLAV",
+                "2, S1",
+                "*SURFACE INTERACTION, NAME=SI1",
+                "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD",
+                "*CONTACT PAIR, INTERACTION=SI1, TYPE=NODE TO SURFACE",
+                "SSLAV, SMAST",
+                "*BOUNDARY",
+                "1, 1, 2",
+                "2, 2, 2",
+                "8, 1, 1",
+                "*STEP",
+                "*STATIC",
+                "*BOUNDARY",
+                "7, 2, 2, -0.05",
+                "8, 2, 2, -0.05",
+                "*END STEP",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sess_c = Session.from_inp(str(inp_c))
+    res_c = run_sol_106(
+        sess_c,
+        load_targets=[1.0],
+        initial_step_size=0.5,
+        rel_tol=1e-11,
+        abs_tol=1e-12,
+    )
+    assert res_c.contact_active_count == 2
+    assert res_c.contact_max_penetration < 1e-8
+    assert abs(res_c.contact_total_normal_force - 200.0) / 200.0 < 1e-7
+    assert res_c.equilibrium()["force_error"] < 1e-12
+
+
+
 
 
 

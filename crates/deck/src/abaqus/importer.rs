@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kits::variational::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
-    ConstraintTerm, DofKind, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap,
-    FrameId, FrameKind, GroupId, IndependentLoadCase, Line2ElementAux, LinearConstraintRow,
-    LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup,
-    PropertyId, PropertySpec, SectionSpec, SequentialStep, Solid3DFormulation, SolutionType,
-    StepInheritance, SurfaceTraction, ThermalLoadSet,
+    ConstraintTerm, ContactFormulation, ContactPairSpec, ContactSurfaceSpec, DofKind,
+    EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind,
+    GroupId, IndependentLoadCase, Line2ElementAux, LinearConstraintRow, LoadSet, LocalFrame,
+    MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec,
+    SectionSpec, SequentialStep, Solid3DFormulation, SolutionType, StepInheritance,
+    SurfaceTraction, ThermalLoadSet,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
@@ -21,6 +22,7 @@ use crate::topology::{abaqus_to_vtk_perm, apply_permutation};
 
 const ELASTIC_PLUGIN_ID: &str = "mat.elastic";
 const J2_PLASTIC_PLUGIN_ID: &str = "material.j2_plastic";
+const NEO_HOOKEAN_PLUGIN_ID: &str = "material.neo_hookean";
 
 /// Abaqus `.inp` bidirectional importer (Tier 1).
 #[derive(Debug, Default, Clone, Copy)]
@@ -195,6 +197,24 @@ enum OpMode {
 }
 
 #[derive(Debug, Clone)]
+struct RawSurfaceInteraction {
+    name: String,
+    normal_penalty: Option<f64>,
+    formulation: ContactFormulation,
+    friction_coeff: f64,
+    tangential_penalty: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct RawContactPair {
+    slave_surface: String,
+    master_surface: String,
+    interaction: String,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawStep {
     name: String,
     procedure: StepProcedure,
@@ -221,7 +241,10 @@ fn build_abaqus_case_ir(
     let mut raw_elsets: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut raw_elset_display: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_surfaces: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    let mut raw_node_surfaces: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut raw_surface_display: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_interactions: BTreeMap<String, RawSurfaceInteraction> = BTreeMap::new();
+    let mut raw_contact_pairs: Vec<RawContactPair> = Vec::new();
     let mut raw_materials: BTreeMap<String, (String, String, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut raw_sections: Vec<RawSolidSection> = Vec::new();
     let mut raw_beam_sections: Vec<RawBeamSection> = Vec::new();
@@ -232,8 +255,12 @@ fn build_abaqus_case_ir(
     let mut init_temps: Vec<RawTempSpec> = Vec::new();
     let mut raw_steps: Vec<RawStep> = Vec::new();
     let mut has_plastic_material = false;
+    let mut has_hyperelastic_material = false;
+    let mut has_nlgeom = false;
+    let mut nlgeom_sources: Vec<(Option<String>, usize)> = Vec::new();
 
     let mut current_material: Option<String> = None;
+    let mut current_interaction: Option<String> = None;
     let mut in_step = false;
 
     for block in &blocks {
@@ -482,6 +509,21 @@ fn build_abaqus_case_ir(
                                 .with_source(block.file.clone(), Some(block.line)),
                         );
                     }
+                } else if surf_type == "NODE" {
+                    let mut entries = Vec::new();
+                    for dl in &block.data_lines {
+                        let fields = split_csv_fields(&dl.text);
+                        if let Some(first) = fields.first() {
+                            if !first.is_empty() {
+                                entries.push((*first).to_string());
+                            }
+                        }
+                    }
+                    raw_node_surfaces.entry(key).or_default().extend(entries);
+                    report.record(
+                        ReportItem::exact("*SURFACE", Some(name), "Node-based surface")
+                            .with_source(block.file.clone(), Some(block.line)),
+                    );
                 } else {
                     report.record(
                         ReportItem::equivalent(
@@ -492,6 +534,243 @@ fn build_abaqus_case_ir(
                         .with_source(block.file.clone(), Some(block.line)),
                     );
                 }
+            }
+            "*SURFACE INTERACTION" => {
+                let name = block
+                    .param("NAME")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*SURFACE INTERACTION"),
+                            "*SURFACE INTERACTION missing NAME=<name>",
+                        )
+                    })?
+                    .to_string();
+                let key = name.to_ascii_uppercase();
+                raw_interactions
+                    .entry(key.clone())
+                    .or_insert_with(|| RawSurfaceInteraction {
+                        name: name.clone(),
+                        normal_penalty: None,
+                        formulation: ContactFormulation::Penalty,
+                        friction_coeff: 0.0,
+                        tangential_penalty: None,
+                    });
+                current_interaction = Some(key);
+                report.record(
+                    ReportItem::exact(
+                        "*SURFACE INTERACTION",
+                        Some(name),
+                        "Contact surface interaction definition",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*SURFACE BEHAVIOR" => {
+                let Some(int_key) = current_interaction.clone() else {
+                    return Err(DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*SURFACE BEHAVIOR"),
+                        "*SURFACE BEHAVIOR appeared without preceding *SURFACE INTERACTION",
+                    ));
+                };
+                if block.has_flag("NO SEPARATION") || block.has_flag("TIED") {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*SURFACE BEHAVIOR",
+                            "*SURFACE BEHAVIOR with NO SEPARATION/TIED is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let po_law = block
+                    .param("PRESSURE-OVERCLOSURE")
+                    .map(|s| s.to_ascii_uppercase());
+                match po_law.as_deref() {
+                    Some("LINEAR") => {
+                        let dl = block.data_lines.first().ok_or_else(|| {
+                            DeckError::parse_error(
+                                block.file.as_deref(),
+                                block.line,
+                                Some("*SURFACE BEHAVIOR"),
+                                "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR requires stiffness K",
+                            )
+                        })?;
+                        let fields = split_csv_fields(&dl.text);
+                        let k = parse_f64(fields.first().copied().unwrap_or(""), dl, "*SURFACE BEHAVIOR")?;
+                        if !k.is_finite() || k <= 0.0 {
+                            report.record(
+                                ReportItem::unsupported_physics(
+                                    "*SURFACE BEHAVIOR(LINEAR)",
+                                    format!("Invalid linear penalty stiffness K={k} (must be > 0, Fail-Closed)"),
+                                )
+                                .with_source(block.file.clone(), Some(block.line)),
+                            );
+                        } else {
+                            let inter = raw_interactions.get_mut(&int_key).unwrap();
+                            inter.normal_penalty = Some(k);
+                            inter.formulation = ContactFormulation::Penalty;
+                            report.record(
+                                ReportItem::exact(
+                                    "*SURFACE BEHAVIOR",
+                                    Some(format!("Penalty(K={k:.3e})")),
+                                    "Linear penalty pressure-overclosure contact law",
+                                )
+                                .with_source(block.file.clone(), Some(block.line)),
+                            );
+                        }
+                    }
+                    None | Some("HARD") => {
+                        let inter = raw_interactions.get_mut(&int_key).unwrap();
+                        inter.formulation = ContactFormulation::AugmentedLagrange;
+                        report.record(
+                            ReportItem::exact(
+                                "*SURFACE BEHAVIOR",
+                                Some("AugmentedLagrange(HARD)".to_string()),
+                                "Hard contact enforced via Augmented-Lagrange Uzawa multipliers",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                    Some(other_law) => {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("*SURFACE BEHAVIOR({other_law})"),
+                                format!(
+                                    "Unsupported *SURFACE BEHAVIOR PRESSURE-OVERCLOSURE={other_law} (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
+            }
+            "*FRICTION" => {
+                let Some(int_key) = current_interaction.clone() else {
+                    return Err(DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*FRICTION"),
+                        "*FRICTION appeared without preceding *SURFACE INTERACTION",
+                    ));
+                };
+                if block.has_flag("ANISOTROPIC")
+                    || block.has_flag("USER")
+                    || block.has_flag("EXPONENTIAL DECAY")
+                    || block.data_lines.len() > 1
+                {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*FRICTION",
+                            "Anisotropic/user/table-dependent *FRICTION is unsupported (Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    let mu = parse_f64(fields.first().copied().unwrap_or("0.0"), dl, "*FRICTION")?;
+                    let stick_slope = if let Some(f1) = fields.get(1) {
+                        if !f1.is_empty() {
+                            Some(parse_f64(f1, dl, "*FRICTION")?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if !mu.is_finite() || mu < 0.0 || stick_slope.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                "*FRICTION",
+                                format!("Invalid *FRICTION parameters (mu={mu}, stick_slope={stick_slope:?}, Fail-Closed)"),
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    } else {
+                        let inter = raw_interactions.get_mut(&int_key).unwrap();
+                        inter.friction_coeff = mu;
+                        if let Some(st) = stick_slope {
+                            inter.tangential_penalty = Some(st);
+                        }
+                        report.record(
+                            ReportItem::exact(
+                                "*FRICTION",
+                                Some(format!("Coulomb(mu={mu})")),
+                                "Isotropic Coulomb friction model",
+                            )
+                            .with_source(block.file.clone(), Some(block.line)),
+                        );
+                    }
+                }
+            }
+            "*CONTACT PAIR" => {
+                // Fail-Closed cleanly on unsupported contact pair options
+                let mut unsupported_opt: Option<String> = None;
+                for key in block.params.keys() {
+                    match key.as_str() {
+                        "INTERACTION" | "TYPE" | "SMALL SLIDING" => {}
+                        "TIED" | "ADJUST" | "EXTENSION ZONE" | "NO THICKNESS" | "TRACKING" => {
+                            unsupported_opt = Some(key.clone());
+                        }
+                        other => {
+                            unsupported_opt = Some(other.to_string());
+                        }
+                    }
+                }
+                if let Some(ty) = block.param("TYPE") {
+                    let ty_u = ty.to_ascii_uppercase();
+                    if ty_u != "NODE TO SURFACE" && ty_u != "SURFACE TO SURFACE" {
+                        unsupported_opt = Some(format!("TYPE={ty_u}"));
+                    }
+                }
+                if let Some(opt) = unsupported_opt {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            format!("*CONTACT PAIR({opt})"),
+                            format!("Unsupported *CONTACT PAIR option `{opt}` (Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let interaction = block
+                    .param("INTERACTION")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*CONTACT PAIR"),
+                            "*CONTACT PAIR missing INTERACTION=<name>",
+                        )
+                    })?
+                    .to_string();
+                let mut added = 0usize;
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                        raw_contact_pairs.push(RawContactPair {
+                            slave_surface: fields[0].to_string(),
+                            master_surface: fields[1].to_string(),
+                            interaction: interaction.clone(),
+                            file: dl.file.clone(),
+                            line: dl.line,
+                        });
+                        added += 1;
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*CONTACT PAIR",
+                        Some(format!("{interaction} ({added} pair(s))")),
+                        "Node-to-surface contact pair",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
             }
             "*MATERIAL" => {
                 let name = block
@@ -572,6 +851,91 @@ fn build_abaqus_case_ir(
                 report.record(
                     ReportItem::exact("*ELASTIC", Some(mat_key), "Isotropic linear elastic parameters")
                         .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*HYPERELASTIC" => {
+                let mat_key = current_material.clone().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*HYPERELASTIC"),
+                        "*HYPERELASTIC appeared without preceding *MATERIAL",
+                    )
+                })?;
+                let is_neo_hooke = block.has_flag("NEO HOOKE") || block.has_flag("NEOHOOKE");
+                let has_other_model = block.params.keys().any(|k| {
+                    k != "NEO HOOKE" && k != "NEOHOOKE"
+                });
+                if !is_neo_hooke || has_other_model || block.data_lines.len() > 1 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*HYPERELASTIC",
+                            "Unsupported *HYPERELASTIC formulation or multi-row temperature table (only NEO HOOKE supported, Fail-Closed)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let dl = block.data_lines.first().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*HYPERELASTIC"),
+                        "*HYPERELASTIC, NEO HOOKE requires data line `C10, D1`",
+                    )
+                })?;
+                let fields = split_csv_fields(&dl.text);
+                if fields.len() < 2 {
+                    return Err(DeckError::parse_error(
+                        dl.file.as_deref(),
+                        dl.line,
+                        Some("*HYPERELASTIC"),
+                        "*HYPERELASTIC, NEO HOOKE requires C10 and D1",
+                    ));
+                }
+                let c10 = parse_f64(fields[0], dl, "*HYPERELASTIC")?;
+                let d1 = parse_f64(fields[1], dl, "*HYPERELASTIC")?;
+                if !c10.is_finite() || !d1.is_finite() || c10 <= 0.0 || d1 <= 0.0 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*HYPERELASTIC,NEO HOOKE",
+                            format!("Invalid compressible Neo-Hookean parameters C10={c10}, D1={d1} (require C10>0, D1>0, Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let mu = 2.0 * c10;
+                let bulk = 2.0 / d1;
+                let lambda = bulk - (2.0 / 3.0) * mu;
+                if lambda + (2.0 / 3.0) * mu <= 0.0 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*HYPERELASTIC,NEO HOOKE",
+                            format!("Non-positive bulk modulus for C10={c10}, D1={d1} (Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let e_lin = mu * (3.0 * lambda + 2.0 * mu) / (lambda + mu);
+                let nu_lin = lambda / (2.0 * (lambda + mu));
+                let (_, plugin_id, params) = raw_materials.get_mut(&mat_key).unwrap();
+                *plugin_id = NEO_HOOKEAN_PLUGIN_ID.to_string();
+                params.insert("C10".to_string(), c10);
+                params.insert("D1".to_string(), d1);
+                params.insert("mu".to_string(), mu);
+                params.insert("lambda".to_string(), lambda);
+                params.insert("E".to_string(), e_lin);
+                params.insert("nu".to_string(), nu_lin);
+                has_hyperelastic_material = true;
+                report.record(
+                    ReportItem::exact(
+                        "*HYPERELASTIC",
+                        Some(format!("NeoHookean({mat_key}, C10={c10}, D1={d1})")),
+                        "Compressible Neo-Hookean hyperelastic material",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
                 );
             }
             "*DENSITY" => {
@@ -1079,19 +1443,14 @@ fn build_abaqus_case_ir(
                         "nested *STEP encountered before *END STEP",
                     ));
                 }
-                // Finding I1: Check bare flag `*STEP, NLGEOM` as well as `NLGEOM=YES` (allow only explicit `NLGEOM=NO`).
+                // Check bare flag `*STEP, NLGEOM` as well as `NLGEOM=YES` (allow only explicit `NLGEOM=NO`).
                 let is_nlgeom = block.has_flag("NLGEOM")
                     && !block
                         .param("NLGEOM")
                         .is_some_and(|v| v.eq_ignore_ascii_case("NO"));
                 if is_nlgeom {
-                    report.record(
-                        ReportItem::unsupported_physics(
-                            "*STEP,NLGEOM",
-                            "Geometric nonlinearity (*STEP, NLGEOM) is unsupported in v0.1 (Fail-Closed)",
-                        )
-                        .with_source(block.file.clone(), Some(block.line)),
-                    );
+                    has_nlgeom = true;
+                    nlgeom_sources.push((block.file.clone(), block.line));
                 }
                 let step_name = block
                     .param("NAME")
@@ -1363,6 +1722,8 @@ fn build_abaqus_case_ir(
             | "*EL PRINT"
             | "*NODE FILE"
             | "*EL FILE"
+            | "*CONTACT FILE"
+            | "*CONTACT PRINT"
             | "*RESTART"
             | "*MONITOR"
             | "*PRINT"
@@ -1389,6 +1750,140 @@ fn build_abaqus_case_ir(
                     .with_source(block.file.clone(), Some(block.line)),
                 );
             }
+        }
+    }
+
+    // Validate NLGEOM eligibility before Fail-Closed gate:
+    // Total Lagrangian NLGEOM is supported for static 2D/3D solids (Tri3/Quad4/Quad8/Tet4/Tet10/Hex8/Hex20)
+    // with elastic/SVK/Neo-Hookean materials and single-term SPC boundaries (no shells/beams/MPCs).
+    let effective_nlgeom = has_nlgeom || has_hyperelastic_material;
+    if has_nlgeom {
+        let unsupported_elem = raw_elems.iter().find(|e| {
+            !matches!(
+                e.cell_type,
+                CellType::Tri3
+                    | CellType::Quad4
+                    | CellType::Quad8
+                    | CellType::Tet4
+                    | CellType::Tet10
+                    | CellType::Hex8
+                    | CellType::Hex20
+            )
+        });
+        let unsupported_mat = raw_materials.values().find(|(_, pid, _)| {
+            pid != ELASTIC_PLUGIN_ID
+                && pid != NEO_HOOKEAN_PLUGIN_ID
+                && pid != "material.svk"
+                && pid != "mat.svk"
+        });
+        let non_static_step = raw_steps
+            .iter()
+            .find(|s| !matches!(s.procedure, StepProcedure::Static));
+        let (nl_file, nl_line) = nlgeom_sources
+            .first()
+            .cloned()
+            .unwrap_or((None, 0));
+
+        if let Some(e) = unsupported_elem {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*STEP,NLGEOM",
+                    format!(
+                        "*STEP, NLGEOM with unsupported element type {:?} (Total Lagrangian supports 2D/3D solids only, Fail-Closed)",
+                        e.cell_type
+                    ),
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        } else if !raw_beam_sections.is_empty() {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*STEP,NLGEOM",
+                    "*STEP, NLGEOM with 1D beam sections is unsupported (Fail-Closed)",
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        } else if let Some((mname, mpid, _)) = unsupported_mat {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*STEP,NLGEOM",
+                    format!(
+                        "*STEP, NLGEOM with material `{mname}` (`{mpid}`) is unsupported (Fail-Closed)"
+                    ),
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        } else if non_static_step.is_some() {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*STEP,NLGEOM",
+                    "*STEP, NLGEOM is only supported for *STATIC nonlinear steps (Fail-Closed)",
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        } else if !raw_equations.is_empty() || !raw_mpcs.is_empty() {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*STEP,NLGEOM",
+                    "*STEP, NLGEOM with *EQUATION/*MPC linear coupling is unsupported in SOL 106 (Fail-Closed)",
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        } else {
+            report.record(
+                ReportItem::exact(
+                    "*STEP,NLGEOM",
+                    Some("CaseIR.nlgeom(true)".to_string()),
+                    "Total Lagrangian finite-strain geometric nonlinearity enabled",
+                )
+                .with_source(nl_file, Some(nl_line)),
+            );
+        }
+    }
+
+    // Validate contact pair surface references before Fail-Closed gate
+    for rcp in &raw_contact_pairs {
+        let int_key = rcp.interaction.to_ascii_uppercase();
+        if !raw_interactions.contains_key(&int_key) {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*CONTACT PAIR",
+                    format!(
+                        "*CONTACT PAIR references undefined *SURFACE INTERACTION `{}` (Fail-Closed)",
+                        rcp.interaction
+                    ),
+                )
+                .with_source(rcp.file.clone(), Some(rcp.line)),
+            );
+        }
+        let m_key = rcp.master_surface.to_ascii_uppercase();
+        if !raw_surfaces.contains_key(&m_key) {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*CONTACT PAIR",
+                    format!(
+                        "*CONTACT PAIR master surface `{}` is not a supported element-face *SURFACE (Fail-Closed)",
+                        rcp.master_surface
+                    ),
+                )
+                .with_source(rcp.file.clone(), Some(rcp.line)),
+            );
+        }
+        let s_key = rcp.slave_surface.to_ascii_uppercase();
+        if !raw_node_surfaces.contains_key(&s_key)
+            && !raw_surfaces.contains_key(&s_key)
+            && !raw_nsets.contains_key(&s_key)
+        {
+            report.record(
+                ReportItem::unsupported_physics(
+                    "*CONTACT PAIR",
+                    format!(
+                        "*CONTACT PAIR slave surface `{}` is undefined (Fail-Closed)",
+                        rcp.slave_surface
+                    ),
+                )
+                .with_source(rcp.file.clone(), Some(rcp.line)),
+            );
         }
     }
 
@@ -2416,14 +2911,109 @@ fn build_abaqus_case_ir(
                     },
                 ])
             }
-            StepProcedure::Static => AnalysisSequence::SequentialSteps(seq_steps),
+            StepProcedure::Static => {
+                if effective_nlgeom || has_plastic_material || !raw_contact_pairs.is_empty() {
+                    sol_type = SolutionType::NonlinearStatic106;
+                }
+                AnalysisSequence::SequentialSteps(seq_steps)
+            }
         }
     } else {
-        if has_plastic_material {
+        if effective_nlgeom || has_plastic_material || !raw_contact_pairs.is_empty() {
             sol_type = SolutionType::NonlinearStatic106;
         }
         AnalysisSequence::SequentialSteps(seq_steps)
     };
+
+    // --- Resolve *CONTACT PAIR -> Vec<ContactPairSpec> ---
+    let max_e_mat = materials
+        .values()
+        .filter_map(|m| m.params.get("E").copied())
+        .fold(0.0_f64, f64::max);
+    let default_auto_penalty = if max_e_mat > 0.0 { 10.0 * max_e_mat } else { 1.0e6 };
+
+    let mut contact_pairs: Vec<ContactPairSpec> = Vec::with_capacity(raw_contact_pairs.len());
+    for (cp_idx, rcp) in raw_contact_pairs.iter().enumerate() {
+        let int_key = rcp.interaction.to_ascii_uppercase();
+        let Some(inter) = raw_interactions.get(&int_key) else {
+            continue;
+        };
+        // Resolve slave nodes from node surface, element-face surface, or NSET
+        let s_key = rcp.slave_surface.to_ascii_uppercase();
+        let mut slave_set: BTreeSet<NodeId> = BTreeSet::new();
+        if let Some(entries) = raw_node_surfaces.get(&s_key) {
+            for entry in entries {
+                if let Ok(ext_nid) = entry.parse::<i64>() {
+                    if let Some(nid) = mesh.external_ids.internal_node_id(ext_nid) {
+                        slave_set.insert(nid);
+                    }
+                } else if let Some(ns) = resolved_nsets.get(&entry.to_ascii_uppercase()) {
+                    slave_set.extend(ns.iter().copied());
+                }
+            }
+        } else if let Some(face_pairs) = raw_surfaces.get(&s_key) {
+            for (target, face_idx) in face_pairs {
+                let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                    vec![ext_eid]
+                } else {
+                    resolved_elsets_ext
+                        .get(&target.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for ext_eid in target_eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        for block in &mesh.blocks {
+                            if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
+                                let conn = block.nodes_of(pos);
+                                if let Some(local_face) = block.cell_type.canonical_faces().get(*face_idx) {
+                                    for &loc in *local_face {
+                                        slave_set.insert(conn[loc]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ns) = resolved_nsets.get(&s_key) {
+            slave_set.extend(ns.iter().copied());
+        }
+
+        // Resolve master element faces
+        let m_key = rcp.master_surface.to_ascii_uppercase();
+        let mut master_faces: Vec<(ElemId, usize)> = Vec::new();
+        if let Some(face_pairs) = raw_surfaces.get(&m_key) {
+            for (target, face_idx) in face_pairs {
+                let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                    vec![ext_eid]
+                } else {
+                    resolved_elsets_ext
+                        .get(&target.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for ext_eid in target_eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        master_faces.push((eid, *face_idx));
+                    }
+                }
+            }
+        }
+
+        contact_pairs.push(ContactPairSpec {
+            name: format!("{}_{}", inter.name, cp_idx + 1),
+            slave_nodes: slave_set.into_iter().collect(),
+            master: ContactSurfaceSpec::ElementFaces { faces: master_faces },
+            formulation: inter.formulation,
+            normal_penalty: inter.normal_penalty.unwrap_or(default_auto_penalty),
+            friction_coeff: inter.friction_coeff,
+            tangential_penalty: inter.tangential_penalty,
+            al_penetration_tol: 1e-9,
+            al_max_augments: 25,
+        });
+    }
 
     let auto_spc = if properties.values().any(|p| p.section.is_1d()) {
         Some(true)
@@ -2467,6 +3057,8 @@ fn build_abaqus_case_ir(
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: effective_nlgeom,
+        contact_pairs,
     };
 
     case.validate()?;

@@ -1787,6 +1787,8 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 tload1s: Vec::new(),
                 tload2s: Vec::new(),
                 nlparms: BTreeMap::new(),
+                nlgeom: false,
+                contact_pairs: Vec::new(),
             };
             case.validate()?;
             Ok(case)

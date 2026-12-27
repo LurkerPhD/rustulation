@@ -202,6 +202,26 @@ impl PySol106Result {
         self.inner.fields.max_kappa
     }
 
+    #[getter]
+    fn contact_active_count(&self) -> usize {
+        self.inner.fields.contact_active_count
+    }
+
+    #[getter]
+    fn contact_max_penetration(&self) -> f64 {
+        self.inner.fields.contact_max_penetration
+    }
+
+    #[getter]
+    fn contact_total_normal_force(&self) -> f64 {
+        self.inner.fields.contact_total_normal_force
+    }
+
+    #[getter]
+    fn contact_total_tangential_force(&self) -> f64 {
+        self.inner.fields.contact_total_tangential_force
+    }
+
     fn mean_stress(&self) -> Vec<f64> {
         self.inner.fields.mean_stress.to_vec()
     }
@@ -274,6 +294,7 @@ pub fn run_sol106_composite_kernel(
     thread_budget: usize,
     use_bbar: bool,
     max_anchors: usize,
+    nlgeom: bool,
 ) -> KernelResult<PySol106Result> {
     let cfg = Sol106Config {
         load_targets: load_targets.to_vec(),
@@ -292,6 +313,7 @@ pub fn run_sol106_composite_kernel(
         deterministic,
         use_bbar,
         max_anchors,
+        nlgeom,
         ..Sol106Config::default()
     };
     let cancel = CancellationToken::new();
@@ -332,15 +354,22 @@ impl PySol106Stepper {
         deterministic: bool,
         thread_budget: usize,
         use_bbar: bool,
+        nlgeom: bool,
     ) -> PyResult<Self> {
         let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
         let (storage, _solver_check) =
             build_sol106_linear_solver(solver, deterministic, eff_threads)?;
         let newton_config = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
         let (model_version_hash, material_version) = compute_case_anchor_versions(case);
-        let evaluator =
-            FemNonlinearEvaluator::build(case, subcase_id, storage, deterministic, use_bbar)
-                .map_err(diag_to_pyerr)?;
+        let evaluator = FemNonlinearEvaluator::build_with_nlgeom(
+            case,
+            subcase_id,
+            storage,
+            deterministic,
+            use_bbar,
+            nlgeom,
+        )
+        .map_err(diag_to_pyerr)?;
         let committed_state = evaluator.initial_committed_state().map_err(diag_to_pyerr)?;
         let u_committed = vec![0.0; evaluator.num_dofs()];
         let cached_fields = evaluator

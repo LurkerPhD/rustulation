@@ -27,6 +27,10 @@ use serde_json::json;
 
 use crate::drucker_prager::{DruckerPrager, DRUCKER_PRAGER_PLUGIN_ID};
 use crate::elastic::{Elastic, ELASTIC_PLUGIN_ID};
+use crate::hyperelastic::{
+    NeoHookean, SaintVenantKirchhoff, NEO_HOOKEAN_PLUGIN_ALIAS, NEO_HOOKEAN_PLUGIN_ID,
+    SVK_PLUGIN_ALIAS, SVK_PLUGIN_ID,
+};
 use crate::j2_plastic::{J2Plastic, J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID};
 
 pub const ORTHOTROPIC2D_PLUGIN_ID: &str = "mat.orthotropic2d";
@@ -666,6 +670,10 @@ pub fn constitutive_model_from_spec(spec: &MaterialSpec) -> KernelResult<Arc<dyn
         ANISOTROPIC3D_PLUGIN_ID => Ok(Arc::new(Anisotropic3D::from_spec(spec)?)),
         DRUCKER_PRAGER_PLUGIN_ID => Ok(Arc::new(DruckerPrager::from_spec(spec)?)),
         J2_PLASTIC_PLUGIN_ID | J2_PLASTIC_PLUGIN_ALIAS => Ok(Arc::new(J2Plastic::from_spec(spec)?)),
+        SVK_PLUGIN_ID | SVK_PLUGIN_ALIAS => Ok(Arc::new(SaintVenantKirchhoff::from_spec(spec)?)),
+        NEO_HOOKEAN_PLUGIN_ID | NEO_HOOKEAN_PLUGIN_ALIAS => {
+            Ok(Arc::new(NeoHookean::from_spec(spec)?))
+        }
         other => Err(domain_error(
             DOMAIN_MATERIALS,
             DomainErrorCode::InvalidMaterialParams,

@@ -1097,8 +1097,8 @@ fn abaqus_unsupported_physics_fail_closed_and_inp_to_bdf_roundtrip() {
 *MATERIAL, NAME=M1
 *ELASTIC
 2.0e5, 0.3
-*HYPERELASTIC, NEO HOOKE
-100.0, 0.01
+*HYPERELASTIC, MOONEY-RIVLIN
+100.0, 20.0, 0.01
 *SOLID SECTION, ELSET=E1, MATERIAL=M1
 *STEP
 *STATIC

@@ -277,6 +277,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     let mut session = ControlSession::new(case.clone()).expect("session");
@@ -525,6 +527,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     let mut s_elim = ControlSession::new(case.clone()).expect("session elim");

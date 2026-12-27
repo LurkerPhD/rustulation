@@ -497,6 +497,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
     (case, xy_2d, interior_nodes)
 }
@@ -824,6 +826,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
     (case, center_node)
 }
@@ -1102,6 +1106,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
 
     let run = solve_case_default(&case);

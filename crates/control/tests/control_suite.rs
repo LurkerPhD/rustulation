@@ -319,6 +319,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
     case.validate().unwrap();
     case
@@ -441,6 +443,8 @@ statsub_id: None,
         tload1s: Vec::new(),
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
+        nlgeom: false,
+        contact_pairs: Vec::new(),
     };
     case.validate().unwrap();
     case
