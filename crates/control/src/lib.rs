@@ -62,8 +62,10 @@ pub use sol106::{
 pub use sol_ops::{
     register_builtin_sol_operators, resolve_subcase_iterations, ActiveSubcaseArtifact,
     AlgebraicSystemArtifact, AttemptIdArtifact, BaseDirArtifact, EigenSolutionArtifact,
-    LinearSolutionArtifact, MatrixArtifact, PhysicalSystemArtifact, RecoveredDisplacementArtifact,
-    SmoothedStressArtifact, Sol101AccumulatorArtifact, Sol101OverrideConfigsArtifact,
+    LinearSolutionArtifact, MatrixArtifact, NumericFactorArtifact, PhysicalSystemArtifact,
+    RecoveredDisplacementArtifact, ReducedSystemArtifact, SmoothedStressArtifact,
+    SolverAnalyzeOperator, SolverFactorizeOperator, SolverLinearOperator, SolverSolveOperator,
+    SymbolicFactorArtifact, Sol101AccumulatorArtifact, Sol101OverrideConfigsArtifact,
     Sol101ResultArtifact, Sol103AccumulatorArtifact, Sol103ConfigArtifact, Sol103ResultArtifact,
     Sol105AccumulatorArtifact, Sol105ConfigArtifact, Sol105PreloadCacheArtifact,
     Sol105ResultArtifact, Sol106ConfigArtifact, Sol106ResultArtifact, Sol108AccumulatorArtifact,

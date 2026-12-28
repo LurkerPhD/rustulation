@@ -17,7 +17,7 @@
 | 复数频响 | `solver.complex_direct` | 复数扫频工厂 |
 | 分布式 | `solver.distributed_pcg`（可选特性 `mpi` 提供 `MpiComm`） | 带集体通信声明的分布式 PCG |
 
-特性 `backend-faer` 和 `backend-krylov` 控制默认内置工厂；可选特性 `backend-mumps` / `backend-superlu` 通过 C 桥接分别静态链接 `dmumps_seq`（CeCILL-C）和 `superlu`（BSD-3-Clause）；`solver.mkl_pardiso` 与 `solver.umfpack` 采用零依赖 POSIX `dlopen` 运行时加载，核心代码仓保持 100% Apache-2.0 且无闭源/GPL 编译依赖（开 `backend-mkl-pardiso` / `backend-umfpack` 仅控制是否在 `SolverCatalog::builtins()` 中自动注册，也可由宿主显式调用 `register`）。可选特性 `mpi` 启用基于 `rsmpi` 的 `MpiComm` 后端。SOL 工作流负责组装、约束、调用后端、验收和提交。更换线性后端无需改动工作流。瞬态分析使用直接分解插件，时间积分仍由工作流控制。
+特性 `backend-faer` 和 `backend-krylov` 控制默认内置工厂；可选特性 `backend-mumps` / `backend-superlu` 通过 C 桥接分别静态链接 `dmumps_seq`（CeCILL-C）和 `superlu`（BSD-3-Clause）；`solver.mkl_pardiso` 与 `solver.umfpack` 采用零依赖 POSIX `dlopen` 运行时加载，核心代码仓保持 100% Apache-2.0 且无闭源/GPL 编译依赖（开 `backend-mkl-pardiso` / `backend-umfpack` 仅控制是否在 `SolverCatalog::builtins()` 中自动注册，也可由宿主显式调用 `register`）。可选特性 `mpi` 启用基于 `rsmpi` 的 `MpiComm` 后端。SOL 工作流负责组装、约束、调用后端、验收和提交。更换线性后端无需改动工作流；直接法同时提供细粒度三阶段微算子 **`solver.analyze` → `solver.factorize` → `solver.solve`**（通过 `StateBag` 零拷贝传递 `SymbolicFactorArtifact` / `NumericFactorArtifact`，支持无 `ControlSession` 的纯代数/FVM/MPM 复用以及多工况/多时间步/牛顿迭代的符号与数值因子跨步复用）。瞬态分析使用直接分解插件，时间积分仍由工作流控制。
 
 ## 接入实数线性后端
 

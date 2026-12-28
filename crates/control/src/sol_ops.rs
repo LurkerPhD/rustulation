@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
-use kernel::pass::VersionChain;
+use kernel::pass::{NumericVersion, PatternVersion, VersionChain};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, KernelResult};
-use kits::algebra::NumericFactor;
+use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::time::{run_step_chunk, ChunkConfig, StepMetrics, StopCondition, TimeStepper};
 use kits::variational::{
@@ -473,6 +473,81 @@ impl StateArtifact for LinearSolutionArtifact {
     }
 }
 
+/// Physics-agnostic reduced algebraic system `(A, b)` stored in `StateBag` so non-FEM domains
+/// (FVM, implicit MPM, custom Python PDEs) can invoke `solver.analyze` / `solver.factorize` /
+/// `solver.solve` directly without a `ControlSession`.
+#[derive(Debug, Clone)]
+pub struct ReducedSystemArtifact(pub ReducedSystem);
+
+impl StateArtifact for ReducedSystemArtifact {
+    fn type_tag(&self) -> &'static str {
+        "algebra.reduced_system"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.0.matrix.nnz() * 16 + self.0.rhs.len() * 8
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reusable direct-solver symbolic analysis handle stored in `StateBag` by `solver.analyze`
+/// and consumed zero-copy via `Arc` pointer by `solver.factorize`.
+#[derive(Clone)]
+pub struct SymbolicFactorArtifact {
+    pub solver_id: String,
+    pub pattern_version: PatternVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub solver: Arc<dyn LinearSolver>,
+    pub symbolic: Arc<dyn SymbolicFactor>,
+    pub reused: bool,
+}
+
+impl StateArtifact for SymbolicFactorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.symbolic"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 8 + 256
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reusable direct-solver numeric factorization handle stored in `StateBag` by `solver.factorize`
+/// and consumed zero-copy via `Arc` pointer by `solver.solve` across multiple RHS vectors /
+/// subcases / time steps.
+#[derive(Clone)]
+pub struct NumericFactorArtifact {
+    pub solver_id: String,
+    pub pattern_version: PatternVersion,
+    pub numeric_version: NumericVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub reduced_matrix: CscMatrix,
+    pub factor: Arc<dyn NumericFactor>,
+    pub symbolic_reused: bool,
+    pub reused: bool,
+}
+
+impl StateArtifact for NumericFactorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.numeric"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 24 + 256
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Full physical-space recovered displacement vector produced by `pass.recover(mode="displacement")`.
 #[derive(Debug, Clone)]
 pub struct RecoveredDisplacementArtifact {
@@ -866,6 +941,9 @@ pub fn register_builtin_sol_operators(registry: &mut OperatorRegistry) {
         Arc::new(AssembleDynamicLoadOperator),
         Arc::new(AssembleTransientLoadOperator),
         Arc::new(PassApplyOperator),
+        Arc::new(SolverAnalyzeOperator),
+        Arc::new(SolverFactorizeOperator),
+        Arc::new(SolverSolveOperator),
         Arc::new(SolverLinearOperator),
         Arc::new(SolverEigenOperator),
         Arc::new(SolverFreqDirectOperator),
@@ -2239,6 +2317,445 @@ fn init_algebraic_from_physical(
         preload_cache_hit: None,
         custom_pass_modified: false,
         pre_custom_versions: None,
+    }
+}
+
+// ============================================================================
+// 4b. Fine-Grained Direct Solver Micro-Operators:
+//     `solver.analyze` -> `solver.factorize` -> `solver.solve`
+// ============================================================================
+
+struct ExtractedAlgebraicInput {
+    subcase_id: u32,
+    reduced: ReducedSystem,
+    versions: VersionChain,
+    /// Stable pre-pass pattern/numeric versions (from `PhysicalSystemArtifact` when present,
+    /// else `reduced.versions`) so multi-subcase workflows sharing `(K, constraints)` hit
+    /// symbolic and numeric reuse even though `pass.apply` stamps fresh per-subcase pass versions.
+    reuse_pattern_version: PatternVersion,
+    reuse_numeric_version: NumericVersion,
+    constraint_sig: u64,
+    custom_pass_modified: bool,
+    preload_cache_hit: Option<u32>,
+}
+
+fn extract_algebraic_input(
+    ctx: &OperatorContext<'_>,
+    op_name: &str,
+    alg_slot: &str,
+    phys_slot: &str,
+) -> KernelResult<ExtractedAlgebraicInput> {
+    let phys_opt = ctx.state_bag.get::<PhysicalSystemArtifact>(phys_slot);
+    if let Some(alg) = ctx.state_bag.get::<AlgebraicSystemArtifact>(alg_slot) {
+        let subcase_id = phys_opt.map(|p| p.subcase_id).unwrap_or(alg.reduced.subcase_id);
+        let versions = alg.pre_custom_versions.unwrap_or(alg.reduced.versions);
+        let (reuse_pattern_version, reuse_numeric_version, constraint_sig) =
+            if let Some(phys) = phys_opt {
+                let has_local_frames = ctx
+                    .session
+                    .as_deref()
+                    .and_then(|s| s.current_case().ok())
+                    .map(|c| !c.mesh.node_frames.is_empty())
+                    .unwrap_or(false);
+                let sig_cfg = phys.effective_config.clone().unwrap_or_else(|| SubcaseSolveConfig {
+                    constraint_method: alg.constraint_method,
+                    solver: LinearSolverChoice::FaerLlt,
+                    storage: phys.storage,
+                    deterministic: phys.deterministic,
+                    enable_local_rotation: alg.enable_local_rotation,
+                    enable_auto_spc: alg.enable_auto_spc,
+                    auto_spc_tol: alg.auto_spc_tol,
+                    enable_scaling: alg.enable_scaling,
+                    enable_reordering: alg.enable_reordering,
+                });
+                (
+                    phys.versions.pattern,
+                    phys.versions.numeric,
+                    constraint_structure_signature(
+                        phys.constraint_set.as_ref(),
+                        &sig_cfg,
+                        has_local_frames,
+                    ),
+                )
+            } else {
+                (alg.reduced.versions.pattern, alg.reduced.versions.numeric, 0)
+            };
+        let preload_cache_hit = phys_opt
+            .and_then(|p| p.preload_cache_hit)
+            .or(alg.preload_cache_hit);
+        return Ok(ExtractedAlgebraicInput {
+            subcase_id,
+            reduced: alg.reduced.clone(),
+            versions,
+            reuse_pattern_version,
+            reuse_numeric_version,
+            constraint_sig,
+            custom_pass_modified: alg.custom_pass_modified,
+            preload_cache_hit,
+        });
+    }
+    if let Some(red) = ctx.state_bag.get::<ReducedSystemArtifact>(alg_slot) {
+        return Ok(ExtractedAlgebraicInput {
+            subcase_id: red.0.subcase_id,
+            reduced: red.0.clone(),
+            versions: red.0.versions,
+            reuse_pattern_version: red.0.versions.pattern,
+            reuse_numeric_version: red.0.versions.numeric,
+            constraint_sig: 0,
+            custom_pass_modified: false,
+            preload_cache_hit: None,
+        });
+    }
+    Err(control_error(
+        control_error_code::INVALID_WORKFLOW,
+        format!(
+            "Operator '{op_name}' missing AlgebraicSystemArtifact or ReducedSystemArtifact in slot '{alg_slot}'"
+        ),
+    ))
+}
+
+/// Stage 1 of direct sparse linear solving: symbolic analysis (`PatternVersion -> SymbolicFactor`).
+///
+/// Works both inside a FEM `ControlSession` workflow (`sol.algebraic`) and in pure algebraic /
+/// FVM / MPM workflows (`algebra.reduced_system`) with zero physics coupling. Reuses an existing
+/// `SymbolicFactorArtifact` in the output slot when `reuse=true` (default) and
+/// `(solver_id, pattern_version, dim, nnz, storage)` match.
+#[derive(Debug, Default)]
+pub struct SolverAnalyzeOperator;
+
+impl WorkflowOperator for SolverAnalyzeOperator {
+    fn op_id(&self) -> &str {
+        "solver.analyze"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let out_slot = slot_out(ctx, "symbolic", "solver.symbolic").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if input.preload_cache_hit.is_some() {
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+                "reused": true,
+            }));
+        }
+
+        let phys_cfg = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .and_then(|p| p.effective_config.as_ref());
+
+        let solver_choice = if ctx.params.get("solver").is_some() {
+            parse_solver_choice(ctx.params)?
+        } else if let Some(cfg) = phys_cfg {
+            cfg.solver
+        } else {
+            LinearSolverChoice::FaerLlt
+        };
+
+        if !solver_choice.is_direct() {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!(
+                    "Operator 'solver.analyze' requires a direct LinearSolver plugin, got '{}'",
+                    solver_choice.plugin_id()
+                ),
+            ));
+        }
+
+        let solver_id = solver_choice.plugin_id().to_string();
+        let dim = input.reduced.active_dof_count;
+        let nnz = input.reduced.matrix.nnz();
+        let storage = input.reduced.matrix.storage();
+        let pattern_version = input.reuse_pattern_version;
+        let constraint_sig = input.constraint_sig;
+        let allow_reuse = param_bool(ctx.params, "reuse", true) && !input.custom_pass_modified;
+
+        if allow_reuse {
+            if let Some(existing) = ctx.state_bag.get::<SymbolicFactorArtifact>(&out_slot) {
+                if existing.solver_id == solver_id
+                    && existing.pattern_version == pattern_version
+                    && existing.constraint_sig == constraint_sig
+                    && existing.dim == dim
+                    && existing.nnz == nnz
+                    && existing.storage == storage
+                {
+                    let mut updated = existing.clone();
+                    updated.reused = true;
+                    let analyze_count = updated.solver.symbolic_analyze_count();
+                    ctx.state_bag.insert(out_slot, Arc::new(updated));
+                    return Ok(serde_json::json!({
+                        "subcase_id": input.subcase_id,
+                        "solver_id": solver_id,
+                        "dim": dim,
+                        "nnz": nnz,
+                        "reused": true,
+                        "symbolic_analyze_count": analyze_count,
+                    }));
+                }
+            }
+        }
+
+        let registry = cached_default_plugin_registry()?;
+        registry.validate_solver_compatibility(&input.reduced.properties, &solver_id, None)?;
+
+        let default_threads = ctx
+            .session
+            .as_deref()
+            .map(|s| s.budget().max_threads.max(1))
+            .unwrap_or(1);
+        let deterministic = param_bool(
+            ctx.params,
+            "deterministic",
+            phys_cfg.map(|c| c.deterministic).unwrap_or(false),
+        );
+        let threads = param_usize(ctx.params, "threads", default_threads).max(1);
+        let solver: Arc<dyn LinearSolver> =
+            Arc::from(solvers().direct(&solver_id, SolverOptions::new(deterministic, threads))?);
+
+        let pattern = input.reduced.matrix.pattern();
+        let symbolic: Arc<dyn SymbolicFactor> =
+            Arc::from(solver.analyze(&pattern, pattern_version)?);
+        let analyze_count = solver.symbolic_analyze_count();
+
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(SymbolicFactorArtifact {
+                solver_id: solver_id.clone(),
+                pattern_version,
+                constraint_sig,
+                dim,
+                nnz,
+                storage,
+                solver,
+                symbolic,
+                reused: false,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "solver_id": solver_id,
+            "dim": dim,
+            "nnz": nnz,
+            "reused": false,
+            "symbolic_analyze_count": analyze_count,
+        }))
+    }
+}
+
+/// Stage 2 of direct sparse linear solving: numeric factorization (`(SymbolicFactor, A) -> NumericFactor`).
+///
+/// Consumes the zero-copy `SymbolicFactorArtifact` produced by `solver.analyze` and reuses an
+/// existing `NumericFactorArtifact` in the output slot when `reuse=true` (default) and
+/// `(solver_id, pattern_version, numeric_version, dim, nnz, storage)` match.
+#[derive(Debug, Default)]
+pub struct SolverFactorizeOperator;
+
+impl WorkflowOperator for SolverFactorizeOperator {
+    fn op_id(&self) -> &str {
+        "solver.factorize"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let sym_slot = slot_in(ctx, "symbolic", "solver.symbolic");
+        let out_slot = slot_out(ctx, "numeric", "solver.numeric").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if input.preload_cache_hit.is_some() {
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+                "reused": true,
+            }));
+        }
+
+        let sym = ctx
+            .state_bag
+            .get::<SymbolicFactorArtifact>(sym_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Operator 'solver.factorize' missing SymbolicFactorArtifact in slot '{sym_slot}'"
+                    ),
+                )
+            })?
+            .clone();
+
+        let dim = input.reduced.active_dof_count;
+        let nnz = input.reduced.matrix.nnz();
+        let storage = input.reduced.matrix.storage();
+        let numeric_version = input.reuse_numeric_version;
+        let constraint_sig = input.constraint_sig;
+        let allow_reuse = param_bool(ctx.params, "reuse", true) && !input.custom_pass_modified;
+
+        if allow_reuse {
+            if let Some(existing) = ctx.state_bag.get::<NumericFactorArtifact>(&out_slot) {
+                if existing.solver_id == sym.solver_id
+                    && existing.pattern_version == sym.pattern_version
+                    && existing.numeric_version == numeric_version
+                    && existing.constraint_sig == constraint_sig
+                    && existing.dim == dim
+                    && existing.nnz == nnz
+                    && existing.storage == storage
+                {
+                    let mut updated = existing.clone();
+                    updated.reused = true;
+                    updated.symbolic_reused = true;
+                    ctx.state_bag.insert(out_slot, Arc::new(updated));
+                    return Ok(serde_json::json!({
+                        "subcase_id": input.subcase_id,
+                        "solver_id": sym.solver_id,
+                        "dim": dim,
+                        "nnz": nnz,
+                        "symbolic_reused": true,
+                        "reused": true,
+                    }));
+                }
+            }
+        }
+
+        let factor: Arc<dyn NumericFactor> = Arc::from(sym.solver.factorize(
+            sym.symbolic.as_ref(),
+            &input.reduced.matrix,
+            numeric_version,
+        )?);
+
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(NumericFactorArtifact {
+                solver_id: sym.solver_id.clone(),
+                pattern_version: sym.pattern_version,
+                numeric_version,
+                constraint_sig,
+                dim,
+                nnz,
+                storage,
+                reduced_matrix: input.reduced.matrix.clone(),
+                factor,
+                symbolic_reused: sym.reused,
+                reused: false,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "solver_id": sym.solver_id,
+            "dim": dim,
+            "nnz": nnz,
+            "symbolic_reused": sym.reused,
+            "reused": false,
+        }))
+    }
+}
+
+/// Stage 3 of direct sparse linear solving: triangular back-substitution (`(NumericFactor, b) -> x`).
+///
+/// Consumes the zero-copy `NumericFactorArtifact` from `solver.factorize` and writes a standard
+/// `LinearSolutionArtifact` into `sol.solution` (drop-in compatible with `pass.recover` and
+/// `fem.recover_fields`), verifying exact §7.2 `linear_backward_error` on every RHS solve.
+#[derive(Debug, Default)]
+pub struct SolverSolveOperator;
+
+impl WorkflowOperator for SolverSolveOperator {
+    fn op_id(&self) -> &str {
+        "solver.solve"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let num_slot = slot_in(ctx, "numeric", "solver.numeric");
+        let out_slot = slot_out(ctx, "solution", "sol.solution").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if let Some(hit_id) = input.preload_cache_hit {
+            ctx.state_bag.insert(
+                out_slot,
+                Arc::new(LinearSolutionArtifact {
+                    subcase_id: input.subcase_id,
+                    u_red: Vec::new(),
+                    backward_error: 0.0,
+                    symbolic_reused: true,
+                    factorization_reused: true,
+                    versions: input.versions,
+                    preload_cache_hit: Some(hit_id),
+                }),
+            );
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+            }));
+        }
+
+        let num = ctx
+            .state_bag
+            .get::<NumericFactorArtifact>(num_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Operator 'solver.solve' missing NumericFactorArtifact in slot '{num_slot}'"
+                    ),
+                )
+            })?
+            .clone();
+
+        let (u_red, berr) = if input.reduced.active_dof_count == 0 {
+            (Vec::new(), 0.0)
+        } else {
+            let mut u = vec![0.0_f64; input.reduced.active_dof_count];
+            num.factor.solve(&input.reduced.rhs, &mut u)?;
+            let berr = kits::variational::linear_backward_error(
+                &num.reduced_matrix,
+                &u,
+                &input.reduced.rhs,
+            )?;
+            (u, berr)
+        };
+
+        kits::algebra::verify_linear_backward_error(berr)?;
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(LinearSolutionArtifact {
+                subcase_id: input.subcase_id,
+                u_red,
+                backward_error: berr,
+                symbolic_reused: num.symbolic_reused,
+                factorization_reused: num.reused,
+                versions: input.versions,
+                preload_cache_hit: None,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "solver_id": num.solver_id,
+            "backward_error": berr,
+            "symbolic_reused": num.symbolic_reused,
+            "factorization_reused": num.reused,
+        }))
     }
 }
 
