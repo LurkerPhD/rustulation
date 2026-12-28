@@ -232,6 +232,24 @@ impl SolverCatalog {
         let mut c = Self::default();
         #[cfg(feature = "backend-mumps")]
         c.register(mumps::descriptor(), Direct(|o| Ok(Box::new(mumps::MumpsSolver::new(o.resources)?))))?;
+        #[cfg(feature = "backend-superlu")]
+        c.register(superlu::descriptor(), Direct(|_| Ok(Box::new(superlu::SuperluSolver::new()))))?;
+        #[cfg(feature = "backend-mkl-pardiso")]
+        c.register(
+            mkl_pardiso::descriptor(),
+            Direct(|o| {
+                Ok(Box::new(mkl_pardiso::MklPardisoSolver::load_default(
+                    o.deterministic,
+                    o.thread_budget,
+                    o.resources,
+                )?))
+            }),
+        )?;
+        #[cfg(feature = "backend-umfpack")]
+        c.register(
+            umfpack::descriptor(),
+            Direct(|_| Ok(Box::new(umfpack::UmfpackSolver::load_default()?))),
+        )?;
         c.register(
             newton_solver_descriptor(),
             Nonlinear(|mut config, cutback| {

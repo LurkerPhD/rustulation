@@ -21,12 +21,17 @@ pub const PRECOND_SLOT: &str = "preconditioner";
 pub mod catalog;
 pub use catalog::{install_solver_catalog, solvers, SolverCatalog, SolverFactory, SolverOptions};
 pub mod amg;
+mod dynlib;
+pub mod mkl_pardiso;
 pub mod nonlinear;
 pub mod ooc;
 #[cfg(feature = "mpi")]
 pub mod mpi_comm;
 #[cfg(feature = "backend-mumps")]
 pub mod mumps;
+#[cfg(feature = "backend-superlu")]
+pub mod superlu;
+pub mod umfpack;
 pub mod partition;
 pub mod passes;
 pub mod spc;

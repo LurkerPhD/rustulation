@@ -10,6 +10,9 @@ backend-faer = ["dep:faer", "dep:faer-precond"]
 backend-krylov = ["dep:kryst", "dep:oxiblas-sparse"]
 mpi = ["dep:mpi"]
 backend-mumps = ["dep:cc"]
+backend-superlu = ["dep:cc"]
+backend-mkl-pardiso = []
+backend-umfpack = []
 
 [dependencies]
 kernel = { workspace = true }

@@ -6,15 +6,18 @@
 
 | 类型 | 插件 ID | 实现 |
 | --- | --- | --- |
-| 实数直接法 | `solver.faer_llt`、`solver.faer_lu` | faer |
-| 实数直接法（可选原生 OOC） | `solver.mumps`（特性 `backend-mumps`） | sequential MUMPS (`dmumps_seq`, `ICNTL(22)=1` 磁盘核外分解) |
+| 实数直接法（默认内置） | `solver.faer_llt`、`solver.faer_lu` | faer（纯 Rust，MIT） |
+| 实数直接法（可选原生 OOC） | `solver.mumps`（特性 `backend-mumps`） | sequential MUMPS（CeCILL-C，`dmumps_seq`，`ICNTL(22)=1` 磁盘 OOC） |
+| 实数直接法（运行时 `dlopen` + 原生 OOC） | `solver.mkl_pardiso`（`MKL_RT_PATH` / 特性 `backend-mkl-pardiso`） | Intel oneMKL PARDISO（零闭源编译依赖，`IPARM(60)=2` 磁盘 OOC） |
+| 实数直接法（可选 BSD） | `solver.superlu`（特性 `backend-superlu`） | SuperLU（BSD-3-Clause，原生 0-based CSC 超节点 LU） |
+| 实数直接法（运行时 `dlopen`） | `solver.umfpack`（`UMFPACK_LIB_PATH` / 特性 `backend-umfpack`） | SuiteSparse UMFPACK（零 GPL 链接依赖，原生 0-based CSC 多波前 LU） |
 | 实数迭代法 | `solver.pcg`、`solver.gmres`、`solver.minres` | Kryst 和 OxiBLAS |
 | 特征值 | `solver.eigen.lanczos`、`solver.eigen.subspace` | 现有特征值后端 |
 | 非线性 | `nonlinear.newton`、`nonlinear.modified_newton` | 增量驱动与步长控制 |
 | 复数频响 | `solver.complex_direct` | 复数扫频工厂 |
 | 分布式 | `solver.distributed_pcg`（可选特性 `mpi` 提供 `MpiComm`） | 带集体通信声明的分布式 PCG |
 
-特性 `backend-faer` 和 `backend-krylov` 控制默认内置工厂；可选特性 `backend-mumps` 通过 `MUMPS_INCLUDE_DIR`/`MUMPS_LIB_DIR` 静态桥接 `dmumps_seq` 并将 `SolverResourceConfig`（`allow_ooc`、`scratch_dir`、`ooc_memory_mb`）透传至原生 OOC 引擎；可选特性 `mpi` 启用基于 `rsmpi` 的 `MpiComm` 后端。SOL 工作流负责组装、约束、调用后端、验收和提交。更换线性后端无需改动工作流。瞬态分析使用直接分解插件，时间积分仍由工作流控制。
+特性 `backend-faer` 和 `backend-krylov` 控制默认内置工厂；可选特性 `backend-mumps` / `backend-superlu` 通过 C 桥接分别静态链接 `dmumps_seq`（CeCILL-C）和 `superlu`（BSD-3-Clause）；`solver.mkl_pardiso` 与 `solver.umfpack` 采用零依赖 POSIX `dlopen` 运行时加载，核心代码仓保持 100% Apache-2.0 且无闭源/GPL 编译依赖（开 `backend-mkl-pardiso` / `backend-umfpack` 仅控制是否在 `SolverCatalog::builtins()` 中自动注册，也可由宿主显式调用 `register`）。可选特性 `mpi` 启用基于 `rsmpi` 的 `MpiComm` 后端。SOL 工作流负责组装、约束、调用后端、验收和提交。更换线性后端无需改动工作流。瞬态分析使用直接分解插件，时间积分仍由工作流控制。
 
 ## 接入实数线性后端
 
