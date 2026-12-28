@@ -76,6 +76,7 @@ pub enum PrecondChoice {
     Jacobi,
     Ic0,
     Ilu0,
+    Amg,
 }
 
 impl PrecondChoice {
@@ -85,6 +86,7 @@ impl PrecondChoice {
             Self::Jacobi => plugin_solvers::PRECOND_JACOBI_ID,
             Self::Ic0 => plugin_solvers::PRECOND_IC0_ID,
             Self::Ilu0 => plugin_solvers::PRECOND_ILU0_ID,
+            Self::Amg => plugin_solvers::PRECOND_AMG_ID,
         }
     }
 }
@@ -1676,7 +1678,7 @@ pub(crate) fn solve_reduced_system(
     })
 }
 
-fn build_preconditioner(
+pub(crate) fn build_preconditioner(
     choice: PrecondChoice,
     matrix: &CscMatrix,
 ) -> KernelResult<Option<Box<dyn Preconditioner>>> {
@@ -1685,6 +1687,10 @@ fn build_preconditioner(
         PrecondChoice::Jacobi => Ok(Some(Box::new(JacobiPrecondPlugin::try_from_csc(matrix)?))),
         PrecondChoice::Ic0 => Ok(Some(Box::new(Ic0PrecondPlugin::try_from_csc(matrix)?))),
         PrecondChoice::Ilu0 => Ok(Some(Box::new(Ilu0PrecondPlugin::try_from_csc(matrix)?))),
+        PrecondChoice::Amg => Ok(Some(Box::new(plugin_solvers::AmgPrecondPlugin::try_from_csc(
+            matrix,
+            plugin_solvers::AmgConfig::default(),
+        )?))),
     }
 }
 

@@ -19,8 +19,9 @@ use std::sync::Arc;
 use control::{
     build_builtin_case, register_builtin_sol_operators, BuiltinModelSpec, ControlSession,
     ExecutionTier, LinearSolutionArtifact, NumericFactorArtifact, OperatorContext,
-    OperatorRegistry, PortableExecutor, ReducedSystemArtifact, Sol101ResultArtifact, StateBag,
-    SymbolicFactorArtifact, WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
+    OperatorRegistry, PortableExecutor, PreconditionerArtifact, ReducedSystemArtifact,
+    Sol101ResultArtifact, SolverPlanArtifact, StateBag, SymbolicFactorArtifact, WorkflowNode,
+    WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use kernel::data_plane::{CscMatrix, DeviceKind, MatrixStorage};
 use kernel::pass::VersionChain;
@@ -57,7 +58,7 @@ fn make_tridiag_reduced(
         expected_definiteness: ExpectedDefiniteness::PositiveDefinite,
         is_saddle_point: false,
         needs_pivoting: NeedsPivoting::No,
-        precond_requirement: PrecondRequirement::None,
+        precond_requirement: PrecondRequirement::Any,
         device: DeviceKind::Cpu,
     };
     ReducedSystem {
@@ -470,4 +471,266 @@ fn three_stage_solver_operators_compose_end_to_end_multi_subcase_fem_workflow() 
         .get::<SymbolicFactorArtifact>("solver.symbolic")
         .unwrap();
     assert_eq!(sym_art.solver.symbolic_analyze_count(), Some(1));
+}
+
+#[test]
+fn iterative_precond_reuse_and_adaptive_selector_operators_pure_algebra() {
+    let mut registry = OperatorRegistry::new();
+    register_builtin_sol_operators(&mut registry);
+
+    let mut bag = StateBag::new();
+    let n = 80usize;
+    let v0 = VersionChain::new();
+    let b1: Vec<f64> = (0..n).map(|i| ((i % 7) + 1) as f64).collect();
+    let sys1 = make_tridiag_reduced(n, 4.0, -1.0, b1.clone(), MatrixStorage::SymmetricLower, v0);
+    bag.insert("alg.in", Arc::new(ReducedSystemArtifact(sys1)));
+
+    // 1. Build reusable SA-AMG preconditioner via `precond.setup` and solve with `solver.iterative`
+    let r_p1 = call_op(
+        &registry,
+        "precond.setup",
+        &mut bag,
+        &[("algebraic", "alg.in")],
+        &[("precond", "alg.pc")],
+        serde_json::json!({ "precond": "amg" }),
+    )
+    .unwrap();
+    assert_eq!(r_p1["precond_id"], serde_json::json!("precond.amg"));
+    assert_eq!(r_p1["reused"], serde_json::json!(false));
+    assert!(bag.get::<PreconditionerArtifact>("alg.pc").is_some());
+
+    let r_i1 = call_op(
+        &registry,
+        "solver.iterative",
+        &mut bag,
+        &[("algebraic", "alg.in"), ("precond", "alg.pc")],
+        &[("solution", "alg.sol")],
+        serde_json::json!({ "solver": "pcg", "tol": 1e-11, "max_iters": 500 }),
+    )
+    .unwrap();
+    assert_eq!(r_i1["precond_id"], serde_json::json!("precond.amg"));
+    assert_eq!(r_i1["precond_reused"], serde_json::json!(false));
+    assert!(r_i1["backward_error"].as_f64().unwrap() < 1e-10);
+    let sol1 = bag.get::<LinearSolutionArtifact>("alg.sol").unwrap().u_red.clone();
+
+    // 2. Bump RHS only -> `precond.setup` reuses the cached SA-AMG Arc handle zero-copy!
+    let b2: Vec<f64> = b1.iter().map(|v| 2.5 * v).collect();
+    let sys2 = make_tridiag_reduced(
+        n,
+        4.0,
+        -1.0,
+        b2,
+        MatrixStorage::SymmetricLower,
+        v0.bump_rhs_only(),
+    );
+    bag.insert("alg.in", Arc::new(ReducedSystemArtifact(sys2)));
+
+    let r_p2 = call_op(
+        &registry,
+        "precond.setup",
+        &mut bag,
+        &[("algebraic", "alg.in")],
+        &[("precond", "alg.pc")],
+        serde_json::json!({ "precond": "amg" }),
+    )
+    .unwrap();
+    assert_eq!(r_p2["reused"], serde_json::json!(true));
+
+    let r_i2 = call_op(
+        &registry,
+        "solver.iterative",
+        &mut bag,
+        &[("algebraic", "alg.in"), ("precond", "alg.pc")],
+        &[("solution", "alg.sol")],
+        serde_json::json!({ "solver": "pcg", "tol": 1e-11, "max_iters": 500 }),
+    )
+    .unwrap();
+    assert_eq!(r_i2["precond_reused"], serde_json::json!(true));
+    let sol2 = bag.get::<LinearSolutionArtifact>("alg.sol").unwrap().u_red.clone();
+    for (u1, u2) in sol1.iter().zip(&sol2) {
+        assert!((u2 - 2.5 * u1).abs() < 1e-9 * (1.0 + u2.abs()));
+    }
+
+    // 3. `solver.select` inspects bare matrix & emits ranked SolverPlanArtifact
+    let r_sel = call_op(
+        &registry,
+        "solver.select",
+        &mut bag,
+        &[("algebraic", "alg.in")],
+        &[("plan", "alg.plan")],
+        serde_json::json!({ "memory_budget_bytes": 64 }),
+    )
+    .unwrap();
+    assert_eq!(r_sel["primary"]["solver_id"], serde_json::json!("solver.pcg"));
+    assert_eq!(r_sel["primary"]["precond_id"], serde_json::json!("precond.amg"));
+    assert!(bag.get::<SolverPlanArtifact>("alg.plan").is_some());
+
+    // 4. `solver.auto` solves end-to-end with verified fallback & matches `sol2`
+    let r_auto = call_op(
+        &registry,
+        "solver.auto",
+        &mut bag,
+        &[("algebraic", "alg.in")],
+        &[("plan", "alg.plan"), ("solution", "alg.auto_sol")],
+        serde_json::json!({}),
+    )
+    .unwrap();
+    assert_eq!(r_auto["selected_solver_id"], serde_json::json!("solver.faer_llt"));
+    assert_eq!(r_auto["used_fallback"], serde_json::json!(false));
+    let auto_sol = bag
+        .get::<LinearSolutionArtifact>("alg.auto_sol")
+        .unwrap()
+        .u_red
+        .clone();
+    for (u2, ua) in sol2.iter().zip(&auto_sol) {
+        assert!((ua - u2).abs() < 1e-9 * (1.0 + ua.abs()));
+    }
+}
+
+#[test]
+fn solver_auto_operator_runs_inside_sol101_fem_workflow() {
+    let case = build_builtin_case(&BuiltinModelSpec::UniaxialQuad4 {
+        length: 2.0,
+        nx: 4,
+        ny: 2,
+        e: 2.0e5,
+        nu: 0.3,
+        traction: 100.0,
+        thickness: 1.0,
+        units_tag: None,
+    })
+    .unwrap();
+
+    let mut ref_session = ControlSession::new(case.clone()).unwrap();
+    let ref_res = ref_session.solve_sol101(None, None).unwrap();
+
+    let mut wf_session = ControlSession::new(case).unwrap();
+    let spec = WorkflowSpec {
+        schema_version: "1.0".to_string(),
+        name: "sol_101_auto_solver".to_string(),
+        tier: ExecutionTier::Portable,
+        budget: Budget::default(),
+        nodes: vec![
+            WorkflowNode::new(
+                "for_each_subcase",
+                WorkflowNodeKind::ForEachSubcase {
+                    subcases: None,
+                    selection: "static".to_string(),
+                    body: vec![
+                        WorkflowNode::new(
+                            "assemble",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "fem.assemble_linear".to_string(),
+                                inputs: BTreeMap::new(),
+                                outputs: BTreeMap::from([(
+                                    "physical".to_string(),
+                                    "sol.physical".to_string(),
+                                )]),
+                                params: serde_json::json!({}),
+                            },
+                        ),
+                        WorkflowNode::new(
+                            "apply_passes",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "pass.apply".to_string(),
+                                inputs: BTreeMap::from([(
+                                    "physical".to_string(),
+                                    "sol.physical".to_string(),
+                                )]),
+                                outputs: BTreeMap::from([(
+                                    "algebraic".to_string(),
+                                    "sol.algebraic".to_string(),
+                                )]),
+                                params: serde_json::json!({ "pass": "elimination" }),
+                            },
+                        )
+                        .depends_on("assemble"),
+                        WorkflowNode::new(
+                            "auto_solve",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "solver.auto".to_string(),
+                                inputs: BTreeMap::from([
+                                    ("physical".to_string(), "sol.physical".to_string()),
+                                    ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                ]),
+                                outputs: BTreeMap::from([
+                                    ("plan".to_string(), "solver.plan".to_string()),
+                                    ("solution".to_string(), "sol.solution".to_string()),
+                                ]),
+                                params: serde_json::json!({ "prefer_iterative": true }),
+                            },
+                        )
+                        .depends_on("apply_passes"),
+                        WorkflowNode::new(
+                            "recover_disp",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "pass.recover".to_string(),
+                                inputs: BTreeMap::from([
+                                    ("physical".to_string(), "sol.physical".to_string()),
+                                    ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                    ("solution".to_string(), "sol.solution".to_string()),
+                                ]),
+                                outputs: BTreeMap::from([(
+                                    "displacement".to_string(),
+                                    "sol.displacement".to_string(),
+                                )]),
+                                params: serde_json::json!({ "mode": "displacement" }),
+                            },
+                        )
+                        .depends_on("auto_solve"),
+                        WorkflowNode::new(
+                            "recover_fields",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "fem.recover_fields".to_string(),
+                                inputs: BTreeMap::from([
+                                    ("physical".to_string(), "sol.physical".to_string()),
+                                    ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                    ("displacement".to_string(), "sol.displacement".to_string()),
+                                ]),
+                                outputs: BTreeMap::from([(
+                                    "subcase_result".to_string(),
+                                    "sol.subcase_result".to_string(),
+                                )]),
+                                params: serde_json::json!({}),
+                            },
+                        )
+                        .depends_on("recover_disp"),
+                    ],
+                },
+            ),
+            WorkflowNode::new(
+                "commit",
+                WorkflowNodeKind::OpInvocation {
+                    op_id: "control.commit_attempt".to_string(),
+                    inputs: BTreeMap::new(),
+                    outputs: BTreeMap::from([(
+                        "result".to_string(),
+                        SLOT_SOL101_RESULT.to_string(),
+                    )]),
+                    params: serde_json::json!({ "sol_type": "sol_101" }),
+                },
+            )
+            .depends_on("for_each_subcase"),
+        ],
+        metadata: BTreeMap::new(),
+    };
+
+    let executor = PortableExecutor::new();
+    let report = executor
+        .execute_on_session_with_state(&mut wf_session, &spec, StateBag::new(), None, None)
+        .unwrap();
+    let res = &report
+        .state_bag
+        .get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT)
+        .unwrap()
+        .0;
+    let a = &res.subcases[&1];
+    let b = &ref_res.subcases[&1];
+    assert!(
+        (a.max_displacement - b.max_displacement).abs() <= 1e-8 * (1.0 + b.max_displacement.abs()),
+        "auto solver SOL 101 mismatch: {} vs {}",
+        a.max_displacement,
+        b.max_displacement
+    );
+    assert!(report.state_bag.get::<SolverPlanArtifact>("solver.plan").is_some());
 }

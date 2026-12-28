@@ -1159,9 +1159,10 @@ fn parse_precond_choice(s: &str) -> KernelResult<PrecondChoice> {
         "jacobi" | "diag" | "precond.jacobi" => Ok(PrecondChoice::Jacobi),
         "ic0" | "precond.ic0" => Ok(PrecondChoice::Ic0),
         "ilu0" | "precond.ilu0" => Ok(PrecondChoice::Ilu0),
+        "amg" | "sa_amg" | "precond.amg" => Ok(PrecondChoice::Amg),
         other => Err(mcp_error(
             "INVALID_ARGUMENT",
-            format!("Unknown preconditioner '{other}' (expected identity, jacobi, ic0, or ilu0)"),
+            format!("Unknown preconditioner '{other}' (expected identity, jacobi, ic0, ilu0, or amg)"),
         )),
     }
 }

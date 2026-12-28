@@ -11,7 +11,7 @@ use std::time::Instant;
 use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::{NumericVersion, PatternVersion, VersionChain};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, KernelResult};
-use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
+use kits::algebra::{LinearSolver, NumericFactor, Preconditioner, SymbolicFactor};
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::time::{run_step_chunk, ChunkConfig, StepMetrics, StopCondition, TimeStepper};
 use kits::variational::{
@@ -25,9 +25,10 @@ use plugin_fem::{
 };
 use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_solvers::{
-    AutoSpcPass, SOLVER_COMPLEX_DIRECT_ID, ComplexSolverConfig, EigenConfig, EigenNormalization,
-    EigenSolution, EigenTarget, EigenWindow, EliminationConstraintPass, EquilibrationScalingPass,
-    ExpandSymmetryPass, SolverOptions, solvers, SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID,
+    auto_solve_csc, select_solver_for_matrix, AutoSpcPass, SOLVER_COMPLEX_DIRECT_ID,
+    ComplexSolverConfig, EigenConfig, EigenNormalization, EigenSolution, EigenTarget, EigenWindow,
+    EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass, SelectionHints,
+    SolverOptions, SolverPlan, solvers, SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID,
     LagrangeConstraintPass, LocalFrameRotationPass, PenaltyConstraintPass, ReorderingPass,
     SOLVER_EIGEN_LANCZOS_ID, SpcEliminationPass,
 };
@@ -35,7 +36,7 @@ use plugin_solvers::{
 use crate::error::{control_error, control_error_code};
 use crate::sol106::{run_sol106_bounded, Sol106Config, Sol106RunResult};
 use crate::solver_runner::{
-    build_complex_nodal_fields, build_fem_assembler, build_nodal_vector_field,
+    build_complex_nodal_fields, build_fem_assembler, build_nodal_vector_field, build_preconditioner,
     build_reduced_nodal_blocks, build_stress_and_strain_fields, cached_default_plugin_registry,
     compute_case_equilibrium, constraint_structure_signature, map_norm_spec, remap_dof_vector,
     resolve_eigen_method, resolve_subcases_to_run, solve_reduced_system,
@@ -548,6 +549,49 @@ impl StateArtifact for NumericFactorArtifact {
     }
 }
 
+/// Reusable orthogonal preconditioner handle stored in `StateBag` by `precond.setup` and consumed
+/// zero-copy via `Arc` pointer by `solver.iterative` across multiple RHS solves / subcases / steps.
+#[derive(Clone)]
+pub struct PreconditionerArtifact {
+    pub precond_id: String,
+    pub pattern_version: PatternVersion,
+    pub numeric_version: NumericVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub precond: Arc<dyn Preconditioner>,
+    pub reused: bool,
+}
+
+impl StateArtifact for PreconditionerArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.precond"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 16 + 256
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Ranked matrix-driven solver plan produced by `solver.select` or `solver.auto`.
+#[derive(Debug, Clone)]
+pub struct SolverPlanArtifact(pub SolverPlan);
+
+impl StateArtifact for SolverPlanArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.plan"
+    }
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + 512
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Full physical-space recovered displacement vector produced by `pass.recover(mode="displacement")`.
 #[derive(Debug, Clone)]
 pub struct RecoveredDisplacementArtifact {
@@ -944,6 +988,10 @@ pub fn register_builtin_sol_operators(registry: &mut OperatorRegistry) {
         Arc::new(SolverAnalyzeOperator),
         Arc::new(SolverFactorizeOperator),
         Arc::new(SolverSolveOperator),
+        Arc::new(PrecondSetupOperator),
+        Arc::new(SolverIterativeOperator),
+        Arc::new(SolverSelectOperator),
+        Arc::new(SolverAutoOperator),
         Arc::new(SolverLinearOperator),
         Arc::new(SolverEigenOperator),
         Arc::new(SolverFreqDirectOperator),
@@ -1121,10 +1169,11 @@ fn parse_storage(s: &str) -> KernelResult<MatrixStorage> {
 
 fn parse_precond(s: &str) -> KernelResult<PrecondChoice> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "identity" | "none" => Ok(PrecondChoice::Identity),
-        "jacobi" => Ok(PrecondChoice::Jacobi),
-        "ic0" => Ok(PrecondChoice::Ic0),
-        "ilu0" => Ok(PrecondChoice::Ilu0),
+        "identity" | "none" | "precond.identity" => Ok(PrecondChoice::Identity),
+        "jacobi" | "diag" | "precond.jacobi" => Ok(PrecondChoice::Jacobi),
+        "ic0" | "precond.ic0" => Ok(PrecondChoice::Ic0),
+        "ilu0" | "precond.ilu0" => Ok(PrecondChoice::Ilu0),
+        "amg" | "sa_amg" | "precond.amg" => Ok(PrecondChoice::Amg),
         other => Err(control_error(
             control_error_code::INVALID_WORKFLOW,
             format!("Unknown preconditioner '{other}'"),
@@ -2755,6 +2804,456 @@ impl WorkflowOperator for SolverSolveOperator {
             "backward_error": berr,
             "symbolic_reused": num.symbolic_reused,
             "factorization_reused": num.reused,
+        }))
+    }
+}
+
+// ============================================================================
+// 4c. Fine-Grained Iterative Micro-Operators (`precond.setup` -> `solver.iterative`)
+//     and Adaptive Matrix Selector (`solver.select` / `solver.auto`)
+// ============================================================================
+
+/// Builds and caches a reusable orthogonal `Preconditioner` (`identity`, `jacobi`, `ic0`, `ilu0`,
+/// `amg`) in `StateBag` (`solver.precond`) for zero-copy reuse across multiple RHS solves,
+/// subcases, or time steps. Physics-agnostic (`requires_session = false`).
+#[derive(Debug, Default)]
+pub struct PrecondSetupOperator;
+
+impl WorkflowOperator for PrecondSetupOperator {
+    fn op_id(&self) -> &str {
+        "precond.setup"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let out_slot = slot_out(ctx, "precond", "solver.precond").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if input.preload_cache_hit.is_some() {
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+                "reused": true,
+            }));
+        }
+
+        let phys_cfg = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .and_then(|p| p.effective_config.as_ref());
+
+        let precond_choice = if let Some(p) = ctx.params.get("precond").and_then(|v| v.as_str()) {
+            parse_precond(p)?
+        } else if let Some(pid) = phys_cfg.and_then(|c| c.solver.precond_id()) {
+            parse_precond(pid)?
+        } else {
+            PrecondChoice::Amg
+        };
+
+        let precond_id = precond_choice.plugin_id().to_string();
+        let dim = input.reduced.active_dof_count;
+        let nnz = input.reduced.matrix.nnz();
+        let storage = input.reduced.matrix.storage();
+        let pattern_version = input.reuse_pattern_version;
+        let numeric_version = input.reuse_numeric_version;
+        let constraint_sig = input.constraint_sig;
+        let allow_reuse = param_bool(ctx.params, "reuse", true) && !input.custom_pass_modified;
+
+        if allow_reuse {
+            if let Some(existing) = ctx.state_bag.get::<PreconditionerArtifact>(&out_slot) {
+                if existing.precond_id == precond_id
+                    && existing.pattern_version == pattern_version
+                    && existing.numeric_version == numeric_version
+                    && existing.constraint_sig == constraint_sig
+                    && existing.dim == dim
+                    && existing.nnz == nnz
+                    && existing.storage == storage
+                {
+                    let mut updated = existing.clone();
+                    updated.reused = true;
+                    ctx.state_bag.insert(out_slot, Arc::new(updated));
+                    return Ok(serde_json::json!({
+                        "subcase_id": input.subcase_id,
+                        "precond_id": precond_id,
+                        "dim": dim,
+                        "nnz": nnz,
+                        "reused": true,
+                    }));
+                }
+            }
+        }
+
+        let built = build_preconditioner(precond_choice, &input.reduced.matrix)?.ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!("Failed to build preconditioner '{precond_id}'"),
+            )
+        })?;
+
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(PreconditionerArtifact {
+                precond_id: precond_id.clone(),
+                pattern_version,
+                numeric_version,
+                constraint_sig,
+                dim,
+                nnz,
+                storage,
+                precond: Arc::from(built),
+                reused: false,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "precond_id": precond_id,
+            "dim": dim,
+            "nnz": nnz,
+            "reused": false,
+        }))
+    }
+}
+
+/// Iterative Krylov linear solve micro-operator (`solver.iterative`).
+///
+/// Consumes an optional cached `PreconditionerArtifact` from `solver.precond` (zero-copy `Arc`
+/// reuse across RHS solves/subcases) or constructs the requested preconditioner on demand,
+/// verifies true convergence & backward error, and writes a standard `LinearSolutionArtifact` to
+/// `sol.solution`. Physics-agnostic (`requires_session = false`).
+#[derive(Debug, Default)]
+pub struct SolverIterativeOperator;
+
+impl WorkflowOperator for SolverIterativeOperator {
+    fn op_id(&self) -> &str {
+        "solver.iterative"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let pc_slot = slot_in(ctx, "precond", "solver.precond");
+        let out_slot = slot_out(ctx, "solution", "sol.solution").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if let Some(hit_id) = input.preload_cache_hit {
+            ctx.state_bag.insert(
+                out_slot,
+                Arc::new(LinearSolutionArtifact {
+                    subcase_id: input.subcase_id,
+                    u_red: Vec::new(),
+                    backward_error: 0.0,
+                    symbolic_reused: true,
+                    factorization_reused: true,
+                    versions: input.versions,
+                    preload_cache_hit: Some(hit_id),
+                }),
+            );
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+            }));
+        }
+
+        let phys_cfg = ctx
+            .state_bag
+            .get::<PhysicalSystemArtifact>(phys_slot)
+            .and_then(|p| p.effective_config.as_ref());
+
+        let solver_name = if let Some(s) = ctx.params.get("solver").and_then(|v| v.as_str()) {
+            s.to_string()
+        } else if let Some(cfg) = phys_cfg.filter(|c| !c.solver.is_direct()) {
+            cfg.solver.plugin_id().to_string()
+        } else {
+            "pcg".to_string()
+        };
+        let tol = param_f64(ctx.params, "tol", 1e-10);
+        let max_iters = param_usize(ctx.params, "max_iters", 2000);
+        let restart = param_usize(ctx.params, "restart", 50);
+
+        let cached_pc = ctx
+            .state_bag
+            .get::<PreconditionerArtifact>(pc_slot)
+            .cloned();
+
+        let (pc_id_str, pc_arc, precond_reused): (
+            String,
+            Option<Arc<dyn Preconditioner>>,
+            bool,
+        ) = if let Some(art) = cached_pc {
+            (art.precond_id.clone(), Some(Arc::clone(&art.precond)), art.reused)
+        } else {
+            let pc_choice = parse_precond(param_str(ctx.params, "precond", "identity"))?;
+            let built = build_preconditioner(pc_choice, &input.reduced.matrix)?;
+            (
+                pc_choice.plugin_id().to_string(),
+                built.map(Arc::from),
+                false,
+            )
+        };
+
+        let pc_choice_for_choice = parse_precond(&pc_id_str)?;
+        let solver_choice = LinearSolverChoice::from_plugin_id(
+            &solver_name,
+            tol,
+            max_iters,
+            restart,
+            pc_choice_for_choice,
+        )?;
+        if solver_choice.is_direct() {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!(
+                    "Operator 'solver.iterative' requires an iterative Krylov plugin, got '{}'",
+                    solver_choice.plugin_id()
+                ),
+            ));
+        }
+
+        let solver_id = solver_choice.plugin_id();
+        let registry = cached_default_plugin_registry()?;
+        let precond_check = (pc_id_str != "precond.identity").then_some(pc_id_str.as_str());
+        registry.validate_solver_compatibility(
+            &input.reduced.properties,
+            solver_id,
+            precond_check,
+        )?;
+
+        let deterministic = param_bool(
+            ctx.params,
+            "deterministic",
+            phys_cfg.map(|c| c.deterministic).unwrap_or(true),
+        );
+        let threads = param_usize(ctx.params, "threads", 1).max(1);
+        let mut opts = SolverOptions::new(deterministic, threads);
+        opts.restart = restart;
+
+        let (u_red, iterations, berr) = if input.reduced.active_dof_count == 0 {
+            (Vec::new(), 0usize, 0.0)
+        } else {
+            let solver = solvers().iterative(solver_id, opts)?;
+            let mut u = vec![0.0_f64; input.reduced.active_dof_count];
+            let stats = solver.solve_assembled(
+                &input.reduced.matrix,
+                pc_arc,
+                &input.reduced.rhs,
+                &mut u,
+                tol,
+                max_iters,
+            )?;
+            stats.require_convergence(tol)?;
+            let berr = kits::variational::linear_backward_error(
+                &input.reduced.matrix,
+                &u,
+                &input.reduced.rhs,
+            )?;
+            let berr_limit = (1e3 * tol).max(1e-3);
+            if !berr.is_finite() || berr > berr_limit {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::PLUGIN,
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!(
+                        "{}: backward error {:.3e} exceeds limit {:.3e}",
+                        solver_id, berr, berr_limit
+                    ),
+                ));
+            }
+            (u, stats.iterations, berr)
+        };
+
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(LinearSolutionArtifact {
+                subcase_id: input.subcase_id,
+                u_red,
+                backward_error: berr,
+                symbolic_reused: precond_reused,
+                factorization_reused: precond_reused,
+                versions: input.versions,
+                preload_cache_hit: None,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "solver_id": solver_id,
+            "precond_id": pc_id_str,
+            "iterations": iterations,
+            "backward_error": berr,
+            "precond_reused": precond_reused,
+        }))
+    }
+}
+
+fn parse_selection_hints(ctx: &OperatorContext<'_>) -> SelectionHints {
+    let default_threads = ctx
+        .session
+        .as_deref()
+        .map(|s| s.budget().max_threads.max(1))
+        .unwrap_or(1);
+    let default_mem_bytes = ctx
+        .session
+        .as_deref()
+        .and_then(|s| s.budget().max_memory_mb)
+        .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
+    let memory_budget_bytes = param_opt_usize(ctx.params, "memory_budget_bytes")
+        .or_else(|| {
+            param_opt_usize(ctx.params, "memory_budget_mb")
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+        })
+        .or(default_mem_bytes);
+
+    SelectionHints {
+        expected_rhs_count: param_usize(ctx.params, "expected_rhs_count", 1).max(1),
+        tol: param_f64(ctx.params, "tol", 1e-10),
+        max_iters: param_usize(ctx.params, "max_iters", 2000).max(1),
+        restart: param_usize(ctx.params, "restart", 50).max(1),
+        memory_budget_bytes,
+        allow_ooc: param_bool(ctx.params, "allow_ooc", false),
+        deterministic: param_bool(ctx.params, "deterministic", false),
+        thread_budget: param_usize(ctx.params, "threads", default_threads).max(1),
+        prefer_iterative: param_bool(ctx.params, "prefer_iterative", false),
+        ooc_scratch_dir: ctx
+            .params
+            .get("ooc_scratch_dir")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+    }
+}
+
+/// Matrix-driven adaptive solver selector micro-operator (`solver.select`).
+///
+/// Accepts a bare `CscMatrix` (from `AlgebraicSystemArtifact`, `ReducedSystemArtifact`, or
+/// `MatrixArtifact`), extracts $O(\text{nnz})$ matrix features, produces a ranked primary+fallback
+/// `SolverPlanArtifact`, and stores it in `solver.plan`. Physics-agnostic (`requires_session = false`).
+#[derive(Debug, Default)]
+pub struct SolverSelectOperator;
+
+impl WorkflowOperator for SolverSelectOperator {
+    fn op_id(&self) -> &str {
+        "solver.select"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let out_slot = slot_out(ctx, "plan", "solver.plan").to_string();
+
+        let matrix: CscMatrix = if let Some(mat_art) = ctx.state_bag.get::<MatrixArtifact>(alg_slot)
+        {
+            (*mat_art.matrix).clone()
+        } else {
+            extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?
+                .reduced
+                .matrix
+        };
+
+        let hints = parse_selection_hints(ctx);
+        let plan = select_solver_for_matrix(&matrix, &hints)?;
+        let out_json = serde_json::to_value(&plan).map_err(|e| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!("Failed to serialize SolverPlan: {e}"),
+            )
+        })?;
+        ctx.state_bag
+            .insert(out_slot, Arc::new(SolverPlanArtifact(plan)));
+        Ok(out_json)
+    }
+}
+
+/// Adaptive linear solve micro-operator (`solver.auto`).
+///
+/// Extracts matrix features, plans primary + fallback backends from `SolverCatalog`, executes with
+/// automatic storage promotion and verified fallback, writes `SolverPlanArtifact` to `solver.plan`
+/// and a drop-in `LinearSolutionArtifact` to `sol.solution`. Physics-agnostic
+/// (`requires_session = false`).
+#[derive(Debug, Default)]
+pub struct SolverAutoOperator;
+
+impl WorkflowOperator for SolverAutoOperator {
+    fn op_id(&self) -> &str {
+        "solver.auto"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let alg_slot = slot_in(ctx, "algebraic", "sol.algebraic");
+        let phys_slot = slot_in(ctx, "physical", "sol.physical");
+        let plan_slot = slot_out(ctx, "plan", "solver.plan").to_string();
+        let sol_slot = slot_out(ctx, "solution", "sol.solution").to_string();
+
+        let input = extract_algebraic_input(ctx, self.op_id(), alg_slot, phys_slot)?;
+        if let Some(hit_id) = input.preload_cache_hit {
+            ctx.state_bag.insert(
+                sol_slot,
+                Arc::new(LinearSolutionArtifact {
+                    subcase_id: input.subcase_id,
+                    u_red: Vec::new(),
+                    backward_error: 0.0,
+                    symbolic_reused: true,
+                    factorization_reused: true,
+                    versions: input.versions,
+                    preload_cache_hit: Some(hit_id),
+                }),
+            );
+            return Ok(serde_json::json!({
+                "subcase_id": input.subcase_id,
+                "preload_cache_hit": true,
+            }));
+        }
+
+        let hints = parse_selection_hints(ctx);
+        let mut u_red = vec![0.0_f64; input.reduced.active_dof_count];
+        let report = auto_solve_csc(&input.reduced.matrix, &input.reduced.rhs, &mut u_red, &hints)?;
+
+        ctx.state_bag
+            .insert(plan_slot, Arc::new(SolverPlanArtifact(report.plan.clone())));
+        ctx.state_bag.insert(
+            sol_slot,
+            Arc::new(LinearSolutionArtifact {
+                subcase_id: input.subcase_id,
+                u_red,
+                backward_error: report.backward_error,
+                symbolic_reused: false,
+                factorization_reused: false,
+                versions: input.versions,
+                preload_cache_hit: None,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "subcase_id": input.subcase_id,
+            "inferred_class": report.plan.profile.inferred_class,
+            "selected_solver_id": report.selected_solver_id,
+            "selected_precond_id": report.selected_precond_id,
+            "used_fallback": report.used_fallback,
+            "iterations": report.iterations,
+            "backward_error": report.backward_error,
+            "attempts": report.attempts,
+            "rationale": report.plan.rationale,
+            "warnings": report.plan.warnings,
         }))
     }
 }

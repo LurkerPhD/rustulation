@@ -372,6 +372,7 @@ fn build_validated_recipe_menu(
         ("jacobi", PrecondChoice::Jacobi),
         ("ic0", PrecondChoice::Ic0),
         ("ilu0", PrecondChoice::Ilu0),
+        ("amg", PrecondChoice::Amg),
     ];
 
     let mut solver_candidates: Vec<(String, LinearSolverChoice, Option<PrecondChoice>)> = vec![
@@ -474,13 +475,20 @@ fn build_validated_recipe_menu(
     let preferred_idx = if nonlinear {
         recipes.iter().position(|r| r.solver == LinearSolverChoice::FaerLu).unwrap_or(0)
     } else if !mem.fits_budget {
-        // Direct factor upper bound exceeds memory budget -> prefer iterative SPD PCG(IC0).
+        // Direct factor upper bound exceeds memory budget -> prefer iterative SPD PCG(AMG), falling back to PCG(IC0).
         recipes
             .iter()
             .position(|r| {
                 matches!(r.constraint_method, ConstraintMethod::Elimination)
-                    && matches!(r.solver, LinearSolverChoice::Pcg { precond: PrecondChoice::Ic0, .. })
+                    && matches!(r.solver, LinearSolverChoice::Pcg { precond: PrecondChoice::Amg, .. })
                     && r.enable_auto_spc == want_auto_spc
+            })
+            .or_else(|| {
+                recipes.iter().position(|r| {
+                    matches!(r.constraint_method, ConstraintMethod::Elimination)
+                        && matches!(r.solver, LinearSolverChoice::Pcg { precond: PrecondChoice::Ic0, .. })
+                        && r.enable_auto_spc == want_auto_spc
+                })
             })
             .unwrap_or(0)
     } else {

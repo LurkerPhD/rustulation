@@ -2364,13 +2364,14 @@ fn build_subcase_solve_config(
     };
 
     let pc = match precond.trim().to_ascii_lowercase().as_str() {
-        "identity" | "none" => PrecondChoice::Identity,
-        "jacobi" => PrecondChoice::Jacobi,
-        "ic0" => PrecondChoice::Ic0,
-        "ilu0" => PrecondChoice::Ilu0,
+        "identity" | "none" | "precond.identity" => PrecondChoice::Identity,
+        "jacobi" | "precond.jacobi" => PrecondChoice::Jacobi,
+        "ic0" | "precond.ic0" => PrecondChoice::Ic0,
+        "ilu0" | "precond.ilu0" => PrecondChoice::Ilu0,
+        "amg" | "sa_amg" | "precond.amg" => PrecondChoice::Amg,
         other => {
             return Err(PyValueError::new_err(format!(
-                "Unknown preconditioner '{other}' (expected 'identity', 'jacobi', 'ic0', or 'ilu0')"
+                "Unknown preconditioner '{other}' (expected 'identity', 'jacobi', 'ic0', 'ilu0', or 'amg')"
             )));
         }
     };

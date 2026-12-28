@@ -34,6 +34,7 @@ pub mod superlu;
 pub mod umfpack;
 pub mod partition;
 pub mod passes;
+pub mod selector;
 pub mod spc;
 
 #[cfg(feature = "backend-faer")]
@@ -80,6 +81,12 @@ pub use passes::{
     VerifyMatrixConfig, VerifyMatrixPass, CONSTRAINT_LAGRANGE_ID, CONSTRAINT_PENALTY_ID,
     PASS_AUTO_SPC_ID, PASS_EQUILIBRATION_SCALING_ID, PASS_EXPAND_SYMMETRY_ID,
     PASS_LOCAL_FRAME_ROTATION_ID, PASS_REORDERING_ID, PASS_VERIFY_MATRIX_ID, SYSTEM_PASS_SLOT,
+};
+pub use selector::{
+    auto_solve_csc, select_solver_for_matrix, select_solver_plan, solver_auto_descriptor,
+    solver_select_descriptor, AutoSolveReport, MatrixClass, MatrixProfile, SelectionHints,
+    SolverAttemptRecord, SolverCandidate, SolverPlan, SOLVER_AUTO_ID, SOLVER_SELECTOR_SLOT,
+    SOLVER_SELECT_ID,
 };
 pub use spc::{
     elimination_mpc_descriptor, spc_elimination_descriptor, EliminationConstraintPass,
@@ -159,6 +166,8 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         reordering_descriptor(),
         verify_matrix_descriptor(),
         amg_precond_descriptor(),
+        solver_select_descriptor(),
+        solver_auto_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]

@@ -1527,6 +1527,10 @@ fn build_precond_arc(
         PrecondChoice::Jacobi => Ok(Some(Arc::new(JacobiPrecondPlugin::try_from_csc(matrix)?))),
         PrecondChoice::Ic0 => Ok(Some(Arc::new(Ic0PrecondPlugin::try_from_csc(matrix)?))),
         PrecondChoice::Ilu0 => Ok(Some(Arc::new(Ilu0PrecondPlugin::try_from_csc(matrix)?))),
+        PrecondChoice::Amg => Ok(Some(Arc::new(plugin_solvers::AmgPrecondPlugin::try_from_csc(
+            matrix,
+            plugin_solvers::AmgConfig::default(),
+        )?))),
     }
 }
 
@@ -1607,13 +1611,14 @@ impl PyLinearSolver {
         };
 
         let pc = match precond.trim().to_ascii_lowercase().as_str() {
-            "identity" | "none" => PrecondChoice::Identity,
-            "jacobi" => PrecondChoice::Jacobi,
-            "ic0" => PrecondChoice::Ic0,
-            "ilu0" => PrecondChoice::Ilu0,
+            "identity" | "none" | "precond.identity" => PrecondChoice::Identity,
+            "jacobi" | "precond.jacobi" => PrecondChoice::Jacobi,
+            "ic0" | "precond.ic0" => PrecondChoice::Ic0,
+            "ilu0" | "precond.ilu0" => PrecondChoice::Ilu0,
+            "amg" | "sa_amg" | "precond.amg" => PrecondChoice::Amg,
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "Unknown preconditioner '{other}' (expected 'identity', 'jacobi', 'ic0', or 'ilu0')"
+                    "Unknown preconditioner '{other}' (expected 'identity', 'jacobi', 'ic0', 'ilu0', or 'amg')"
                 )));
             }
         };

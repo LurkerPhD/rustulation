@@ -22,7 +22,8 @@ use kernel::pass::VersionChain;
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::algebra::{LinearOperator, Preconditioner};
 use plugin_solvers::{
-    solvers, Ic0PrecondPlugin, Ilu0PrecondPlugin, JacobiPrecondPlugin, SolverFactory, SolverOptions, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_PCG_ID,
+    solvers, AmgConfig, AmgPrecondPlugin, Ic0PrecondPlugin, Ilu0PrecondPlugin, JacobiPrecondPlugin,
+    SolverFactory, SolverOptions, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_PCG_ID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -206,6 +207,7 @@ fn preconditioner(
         PrecondChoice::Jacobi => Some(Arc::new(JacobiPrecondPlugin::try_from_csc(matrix)?)),
         PrecondChoice::Ic0 => Some(Arc::new(Ic0PrecondPlugin::try_from_csc(matrix)?)),
         PrecondChoice::Ilu0 => Some(Arc::new(Ilu0PrecondPlugin::try_from_csc(matrix)?)),
+        PrecondChoice::Amg => Some(Arc::new(AmgPrecondPlugin::try_from_csc(matrix, AmgConfig::default())?)),
     })
 }
 
@@ -259,10 +261,13 @@ pub fn solve_scalar_transport(
 
         let properties = transport_properties(mesh, spec, &sys.matrix);
         registry.validate_solver_compatibility(&properties, id, pc_id)?;
-        if pc == PrecondChoice::Ic0
+        if matches!(pc, PrecondChoice::Ic0 | PrecondChoice::Amg)
             && properties.expected_definiteness != ExpectedDefiniteness::PositiveDefinite
         {
-            return Err(fvm_error(ErrorCode::CAPABILITY_MISMATCH, "IC(0) requires SPD diffusion"));
+            return Err(fvm_error(
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!("{} requires SPD diffusion", pc.plugin_id()),
+            ));
         }
         let mut options = SolverOptions::new(true, 1);
         let outcome = if let Some(cfg) = &settings {
