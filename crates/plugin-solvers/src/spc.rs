@@ -1026,8 +1026,9 @@ struct EliminationMpcUndo {
     u0: Vec<f64>,
     /// Pivot (slave) DOF columns in full space (length `m = support_rows + mpc_rows`).
     slave_cols: Vec<usize>,
-    /// Row-major `m x m` inverse `W = C_S^{-1}` for exact multiplier recovery `lambda = -W^T r_S`.
-    c_s_inv: Vec<f64>,
+    /// Sparse rows of `W = C_S^{-1}` (length `m`), where row `k` stores `(orig_row, W[k, orig_row])`
+    /// for exact multiplier recovery `lambda = -W^T r_S` in `O(nnz(W))` time and memory.
+    c_s_inv_rows: Vec<Vec<(usize, f64)>>,
 }
 
 /// General linear constraint elimination pass handling arbitrary SPC + MPC / RBE2 equations
@@ -1129,6 +1130,11 @@ impl EliminationConstraintPass {
         let mut g_s = Vec::new();
         let mut m_triplets = Vec::new();
         let mut g_m = Vec::new();
+        // Deduplicate identical single-term Support SPCs on the same DOF (matching
+        // `SpcEliminationPass::try_new`: overlapping boundary sets are legal in NASTRAN, while
+        // conflicting values on the same DOF are rejected with `SingularConstraint`).
+        let mut seen_single_spc: std::collections::HashMap<usize, f64> =
+            std::collections::HashMap::new();
 
         for row in &cset.rows {
             if !row.rhs.is_finite() {
@@ -1154,8 +1160,41 @@ impl EliminationConstraintPass {
                         format!("Non-finite coefficient in constraint row {:?}", row.id),
                     ));
                 }
+                if term.coeff == 0.0 {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::SingularConstraint,
+                        format!("Zero coefficient in constraint row {:?}", row.id),
+                    ));
+                }
                 match layout.node_dof(term.node, term.dof) {
                     Some(dof_idx) => {
+                        let g_val = row.rhs / term.coeff;
+                        if !g_val.is_finite() {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::NonFiniteValue,
+                                format!("Prescribed value overflow in constraint row {:?}", row.id),
+                            ));
+                        }
+                        if let Some(&prev_val) = seen_single_spc.get(&dof_idx) {
+                            let scale = 1.0 + prev_val.abs().max(g_val.abs());
+                            if (prev_val - g_val).abs() > DUPLICATE_PRESCRIBED_TOL * scale {
+                                return Err(domain_error(
+                                    DOMAIN_VARIATIONAL,
+                                    DomainErrorCode::SingularConstraint,
+                                    format!(
+                                        "Conflicting prescribed displacements on DOF {}: {} vs {}",
+                                        dof_idx, prev_val, g_val
+                                    ),
+                                )
+                                .with_context_usize("dof", dof_idx)
+                                .with_context_f64("value_a", prev_val)
+                                .with_context_f64("value_b", g_val));
+                            }
+                            continue;
+                        }
+                        seen_single_spc.insert(dof_idx, g_val);
                         let r_idx = g_s.len();
                         s_triplets.push((r_idx, dof_idx, term.coeff));
                         g_s.push(row.rhs);
@@ -1285,14 +1324,15 @@ impl EliminationConstraintPass {
             .map(|&s| f_int[s] - f_ext[s])
             .collect();
 
-        // lambda = -W^T * r_slave, where W = C_S^{-1} (stored row-major m x m).
+        // lambda = -W^T * r_slave, where W = C_S^{-1} (stored row-sparse in `c_s_inv_rows`).
         let mut lambda = vec![0.0; m];
-        for i in 0..m {
-            let mut acc = 0.0;
-            for k in 0..m {
-                acc += undo.c_s_inv[k * m + i] * r_slave[k];
+        for (k, &rk) in r_slave.iter().enumerate() {
+            if rk == 0.0 {
+                continue;
             }
-            lambda[i] = -acc;
+            for &(orig_r, w_val) in &undo.c_s_inv_rows[k] {
+                lambda[orig_r] -= w_val * rk;
+            }
         }
 
         let lambda_support = if undo.support_rows > 0 {
@@ -1518,7 +1558,7 @@ impl SystemPass for EliminationConstraintPass {
                 p_rows,
                 u0: vec![0.0; n],
                 slave_cols: Vec::new(),
-                c_s_inv: Vec::new(),
+                c_s_inv_rows: Vec::new(),
             };
             let token = UndoToken {
                 pass_id: self.id().to_string(),
@@ -1541,12 +1581,12 @@ impl SystemPass for EliminationConstraintPass {
             ));
         }
 
-        // Build dense augmented matrix [C | g | I_m] (m rows x (n + 1 + m) cols) for exact RREF
-        // with full row-wise column pivoting (guarantees optimal numerical stability and detects
-        // any duplicate or linearly dependent constraint equations).
-        let stride = n + 1 + m;
-        let mut aug = vec![0.0_f64; m * stride];
-        let mut row_norms = vec![0.0_f64; m];
+        // Extract sparse row lists of C = [C_s; C_m] and RHS g = [g_s; g_m].
+        // Decompose the constraint bipartite graph (rows <-> active columns) into connected
+        // components so independent 1x1 SPCs and small RBE2/RBE3 clusters are eliminated in
+        // O(sum(m_c^2 * k_c)) time and O(nnz(C)) memory instead of O(m^2 * n) dense RREF.
+        let mut c_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        let mut g_all = vec![0.0_f64; m];
 
         let mut copy_block = |c: &CscMatrix, g: &[f64], row_offset: usize| -> KernelResult<()> {
             if c.ncols() != n {
@@ -1560,12 +1600,19 @@ impl SystemPass for EliminationConstraintPass {
                 for idx in c.col_ptrs()[col]..c.col_ptrs()[col + 1] {
                     let r = row_offset + c.row_indices()[idx];
                     let v = c.values()[idx];
-                    aug[r * stride + col] += v;
+                    if v != 0.0 {
+                        if let Some(last) = c_rows[r].last_mut() {
+                            if last.0 == col {
+                                last.1 += v;
+                                continue;
+                            }
+                        }
+                        c_rows[r].push((col, v));
+                    }
                 }
             }
             for (local_r, &rhs_val) in g.iter().enumerate() {
-                let r = row_offset + local_r;
-                aug[r * stride + n] = rhs_val;
+                g_all[row_offset + local_r] = rhs_val;
             }
             Ok(())
         };
@@ -1576,10 +1623,17 @@ impl SystemPass for EliminationConstraintPass {
         if let Some((cm, gm)) = &self.mpc {
             copy_block(cm, gm, support_rows)?;
         }
+
+        let mut row_norms = vec![0.0_f64; m];
+        let mut col_to_rows: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
         for r in 0..m {
-            aug[r * stride + n + 1 + r] = 1.0;
-            let norm_sq: f64 = (0..n).map(|c| aug[r * stride + c].powi(2)).sum();
-            let norm = norm_sq.sqrt();
+            c_rows[r].retain(|&(_, v)| v != 0.0);
+            let norm = c_rows[r]
+                .iter()
+                .map(|&(_, v)| v * v)
+                .sum::<f64>()
+                .sqrt();
             if norm <= self.pivot_tol {
                 return Err(domain_error(
                     DOMAIN_VARIATIONAL,
@@ -1589,100 +1643,212 @@ impl SystemPass for EliminationConstraintPass {
                 .with_context_usize("row", r));
             }
             row_norms[r] = norm;
+            for &(col, _) in &c_rows[r] {
+                col_to_rows.entry(col).or_default().push(r);
+            }
         }
 
-        // Gauss-Jordan elimination with complete pivoting within the C block.
-        let mut slave_cols = vec![0usize; m];
+        // Partition rows into connected components via deterministic BFS.
+        let mut row_visited = vec![false; m];
         let mut is_slave = vec![false; n];
-        for step in 0..m {
-            // Pick largest remaining pivot among rows step..m and unchosen columns.
-            let mut best_r = step;
-            let mut best_c = 0usize;
-            let mut best_abs = 0.0_f64;
-            for r in step..m {
-                for c in 0..n {
-                    if !is_slave[c] {
-                        let a = aug[r * stride + c].abs();
-                        if a > best_abs {
-                            best_abs = a;
-                            best_r = r;
-                            best_c = c;
+        let mut slave_cols = Vec::with_capacity(m);
+        let mut u0 = vec![0.0_f64; n];
+        // Store raw slave relations in full-space column indices before mapping to master indices:
+        // (slave_col, Vec<(master_full_col, coeff)>)
+        let mut raw_slave_relations: Vec<(usize, Vec<(usize, f64)>)> = Vec::with_capacity(m);
+        let mut c_s_inv_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+
+        let mut queue = std::collections::VecDeque::new();
+        for start_r in 0..m {
+            if row_visited[start_r] {
+                continue;
+            }
+            // Fast path: isolated single-term row (covers almost all SPCs in O(1)).
+            if c_rows[start_r].len() == 1 {
+                let (col, coeff) = c_rows[start_r][0];
+                if col_to_rows.get(&col).map(|v| v.len()).unwrap_or(0) == 1 {
+                    row_visited[start_r] = true;
+                    is_slave[col] = true;
+                    slave_cols.push(col);
+                    u0[col] = g_all[start_r] / coeff;
+                    raw_slave_relations.push((col, Vec::new()));
+                    c_s_inv_rows.push(vec![(start_r, 1.0 / coeff)]);
+                    continue;
+                }
+            }
+
+            // General connected component BFS.
+            let mut comp_rows = Vec::new();
+            let mut comp_cols_set = BTreeSet::new();
+            row_visited[start_r] = true;
+            queue.push_back(start_r);
+            while let Some(r) = queue.pop_front() {
+                comp_rows.push(r);
+                for &(col, _) in &c_rows[r] {
+                    if comp_cols_set.insert(col) {
+                        if let Some(nbrs) = col_to_rows.get(&col) {
+                            for &nr in nbrs {
+                                if !row_visited[nr] {
+                                    row_visited[nr] = true;
+                                    queue.push_back(nr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            comp_rows.sort_unstable();
+            let comp_cols: Vec<usize> = comp_cols_set.into_iter().collect();
+            let mc = comp_rows.len();
+            let nc = comp_cols.len();
+
+            if mc > nc {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::SingularConstraint,
+                    format!(
+                        "Overconstrained constraint component: {} equations on {} active DOFs",
+                        mc, nc
+                    ),
+                )
+                .with_context_usize("component_rows", mc)
+                .with_context_usize("component_cols", nc));
+            }
+
+            let mut col_to_local: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::with_capacity(nc);
+            for (lc, &fc) in comp_cols.iter().enumerate() {
+                col_to_local.insert(fc, lc);
+            }
+
+            // Dense complete-pivoting Gauss-Jordan on this tiny component: mc x (nc + 1 + mc).
+            let stride = nc + 1 + mc;
+            let mut aug = vec![0.0_f64; mc * stride];
+            let mut comp_norms = vec![0.0_f64; mc];
+            for (lr, &orig_r) in comp_rows.iter().enumerate() {
+                for &(fc, v) in &c_rows[orig_r] {
+                    let lc = col_to_local[&fc];
+                    aug[lr * stride + lc] = v;
+                }
+                aug[lr * stride + nc] = g_all[orig_r];
+                aug[lr * stride + nc + 1 + lr] = 1.0;
+                comp_norms[lr] = row_norms[orig_r];
+            }
+
+            let mut local_slave_cols = vec![0usize; mc];
+            let mut local_is_slave = vec![false; nc];
+            for step in 0..mc {
+                let mut best_r = step;
+                let mut best_c = 0usize;
+                let mut best_abs = 0.0_f64;
+                for r in step..mc {
+                    for c in 0..nc {
+                        if !local_is_slave[c] {
+                            let a = aug[r * stride + c].abs();
+                            if a > best_abs {
+                                best_abs = a;
+                                best_r = r;
+                                best_c = c;
+                            }
+                        }
+                    }
+                }
+
+                let scale = comp_norms[best_r].max(1.0);
+                if best_abs <= self.pivot_tol * scale {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::SingularConstraint,
+                        format!(
+                            "Duplicate or linearly dependent constraint equation detected at elimination step {} (max pivot = {})",
+                            slave_cols.len() + step,
+                            best_abs
+                        ),
+                    )
+                    .with_context_usize("step", slave_cols.len() + step)
+                    .with_context_f64("pivot", best_abs));
+                }
+
+                if best_r != step {
+                    for col in 0..stride {
+                        aug.swap(step * stride + col, best_r * stride + col);
+                    }
+                    comp_norms.swap(step, best_r);
+                }
+
+                local_slave_cols[step] = best_c;
+                local_is_slave[best_c] = true;
+
+                let pivot = aug[step * stride + best_c];
+                for col in 0..stride {
+                    aug[step * stride + col] /= pivot;
+                }
+
+                for r in 0..mc {
+                    if r == step {
+                        continue;
+                    }
+                    let factor = aug[r * stride + best_c];
+                    if factor != 0.0 {
+                        for col in 0..stride {
+                            let v = aug[step * stride + col];
+                            aug[r * stride + col] -= factor * v;
                         }
                     }
                 }
             }
 
-            let scale = row_norms[best_r].max(1.0);
-            if best_abs <= self.pivot_tol * scale {
-                return Err(domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::SingularConstraint,
-                    format!(
-                        "Duplicate or linearly dependent constraint equation detected at elimination step {} (max pivot = {})",
-                        step, best_abs
-                    ),
-                )
-                .with_context_usize("step", step)
-                .with_context_f64("pivot", best_abs));
-            }
+            for s_row in 0..mc {
+                let s_local = local_slave_cols[s_row];
+                let s_full = comp_cols[s_local];
+                is_slave[s_full] = true;
+                slave_cols.push(s_full);
+                u0[s_full] = aug[s_row * stride + nc];
 
-            if best_r != step {
-                for col in 0..stride {
-                    aug.swap(step * stride + col, best_r * stride + col);
-                }
-                row_norms.swap(step, best_r);
-            }
-
-            slave_cols[step] = best_c;
-            is_slave[best_c] = true;
-
-            let pivot = aug[step * stride + best_c];
-            for col in 0..stride {
-                aug[step * stride + col] /= pivot;
-            }
-
-            for r in 0..m {
-                if r == step {
-                    continue;
-                }
-                let factor = aug[r * stride + best_c];
-                if factor != 0.0 {
-                    for col in 0..stride {
-                        let v = aug[step * stride + col];
-                        aug[r * stride + col] -= factor * v;
+                let mut rel = Vec::new();
+                for (lc, &fc) in comp_cols.iter().enumerate() {
+                    if !local_is_slave[lc] {
+                        let t_val = -aug[s_row * stride + lc];
+                        if t_val.abs() > 1e-15 {
+                            rel.push((fc, t_val));
+                        }
                     }
                 }
+                raw_slave_relations.push((s_full, rel));
+
+                let mut w_row = Vec::new();
+                for (lr, &orig_r) in comp_rows.iter().enumerate() {
+                    let w_val = aug[s_row * stride + nc + 1 + lr];
+                    if w_val.abs() > 1e-18 {
+                        w_row.push((orig_r, w_val));
+                    }
+                }
+                c_s_inv_rows.push(w_row);
             }
         }
 
-        // Partition master DOFs in ascending order.
+        // Partition master DOFs in ascending order and build O(1) lookup full_col -> master_idx.
         let mut master_cols = Vec::with_capacity(n - m);
+        let mut full_to_master = vec![usize::MAX; n];
         for c in 0..n {
             if !is_slave[c] {
+                let m_idx = master_cols.len();
+                full_to_master[c] = m_idx;
                 master_cols.push(c);
             }
         }
         let n_master = master_cols.len();
 
-        // Build sparse P_full rows (`u = P_full u_M + u_0`) and extract W = C_S^{-1}.
+        // Build sparse P_full rows (`u = P_full u_M + u_0`).
         let mut p_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut u0 = vec![0.0_f64; n];
         for (m_idx, &col) in master_cols.iter().enumerate() {
             p_rows[col].push((m_idx, 1.0));
         }
-
-        let mut c_s_inv = vec![0.0_f64; m * m];
-        for s_row in 0..m {
-            let s_col = slave_cols[s_row];
-            u0[s_col] = aug[s_row * stride + n];
-            for (m_idx, &m_col) in master_cols.iter().enumerate() {
-                let t_val = -aug[s_row * stride + m_col];
-                if t_val.abs() > 1e-15 {
-                    p_rows[s_col].push((m_idx, t_val));
-                }
-            }
-            for orig_r in 0..m {
-                c_s_inv[s_row * m + orig_r] = aug[s_row * stride + n + 1 + orig_r];
+        for (s_col, rel) in raw_slave_relations {
+            for (m_full, t_val) in rel {
+                let m_idx = full_to_master[m_full];
+                debug_assert!(m_idx != usize::MAX);
+                p_rows[s_col].push((m_idx, t_val));
             }
         }
 
@@ -1762,7 +1928,7 @@ impl SystemPass for EliminationConstraintPass {
             p_rows,
             u0,
             slave_cols,
-            c_s_inv,
+            c_s_inv_rows,
         };
 
         let reduced = ReducedSystem {
