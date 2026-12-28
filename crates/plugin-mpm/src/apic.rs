@@ -41,7 +41,7 @@ pub fn bspline_quadratic_1d(x: f64, origin: f64, dx: f64) -> BSpline1D {
     let b = 0.5 + xi;
 
     BSpline1D {
-        base: center - 1,
+        base: center.saturating_sub(1),
         w: [0.5 * a * a, 0.75 - xi * xi, 0.5 * b * b],
         dw: [-a * inv_dx, -2.0 * xi * inv_dx, b * inv_dx],
     }
@@ -79,6 +79,20 @@ pub fn apic_step(
     dt: f64,
     scratch: &mut ApicStepScratch,
 ) -> KernelResult<ApicStepStats> {
+    apic_step_into(grid, particles, None, model, mode, dt, scratch)
+}
+
+/// State-aware path for the stepper. The public in-place kernel uses the same
+/// algorithm with no separate input. Each G2P update reads only its own particle.
+pub(crate) fn apic_step_into(
+    grid: &mut BackgroundGrid,
+    particles: &mut ParticleCloud,
+    committed: Option<&ParticleCloud>,
+    model: &dyn ConstitutiveModel,
+    mode: AnalysisMode,
+    dt: f64,
+    scratch: &mut ApicStepScratch,
+) -> KernelResult<ApicStepStats> {
     if !dt.is_finite() || dt <= 0.0 {
         return Err(mpm_error(
             ErrorCode::INVALID_ARGUMENT,
@@ -86,6 +100,23 @@ pub fn apic_step(
         ));
     }
 
+    if let Some(old) = committed {
+        let n = old.len();
+        // All evolving arrays are overwritten below. Only the two public,
+        // step-invariant arrays need copying if the caller changed the cloud.
+        particles.mass.clone_from(&old.mass);
+        particles.vol0.clone_from(&old.vol0);
+        particles.x.resize(n, 0.0);
+        particles.y.resize(n, 0.0);
+        particles.vx.resize(n, 0.0);
+        particles.vy.resize(n, 0.0);
+        particles.c_apic.resize(n, [0.0; 4]);
+        particles.f_def.resize(n, [0.0; 4]);
+        particles.strain.resize(n, kits::continuum::EngineeringStrain::ZERO);
+        particles.stress.resize(n, kits::continuum::Stress::ZERO);
+        particles.mat_state.resize(old.mat_state.len(), 0.0);
+    }
+    grid.clear();
     let n = particles.len();
     if n == 0 {
         return Ok(ApicStepStats {
@@ -102,12 +133,12 @@ pub fn apic_step(
     let oy = grid.origin[1];
     let inv_dp = 4.0 / (dx * dx);
 
-    // 1. Reset grid and run P2G
-    grid.clear();
+    // 1. P2G always reads the last accepted state.
+    let input = committed.unwrap_or(particles);
 
     for p in 0..n {
-        let px = particles.x[p];
-        let py = particles.y[p];
+        let px = input.x[p];
+        let py = input.y[p];
         let bsx = bspline_quadratic_1d(px, ox, dx);
         let bsy = bspline_quadratic_1d(py, oy, dx);
 
@@ -128,16 +159,16 @@ pub fn apic_step(
         let bx = bsx.base as usize;
         let by = bsy.base as usize;
 
-        let mp = particles.mass[p];
-        let vpx = particles.vx[p];
-        let vpy = particles.vy[p];
-        let cp = particles.c_apic[p];
-        let f = particles.f_def[p];
+        let mp = input.mass[p];
+        let vpx = input.vx[p];
+        let vpy = input.vy[p];
+        let cp = input.c_apic[p];
+        let f = input.f_def[p];
         let det_f = (f[0] * f[3] - f[1] * f[2]).clamp(0.2, 5.0);
-        let vp = particles.vol0[p] * det_f;
+        let vp = input.vol0[p] * det_f;
 
         // 2D Cauchy stress components from Voigt [xx, yy, zz, xy, yz, zx]
-        let s = particles.stress[p].0;
+        let s = input.stress[p].0;
         let sxx = s[0];
         let syy = s[1];
         let sxy = s[3];
@@ -195,8 +226,11 @@ pub fn apic_step(
     // 3. G2P: interpolate velocity, affine matrix C_p, velocity gradient grad(v), update strain/F/position
     let mut max_particle_speed = 0.0_f64;
     for p in 0..n {
-        let px = particles.x[p];
-        let py = particles.y[p];
+        let input = committed.unwrap_or(particles);
+        let px = input.x[p];
+        let py = input.y[p];
+        let f = input.f_def[p];
+        let mut strain = input.strain[p];
         let bsx = bspline_quadratic_1d(px, ox, dx);
         let bsy = bspline_quadratic_1d(py, oy, dx);
         let bx = bsx.base as usize;
@@ -264,7 +298,6 @@ pub fn apic_step(
         let a01 = dt * dvx_dy;
         let a10 = dt * dvy_dx;
         let a11 = 1.0 + dt * dvy_dy;
-        let f = particles.f_def[p];
         particles.f_def[p] = [
             a00 * f[0] + a01 * f[2],
             a00 * f[1] + a01 * f[3],
@@ -273,10 +306,24 @@ pub fn apic_step(
         ];
 
         // Incremental engineering strain update: Δε = dt * sym(∇v), γ_xy = 2 ε_xy
-        let eps = &mut particles.strain[p].0;
+        let eps = &mut strain.0;
         eps[0] += dt * dvx_dx;
         eps[1] += dt * dvy_dy;
         eps[3] += dt * (dvx_dy + dvy_dx);
+        particles.strain[p] = strain;
+
+        // A particle crossing the stencil boundary invalidates THIS trial.
+        // Do not publish it and defer the error until the next step.
+        let cx = ((particles.x[p] - ox) / dx).round();
+        let cy = ((particles.y[p] - oy) / dx).round();
+        if !(cx >= 1.0 && cy >= 1.0 && cx < (nx - 1) as f64 && cy < (ny - 1) as f64) {
+            return Err(mpm_error(ErrorCode::NUMERICAL_FAILURE,
+                format!("Particle {p} left the background grid during APIC advection")));
+        }
+        if !particles.f_def[p].iter().chain(&particles.c_apic[p]).all(|v| v.is_finite()) {
+            return Err(mpm_error(ErrorCode::NUMERICAL_FAILURE,
+                format!("Non-finite APIC deformation or velocity gradient at particle {p}")));
+        }
 
         let sp = (new_vx * new_vx + new_vy * new_vy).sqrt();
         if sp > max_particle_speed {
@@ -299,26 +346,28 @@ pub fn apic_step(
         };
         model.evaluate_batch(&input, &mut output)?;
     } else {
-        particles.ensure_material_state(num_state_vars);
         let state_len = num_state_vars * n;
-        if scratch.trial_mat_state.len() != state_len {
+        let (old_state, trial_state) = if let Some(old) = committed {
+            (&old.mat_state, &mut particles.mat_state)
+        } else {
+            particles.ensure_material_state(num_state_vars);
             scratch.trial_mat_state.resize(state_len, 0.0);
+            (&particles.mat_state, &mut scratch.trial_mat_state)
+        };
+        let input = ConstitutiveBatchInput {
+            mode,
+            strains: &particles.strain,
+            committed_state: Some(old_state),
+        };
+        let mut output = ConstitutiveBatchOutput {
+            stresses: &mut particles.stress,
+            tangents: None,
+            trial_state: Some(trial_state),
+        };
+        model.evaluate_batch(&input, &mut output)?;
+        if committed.is_none() {
+            std::mem::swap(&mut particles.mat_state, &mut scratch.trial_mat_state);
         }
-        {
-            let input = ConstitutiveBatchInput {
-                mode,
-                strains: &particles.strain,
-                committed_state: Some(&particles.mat_state),
-            };
-            let mut output = ConstitutiveBatchOutput {
-                stresses: &mut particles.stress,
-                tangents: None,
-                trial_state: Some(&mut scratch.trial_mat_state),
-            };
-            model.evaluate_batch(&input, &mut output)?;
-        }
-        // Commit trial material state for this explicit time step.
-        std::mem::swap(&mut particles.mat_state, &mut scratch.trial_mat_state);
     }
 
     Ok(ApicStepStats {

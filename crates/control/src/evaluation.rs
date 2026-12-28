@@ -280,7 +280,7 @@ fn evaluate_single_quantity(
         .with_context("mismatches", Value::Object(mismatches.into_iter().collect())));
     }
 
-    let (field_slice, stride, is_node_carrier, gpe_opt) = field_resolution?;
+    let (field_slice, stride, is_node_carrier, gp_ranges) = field_resolution?;
 
     let is_disp_quantity = matches!(
         qty.quantity_name.as_str(),
@@ -352,7 +352,12 @@ fn evaluate_single_quantity(
                     .with_context_i64("external_elem_id", sample.external_id)
                 })?
                 .0;
-            if let Some(gpe) = gpe_opt {
+            if let Some(ranges) = gp_ranges {
+                let range = ranges.get(elem_idx).ok_or_else(|| control_error(
+                    control_error_code::ENTITY_NOT_FOUND,
+                    format!("No Gauss point mapping for element {}", sample.external_id),
+                ))?;
+                let gpe = range.len();
                 let gp = sample.gp_index.ok_or_else(|| {
                     control_error(
                         control_error_code::EVALUATION_CONTEXT_MISMATCH,
@@ -368,7 +373,7 @@ fn evaluate_single_quantity(
                         format!("gp_index {gp} out of bounds (gauss_points_per_elem = {gpe})"),
                     ));
                 }
-                elem_idx * gpe + gp
+                range.start + gp
             } else {
                 elem_idx
             }
@@ -516,7 +521,7 @@ fn resolve_result_field<'a>(
     result: &'a SubcaseResult,
     qty: &QuantityTarget,
     mismatches: &mut BTreeMap<String, Value>,
-) -> KernelResult<(&'a [f64], usize, bool, Option<usize>)> {
+) -> KernelResult<(&'a [f64], usize, bool, Option<&'a [std::ops::Range<usize>]>)> {
     let ctx = &qty.context;
     let qname = qty.quantity_name.as_str();
 
@@ -604,10 +609,7 @@ fn resolve_result_field<'a>(
                 let allowed = [vec!["xx", "yy", "zz", "xy", "yz", "zx"]];
                 check_component_order(&ctx.component_order, &allowed, mismatches);
                 let slice = result.stress_gp_field.as_f64_slice()?;
-                let num_elems = result.external_ids.elem_int_to_ext.len().max(1);
-                let total_gp = slice.len() / 6;
-                let gpe = (total_gp / num_elems).max(1);
-                Ok((slice, 6, false, Some(gpe)))
+                Ok((slice, 6, false, Some(&result.gp_ranges)))
             }
         }
         "strain" | "strain_gp" => {
@@ -617,10 +619,7 @@ fn resolve_result_field<'a>(
             let allowed = [vec!["xx", "yy", "zz", "xy", "yz", "zx"]];
             check_component_order(&ctx.component_order, &allowed, mismatches);
             let slice = result.strain_gp_field.as_f64_slice()?;
-            let num_elems = result.external_ids.elem_int_to_ext.len().max(1);
-            let total_gp = slice.len() / 6;
-            let gpe = (total_gp / num_elems).max(1);
-            Ok((slice, 6, false, Some(gpe)))
+            Ok((slice, 6, false, Some(&result.gp_ranges)))
         }
         other => {
             mismatches.insert(

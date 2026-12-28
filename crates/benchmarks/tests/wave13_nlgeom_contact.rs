@@ -963,6 +963,7 @@ fn w13_5a_rigid_plane_contact_penalty_and_augmented_lagrange() {
                     normal: [0.0, 1.0, 0.0],
                 },
                 formulation,
+                slave_areas: Vec::new(),
                 normal_penalty: k_n,
                 friction_coeff: 0.0,
                 tangential_penalty: None,
@@ -1011,6 +1012,15 @@ fn w13_5a_rigid_plane_contact_penalty_and_augmented_lagrange() {
         &cancel,
     )
     .unwrap();
+    let mut exhausted = make_case(ContactFormulation::AugmentedLagrange, 1.0e4);
+    exhausted.contact_pairs[0].al_max_augments = 1;
+    let err = run_sol106_incremental(
+        &exhausted,
+        &Sol106Config { initial_step_size: 1.0, ..Default::default() },
+        1, &cancel,
+    ).expect_err("a converged Newton step alone cannot satisfy the contact gate");
+    assert!(err.message.contains("penetration"));
+    assert_eq!(err.context["augments"], 1);
     assert_eq!(res_al.fields.contact_active_count, bottom_nodes.len());
     assert!(
         res_al.fields.contact_max_penetration < 1e-8,
@@ -1106,6 +1116,7 @@ fn w13_5b_deformable_two_block_contact_2d_and_3d_with_gap_closure_and_coulomb_fr
                 faces: vec![(ElemId(0), 2)], // top edge [2, 3] of lower Quad4
             },
             formulation: ContactFormulation::AugmentedLagrange,
+            slave_areas: Vec::new(),
             normal_penalty: 1.0e5,
             friction_coeff: 0.0,
             tangential_penalty: None,
@@ -1243,6 +1254,7 @@ fn w13_5b_deformable_two_block_contact_2d_and_3d_with_gap_closure_and_coulomb_fr
                 faces: vec![(ElemId(0), 1)], // top face [4, 5, 6, 7] of lower Hex8
             },
             formulation: ContactFormulation::AugmentedLagrange,
+            slave_areas: Vec::new(),
             normal_penalty: 1.0e5,
             friction_coeff: 0.0,
             tangential_penalty: None,
@@ -1325,6 +1337,7 @@ fn w13_5b_deformable_two_block_contact_2d_and_3d_with_gap_closure_and_coulomb_fr
                     normal: [0.0, 1.0, 0.0],
                 },
                 formulation: ContactFormulation::Penalty,
+                slave_areas: Vec::new(),
                 normal_penalty: 1.0e6,
                 friction_coeff: 0.30,
                 tangential_penalty: Some(1.0e6),

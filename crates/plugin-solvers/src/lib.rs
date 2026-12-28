@@ -18,9 +18,15 @@ use serde::{Deserialize, Serialize};
 /// Canonical plugin slot name for orthogonal preconditioners.
 pub const PRECOND_SLOT: &str = "preconditioner";
 
+pub mod catalog;
+pub use catalog::{install_solver_catalog, solvers, SolverCatalog, SolverFactory, SolverOptions};
 pub mod amg;
 pub mod nonlinear;
 pub mod ooc;
+#[cfg(feature = "mpi")]
+pub mod mpi_comm;
+#[cfg(feature = "backend-mumps")]
+pub mod mumps;
 pub mod partition;
 pub mod passes;
 pub mod spc;
@@ -147,30 +153,17 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         equilibration_scaling_descriptor(),
         reordering_descriptor(),
         verify_matrix_descriptor(),
-        newton_solver_descriptor(),
-        modified_newton_solver_descriptor(),
         amg_precond_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]
     {
-        descriptors.push(faer_llt_descriptor());
-        descriptors.push(faer_lu_descriptor());
-        descriptors.push(complex_direct_descriptor());
-        descriptors.push(eigen_lanczos_descriptor());
-        descriptors.push(eigen_subspace_descriptor());
         descriptors.push(jacobi_precond_descriptor());
         descriptors.push(ic0_precond_descriptor());
         descriptors.push(ilu0_precond_descriptor());
     }
 
-    #[cfg(feature = "backend-krylov")]
-    {
-        descriptors.push(pcg_solver_descriptor());
-        descriptors.push(gmres_solver_descriptor());
-        descriptors.push(minres_solver_descriptor());
-    }
-
+    descriptors.extend(solvers().descriptors().into_iter().cloned());
     descriptors
 }
 

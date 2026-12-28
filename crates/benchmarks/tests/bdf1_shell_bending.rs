@@ -1232,3 +1232,15 @@ ENDDATA
         );
     }
 }
+
+#[test]
+fn planar_mitc8_has_six_rigid_modes_on_skewed_curved_edges() {
+    let coords = [
+        [0., 0., 0.], [2., 0.2, 0.], [1.8, 1.9, 0.], [-0.1, 1.6, 0.],
+        [1., 0.05, 0.], [1.95, 1.05, 0.], [0.85, 1.8, 0.], [-0.08, 0.8, 0.],
+    ];
+    let geom = quad8_shell_geometry(&coords, None, None).unwrap()
+        .with_formulation(kits::variational::Quad8Formulation::Mitc8).unwrap();
+    let mat = isotropic_shell_constitutive(210e3, 0.3, 0.1, true, 100., 0.05);
+    assert_exact_6_rbms("MITC8-ZOFFS", &coords, &quad8_shell_stiffness(&geom, &mat));
+}

@@ -2291,3 +2291,81 @@ ENDDATA
     );
 }
 
+#[test]
+fn nastran_cquadr_ctriar_resvec_no_lines_mdlprm_and_non_utf8_comments() {
+    use kits::variational::SectionSpec;
+
+    // 1. CQUADR + CTRIAR + RESVEC=NO + LINES + MDLPRM,HDF5,1 + multi-line SET continuation,
+    // even when PARAM,K6ROT,0.0 is set (CQUADR/CTRIAR must preserve active drilling stiffness).
+    let bdf = "\
+SOL 103
+CEND
+LINES = 999999
+RESVEC = NO
+SET 1 = 1 THRU 4,
+  5 THRU 6
+SUBCASE 1
+  SPC = 1
+  METHOD = 1
+BEGIN BULK
+MDLPRM, HDF5, 1
+PARAM, K6ROT, 0.0
+PARAM, RESVEC, NO
+EIGRL, 1, , , 5
+MAT1, 1, 7.0+10, , 0.33, 2700.0
+PSHELL, 1, 1, 0.01, 1, , 1
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 1., 1., 0.
+GRID, 4, 0, 0., 1., 0.
+GRID, 5, 0, 2., 0., 0.
+CQUADR, 1, 1, 1, 2, 3, 4
+CTRIAR, 2, 1, 2, 5, 3
+SPC1, 1, 123456, 1, 4
+ENDDATA
+";
+    let (case, rep) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("CQUADR/CTRIAR/RESVEC=NO/LINES/MDLPRM,HDF5/SET-cont must import cleanly");
+    assert!(rep.can_solve());
+    assert_eq!(case.mesh.num_elements(), 2);
+    for prop in case.properties.values() {
+        if let SectionSpec::Shell { k6rot, .. } = prop.section {
+            assert!(
+                k6rot >= 100.0,
+                "CQUADR/CTRIAR must keep active drilling stiffness even under PARAM,K6ROT,0.0, got {k6rot}"
+            );
+        }
+    }
+
+    // 2. Active RESVEC=YES and physics-affecting MDLPRM must remain Fail-Closed!
+    let bdf_resvec_yes = bdf.replace("RESVEC = NO", "RESVEC = YES");
+    let err_rv = NastranImporter
+        .import_str(&bdf_resvec_yes, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_rv, DeckError::UnsupportedPhysicsBlocked { .. }));
+
+    let bdf_mdlprm_phys = bdf.replace("MDLPRM, HDF5, 1", "MDLPRM, OFFDEF, LROFF");
+    let err_mp = NastranImporter
+        .import_str(&bdf_mdlprm_phys, &ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_mp, DeckError::UnsupportedPhysicsBlocked { .. }));
+
+    // 3. Non-UTF8 byte in comment line (like Femap Windows-1255/1252 paths in MODEL-0012.dat)
+    // must load cleanly via import_path without failing UTF-8 decoding.
+    let tmp_path = std::env::temp_dir().join("rustulation_non_utf8_comment_test.bdf");
+    let mut raw_bytes = b"SOL 101\nCEND\nSPC = 1\nBEGIN BULK\n$ Output To: C:\\Users\\Test\\".to_vec();
+    raw_bytes.extend_from_slice(&[0xE9, 0xF0, 0xFF]); // invalid UTF-8 bytes inside comment
+    raw_bytes.extend_from_slice(
+        b"\\out\\\nMAT1,1,2.0+5,,0.3\nPSHELL,1,1,0.1,1,,1\nGRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nGRID,3,,1.,1.,0.\nGRID,4,,0.,1.,0.\nCQUADR,1,1,1,2,3,4\nSPC1,1,123456,1,4\nENDDATA\n",
+    );
+    std::fs::write(&tmp_path, &raw_bytes).unwrap();
+    let (case_path, rep_path) = NastranImporter
+        .import_path(&tmp_path, &ImportOptions::default())
+        .expect("non-UTF8 comment bytes must not fail BDF import_path");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(rep_path.can_solve());
+    assert_eq!(case_path.mesh.num_elements(), 1);
+}
+
+

@@ -967,7 +967,11 @@ pub struct ContactPairSpec {
     /// Penalty or Augmented-Lagrange contact enforcement.
     #[serde(default)]
     pub formulation: ContactFormulation,
-    /// Normal penalty stiffness `ε_n > 0`.
+    /// Reference tributary area per slave node for a pressure/overclosure law.
+    /// Empty preserves the original nodal spring contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slave_areas: Vec<f64>,
+    /// Normal penalty stiffness `ε_n > 0` (force/length for springs, force/length³ for pressure).
     pub normal_penalty: f64,
     /// Coulomb friction coefficient `μ >= 0.0` (`0.0` = frictionless).
     #[serde(default)]
@@ -1643,6 +1647,15 @@ impl CaseIR {
                     format!("Element block references missing PropertyId {:?}", block.property_id),
                 )
             })?;
+            if !block.quad8_formulation.is_default()
+                && (block.cell_type != super::mesh::CellType::Quad8 || !prop.section.is_shell())
+            {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    "MITC8 is available only for Quad8 shell blocks",
+                ));
+            }
             if !self.materials.contains_key(&prop.material_id) {
                 return Err(domain_error(
                     DOMAIN_VARIATIONAL,
@@ -2119,6 +2132,17 @@ impl CaseIR {
         }
 
         for cp in &self.contact_pairs {
+            if !cp.slave_areas.is_empty()
+                && (cp.slave_areas.len() != cp.slave_nodes.len()
+                    || cp.slave_areas.iter().any(|&a| !a.is_finite() || a <= 0.0
+                        || !(a * cp.normal_penalty).is_finite()))
+            {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidMaterialParams,
+                    format!("ContactPair '{}' requires one positive finite reference area per slave node", cp.name),
+                ));
+            }
             if !cp.normal_penalty.is_finite() || cp.normal_penalty <= 0.0 {
                 return Err(domain_error(
                     DOMAIN_VARIATIONAL,

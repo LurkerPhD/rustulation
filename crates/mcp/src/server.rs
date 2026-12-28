@@ -508,7 +508,17 @@ impl McpServer {
                 Ok(summarize_sol105_result(&sid, session.current_snapshot_id(), &res))
             }
             SolutionType::NonlinearStatic106 => {
-                let cfg = build_sol106_config(args)?;
+                let mut cfg = build_sol106_config(args)?;
+                if let Some(ids) = subcases.as_deref() {
+                    let [id] = ids else {
+                        return Err(mcp_error("INVALID_ARGUMENT", "SOL 106 requires one terminal step or independent subcase"));
+                    };
+                    let config = cfg.get_or_insert_with(Sol106Config::default);
+                    if config.subcase_id.is_some_and(|other| other != *id) {
+                        return Err(mcp_error("INVALID_ARGUMENT", "Conflicting SOL 106 subcase selections"));
+                    }
+                    config.subcase_id = Some(*id);
+                }
                 let res = session.solve_sol106(cfg.as_ref(), Some(&cancel))?;
                 Ok(summarize_sol106_result(&sid, session.current_snapshot_id(), &res))
             }
@@ -1204,30 +1214,10 @@ fn parse_linear_solver_choice(
             "Parameter 'solver' must be a string ('faer_llt' | 'faer_lu' | 'pcg' | 'minres' | 'gmres') or LinearSolverChoice object",
         )
     })?;
-    match s.trim().to_ascii_lowercase().as_str() {
-        "faer_llt" | "llt" | "cholesky" | "solver.faer_llt" => Ok(LinearSolverChoice::FaerLlt),
-        "faer_lu" | "lu" | "solver.faer_lu" => Ok(LinearSolverChoice::FaerLu),
-        "pcg" | "cg" | "solver.pcg" => Ok(LinearSolverChoice::Pcg {
-            tol: tol.unwrap_or(1e-10),
-            max_iters: max_iters.unwrap_or(2000),
-            precond: precond.unwrap_or(PrecondChoice::Identity),
-        }),
-        "minres" | "solver.minres" => Ok(LinearSolverChoice::Minres {
-            tol: tol.unwrap_or(1e-10),
-            max_iters: max_iters.unwrap_or(2000),
-            precond: precond.unwrap_or(PrecondChoice::Identity),
-        }),
-        "gmres" | "solver.gmres" => Ok(LinearSolverChoice::Gmres {
-            tol: tol.unwrap_or(1e-10),
-            max_iters: max_iters.unwrap_or(2000),
-            restart: restart.unwrap_or(50),
-            precond: precond.unwrap_or(PrecondChoice::Identity),
-        }),
-        other => Err(mcp_error(
-            "INVALID_ARGUMENT",
-            format!("Unknown linear solver '{other}' (expected faer_llt, faer_lu, pcg, minres, or gmres)"),
-        )),
-    }
+    LinearSolverChoice::from_plugin_id(
+        s, tol.unwrap_or(1e-10), max_iters.unwrap_or(2000), restart.unwrap_or(50),
+        precond.unwrap_or(PrecondChoice::Identity),
+    ).map_err(|err| mcp_error("INVALID_ARGUMENT", err.to_string()))
 }
 
 fn build_sol101_override_configs(
@@ -1337,7 +1327,8 @@ fn build_sol101_override_configs(
                     *p = v;
                 }
             }
-            LinearSolverChoice::Gmres {
+            LinearSolverChoice::RegisteredIterative { tol: t, max_iters: m, restart: r, precond: p, .. }
+            | LinearSolverChoice::Gmres {
                 tol: t,
                 max_iters: m,
                 restart: r,
@@ -1356,7 +1347,7 @@ fn build_sol101_override_configs(
                     *p = v;
                 }
             }
-            LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu => {}
+            LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu | LinearSolverChoice::RegisteredDirect { .. } => {}
         }
     }
 
@@ -2453,8 +2444,8 @@ fn solve_tool_definition() -> Value {
         "sol".to_string(),
         json!({
             "oneOf": [
-                { "type": "integer", "enum": [101, 103, 105, 106, 108, 111] },
-                { "type": "string", "enum": ["101", "103", "105", "106", "108", "111", "sol101", "sol103", "sol105", "sol106", "sol108", "sol111", "static", "modal", "buckling", "nonlinear", "direct_freq", "modal_freq"] }
+                { "type": "integer", "enum": [101, 103, 105, 106, 108, 109, 111, 112] },
+                { "type": "string", "enum": ["101", "103", "105", "106", "108", "109", "111", "112", "sol101", "sol103", "sol105", "sol106", "sol108", "sol109", "sol111", "sol112", "static", "modal", "buckling", "nonlinear", "direct_freq", "modal_freq", "direct_transient", "modal_transient"] }
             ],
             "description": "Optional SOL sequence override (auto-dispatched from model sol_type when omitted)."
         }),
@@ -2654,7 +2645,7 @@ fn solve_tool_definition() -> Value {
 
     json!({
         "name": "solve",
-        "description": "Execute SOL 101 (linear static), SOL 103 (normal modes), SOL 105 (linear buckling), SOL 106 (material nonlinear static), SOL 108 (direct frequency response), or SOL 111 (modal frequency response), auto-dispatched by model sol_type or explicit 'sol'. Uses transactional attempt isolation (P0-2): failed attempts leave accepted snapshot results intact and populate last_failed_attempt.",
+        "description": "Execute SOL 101 (linear static), SOL 103 (normal modes), SOL 105 (linear buckling), SOL 106 (material nonlinear static), SOL 108 (direct frequency response), SOL 109 (direct transient), SOL 111 (modal frequency response), or SOL 112 (modal transient), auto-dispatched by model sol_type or explicit 'sol'. SOL 101 records rejected configurations in last_failed_attempt.",
         "inputSchema": {
             "type": "object",
             "required": ["session_id"],

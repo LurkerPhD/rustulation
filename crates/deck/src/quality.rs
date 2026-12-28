@@ -650,3 +650,95 @@ fn pyramid5_jacobian(pts: &[[f64; 3]; 5], u: f64, v: f64, zeta: f64) -> f64 {
     }
     det3(c0, c1, c2)
 }
+
+/// Integrate a unit pressure into positive slave-node tributary areas in the
+/// reference geometry. For quadratic solid faces, consistent row sums can be
+/// negative. Use positive diagonal scaling for Quad8 and a Tri3 subdivision
+/// for Tri6. Neither approximation is a surface-to-surface mortar method.
+pub(crate) fn contact_reference_areas(
+    p: &[[f64; 3]],
+    section: &kits::variational::SectionSpec,
+) -> Option<Vec<f64>> {
+    use kits::variational::SectionSpec;
+    let g = (0.6_f64).sqrt();
+    let points = [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)];
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let mut weights = vec![0.0; p.len()];
+    match section {
+        SectionSpec::Solid3D => match p.len() {
+            3 | 6 => {
+                let facets: &[[usize; 3]] = if p.len() == 3 {
+                    &[[0, 1, 2]]
+                } else {
+                    &[[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]]
+                };
+                for &[a, b, c] in facets {
+                    let share = tri3_jacobian(p[a], p[b], p[c], true) / 6.0;
+                    for i in [a, b, c] {
+                        weights[i] += share;
+                    }
+                }
+            }
+            4 => {
+                let face = p.try_into().ok()?;
+                for r in [-GAUSS_1D_2PT, GAUSS_1D_2PT] {
+                    for s in [-GAUSS_1D_2PT, GAUSS_1D_2PT] {
+                        let da = quad4_jacobian(face, r, s, true);
+                        for (i, (x, y)) in corners.iter().enumerate() {
+                            weights[i] += 0.25 * (1.0 + x * r) * (1.0 + y * s) * da;
+                        }
+                    }
+                }
+            }
+            8 => {
+                let face = p.try_into().ok()?;
+                let mut area = 0.0;
+                for (r, wr) in points {
+                    for (s, ws) in points {
+                        let da = wr * ws * quad8_jacobian(face, r, s, true);
+                        area += da;
+                        for (i, (x, y)) in corners.iter().enumerate() {
+                            let n = 0.25 * (1.0 + x * r) * (1.0 + y * s) * (x * r + y * s - 1.0);
+                            let mid = if i % 2 == 0 {
+                                0.5 * (1.0 - r * r) * (1.0 + y * s)
+                            } else {
+                                0.5 * (1.0 - s * s) * (1.0 + x * r)
+                            };
+                            weights[i] += n * n * da;
+                            weights[4 + i] += mid * mid * da;
+                        }
+                    }
+                }
+                let scale = area / weights.iter().sum::<f64>();
+                for v in &mut weights {
+                    *v *= scale;
+                }
+            }
+            _ => return None,
+        },
+        _ => {
+            let t = match *section {
+                SectionSpec::Solid2DPlaneStress { thickness }
+                | SectionSpec::Solid2DPlaneStrainThick { thickness } => thickness,
+                SectionSpec::Solid2DPlaneStrain => 1.0,
+                _ => return None,
+            };
+            match p {
+                [a, b] => weights.fill(0.5 * t * (b[0] - a[0]).hypot(b[1] - a[1])),
+                [a, b, m] => {
+                    for (r, w) in points {
+                        let d = |i: usize| {
+                            0.5 * (b[i] - a[i]) + r * ((a[i] - m[i]) + (b[i] - m[i]))
+                        };
+                        let da = t * w * d(0).hypot(d(1));
+                        weights[0] += 0.5 * r * (r - 1.0) * da;
+                        weights[1] += 0.5 * r * (r + 1.0) * da;
+                        weights[2] += (1.0 - r * r) * da;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    weights.iter().all(|&v| v.is_finite() && v > 0.0).then_some(weights)
+}

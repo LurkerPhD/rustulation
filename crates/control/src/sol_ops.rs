@@ -11,7 +11,7 @@ use std::time::Instant;
 use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, KernelResult};
-use kits::algebra::{LinearSolver, NumericFactor};
+use kits::algebra::NumericFactor;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::time::{run_step_chunk, ChunkConfig, StepMetrics, StopCondition, TimeStepper};
 use kits::variational::{
@@ -25,15 +25,15 @@ use plugin_fem::{
 };
 use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_solvers::{
-    AutoSpcPass, ComplexHarmonicSweep, ComplexSolverConfig, EigenConfig, EigenNormalization,
+    AutoSpcPass, SOLVER_COMPLEX_DIRECT_ID, ComplexSolverConfig, EigenConfig, EigenNormalization,
     EigenSolution, EigenTarget, EigenWindow, EliminationConstraintPass, EquilibrationScalingPass,
-    ExpandSymmetryPass, FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver,
+    ExpandSymmetryPass, SolverOptions, solvers, SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID,
     LagrangeConstraintPass, LocalFrameRotationPass, PenaltyConstraintPass, ReorderingPass,
-    ShiftInvertLanczosSolver, SpcEliminationPass,
+    SOLVER_EIGEN_LANCZOS_ID, SpcEliminationPass,
 };
 
 use crate::error::{control_error, control_error_code};
-use crate::sol106::{run_sol106_incremental, Sol106Config, Sol106RunResult};
+use crate::sol106::{run_sol106_bounded, Sol106Config, Sol106RunResult};
 use crate::solver_runner::{
     build_complex_nodal_fields, build_fem_assembler, build_nodal_vector_field,
     build_reduced_nodal_blocks, build_stress_and_strain_fields, cached_default_plugin_registry,
@@ -58,6 +58,7 @@ pub const SLOT_WORKFLOW_BASE_DIR: &str = "workflow.base_dir";
 pub const SLOT_ACTIVE_SUBCASE: &str = "sol.active_subcase";
 
 pub const SLOT_SOL101_OVERRIDE_CONFIGS: &str = "sol101.override_configs";
+pub(crate) const SLOT_NONSTATIC_ATTEMPT_ID: &str = "control.nonstatic_attempt_id";
 pub const SLOT_SOL101_ATTEMPT_ID: &str = "sol101.attempt_id";
 pub const SLOT_SOL101_ACCUMULATOR: &str = "sol101.accumulator";
 pub const SLOT_SOL101_RESULT: &str = "sol101.result";
@@ -697,7 +698,11 @@ impl StateArtifact for Sol106ResultArtifact {
         "sol106.result"
     }
     fn memory_bytes(&self) -> usize {
-        self.0.increments.len() * 256
+        let f = &self.0.fields;
+        let fields = [&f.displacement, &f.reaction, &f.stress_gp, &f.strain_gp, &f.kappa_gp];
+        self.0.increments.len() * std::mem::size_of::<crate::sol106::Sol106IncrementSummary>()
+            + self.0.anchors.iter().map(|a| a.estimated_bytes).sum::<usize>()
+            + fields.iter().map(|f| f.len() * 8).sum::<usize>()
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -1050,35 +1055,12 @@ fn parse_precond(s: &str) -> KernelResult<PrecondChoice> {
 }
 
 fn parse_solver_choice(params: &serde_json::Value) -> KernelResult<LinearSolverChoice> {
-    let name = param_str(params, "solver", "faer_llt").trim().to_ascii_lowercase();
+    let name = param_str(params, "solver", "faer_llt");
     let tol = param_f64(params, "tol", 1e-10);
     let max_iters = param_usize(params, "max_iters", 1000);
     let restart = param_usize(params, "restart", 50);
     let precond = parse_precond(param_str(params, "precond", "identity"))?;
-    match name.as_str() {
-        "faer_llt" | "llt" => Ok(LinearSolverChoice::FaerLlt),
-        "faer_lu" | "lu" => Ok(LinearSolverChoice::FaerLu),
-        "pcg" => Ok(LinearSolverChoice::Pcg {
-            tol,
-            max_iters,
-            precond,
-        }),
-        "gmres" => Ok(LinearSolverChoice::Gmres {
-            tol,
-            max_iters,
-            restart,
-            precond,
-        }),
-        "minres" => Ok(LinearSolverChoice::Minres {
-            tol,
-            max_iters,
-            precond,
-        }),
-        other => Err(control_error(
-            control_error_code::INVALID_WORKFLOW,
-            format!("Unknown linear solver '{other}'"),
-        )),
-    }
+    LinearSolverChoice::from_plugin_id(name, tol, max_iters, restart, precond)
 }
 
 /// Resolves effective `SubcaseSolveConfig` for a SOL 101 subcase, honoring:
@@ -1250,10 +1232,7 @@ fn can_use_rhs_only_fast_path(
     has_local_frames: bool,
 ) -> bool {
     matches!(cfg.constraint_method, ConstraintMethod::Elimination)
-        && matches!(
-            cfg.solver,
-            LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu
-        )
+        && cfg.solver.is_direct()
         && is_pure_spc
         && !has_local_frames
         && !cfg.enable_auto_spc
@@ -2170,10 +2149,7 @@ impl WorkflowOperator for PassApplyOperator {
                 let explicit = param_opt_bool(ctx.params, "enabled");
                 let needs_general = match explicit {
                     Some(flag) => flag,
-                    None => matches!(
-                        solver_choice,
-                        LinearSolverChoice::FaerLu | LinearSolverChoice::Gmres { .. }
-                    ),
+                    None => solver_choice.requires_general_storage(),
                 };
                 if needs_general && alg.reduced.matrix.storage() != MatrixStorage::General {
                     let pass = Arc::new(ExpandSymmetryPass::new());
@@ -2371,10 +2347,7 @@ impl WorkflowOperator for SolverLinearOperator {
         let (u_red, berr, sym_reused, fac_reused) = if alg.reduced.active_dof_count == 0 {
             (Vec::new(), 0.0, false, false)
         } else if !alg.custom_pass_modified
-            && matches!(
-                cfg.solver,
-                LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu
-            )
+            && cfg.solver.is_direct()
             && cache.get_factor(&num_key).is_some_and(|e| {
                 e.reduced_matrix.nrows() == alg.reduced.active_dof_count
                     && e.reduced_matrix.nnz() == alg.reduced.matrix.nnz()
@@ -2438,6 +2411,7 @@ impl WorkflowOperator for SolverLinearOperator {
             (u_red, berr, sym_reused, false)
         };
 
+        kits::algebra::verify_linear_backward_error(berr)?;
         let sol_versions = alg.pre_custom_versions.unwrap_or(alg.reduced.versions);
         ctx.state_bag.insert(
             out_slot,
@@ -2530,7 +2504,7 @@ impl WorkflowOperator for SolverEigenOperator {
         }
 
         let method = resolve_eigen_method(case, &phys.load_case);
-        let solver = ShiftInvertLanczosSolver::new();
+        let solver = solvers().eigen(SOLVER_EIGEN_LANCZOS_ID)?;
 
         let sol = match mode.as_str() {
             "modes" | "normal_modes" | "sol_103" => {
@@ -2600,7 +2574,7 @@ impl WorkflowOperator for SolverEigenOperator {
                 eigen_cfg.deterministic = det;
                 eigen_cfg.thread_budget = eff_threads;
 
-                solver.solve_modes(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
+                solver.solve(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
             }
             "buckling" | "linear_buckling" | "sol_105" => {
                 let ov = ctx
@@ -2660,14 +2634,14 @@ impl WorkflowOperator for SolverEigenOperator {
                 if prefer_positive {
                     let mut pos_cfg = eigen_cfg.clone().with_target(EigenTarget::SmallestPositive);
                     pos_cfg.require_convergence = false;
-                    match solver.solve_buckling(&alg.reduced.matrix, reduced_b, &pos_cfg) {
+                    match solver.solve(&alg.reduced.matrix, reduced_b, &pos_cfg) {
                         Ok(pos_sol) if !pos_sol.modes.is_empty() && pos_sol.stats.converged => {
                             pos_sol
                         }
-                        _ => solver.solve_buckling(&alg.reduced.matrix, reduced_b, &eigen_cfg)?,
+                        _ => solver.solve(&alg.reduced.matrix, reduced_b, &eigen_cfg)?,
                     }
                 } else {
-                    solver.solve_buckling(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
+                    solver.solve(&alg.reduced.matrix, reduced_b, &eigen_cfg)?
                 }
             }
             other => {
@@ -3228,6 +3202,7 @@ impl WorkflowOperator for RecoverFieldsOperator {
             von_mises_elem_field,
             max_von_mises,
             max_von_mises_ext_elem,
+            gp_ranges,
         ) = build_stress_and_strain_fields(case, &recovery)?;
 
         let mut smoothed_stress_by_property = BTreeMap::new();
@@ -3286,6 +3261,7 @@ impl WorkflowOperator for RecoverFieldsOperator {
             reactions: Arc::from(reactions_vec),
             displacement_field,
             reaction_field,
+            gp_ranges,
             stress_gp_field,
             strain_gp_field,
             stress_elem_field,
@@ -3381,6 +3357,8 @@ impl WorkflowOperator for CommitAttemptOperator {
             .trim()
             .to_ascii_lowercase();
 
+        let attempt_id = ctx.state_bag.get::<AttemptIdArtifact>(SLOT_NONSTATIC_ATTEMPT_ID)
+            .map(|a| a.attempt_id);
         match sol_type.as_str() {
             "sol_101" | "101" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL101_ACCUMULATOR).to_string();
@@ -3457,11 +3435,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL103_RESULT, Arc::new(Sol103ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_103",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL103_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_105" | "105" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL105_ACCUMULATOR);
@@ -3486,11 +3471,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL105_RESULT, Arc::new(Sol105ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_105",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL105_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_106" | "106" => {
                 let in_slot = slot_in(ctx, "result", SLOT_SOL106_RESULT);
@@ -3509,7 +3501,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL106_RESULT, Arc::new(res_art.clone()));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_106",
                     "final_load_factor": res_art.0.final_load_factor,
                     "increments": res_art.0.increments.len(),
@@ -3517,7 +3509,14 @@ impl WorkflowOperator for CommitAttemptOperator {
                     "total_cutbacks": res_art.0.total_cutbacks,
                     "max_displacement": res_art.0.fields.max_displacement,
                     "max_kappa": res_art.0.fields.max_kappa,
-                }))
+                });
+                let slot = SLOT_SOL106_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_108" | "108" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL108_ACCUMULATOR);
@@ -3542,11 +3541,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL108_RESULT, Arc::new(Sol108ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_108",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL108_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_111" | "111" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL111_ACCUMULATOR);
@@ -3571,11 +3577,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL111_RESULT, Arc::new(Sol111ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_111",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL111_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_109" | "109" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL109_ACCUMULATOR);
@@ -3600,11 +3613,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL109_RESULT, Arc::new(Sol109ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_109",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL109_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             "sol_112" | "112" => {
                 let accum_slot = slot_in(ctx, "accumulator", SLOT_SOL112_ACCUMULATOR);
@@ -3629,11 +3649,18 @@ impl WorkflowOperator for CommitAttemptOperator {
                 ctx.state_bag
                     .insert(SLOT_SOL112_RESULT, Arc::new(Sol112ResultArtifact(Arc::clone(&res))));
 
-                Ok(serde_json::json!({
+                let mut metrics = serde_json::json!({
                     "sol_type": "sol_112",
                     "subcase_count": res.subcases.len(),
                     "elapsed_ms": res.elapsed_ms,
-                }))
+                });
+                let slot = SLOT_SOL112_RESULT;
+                let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
+                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                    control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
+                })?;
+                session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
+                Ok(metrics)
             }
             other => Err(control_error(
                 control_error_code::INVALID_WORKFLOW,
@@ -3661,7 +3688,7 @@ impl WorkflowOperator for SolverNonlinearLoopOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.session.as_deref_mut().ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.nonlinear_loop' requires an active ControlSession",
@@ -3705,7 +3732,26 @@ impl WorkflowOperator for SolverNonlinearLoopOperator {
             }
         };
 
-        let res = Arc::new(run_sol106_incremental(case, &cfg, thread_budget, ctx.cancel)?);
+        let mut cfg = cfg;
+        if let Some(ids) = ctx.params.get("subcases") {
+            let ids = serde_json::from_value::<Vec<u32>>(ids.clone()).map_err(|_| {
+                control_error(control_error_code::INVALID_WORKFLOW, "Expected SOL 106 subcase IDs")
+            })?;
+            let [id] = ids.as_slice() else {
+                return Err(control_error(control_error_code::INVALID_WORKFLOW,
+                    "SOL 106 returns one result. Select one independent subcase or one terminal step"));
+            };
+            if cfg.subcase_id.is_some_and(|selected| selected != *id) {
+                return Err(control_error(control_error_code::INVALID_WORKFLOW, "Conflicting SOL 106 step selections"));
+            }
+            cfg.subcase_id = Some(*id);
+        }
+        let mut recovery = None;
+        let result = run_sol106_bounded(
+            case, &cfg, thread_budget, ctx.cancel, session.anchor_budget(), &mut recovery,
+        );
+        session.recovery_anchor = recovery;
+        let res = Arc::new(result?);
         let summary = serde_json::json!({
             "final_load_factor": res.final_load_factor,
             "increments": res.increments.len(),
@@ -4429,7 +4475,7 @@ impl WorkflowOperator for SolverFreqDirectOperator {
             ..ComplexSolverConfig::default()
         };
 
-        let mut sweep = ComplexHarmonicSweep::new(
+        let mut sweep = solvers().harmonic(SOLVER_COMPLEX_DIRECT_ID)?(
             &alg.reduced.matrix,
             reduced_m,
             None,
@@ -5086,7 +5132,7 @@ fn eval_reduced_transient_force(
 }
 
 /// Builds `ca * A + cb * B` as a `CscMatrix` in the requested storage format.
-fn combine_sparse_matrices(
+pub(crate) fn combine_sparse_matrices(
     a: &CscMatrix,
     ca: f64,
     b: &CscMatrix,
@@ -5147,22 +5193,14 @@ fn factorize_effective_stiffness(
     threads: usize,
 ) -> KernelResult<Box<dyn NumericFactor>> {
     let k_eff_sym = combine_sparse_matrices(k_red, c_k, m_red, c_m, MatrixStorage::SymmetricLower)?;
-    let llt = FaerLltSolver::new(FaerLltConfig {
-        deterministic: det,
-        thread_budget: threads,
-        ..FaerLltConfig::default()
-    })?;
+    let llt = solvers().direct(SOLVER_FAER_LLT_ID, SolverOptions::new(det, threads))?;
     if let Ok(sym) = llt.analyze(&k_eff_sym.pattern(), versions.pattern) {
         if let Ok(num) = llt.factorize(sym.as_ref(), &k_eff_sym, versions.numeric) {
             return Ok(num);
         }
     }
     let k_eff_gen = combine_sparse_matrices(k_red, c_k, m_red, c_m, MatrixStorage::General)?;
-    let lu = FaerLuSolver::new(FaerLuConfig {
-        deterministic: det,
-        thread_budget: threads,
-        ..FaerLuConfig::default()
-    })?;
+    let lu = solvers().direct(SOLVER_FAER_LU_ID, SolverOptions::new(det, threads))?;
     let sym = lu.analyze(&k_eff_gen.pattern(), versions.pattern)?;
     lu.factorize(sym.as_ref(), &k_eff_gen, versions.numeric)
 }
@@ -5180,11 +5218,7 @@ fn compute_initial_acceleration(
         return vec![0.0; n];
     }
     // Try SPD Cholesky on M first (exact for consistent/positive-definite mass).
-    if let Ok(llt) = FaerLltSolver::new(FaerLltConfig {
-        deterministic: det,
-        thread_budget: threads,
-        ..FaerLltConfig::default()
-    }) {
+    if let Ok(llt) = solvers().direct(SOLVER_FAER_LLT_ID, SolverOptions::new(det, threads)) {
         if let Ok(m_sym) = combine_sparse_matrices(m_red, 1.0, m_red, 0.0, MatrixStorage::SymmetricLower) {
             if let Ok(sym) = llt.analyze(&m_sym.pattern(), versions.pattern) {
                 if let Ok(num) = llt.factorize(sym.as_ref(), &m_sym, versions.numeric) {

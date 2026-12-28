@@ -4,6 +4,7 @@ use kernel::data_plane::LocationTag;
 use kernel::telemetry::DiagnosticError;
 use serde::{Deserialize, Serialize};
 
+pub const DOMAIN_ALGEBRA: &str = "kits.algebra";
 pub const DOMAIN_CONTINUUM: &str = "kits.continuum";
 pub const DOMAIN_VARIATIONAL: &str = "kits.variational";
 pub const DOMAIN_FEM: &str = "kits.fem";

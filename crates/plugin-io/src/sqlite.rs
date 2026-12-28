@@ -205,7 +205,151 @@ impl std::fmt::Debug for SqliteSessionStore {
     }
 }
 
+/// Snapshot, mutation and interaction writes bound to one SQLite connection.
+pub struct SessionWriter<'a>(&'a Connection);
+
+impl SessionWriter<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_interaction(
+        &self,
+        session_id: &str,
+        actor: &str,
+        kind: &str,
+        summary: &str,
+        payload: &Value,
+        snapshot_id: Option<&str>,
+    ) -> KernelResult<i64> {
+        let timestamp = now_rfc3339_utc();
+        let payload_json = serialize_json(payload)?;
+        let conn = self.0;
+        let next_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM interactions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                sqlite_err(format!(
+                    "Failed to compute next interaction seq for '{session_id}': {e}"
+                ))
+            })?;
+
+        conn.execute(
+            "INSERT INTO interactions (session_id, seq, timestamp, actor, kind, summary, payload_json, snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session_id,
+                next_seq,
+                timestamp,
+                actor,
+                kind,
+                summary,
+                payload_json,
+                snapshot_id
+            ],
+        )
+        .map_err(|e| {
+            sqlite_err(format!(
+                "Failed to record interaction for session '{session_id}': {e}"
+            ))
+        })?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_snapshot(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+        parent_id: Option<&str>,
+        message: &str,
+        version_chain: &Value,
+        pinned: bool,
+        metrics: &Value,
+    ) -> KernelResult<()> {
+        let created_at = now_rfc3339_utc();
+        let version_chain_json = serialize_json(version_chain)?;
+        let metrics_json = serialize_json(metrics)?;
+        let pinned_i64 = if pinned { 1i64 } else { 0i64 };
+
+        let conn = self.0;
+        conn.execute(
+            "INSERT INTO snapshots (snapshot_id, session_id, parent_id, created_at, message, version_chain_json, pinned, metrics_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(snapshot_id) DO UPDATE SET
+                 parent_id = excluded.parent_id,
+                 message = excluded.message,
+                 version_chain_json = excluded.version_chain_json,
+                 pinned = excluded.pinned,
+                 metrics_json = excluded.metrics_json",
+            params![
+                snapshot_id,
+                session_id,
+                parent_id,
+                created_at,
+                message,
+                version_chain_json,
+                pinned_i64,
+                metrics_json
+            ],
+        )
+        .map_err(|e| {
+            sqlite_err(format!(
+                "Failed to record snapshot '{snapshot_id}' for session '{session_id}': {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mutation(
+        &self,
+        session_id: &str,
+        target: &str,
+        mutation: &Value,
+        preview: &Value,
+        before_snapshot_id: Option<&str>,
+        after_snapshot_id: Option<&str>,
+    ) -> KernelResult<i64> {
+        let timestamp = now_rfc3339_utc();
+        let mutation_json = serialize_json(mutation)?;
+        let preview_json = serialize_json(preview)?;
+
+        let conn = self.0;
+        conn.execute(
+            "INSERT INTO mutations (session_id, timestamp, target, mutation_json, preview_json, before_snapshot_id, after_snapshot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                timestamp,
+                target,
+                mutation_json,
+                preview_json,
+                before_snapshot_id,
+                after_snapshot_id
+            ],
+        )
+        .map_err(|e| {
+            sqlite_err(format!(
+                "Failed to record mutation for session '{session_id}': {e}"
+            ))
+        })?;
+        Ok(conn.last_insert_rowid())
+    }
+
+}
+
 impl SqliteSessionStore {
+    /// A failed callback or commit rolls back every row, including FTS triggers.
+    pub fn transaction<T>(&self, write: impl FnOnce(&SessionWriter<'_>) -> KernelResult<T>) -> KernelResult<T> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| sqlite_err(format!("Begin transaction: {e}")))?;
+        let value = write(&SessionWriter(&tx))?;
+        tx.commit().map_err(|e| sqlite_err(format!("Commit transaction: {e}")))?;
+        Ok(value)
+    }
+
+
     /// Opens or creates a SQLite database at `path`, enables WAL mode and foreign keys,
     /// and ensures all schema tables, indexes, triggers, and FTS5 virtual table exist.
     pub fn open(path: impl AsRef<Path>) -> KernelResult<Self> {
@@ -312,41 +456,10 @@ impl SqliteSessionStore {
         payload: &Value,
         snapshot_id: Option<&str>,
     ) -> KernelResult<i64> {
-        let timestamp = now_rfc3339_utc();
-        let payload_json = serialize_json(payload)?;
         let conn = self.lock_conn()?;
-        let next_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM interactions WHERE session_id = ?1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| {
-                sqlite_err(format!(
-                    "Failed to compute next interaction seq for '{session_id}': {e}"
-                ))
-            })?;
-
-        conn.execute(
-            "INSERT INTO interactions (session_id, seq, timestamp, actor, kind, summary, payload_json, snapshot_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                session_id,
-                next_seq,
-                timestamp,
-                actor,
-                kind,
-                summary,
-                payload_json,
-                snapshot_id
-            ],
+        SessionWriter(&conn).record_interaction(
+            session_id, actor, kind, summary, payload, snapshot_id,
         )
-        .map_err(|e| {
-            sqlite_err(format!(
-                "Failed to record interaction for session '{session_id}': {e}"
-            ))
-        })?;
-        Ok(conn.last_insert_rowid())
     }
 
     /// Records a structured kernel telemetry `Event` into `events`, returning the row `id`.
@@ -391,38 +504,10 @@ impl SqliteSessionStore {
         pinned: bool,
         metrics: &Value,
     ) -> KernelResult<()> {
-        let created_at = now_rfc3339_utc();
-        let version_chain_json = serialize_json(version_chain)?;
-        let metrics_json = serialize_json(metrics)?;
-        let pinned_i64 = if pinned { 1i64 } else { 0i64 };
-
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO snapshots (snapshot_id, session_id, parent_id, created_at, message, version_chain_json, pinned, metrics_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(snapshot_id) DO UPDATE SET
-                 parent_id = excluded.parent_id,
-                 message = excluded.message,
-                 version_chain_json = excluded.version_chain_json,
-                 pinned = excluded.pinned,
-                 metrics_json = excluded.metrics_json",
-            params![
-                snapshot_id,
-                session_id,
-                parent_id,
-                created_at,
-                message,
-                version_chain_json,
-                pinned_i64,
-                metrics_json
-            ],
+        SessionWriter(&conn).record_snapshot(
+            session_id, snapshot_id, parent_id, message, version_chain, pinned, metrics,
         )
-        .map_err(|e| {
-            sqlite_err(format!(
-                "Failed to record snapshot '{snapshot_id}' for session '{session_id}': {e}"
-            ))
-        })?;
-        Ok(())
     }
 
     /// Records a model mutation and its dry-run preview diff in `mutations`, returning row `id`.
@@ -436,30 +521,10 @@ impl SqliteSessionStore {
         before_snapshot_id: Option<&str>,
         after_snapshot_id: Option<&str>,
     ) -> KernelResult<i64> {
-        let timestamp = now_rfc3339_utc();
-        let mutation_json = serialize_json(mutation)?;
-        let preview_json = serialize_json(preview)?;
-
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO mutations (session_id, timestamp, target, mutation_json, preview_json, before_snapshot_id, after_snapshot_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                session_id,
-                timestamp,
-                target,
-                mutation_json,
-                preview_json,
-                before_snapshot_id,
-                after_snapshot_id
-            ],
+        SessionWriter(&conn).record_mutation(
+            session_id, target, mutation, preview, before_snapshot_id, after_snapshot_id,
         )
-        .map_err(|e| {
-            sqlite_err(format!(
-                "Failed to record mutation for session '{session_id}': {e}"
-            ))
-        })?;
-        Ok(conn.last_insert_rowid())
     }
 
     /// Records a target evaluation result in `evaluations`, returning row `id`.
@@ -1011,6 +1076,18 @@ mod tests {
             "rustulation_sqlite_{tag}_{}_{id}.db",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn snapshot_and_interaction_rollback_together() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        store.record_session("s", "model", &json!({})).unwrap();
+        let result = store.transaction(|tx| {
+            tx.record_snapshot("s", "snap", None, "first", &json!({}), false, &json!({}))?;
+            tx.record_interaction("missing", "agent", "note", "fail", &json!({}), None)
+        });
+        assert!(result.is_err());
+        assert!(store.query_snapshots("s").unwrap().is_empty());
     }
 
     #[test]

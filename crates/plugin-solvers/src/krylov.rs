@@ -656,6 +656,18 @@ impl KrystPcgSolver {
 }
 
 impl IterativeLinearSolver for KrystPcgSolver {
+    fn solve_assembled(
+        &self,
+        matrix: &CscMatrix,
+        precond: Option<std::sync::Arc<dyn Preconditioner>>,
+        rhs: &[f64],
+        x: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> KernelResult<IterativeSolveStats> {
+        self.solve_csc(matrix, precond, rhs, x, tol, max_iters)
+    }
+
     fn descriptor(&self) -> PluginDescriptor {
         let mut desc = pcg_solver_descriptor();
         desc.deterministic = self.config.deterministic;
@@ -904,6 +916,18 @@ impl KrystGmresSolver {
 }
 
 impl IterativeLinearSolver for KrystGmresSolver {
+    fn solve_assembled(
+        &self,
+        matrix: &CscMatrix,
+        precond: Option<std::sync::Arc<dyn Preconditioner>>,
+        rhs: &[f64],
+        x: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> KernelResult<IterativeSolveStats> {
+        self.solve_csc(matrix, precond, rhs, x, tol, max_iters)
+    }
+
     fn descriptor(&self) -> PluginDescriptor {
         let mut desc = gmres_solver_descriptor();
         desc.deterministic = self.config.deterministic;
@@ -1071,7 +1095,27 @@ impl OxiblasMinresSolver {
 
         // Convert to full symmetric oxiblas CSR (verifying symmetry if General).
         let oxi_csr = csc_to_oxiblas_symmetric_csr(matrix, self.config.symmetry_tol)?;
-        self.run_oxiblas_minres(&oxi_csr, precond, rhs, x, tol, max_iters)
+        // Restart from the current iterate when finite precision stalls a full
+        // Krylov space. OxiBLAS still owns every iteration. Never reset the budget.
+        let mut used = 0;
+        let mut residual = vec![0.0; n];
+        loop {
+            let limit = (max_iters - used).min(n.saturating_mul(2).max(32));
+            let stats = self.run_oxiblas_minres(&oxi_csr, precond, rhs, x, tol, limit)?;
+            used += stats.iterations;
+            matrix.spmv(x, &mut residual)?;
+            for (r, b) in residual.iter_mut().zip(rhs) {
+                *r -= b;
+            }
+            let relative = l2_norm(&residual) / rhs_norm;
+            if stats.converged || used >= max_iters || stats.iterations == 0 || !relative.is_finite() {
+                return Ok(IterativeSolveStats {
+                    iterations: used,
+                    final_residual: relative,
+                    converged: stats.converged && relative.is_finite() && relative <= tol * 10.0,
+                });
+            }
+        }
     }
 
     fn run_oxiblas_minres(
@@ -1252,6 +1296,18 @@ fn csc_to_oxiblas_symmetric_csr(
 }
 
 impl IterativeLinearSolver for OxiblasMinresSolver {
+    fn solve_assembled(
+        &self,
+        matrix: &CscMatrix,
+        precond: Option<std::sync::Arc<dyn Preconditioner>>,
+        rhs: &[f64],
+        x: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> KernelResult<IterativeSolveStats> {
+        self.solve_csc(matrix, precond.as_deref(), rhs, x, tol, max_iters)
+    }
+
     fn descriptor(&self) -> PluginDescriptor {
         minres_solver_descriptor()
     }

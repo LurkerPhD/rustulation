@@ -110,6 +110,18 @@ impl Default for ExportOptions {
     }
 }
 
+/// Reads a CAE deck file tolerating non-UTF-8 bytes in comments/headers (e.g., Windows-1252/1255
+/// file paths or degree symbols in `$` comment lines from Femap/Patran/Simcenter Nastran).
+/// All NASTRAN/Abaqus keywords and numeric tokens are pure 7-bit ASCII, so lossy UTF-8 decoding
+/// is lossless on every structural card while preventing spurious `InvalidData` read failures.
+pub(crate) fn read_deck_text(path: &Path) -> Result<String, DeckError> {
+    let bytes = std::fs::read(path)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
 /// Symmetric importer protocol mapping an external CAE deck into canonical `CaseIR`.
 pub trait DeckImporter {
     fn format(&self) -> DeckFormat;
@@ -125,7 +137,7 @@ pub trait DeckImporter {
         path: &Path,
         options: &ImportOptions,
     ) -> Result<(CaseIR, ImportReport), DeckError> {
-        let content = std::fs::read_to_string(path)?;
+        let content = read_deck_text(path)?;
         let mut opts = options.clone();
         if opts.base_dir.is_none() {
             opts.base_dir = path.parent().map(Path::to_path_buf);
@@ -215,4 +227,17 @@ impl DeckExporter for JsonCaseIrExporter {
         ));
         Ok((text, report))
     }
+}
+
+
+/// Neither BDF nor INP identifies the planar MITC8 implementation unambiguously.
+pub(crate) fn check_quad8_export(case: &CaseIR) -> Result<(), DeckError> {
+    if case.mesh.blocks.iter().any(|b| !b.quad8_formulation.is_default()) {
+        return Err(DeckError::unsupported_physics_blocked(vec![
+            crate::report::ReportItem::unsupported_physics(
+                "MITC8", "Use CaseIR JSON to preserve the planar MITC8 interpolation",
+            ),
+        ]));
+    }
+    Ok(())
 }

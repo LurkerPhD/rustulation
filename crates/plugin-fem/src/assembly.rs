@@ -5730,7 +5730,8 @@ impl FemAssembler {
             let nodes = block.nodes_of(e);
             let dofs = shell_elem_dofs::<8, 48>(dof_layout, nodes)?;
             let coords = node_coords_3d::<8>(&case.mesh, nodes);
-            let geom = quad8_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let geom = quad8_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?
+                .with_formulation(block.quad8_formulation)?;
             let edge01 = [
                 geom.local_xy[1][0] - geom.local_xy[0][0],
                 geom.local_xy[1][1] - geom.local_xy[0][1],

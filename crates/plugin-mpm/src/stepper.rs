@@ -19,7 +19,7 @@ use plugin_materials::{DruckerPrager, Elastic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::apic::{apic_step, ApicStepScratch};
+use crate::apic::{apic_step_into, ApicStepScratch};
 use crate::grid::BackgroundGrid;
 use crate::mpm_error;
 use crate::particles::ParticleCloud;
@@ -88,6 +88,8 @@ pub struct MpmStepper {
     initial_energy: f64,
     last_max_speed: f64,
     scratch: ApicStepScratch,
+    trial_grid: Option<BackgroundGrid>,
+    trial_particles: ParticleCloud,
 }
 
 impl MpmStepper {
@@ -126,6 +128,8 @@ impl MpmStepper {
             initial_energy,
             last_max_speed,
             scratch: ApicStepScratch::default(),
+            trial_grid: None,
+            trial_particles: ParticleCloud::new(),
         })
     }
 
@@ -181,6 +185,22 @@ impl TimeStepper for MpmStepper {
             ));
         }
 
+        self.particles.validate()?;
+        let n_state = self.material.as_constitutive().state_layout().num_vars();
+        if self.particles.len().checked_mul(n_state) != Some(self.particles.mat_state.len()) {
+            return Err(mpm_error(ErrorCode::INVALID_ARGUMENT, "MPM material history layout changed"));
+        }
+        if !self.rho.is_finite() || self.rho <= 0.0
+            || (self.enforce_cfl && (!self.cfl_limit.is_finite() || self.cfl_limit <= 0.0))
+        {
+            return Err(mpm_error(ErrorCode::INVALID_ARGUMENT, "Invalid density or CFL limit"));
+        }
+        let time = self.time + dt;
+        let step = self.step.checked_add(1).ok_or_else(||
+            mpm_error(ErrorCode::NUMERICAL_FAILURE, "MPM step count overflow"))?;
+        if !time.is_finite() || time <= self.time {
+            return Err(mpm_error(ErrorCode::NUMERICAL_FAILURE, "MPM time no longer advances"));
+        }
         let dt_crit = self.critical_dt();
         let dt_max = self.cfl_limit * dt_crit;
         if self.enforce_cfl && dt > dt_max {
@@ -195,30 +215,32 @@ impl TimeStepper for MpmStepper {
             .with_context_f64("cfl_limit", self.cfl_limit));
         }
 
-        let model = self.material.as_constitutive();
-        let stats = apic_step(
-            &mut self.grid,
-            &mut self.particles,
-            model,
-            self.mode,
-            dt,
-            &mut self.scratch,
+        // Write only to the inactive buffers. All early returns leave the
+        // accepted state intact, and a retry overwrites every trial field.
+        self.grid.prepare_trial(&mut self.trial_grid)?;
+        let grid = self.trial_grid.as_mut().expect("prepared trial grid");
+        let particles = &mut self.trial_particles;
+        let stats = apic_step_into(
+            grid, particles, Some(&self.particles), self.material.as_constitutive(),
+            self.mode, dt, &mut self.scratch,
         )?;
-
-        self.time += dt;
-        self.step += 1;
-        self.last_max_speed = stats.max_particle_speed;
-
-        let ke = self.kinetic_energy();
-        let pe = self.potential_energy();
+        let ke = particles.kinetic_energy();
+        let pe = particles.elastic_strain_energy()
+            + particles.gravitational_potential_energy(grid.gravity);
         let te = ke + pe;
-        if !ke.is_finite() || !pe.is_finite() || !stats.max_particle_speed.is_finite() {
+        if ![ke, pe, te, time, stats.max_particle_speed, stats.max_grid_speed]
+            .iter().all(|v| v.is_finite())
+        {
             return Err(mpm_error(
                 ErrorCode::NUMERICAL_FAILURE,
-                format!("Non-finite MPM state encountered at step {}", self.step),
-            )
-            .with_context_usize("step", self.step));
+                format!("Non-finite MPM state encountered at step {step}"),
+            ).with_context_usize("step", step));
         }
+        std::mem::swap(&mut self.grid, grid);
+        std::mem::swap(&mut self.particles, particles);
+        self.time = time;
+        self.step = step;
+        self.last_max_speed = stats.max_particle_speed;
 
         Ok(StepMetrics {
             step: self.step,

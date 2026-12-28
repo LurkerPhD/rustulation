@@ -139,7 +139,9 @@ pub fn preflight_analyze(case: &CaseIR, budget: &Budget) -> PreflightReport {
     };
 
     let memory_estimate = estimate_memory(case, num_dofs, budget);
-    if !memory_estimate.fits_budget {
+    if case.sol_type == SolutionType::NonlinearStatic106 && !memory_estimate.fits_budget {
+        warnings.push("SOL 106 only supports direct solvers. Estimated factor memory exceeds the budget.".into());
+    } else if !memory_estimate.fits_budget {
         warnings.push(format!(
             "Upper-bound direct factor memory estimate ({} bytes) exceeds budget limit ({} bytes); consider iterative PCG/MINRES or raising Budget.max_memory_mb",
             memory_estimate.estimated_direct_factor_bytes_high,
@@ -411,10 +413,28 @@ fn build_validated_recipe_menu(
         ));
     }
 
+    for desc in plugin_solvers::solvers().descriptors() {
+        let Ok(choice) = LinearSolverChoice::from_plugin_id(
+            &desc.id, 1e-10, 1000, 50, PrecondChoice::Identity,
+        ) else { continue };
+        match choice {
+            LinearSolverChoice::RegisteredDirect { .. } =>
+                solver_candidates.push((desc.id.clone(), choice, None)),
+            LinearSolverChoice::RegisteredIterative { .. } =>
+                solver_candidates.push((desc.id.clone(), choice, Some(PrecondChoice::Identity))),
+            _ => {}
+        }
+    }
+    let nonlinear = summary.sol_type == SolutionType::NonlinearStatic106;
     let mut recipes = Vec::new();
     for (c_name, cm) in constraint_candidates {
         for (s_name, solver, precond) in &solver_candidates {
             for enable_auto_spc in [false, true] {
+                if nonlinear && (enable_auto_spc || !matches!(cm, ConstraintMethod::Elimination)
+                    || !solver.is_direct())
+                {
+                    continue;
+                }
                 let cfg = SubcaseSolveConfig {
                     constraint_method: cm,
                     solver: *solver,
@@ -451,7 +471,9 @@ fn build_validated_recipe_menu(
 
     // Choose the recommended default recipe from the validated menu.
     let want_auto_spc = summary.has_auto_spc_param;
-    let preferred_idx = if !mem.fits_budget {
+    let preferred_idx = if nonlinear {
+        recipes.iter().position(|r| r.solver == LinearSolverChoice::FaerLu).unwrap_or(0)
+    } else if !mem.fits_budget {
         // Direct factor upper bound exceeds memory budget -> prefer iterative SPD PCG(IC0).
         recipes
             .iter()
@@ -521,6 +543,8 @@ fn describe_recipe(
                 precond.map(|p| format!("{p:?}")).unwrap_or_else(|| "direct".to_string())
             )
         }
+        (_, LinearSolverChoice::RegisteredDirect { .. } | LinearSolverChoice::RegisteredIterative { .. }) =>
+            format!("Registered linear solver {}.", solver.plugin_id()),
         (_, LinearSolverChoice::Pcg { .. }) => {
             format!(
                 "Low-memory SPD iterative PCG with {:?} preconditioner{}.",

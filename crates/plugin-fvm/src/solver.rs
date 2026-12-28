@@ -13,13 +13,16 @@ use control::{
     OperatorContext, OperatorRegistry, StateArtifact, StateBag, StateDiff, WarningSeverity,
     WorkflowOperator,
 };
-use kernel::data_plane::{FieldBuffer, LocationTag};
+use control::PrecondChoice;
+use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag};
+use kernel::plugin::{
+    ExpectedDefiniteness, NeedsPivoting, PluginRegistry, PrecondRequirement, Symmetry, SystemProperties,
+};
 use kernel::pass::VersionChain;
 use kernel::telemetry::{ErrorCode, KernelResult};
-use kits::algebra::{IterativeLinearSolver, LinearOperator, LinearSolver, Preconditioner};
+use kits::algebra::{LinearOperator, Preconditioner};
 use plugin_solvers::{
-    FaerLuConfig, FaerLuSolver, JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver,
-    KrystPcgConfig, KrystPcgSolver,
+    solvers, Ic0PrecondPlugin, Ilu0PrecondPlugin, JacobiPrecondPlugin, SolverFactory, SolverOptions, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_PCG_ID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,8 +31,8 @@ use crate::discretize::{
     assemble_scalar_transport, compute_flux_balance, green_gauss_gradient, BoundaryCondition,
     ConvectionScheme, FluxBalanceReport, ScalarTransportSpec,
 };
-use crate::fvm_error;
 use crate::mesh::FvMesh;
+use crate::fvm_error;
 
 /// Canonical `StateBag` slot storing [`FvmCaseArtifact`].
 pub const SLOT_FVM_CASE: &str = "fvm.case";
@@ -44,6 +47,17 @@ pub const OP_FVM_SOLVE_SCALAR_TRANSPORT: &str = "fvm.solve_scalar_transport";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
 pub enum FvmLinearSolverChoice {
+    /// Startup-registered real direct backend. FVM assembles general CSC.
+    RegisteredDirect { id: String },
+    /// Startup-registered Krylov backend with independently validated preconditioner.
+    RegisteredIterative {
+        id: String,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        #[serde(default)]
+        precond: PrecondChoice,
+    },
     /// Sparse direct partial-pivoting LU (`plugin_solvers::FaerLuSolver`).
     FaerLu,
     /// Preconditioned Conjugate Gradient (`plugin_solvers::KrystPcgSolver` + `JacobiPrecondPlugin`).
@@ -62,6 +76,137 @@ impl Default for FvmLinearSolverChoice {
     fn default() -> Self {
         Self::FaerLu
     }
+}
+
+struct IterativeSettings {
+    tol: f64,
+    max_iters: usize,
+    restart: usize,
+    precond: PrecondChoice,
+}
+
+impl FvmLinearSolverChoice {
+    /// Resolve canonical plugin IDs for Rust callers and portable workflow overrides.
+    pub fn from_plugin_id(id: &str) -> KernelResult<Self> {
+        match solvers().factory(id)? {
+            SolverFactory::Direct(_) => Ok(Self::RegisteredDirect { id: id.to_owned() }),
+            SolverFactory::Iterative(_) => Ok(Self::RegisteredIterative {
+                id: id.to_owned(),
+                tol: 1e-10,
+                max_iters: 1000,
+                restart: 50,
+                precond: PrecondChoice::Jacobi,
+            }),
+            _ => Err(fvm_error(ErrorCode::CAPABILITY_MISMATCH, format!(
+                "FVM requires a real linear solver, got '{id}'"
+            ))),
+        }
+    }
+
+    fn resolve(&self) -> KernelResult<(&str, Option<IterativeSettings>)> {
+        let (id, settings) = match self {
+            Self::FaerLu => (SOLVER_FAER_LU_ID, None),
+            Self::RegisteredDirect { id } => (id.as_str(), None),
+            Self::KrystPcg { tol, max_iters } => (SOLVER_PCG_ID, Some(IterativeSettings {
+                tol: *tol, max_iters: *max_iters, restart: 50, precond: PrecondChoice::Jacobi,
+            })),
+            Self::KrystGmres { tol, max_iters, restart } => (SOLVER_GMRES_ID, Some(IterativeSettings {
+                tol: *tol, max_iters: *max_iters, restart: *restart, precond: PrecondChoice::Jacobi,
+            })),
+            Self::RegisteredIterative { id, tol, max_iters, restart, precond } => (
+                id.as_str(), Some(IterativeSettings {
+                    tol: *tol, max_iters: *max_iters, restart: *restart, precond: *precond,
+                })
+            ),
+        };
+        match (solvers().factory(id)?, &settings) {
+            (SolverFactory::Direct(_), None) => {}
+            (SolverFactory::Iterative(_), Some(cfg)) => {
+                if !cfg.tol.is_finite() || cfg.tol <= 0.0 || cfg.max_iters == 0 || cfg.restart == 0 {
+                    return Err(fvm_error(ErrorCode::INVALID_ARGUMENT, "Invalid FVM Krylov settings"));
+                }
+            }
+            _ => return Err(fvm_error(ErrorCode::CAPABILITY_MISMATCH,
+                format!("FVM solver settings do not match plugin '{id}'"))),
+        }
+        Ok((id, settings))
+    }
+}
+
+/// Positive diffusion is a weighted graph Laplacian. Each connected component
+/// needs a fixed value or positive transient mass for the SPD premise. The
+/// decomposition and numerical pivot checks remain the backend's responsibility.
+fn transport_properties(
+    mesh: &FvMesh, spec: &ScalarTransportSpec, matrix: &CscMatrix,
+) -> SystemProperties {
+    // Face flux overrides take precedence over the uniform velocity. Each
+    // nonzero internal flux contributes unequal transpose entries in both schemes.
+    let advective = (0..mesh.num_internal_faces()).any(|f| spec.face_flux(mesh, f) != 0.0);
+    let mut definiteness = ExpectedDefiniteness::Unknown;
+    if !advective {
+        let mut anchored = vec![spec.transient.is_some(); mesh.num_cells()];
+        let mut nonnegative = true;
+        for patch in mesh.boundary_patches.values() {
+            let bc = spec.resolved_patch_bc(&patch.name, patch.is_empty_patch());
+            for f in patch.face_range() {
+                let flux = spec.face_flux(mesh, f);
+                match bc {
+                    BoundaryCondition::FixedValue { .. } => {
+                        anchored[mesh.owner[f]] |= spec.diffusivity > 0.0
+                            || (spec.scheme == ConvectionScheme::Upwind && flux > 0.0);
+                    }
+                    BoundaryCondition::FixedGradient { .. } | BoundaryCondition::ZeroGradient => {
+                        nonnegative &= flux >= 0.0;
+                        anchored[mesh.owner[f]] |= flux > 0.0;
+                    }
+                    BoundaryCondition::Empty => {}
+                }
+            }
+        }
+        if nonnegative {
+            if spec.diffusivity > 0.0 && !anchored.iter().all(|&fixed| fixed) {
+                let mut stack: Vec<_> = (0..mesh.num_cells()).filter(|&i| anchored[i]).collect();
+                while let Some(i) = stack.pop() {
+                    for &j in mesh.cell_graph.neighbors(i) {
+                        if !anchored[j] {
+                            anchored[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            definiteness = if anchored.iter().all(|&fixed| fixed) {
+                ExpectedDefiniteness::PositiveDefinite
+            } else {
+                ExpectedDefiniteness::PositiveSemiDefinite
+            };
+        }
+    }
+    SystemProperties {
+        symmetry: if advective { Symmetry::Unsymmetric } else { Symmetry::Symmetric },
+        expected_definiteness: definiteness,
+        needs_pivoting: if definiteness == ExpectedDefiniteness::PositiveDefinite {
+            NeedsPivoting::No
+        } else {
+            NeedsPivoting::Unknown
+        },
+        storage: matrix.storage(),
+        device: matrix.device(),
+        dim: Some((matrix.nrows(), matrix.ncols())),
+        precond_requirement: PrecondRequirement::Any,
+        is_saddle_point: false,
+    }
+}
+
+fn preconditioner(
+    choice: PrecondChoice, matrix: &CscMatrix,
+) -> KernelResult<Option<Arc<dyn Preconditioner>>> {
+    Ok(match choice {
+        PrecondChoice::Identity => None,
+        PrecondChoice::Jacobi => Some(Arc::new(JacobiPrecondPlugin::try_from_csc(matrix)?)),
+        PrecondChoice::Ic0 => Some(Arc::new(Ic0PrecondPlugin::try_from_csc(matrix)?)),
+        PrecondChoice::Ilu0 => Some(Arc::new(Ilu0PrecondPlugin::try_from_csc(matrix)?)),
+    })
 }
 
 /// Complete FVM scalar transport solve result with `LocationTag("Cell")` `FieldBuffer`s.
@@ -100,73 +245,45 @@ pub fn solve_scalar_transport(
     let n_cells = mesh.num_cells();
     let mut prev_grad: Option<Vec<[f64; 3]>> = None;
     let mut phi = vec![0.0; n_cells];
-    let mut last_solver_id = String::new();
+    let (id, settings) = solver_choice.resolve()?;
+    let mut registry = PluginRegistry::new();
+    plugin_solvers::register_plugins(&mut registry)?;
+    let pc = settings.as_ref().map_or(PrecondChoice::Identity, |cfg| cfg.precond);
+    let pc_id = (pc != PrecondChoice::Identity).then(|| pc.plugin_id());
     let mut last_iters: Option<usize> = None;
     let mut last_res_norm = 0.0;
 
-    let total_passes = 1 + non_orth_correctors;
-    for _pass in 0..total_passes {
+    for _pass in 0..=non_orth_correctors {
         let sys = assemble_scalar_transport(mesh, spec, prev_grad.as_deref())?;
         let versions = VersionChain::new();
 
-        match solver_choice {
-            FvmLinearSolverChoice::FaerLu => {
-                let solver = FaerLuSolver::new(FaerLuConfig {
-                    deterministic: true,
-                    thread_budget: 1,
-                    ..Default::default()
-                })?;
-                let pattern = sys.matrix.pattern();
-                let symbolic = solver.analyze(&pattern, versions.pattern)?;
-                let numeric = solver.factorize(symbolic.as_ref(), &sys.matrix, versions.numeric)?;
-                numeric.solve(&sys.rhs, &mut phi)?;
-                last_solver_id = solver.descriptor().id;
-                last_iters = None;
-            }
-            FvmLinearSolverChoice::KrystPcg { tol, max_iters } => {
-                let solver = KrystPcgSolver::new(KrystPcgConfig { deterministic: true });
-                let mut precond = JacobiPrecondPlugin::new();
-                precond.setup(&sys.matrix)?;
-                let stats =
-                    solver.solve(&sys.matrix, Some(&precond), &sys.rhs, &mut phi, *tol, *max_iters)?;
-                if !stats.converged {
-                    return Err(fvm_error(
-                        ErrorCode::NUMERICAL_FAILURE,
-                        format!(
-                            "KrystPcgSolver failed to converge in {} iterations (res={:.3e})",
-                            stats.iterations, stats.final_residual
-                        ),
-                    ));
-                }
-                last_solver_id = solver.descriptor().id;
-                last_iters = Some(stats.iterations);
-            }
-            FvmLinearSolverChoice::KrystGmres {
-                restart,
-                tol,
-                max_iters,
-            } => {
-                let solver = KrystGmresSolver::try_new(KrystGmresConfig {
-                    restart: *restart,
-                    deterministic: true,
-                })?;
-                let mut precond = JacobiPrecondPlugin::new();
-                precond.setup(&sys.matrix)?;
-                let stats =
-                    solver.solve(&sys.matrix, Some(&precond), &sys.rhs, &mut phi, *tol, *max_iters)?;
-                if !stats.converged {
-                    return Err(fvm_error(
-                        ErrorCode::NUMERICAL_FAILURE,
-                        format!(
-                            "KrystGmresSolver failed to converge in {} iterations (res={:.3e})",
-                            stats.iterations, stats.final_residual
-                        ),
-                    ));
-                }
-                last_solver_id = solver.descriptor().id;
-                last_iters = Some(stats.iterations);
-            }
+        let properties = transport_properties(mesh, spec, &sys.matrix);
+        registry.validate_solver_compatibility(&properties, id, pc_id)?;
+        if pc == PrecondChoice::Ic0
+            && properties.expected_definiteness != ExpectedDefiniteness::PositiveDefinite
+        {
+            return Err(fvm_error(ErrorCode::CAPABILITY_MISMATCH, "IC(0) requires SPD diffusion"));
         }
+        let mut options = SolverOptions::new(true, 1);
+        let outcome = if let Some(cfg) = &settings {
+            options.restart = cfg.restart;
+            let solver = solvers().iterative(id, options)?;
+            let precond = preconditioner(pc, &sys.matrix)?;
+            let stats = solver.solve_assembled(
+                &sys.matrix, precond, &sys.rhs, &mut phi, cfg.tol, cfg.max_iters,
+            )?;
+            stats.require_convergence(cfg.tol)?;
+            last_iters = Some(stats.iterations);
+            Some((cfg.tol, stats))
+        } else {
+            let solver = solvers().direct(id, options)?;
+            let symbolic = solver.analyze(&sys.matrix.pattern(), versions.pattern)?;
+            let numeric = solver.factorize(symbolic.as_ref(), &sys.matrix, versions.numeric)?;
+            numeric.solve(&sys.rhs, &mut phi)?;
+            None
+        };
+        let error = kits::algebra::linear_backward_error(&sys.matrix, &phi, &sys.rhs)?;
+        kits::algebra::verify_linear_backward_error(error)?;
 
         // Compute true relative linear residual ||A phi - b||_2 / max(||b||_2, 1.0)
         let mut ax = vec![0.0; n_cells];
@@ -178,6 +295,14 @@ pub fn solve_scalar_transport(
             .sum();
         let rhs_sq: f64 = sys.rhs.iter().map(|b| b * b).sum();
         last_res_norm = res_sq.sqrt() / rhs_sq.sqrt().max(1.0);
+
+        if !last_res_norm.is_finite() || !phi.iter().all(|v| v.is_finite()) {
+            return Err(fvm_error(ErrorCode::NUMERICAL_FAILURE, "Non-finite FVM solver result"));
+        }
+        if let Some((tol, mut stats)) = outcome {
+            stats.final_residual = if rhs_sq > 0.0 { res_sq.sqrt() / rhs_sq.sqrt() } else { res_sq.sqrt() };
+            stats.require_convergence(tol)?;
+        }
 
         let grad = green_gauss_gradient(mesh, &phi, &spec.boundaries, &spec.boundary_face_values);
         prev_grad = Some(grad);
@@ -200,7 +325,7 @@ pub fn solve_scalar_transport(
         gradient: grad_buf,
         flux_balance,
         residual_norm: last_res_norm,
-        solver_id: last_solver_id,
+        solver_id: id.to_owned(),
         iterations: last_iters,
         non_orthogonal_correctors: non_orth_correctors,
     })
@@ -690,6 +815,7 @@ impl WorkflowOperator for FvmSolveScalarTransportOperator {
             })?;
 
         let solver_choice: FvmLinearSolverChoice = match ctx.params.get("solver") {
+            Some(Value::String(id)) => FvmLinearSolverChoice::from_plugin_id(id)?,
             Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
                 control_error(
                     control_error_code::INVALID_WORKFLOW,

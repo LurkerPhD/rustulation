@@ -140,9 +140,8 @@ pub fn builtin_sol_workflow_with_subcases(
                 WorkflowNodeKind::OpInvocation { op_id, params, .. }
                     if op_id == "solver.nonlinear_loop" =>
                 {
-                    if let (Some(first), Some(obj)) = (ids.first().copied(), params.as_object_mut())
-                    {
-                        obj.insert("subcase_id".to_string(), serde_json::json!(first));
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("subcases".to_string(), serde_json::json!(ids));
                     }
                 }
                 _ => {}

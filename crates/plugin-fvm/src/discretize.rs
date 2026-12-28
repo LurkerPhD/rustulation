@@ -149,7 +149,7 @@ impl ScalarTransportSpec {
         }
     }
 
-    fn resolved_patch_bc(&self, patch_name: &str, patch_is_empty: bool) -> BoundaryCondition {
+    pub(crate) fn resolved_patch_bc(&self, patch_name: &str, patch_is_empty: bool) -> BoundaryCondition {
         if let Some(&bc) = self.boundaries.get(patch_name) {
             bc
         } else if patch_is_empty {

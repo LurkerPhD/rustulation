@@ -452,6 +452,17 @@ fn bounded_anchor_retention_failure_recovery_and_compatibility_rejection() {
         )
         .expect_err("Fragile driver with max_cutbacks=0 must fail on large plastic jump");
 
+    let capped = fragile_driver.with_retention(AnchorRetentionPolicy {
+        max_anchors: 2,
+        max_anchor_bytes: Some(1),
+        retain_all_step_displacements: false,
+    });
+    let rejected = capped.run_incremental_with_anchors(
+        init_state.clone(), &[0.0], 0.0, &[1.0, 0.0], &gated_eval, &lin, None, None, None,
+    ).unwrap_err();
+    assert!(rejected.anchors.is_empty());
+    assert!(rejected.last_valid_anchor.is_none());
+
     let last_anchor = failure
         .last_valid_anchor
         .clone()

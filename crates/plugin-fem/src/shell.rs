@@ -15,6 +15,9 @@
 //! - Transverse shear: `γ = [w,x + θ_y, w,y - θ_x]^T`.
 //! - Relative drilling rotation: `ω_drill = θ_z - 0.5 * (v_0,x - u_0,y)`.
 
+mod mitc8;
+pub(crate) use mitc8::Mitc8;
+
 use std::collections::BTreeMap;
 
 use kernel::telemetry::KernelResult;
@@ -438,6 +441,7 @@ pub struct Quad4ShellGeometry {
 /// Geometry of a `Quad8` shell element in its local orthonormal mean-plane frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Quad8ShellGeometry {
+    formulation: kits::variational::Quad8Formulation,
     pub frame: ShellFrame,
     pub local_xy: [[f64; 2]; 8],
     /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for rigid-link projection.
@@ -553,6 +557,19 @@ pub fn quad4_shell_geometry(
         local_z[a] = p[2];
     }
 
+    // The bilinear projected map has affine determinant. Corner positivity
+    // ensures the map is invertible throughout, including all tying points.
+    for (xi, eta) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let s = quad4_shape(xi, eta);
+        let (det, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &local_xy);
+        if !det.is_finite() || det <= DEGENERATE_SHELL_TOL {
+            return Err(shell_geom_error(
+                format!("Non-positive or degenerate Quad4 shell corner Jacobian ({det:.3e}) at ({xi}, {eta})"),
+                elem_id,
+                external_elem_id,
+            ));
+        }
+    }
     // Validate positive planar Jacobian at all 2×2 Gauss points and compute projected area.
     let mut area = 0.0;
     for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
@@ -652,6 +669,7 @@ pub fn quad8_shell_geometry(
     }
 
     Ok(Quad8ShellGeometry {
+        formulation: Default::default(),
         frame,
         local_xy,
         local_z,
@@ -981,6 +999,107 @@ pub(crate) fn quad4_sri_shear_row(geom: &Quad4ShellGeometry) -> [f64; 24] {
     row
 }
 
+/// Original and improved MITC4+ membrane operators on the mean-plane shell frame.
+/// Ko, Lee & Bathe (2017), Eqs. 11–13, 24–25. The covariant field is tied
+/// before transforming to Cartesian engineering strains. The same rows
+/// drive stiffness, thermal loads, stress recovery and prestress evaluation.
+pub(crate) fn mitc4_plus_membrane(
+    geom: &Quad4ShellGeometry,
+    mat: &ShellConstitutive,
+) -> Option<[[[f64; 24]; 3]; 4]> {
+    let improved = match mat.quad4_formulation {
+        Quad4Formulation::Mitc4Plus => false,
+        Quad4Formulation::Mitc4Plus2017 => true,
+        _ => return None,
+    };
+    // X(r,s) = X0 + a*r + b*s + d*r*s. a and b span the mean plane.
+    let center = quad4_shape(0.0, 0.0);
+    let mixed = [0.25, -0.25, 0.25, -0.25];
+    let (_, dual) = jacobian_2d(&center.dn_dxi, &center.dn_deta, &geom.local_xy);
+    let tangent = |coeff: [f64; 4]| {
+        let mut v = [0.0; 3];
+        for (i, weight) in coeff.iter().enumerate() {
+            v[0] += weight * geom.local_xy[i][0];
+            v[1] += weight * geom.local_xy[i][1];
+            v[2] += weight * geom.local_z[i];
+        }
+        v
+    };
+    let a = tangent(center.dn_dxi);
+    let b = tangent(center.dn_deta);
+    let d = tangent(mixed);
+    let [ar, bs] = [0, 1].map(|i| dual[0][i] * d[0] + dual[1][i] * d[1]);
+    let local_dual = QUAD4_GAUSS_POINTS.map(|(xi, eta)| {
+        let shape = quad4_shape(xi, eta);
+        jacobian_2d(&shape.dn_dxi, &shape.dn_deta, &geom.local_xy).1
+    });
+    let mut rows = [[[0.0; 24]; 3]; 4];
+    for (i, &rs) in mixed.iter().enumerate() {
+        let r = center.dn_dxi[i];
+        let s = center.dn_deta[i];
+        for k in 0..3 {
+            // Eliminating the four edge strains and the centre shear in
+            // the tying equations gives a common correction proportional
+            // to the out-of-plane distortion. It vanishes on flat elements.
+            let warp = if k == 2 {
+                d[2] * (rs - ar * r - bs * s) / (1.0 - ar * ar - bs * bs)
+            } else {
+                0.0
+            };
+            let rr = a[k] * r + warp;
+            let ss = b[k] * s + warp;
+            let shear = a[k] * s + b[k] * r;
+            let lr = a[k] * rs + d[k] * r;
+            let ls = b[k] * rs + d[k] * s;
+            let bil = d[k] * rs - warp;
+            // Project each axial strain at the two tying points onto the
+            // centre basis. Constant shear removes the parasitic linear mode.
+            let slope = |u: f64, v: f64, du: f64, dv: f64, p: f64, q: f64| {
+                let axial = |t: f64| {
+                    (u + t * (du - q * shear) + t * t * (bil - q * dv + q * q * v))
+                        / (1.0 + p * t).powi(2)
+                };
+                let g = crate::quad4::GAUSS_1D_2PT;
+                (axial(g) - axial(-g)) / (2.0 * g)
+            };
+            let slopes = improved.then(|| {
+                (slope(rr, ss, lr, ls, ar, bs), slope(ss, rr, ls, lr, bs, ar))
+            });
+            for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+                let (er, es, shear, [[x, y], [z, w]]) = if let Some((dr, ds)) = slopes {
+                    let scale = 1.0 / (1.0 + ar * eta + bs * xi);
+                    (rr + scale * eta * dr, ss + scale * xi * ds, shear, dual)
+                } else {
+                    // 2016 interpolation retains the full local covariant shear.
+                    (
+                        rr + eta * (lr + eta * bil),
+                        ss + xi * (ls + xi * bil),
+                        shear + xi * lr + eta * ls + 2.0 * xi * eta * bil,
+                        local_dual[gp],
+                    )
+                };
+                let values = [
+                    x * x * er + y * y * es + x * y * shear,
+                    z * z * er + w * w * es + z * w * shear,
+                    2.0 * (x * z * er + y * w * es) + (x * w + y * z) * shear,
+                ];
+                for (row, value) in rows[gp].iter_mut().zip(values) {
+                    row[6 * i + k] = value;
+                }
+            }
+        }
+    }
+    // The caller uses rigid links from grid points to the mean plane.
+    // Undo just the warp offset here, retaining the physical ZOFFS.
+    for row in rows.iter_mut().flatten() {
+        for (i, z) in geom.local_z.iter().enumerate() {
+            row[6 * i + 3] = -z * row[6 * i + 1];
+            row[6 * i + 4] = z * row[6 * i];
+        }
+    }
+    Some(rows)
+}
+
 /// Effective 2×2 transverse shear stiffness for a `Quad4` shell element, optionally augmented
 /// with frame-invariant MacNeal (1978) residual bending flexibility (RBF) when enabled by
 /// `mat.quad4_formulation`.
@@ -1054,6 +1173,7 @@ pub fn quad4_shell_stiffness(
     let tying = mitc4_tying_rows(&geom.local_xy);
     let ds = effective_quad4_ds(geom, mat);
     let alpha_d = mat.drilling_alpha();
+    let assumed = mitc4_plus_membrane(geom, mat);
     let sri_shear = mat
         .quad4_formulation
         .uses_sri_shear()
@@ -1081,7 +1201,9 @@ pub fn quad4_shell_stiffness(
                 bm[2][c] = dn_dy[a];
                 bm[2][c + 1] = dn_dx[a];
             }
-            if let Some(ref bar_xy) = sri_shear {
+            if let Some(ref rows) = assumed {
+                bm = rows[gp];
+            } else if let Some(ref bar_xy) = sri_shear {
                 bm[2] = *bar_xy;
             }
             if mat.has_membrane {
@@ -1204,6 +1326,7 @@ pub fn quad4_shell_thermal_loads(
     };
     let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
     let qm6 = quad4_qm6_data(geom, mat);
+    let assumed = mitc4_plus_membrane(geom, mat);
     let sri_shear = mat
         .quad4_formulation
         .uses_sri_shear()
@@ -1215,11 +1338,18 @@ pub fn quad4_shell_thermal_loads(
         let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
         let w = det_j * QUAD4_GAUSS_WEIGHTS[gp];
 
+        if let Some(ref rows) = assumed {
+            for (row, n) in rows[gp].iter().zip(n_th) {
+                for (f, coefficient) in f_loc.iter_mut().zip(row) {
+                    *f += w * coefficient * n;
+                }
+            }
+        }
         for a in 0..4 {
             let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
             let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
             let c = 6 * a;
-            if mat.has_membrane || mat.has_coupling {
+            if assumed.is_none() && (mat.has_membrane || mat.has_coupling) {
                 if let Some(ref bar_xy) = sri_shear {
                     f_loc[c] += w * (dn_dx * n_th[0] + bar_xy[c] * n_th[2]);
                     f_loc[c + 1] += w * (dn_dy * n_th[1] + bar_xy[c + 1] * n_th[2]);
@@ -1299,6 +1429,7 @@ pub fn quad4_shell_recover_with_thermal(
     let mut strains = [EngineeringStrain::ZERO; 4];
     let mut stresses = [Stress::ZERO; 4];
     let qm6_eps = quad4_qm6_gauss_strain_additions(geom, mat, &u_loc, thermal);
+    let assumed = mitc4_plus_membrane(geom, mat);
     let sri_gamma_xy = mat.quad4_formulation.uses_sri_shear().then(|| {
         let row = quad4_sri_shear_row(geom);
         let mut g = 0.0;
@@ -1335,7 +1466,9 @@ pub fn quad4_shell_recover_with_thermal(
             kappa[1] -= dn_dy * rx;
             kappa[2] += dn_dy * ry - dn_dx * rx;
         }
-        if let Some(g_bar) = sri_gamma_xy {
+        if let Some(ref rows) = assumed {
+            eps_m = rows[gp].map(|row| row.iter().zip(&u_loc).map(|(b, u)| b * u).sum());
+        } else if let Some(g_bar) = sri_gamma_xy {
             eps_m[2] = g_bar;
         }
 
@@ -1967,6 +2100,7 @@ pub fn quad8_shell_stiffness(
     geom: &Quad8ShellGeometry,
     mat: &ShellConstitutive,
 ) -> [[f64; 48]; 48] {
+    let mitc = Mitc8::new(geom);
     let mut k_loc = [[0.0; 48]; 48];
     let ds = mat.effective_mindlin_ds(geom.area);
     let alpha_d = mat.drilling_alpha();
@@ -1981,36 +2115,34 @@ pub fn quad8_shell_stiffness(
             n_bar[a] += s.n[a] * w / geom.area;
         }
 
-        let mut dn_dx = [0.0; 8];
-        let mut dn_dy = [0.0; 8];
-        for a in 0..8 {
-            dn_dx[a] = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
-            dn_dy[a] = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
-        }
-
-        let mut bm = [[0.0; 48]; 3];
-        if mat.has_membrane || mat.has_coupling {
-            for a in 0..8 {
-                let c = 6 * a;
-                bm[0][c] = dn_dx[a];
-                bm[1][c + 1] = dn_dy[a];
-                bm[2][c] = dn_dy[a];
-                bm[2][c + 1] = dn_dx[a];
+        let (bm, bb) = if let Some(ref field) = mitc {
+            if mat.has_bending {
+                let bs = field.shear(xi, eta);
+                add_bt_d_b_2x2(&mut k_loc, &bs, &ds, w);
             }
-            if mat.has_membrane {
-                add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, w);
-            }
-        }
-
-        if mat.has_bending || mat.has_coupling {
+            field.in_layer(xi, eta)
+        } else {
+            let mut bm = [[0.0; 48]; 3];
             let mut bb = [[0.0; 48]; 3];
             for a in 0..8 {
+                let dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
+                let dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
                 let c = 6 * a;
-                bb[0][c + 4] = dn_dx[a];
-                bb[1][c + 3] = -dn_dy[a];
-                bb[2][c + 3] = -dn_dx[a];
-                bb[2][c + 4] = dn_dy[a];
+                bm[0][c] = dx;
+                bm[1][c + 1] = dy;
+                bm[2][c] = dy;
+                bm[2][c + 1] = dx;
+                bb[0][c + 4] = dx;
+                bb[1][c + 3] = -dy;
+                bb[2][c + 3] = -dx;
+                bb[2][c + 4] = dy;
             }
+            (bm, bb)
+        };
+        if mat.has_membrane {
+            add_bt_d_b_3x3(&mut k_loc, &bm, &mat.d_m, w);
+        }
+        if mat.has_bending || mat.has_coupling {
             if mat.has_bending {
                 add_bt_d_b_3x3(&mut k_loc, &bb, &mat.d_b, w);
             }
@@ -2020,8 +2152,8 @@ pub fn quad8_shell_stiffness(
         }
     }
 
-    // 2. 2×2 reduced Gauss integration for transverse shear (zero shear locking on Q8)
-    if mat.has_bending {
+    // 2. Reduced shear is used only by the original serendipity element.
+    if mat.has_bending && mitc.is_none() {
         for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
             let s = quad8_shape(xi, eta);
             let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
@@ -2092,12 +2224,27 @@ pub fn quad8_shell_thermal_loads(
         return [0.0; 48];
     };
     let (n_th, m_th) = mat.thermal_resultants(t_val, t_init, t_prime);
+    let mitc = Mitc8::new(geom);
     let mut f_loc = [0.0; 48];
     for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
         let s = quad8_shape(xi, eta);
         let (det_j, inv_j) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
         let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
 
+        if let Some(ref field) = mitc {
+            let (bm, bb) = field.in_layer(xi, eta);
+            for i in 0..48 {
+                for k in 0..3 {
+                    if mat.has_membrane || mat.has_coupling {
+                        f_loc[i] += w * bm[k][i] * n_th[k];
+                    }
+                    if mat.has_bending || mat.has_coupling {
+                        f_loc[i] += w * bb[k][i] * m_th[k];
+                    }
+                }
+            }
+            continue;
+        }
         for a in 0..8 {
             let dn_dx = inv_j[0][0] * s.dn_dxi[a] + inv_j[0][1] * s.dn_deta[a];
             let dn_dy = inv_j[1][0] * s.dn_dxi[a] + inv_j[1][1] * s.dn_deta[a];
@@ -2154,6 +2301,7 @@ pub fn quad8_shell_recover_with_thermal(
     }
     apply_rigid_link_disp::<8, 48>(&mut u_loc, &dz);
 
+    let mitc = Mitc8::new(geom);
     let mut gp_coords = [[0.0; 3]; 9];
     let mut strains = [EngineeringStrain::ZERO; 9];
     let mut stresses = [Stress::ZERO; 9];
@@ -2185,6 +2333,9 @@ pub fn quad8_shell_recover_with_thermal(
             kappa[2] += dn_dy * ry - dn_dx * rx;
         }
 
+        if let Some(ref field) = mitc {
+            (eps_m, kappa) = field.strains(xi, eta, &u_loc);
+        }
         let g_pt = geom.frame.local_to_global_vec([x_loc, y_loc, mat.z_offset]);
         gp_coords[gp] = [
             geom.frame.origin[0] + g_pt[0],

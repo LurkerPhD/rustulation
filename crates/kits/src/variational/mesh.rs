@@ -319,20 +319,25 @@ impl Solid3DFormulation {
 #[serde(rename_all = "snake_case")]
 pub enum Quad4Formulation {
     /// Default MSC NASTRAN `CQUAD4`: Taylor-corrected 4-DOF QM6 incompatible membrane modes
-    /// + MITC4 covariant transverse shear with MacNeal (1978) residual bending flexibility (RBF).
+    /// + MITC4 covariant transverse shear without residual bending flexibility.
     #[default]
     Default,
     /// Bathe & Dvorkin (1985) pure MITC4 (`PARAM,QUAD4TYP,MITC4`): bilinear isoparametric Q4
     /// membrane + pure MITC4 transverse shear (no QM6, no RBF).
     Mitc4,
-    /// Ko, Lee & Bathe (2017) MITC4+ (`PARAM,QUAD4TYP,MITC4+`): bilinear isoparametric Q4
-    /// membrane + pure MITC4 transverse shear (no QM6, no RBF).
+    /// Original MITC4+ covariant membrane field (`PARAM,QUAD4TYP,MITC4+`).
     Mitc4Plus,
+    /// Improved MITC4+ membrane interpolation (Ko, Lee & Bathe 2017).
+    /// Explicit Rust/CaseIR selection, since the deck token does not encode a revision.
+    Mitc4Plus2017,
+    /// QM6 membrane with MacNeal (1978) residual bending flexibility.
+    /// Explicit Rust/CaseIR selection, with the default formulation unchanged.
+    Qm6Rbf,
     /// MYSTRAN `MIN4` (`PARAM,QUAD4TYP,MIN4`): selective-reduced-shear `QMEM1` membrane
-    /// + MITC4 transverse shear with MacNeal (1978) residual bending flexibility.
+    /// + MITC4 transverse shear without residual bending flexibility.
     Min4,
     /// MYSTRAN `MIN4T` (`PARAM,QUAD4TYP,MIN4T`): selective-reduced-shear `QMEM1` membrane
-    /// + MITC4 transverse shear with MacNeal (1978) residual bending flexibility.
+    /// + MITC4 transverse shear without residual bending flexibility.
     Min4T,
 }
 
@@ -344,7 +349,7 @@ impl Quad4Formulation {
     /// Returns `true` when Taylor-corrected 4-DOF QM6 incompatible membrane modes are enabled.
     #[inline]
     pub fn uses_qm6(self) -> bool {
-        matches!(self, Self::Default)
+        matches!(self, Self::Default | Self::Qm6Rbf)
     }
 
     /// Returns `true` when Hughes / MYSTRAN `QMEM1` selective reduced membrane shear (`B_bar_xy`)
@@ -358,7 +363,22 @@ impl Quad4Formulation {
     /// transverse shear compliance `C_s = D_s^{-1} + F_RBF`.
     #[inline]
     pub fn uses_rbf(self) -> bool {
-        false
+        matches!(self, Self::Qm6Rbf)
+    }
+}
+
+/// Quadratic shell interpolation. MITC8 currently requires a planar mid-surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quad8Formulation {
+    #[default]
+    ReducedShear,
+    Mitc8,
+}
+
+impl Quad8Formulation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::ReducedShear
     }
 }
 
@@ -425,6 +445,9 @@ pub struct ElementBlock {
     /// 4-node shell element formulation (used for `Quad4` blocks; defaults to MSC `CQUAD4`).
     #[serde(default, skip_serializing_if = "Quad4Formulation::is_default")]
     pub quad4_formulation: Quad4Formulation,
+    /// 8-node shell interpolation. Older documents retain reduced transverse shear.
+    #[serde(default, skip_serializing_if = "Quad8Formulation::is_default")]
+    pub quad8_formulation: Quad8Formulation,
     /// Optional per-element 1D orientation/release/offset metadata for `CellType::Line2` blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line2_aux: Vec<Line2ElementAux>,
@@ -445,6 +468,7 @@ impl ElementBlock {
             connectivity: Vec::new(),
             solid3d_formulation: Solid3DFormulation::Standard,
             quad4_formulation: Quad4Formulation::Default,
+            quad8_formulation: Quad8Formulation::default(),
             line2_aux: Vec::new(),
             shell_mat_orient: Vec::new(),
             material_frame_id: None,

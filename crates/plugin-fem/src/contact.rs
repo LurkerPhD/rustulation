@@ -14,6 +14,7 @@ use kits::variational::{
     CaseIR, CellType, ContactFormulation, ContactPairSpec, ContactSurfaceSpec, DofKind, DofLayout,
     ElemId, NodeId,
 };
+use rstar::{primitives::{GeomWithData, Rectangle}, RTree};
 use serde::{Deserialize, Serialize};
 
 use crate::assembly::SparseMatrixBuilder;
@@ -106,8 +107,9 @@ impl ContactState {
             if let (Some(dst_pair), Some(src_pair)) =
                 (self.pairs.get_mut(p_idx), trial.pairs.get(p_idx))
             {
-                for (dst, src) in dst_pair.points.iter_mut().zip(src_pair.points.iter()) {
-                    let updated = (dst.lambda_n - spec.normal_penalty * src.gap_n).max(0.0);
+                for (i, (dst, src)) in dst_pair.points.iter_mut().zip(src_pair.points.iter()).enumerate() {
+                    let area = spec.slave_areas.get(i).copied().unwrap_or(1.0);
+                    let updated = (dst.lambda_n - spec.normal_penalty * area * src.gap_n).max(0.0);
                     dst.lambda_n = updated;
                 }
             }
@@ -155,6 +157,7 @@ enum ResolvedMaster {
     },
 }
 
+#[derive(Debug, PartialEq)]
 struct ProjectionHit {
     gap_n: f64,
     normal: [f64; 3],
@@ -227,18 +230,20 @@ pub fn assemble_contact_contributions(
 
     for (pair_index, spec) in case.contact_pairs.iter().enumerate() {
         let resolved_master = resolve_master_surface(case, spec)?;
+        let index = FacetIndex::build(&resolved_master, &x_curr);
         let is_rigid_master = matches!(resolved_master, ResolvedMaster::RigidPlane { .. });
         let is_2d_contact = matches!(resolved_master, ResolvedMaster::Segments2D(_))
             || (is_rigid_master && case.mesh.blocks.iter().all(|b| b.cell_type.dimension() == 2));
         let dim = if is_2d_contact { 2 } else { 3 };
-        let eps_n = spec.normal_penalty;
-        let eps_t = spec.tangential_penalty.unwrap_or(eps_n);
         let mu = spec.friction_coeff;
 
         let comm_pair = committed_contact.pairs.get(pair_index);
         let mut trial_points = Vec::with_capacity(spec.slave_nodes.len());
 
         for (s_idx, &slave_nid) in spec.slave_nodes.iter().enumerate() {
+            let area = spec.slave_areas.get(s_idx).copied().unwrap_or(1.0);
+            let eps_n = spec.normal_penalty * area;
+            let eps_t = spec.tangential_penalty.unwrap_or(eps_n);
             let comm_pt = comm_pair
                 .and_then(|p| p.points.get(s_idx))
                 .copied()
@@ -249,8 +254,11 @@ pub fn assemble_contact_contributions(
             };
 
             let xs = x_curr[slave_nid.0];
-            let Some(hit) = project_slave_onto_master(xs, slave_nid, &resolved_master, &x_curr)
-            else {
+            let projection = match &index {
+                Some(tree) => tree.project(xs, slave_nid, &x_curr),
+                None => project_slave_onto_master(xs, slave_nid, &resolved_master, &x_curr),
+            };
+            let Some(hit) = projection else {
                 trial_points.push(ContactPointState {
                     lambda_n,
                     t_tangential: [0.0; 3],
@@ -533,8 +541,18 @@ fn resolve_master_surface(case: &CaseIR, spec: &ContactPairSpec) -> KernelResult
                     )
                 })?;
                 match cell_type {
-                    CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
+                    CellType::Tri3 | CellType::Quad4 => {
                         segs_2d.push([conn[local_face[0]], conn[local_face[1]]]);
+                    }
+                    CellType::Quad8 => {
+                        // Canonical quadratic edges are [corner, corner, midpoint].
+                        // Retain the midpoint as a force-bearing master DOF and
+                        // preserve the orientation of both linear subsegments.
+                        let start = conn[local_face[0]];
+                        let end = conn[local_face[1]];
+                        let mid = conn[local_face[2]];
+                        segs_2d.push([start, mid]);
+                        segs_2d.push([mid, end]);
                     }
                     CellType::Tet4 | CellType::Tet10 => {
                         tris_3d.push([
@@ -608,6 +626,107 @@ fn find_elem_connectivity(case: &CaseIR, eid: ElemId) -> KernelResult<(CellType,
     ))
 }
 
+const EDGE_TOL: f64 = 1e-4;
+
+#[derive(Clone, Copy)]
+enum Facet {
+    Segment([NodeId; 2]),
+    Triangle([NodeId; 3]),
+    Quad([NodeId; 4]),
+}
+
+impl Facet {
+    fn nodes(&self) -> &[NodeId] {
+        match self {
+            Self::Segment(nodes) => nodes,
+            Self::Triangle(nodes) => nodes,
+            Self::Quad(nodes) => nodes,
+        }
+    }
+
+    fn project(&self, xs: [f64; 3], id: NodeId, x: &[[f64; 3]]) -> Option<ProjectionHit> {
+        use std::slice::from_ref;
+        match self {
+            Self::Segment(nodes) => project_onto_segments_2d(xs, id, from_ref(nodes), x),
+            Self::Triangle(nodes) => project_onto_tris_3d(xs, id, from_ref(nodes), x),
+            Self::Quad(nodes) => project_onto_quads_3d(xs, id, from_ref(nodes), x),
+        }
+    }
+}
+
+/// Bulk-loaded hierarchy of deformed facet AABBs. Rebuild on every trial:
+/// reusing bounds across a Newton update could miss a newly contacting face.
+struct FacetIndex {
+    tree: RTree<GeomWithData<Rectangle<[f64; 3]>, (usize, Facet)>>,
+    planar: bool,
+}
+
+impl FacetIndex {
+    fn build(master: &ResolvedMaster, x: &[[f64; 3]]) -> Option<Self> {
+        let (segments, tris, quads): (&[_], &[_], &[_]) = match master {
+            ResolvedMaster::RigidPlane { .. } => return None,
+            ResolvedMaster::Segments2D(s) => (s, &[], &[]),
+            ResolvedMaster::TriFaces3D(t) => (&[], t, &[]),
+            ResolvedMaster::QuadFaces3D(q) => (&[], &[], q),
+            ResolvedMaster::Mixed3D { tris, quads } => (&[], tris, quads),
+        };
+        if segments.len() + tris.len() + quads.len() < 16 {
+            return None;
+        }
+        let planar = !segments.is_empty();
+        let faces = segments.iter().copied().map(Facet::Segment)
+            .chain(tris.iter().copied().map(Facet::Triangle))
+            .chain(quads.iter().copied().map(Facet::Quad));
+        let mut entries = Vec::with_capacity(segments.len() + tris.len() + quads.len());
+        for (order, face) in faces.enumerate() {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &nid in face.nodes() {
+                for (d, &v) in x[nid.0].iter().enumerate() {
+                    lo[d] = lo[d].min(v);
+                    hi[d] = hi[d].max(v);
+                }
+            }
+            if planar {
+                lo[2] = 0.0;
+                hi[2] = 0.0;
+            }
+            // Projection accepts a narrow parametric band beyond the edges.
+            // Cover the extrapolation of both natural coordinates plus roundoff.
+            let mut extent = 0.0_f64;
+            let mut scale = 1.0_f64;
+            for d in 0..3 {
+                extent = extent.max(hi[d] - lo[d]);
+                scale = scale.max(hi[d].abs()).max(lo[d].abs());
+            }
+            let pad = 4.0 * EDGE_TOL * extent + 64.0 * f64::EPSILON * scale;
+            let bounds = Rectangle::from_corners(lo.map(|v| v - pad), hi.map(|v| v + pad));
+            entries.push(GeomWithData::new(bounds, (order, face)));
+        }
+        Some(Self { tree: RTree::bulk_load(entries), planar })
+    }
+
+    fn project(&self, mut xs: [f64; 3], id: NodeId, x: &[[f64; 3]]) -> Option<ProjectionHit> {
+        if self.planar {
+            xs[2] = 0.0;
+        }
+        let mut best: Option<(f64, usize, ProjectionHit)> = None;
+        for (entry, lower_sq) in self.tree.nearest_neighbor_iter_with_distance_2(&xs) {
+            if best.as_ref().is_some_and(|(d, _, _)| lower_sq > d * d) {
+                break;
+            }
+            let (order, face) = entry.data;
+            let Some(hit) = face.project(xs, id, x) else { continue };
+            let distance = hit.gap_n.abs();
+            // Preserve the original master order on shared edges and corners.
+            if best.as_ref().is_none_or(|(d, i, _)| (distance, order) < (*d, *i)) {
+                best = Some((distance, order, hit));
+            }
+        }
+        best.map(|(_, _, hit)| hit)
+    }
+}
+
 fn project_slave_onto_master(
     xs: [f64; 3],
     slave_nid: NodeId,
@@ -652,7 +771,6 @@ fn project_onto_segments_2d(
     segs: &[[NodeId; 2]],
     x_curr: &[[f64; 3]],
 ) -> Option<ProjectionHit> {
-    const EDGE_TOL: f64 = 1e-4;
     let mut best: Option<(f64, ProjectionHit)> = None;
     for &[m0, m1] in segs {
         if m0 == slave_nid || m1 == slave_nid {
@@ -716,7 +834,6 @@ fn project_onto_tris_3d(
     tris: &[[NodeId; 3]],
     x_curr: &[[f64; 3]],
 ) -> Option<ProjectionHit> {
-    const EDGE_TOL: f64 = 1e-4;
     let mut best: Option<(f64, ProjectionHit)> = None;
     for &[m0, m1, m2] in tris {
         if m0 == slave_nid || m1 == slave_nid || m2 == slave_nid {
@@ -783,7 +900,6 @@ fn project_onto_quads_3d(
     quads: &[[NodeId; 4]],
     x_curr: &[[f64; 3]],
 ) -> Option<ProjectionHit> {
-    const EDGE_TOL: f64 = 1e-4;
     const XI_A: [f64; 4] = [-1.0, 1.0, 1.0, -1.0];
     const ETA_A: [f64; 4] = [-1.0, -1.0, 1.0, 1.0];
 
@@ -878,4 +994,60 @@ fn project_onto_quads_3d(
         }
     }
     best.map(|(_, h)| h)
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_projection_matches_scan_under_deformation_and_edge_ties() {
+        let mut x = Vec::new();
+        let mut quads = Vec::new();
+        let mut tris = Vec::new();
+        let mut segments = Vec::new();
+        for i in 0..64 {
+            let n = x.len();
+            let l = i as f64;
+            x.extend_from_slice(&[
+                [l, 0.0, 0.0],
+                [l + 1.0, 0.0, 0.0],
+                [l + 1.0, 1.0, 0.0],
+                [l, 1.0, 0.0],
+            ]);
+            let nodes = [NodeId(n), NodeId(n + 1), NodeId(n + 2), NodeId(n + 3)];
+            quads.push(nodes);
+            tris.push([nodes[0], nodes[1], nodes[2]]);
+            segments.push([nodes[0], nodes[1]]);
+        }
+        let masters = [
+            ResolvedMaster::Segments2D(segments),
+            ResolvedMaster::TriFaces3D(tris.clone()),
+            ResolvedMaster::QuadFaces3D(quads.clone()),
+            ResolvedMaster::Mixed3D { tris, quads },
+        ];
+        for pass in 0..2 {
+            if pass == 1 {
+                for (i, value) in x.iter_mut().enumerate() {
+                    value[2] = 0.01 * (i as f64).sin();
+                }
+            }
+            for master in &masters {
+                let index = FacetIndex::build(master, &x).unwrap();
+                for (id, query) in [
+                    (NodeId(999), [4.0, 0.0, 0.0]),
+                    (NodeId(999), [-0.00003, 0.5, 0.0]),
+                    (NodeId(999), [31.72, 0.27, -0.001]),
+                    (NodeId(999), [61.0, 0.2, 1.5]),
+                    (NodeId(999), [82.0, 0.5, 0.0]),
+                    (NodeId(0), [0.25, 0.02, 0.1]),
+                ] {
+                    assert_eq!(
+                        index.project(query, id, &x),
+                        project_slave_onto_master(query, id, master, &x)
+                    );
+                }
+            }
+        }
+    }
 }

@@ -30,9 +30,9 @@ use plugin_materials::{
 };
 use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
-    step_increment, CutbackConfig, FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuSolver,
-    IncrementalNonlinearDriver, LineSearchConfig, NewtonConfig, NewtonMethod, NonlinearEvaluator,
-    StepOutcome, TrialEvaluation,
+    step_increment, CutbackConfig, solvers, SolverOptions,
+    LineSearchConfig, NewtonConfig, NewtonMethod, NonlinearEvaluator,
+    LocalFrameRotationPass, StepOutcome, TrialEvaluation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,10 +267,19 @@ pub struct FemNonlinearEvaluator {
     case: CaseIR,
     assembler: Arc<FemAssembler>,
     base_physical: PhysicalSystem,
+    // Only populated for path-independent, small-strain elastic contact; grows monotonically
+    // when new active contact pairs appear so subsequent Newton iterations reuse both stencil
+    // and symbolic factor.
+    elastic_free: Arc<std::sync::Mutex<Option<CscMatrix>>>,
     free_dofs: Vec<usize>,
     full_to_free: Vec<Option<usize>>,
     prescribed: Vec<(usize, f64)>,
     support_dof_mask: Vec<bool>,
+    rotation: LocalFrameRotationPass,
+    // A sequential step interpolates from its parent's effective boundary data.
+    start_force: Option<Vec<f64>>,
+    start_prescribed: BTreeMap<usize, f64>,
+    use_bbar: bool,
     storage: MatrixStorage,
     nlgeom: bool,
 }
@@ -294,7 +303,23 @@ impl FemNonlinearEvaluator {
         use_bbar: bool,
         nlgeom: bool,
     ) -> KernelResult<Self> {
+        let path = analysis_path(case, subcase_id)?;
+        if path.len() != 1 {
+            return Err(invalid_path("A standalone stepper cannot skip parent steps. Use solve_sol106 to execute the history"));
+        }
+        Self::build_step(case, path[0], storage, deterministic, use_bbar, nlgeom)
+    }
+
+    fn build_step(
+        case: &CaseIR,
+        step: u32,
+        storage: MatrixStorage,
+        deterministic: bool,
+        use_bbar: bool,
+        nlgeom: bool,
+    ) -> KernelResult<Self> {
         case.validate()?;
+        let subcase_id = Some(step);
         let effective_nlgeom = case.nlgeom || nlgeom;
         if effective_nlgeom {
             validate_nlgeom_supported_case(case)?;
@@ -330,6 +355,7 @@ impl FemNonlinearEvaluator {
             constraint_set_id,
             VersionChain::new(),
         )?;
+        let rotation = LocalFrameRotationPass::from_mesh(&case.mesh, &base_physical.dof_layout)?;
         let n_full = base_physical.dof_layout.num_dofs();
         let mut support_dof_mask = vec![false; n_full];
         let mut prescribed_map: BTreeMap<usize, f64> = BTreeMap::new();
@@ -367,13 +393,74 @@ impl FemNonlinearEvaluator {
             case: case.clone(),
             assembler: Arc::new(assembler),
             base_physical,
+            elastic_free: Default::default(),
             free_dofs,
             full_to_free,
             prescribed,
             support_dof_mask,
+            rotation,
+            start_force: None,
+            start_prescribed: BTreeMap::new(),
+            use_bbar,
             storage,
             nlgeom: effective_nlgeom,
         })
+    }
+
+    /// Solver and step-size changes are allowed. Physical path and state layout are not.
+    pub fn anchor_versions(&self) -> (String, String) {
+        let (model, material) = compute_case_anchor_versions(&self.case);
+        (format!("{model}:sol106:v2:case={}:nlgeom={}:bbar={}",
+            self.base_physical.subcase_id, self.nlgeom, self.use_bbar), material)
+    }
+
+    /// Start from the parent's converged physical state, even if a support is
+    /// released or a previously free component becomes prescribed (OP=NEW).
+    /// Material and contact histories are indexed in the unchanged full layout.
+    fn follow(
+        &mut self,
+        previous: Self,
+        previous_u: Vec<f64>,
+        committed: &FemMaterialState,
+    ) -> KernelResult<Vec<f64>> {
+        if self.base_physical.dof_layout != previous.base_physical.dof_layout {
+            return Err(invalid_path("SOL 106 step changes the full DOF layout"));
+        }
+        if self.free_dofs == previous.free_dofs {
+            self.start_force = Some(previous.base_physical.f_ext);
+            self.start_prescribed = previous.prescribed.into_iter().collect();
+            return Ok(previous_u);
+        }
+
+        let full = previous.expand_full_u(&previous_u, 1.0);
+        let local = self.rotation.global_to_local(&full)?;
+        self.start_prescribed = self.prescribed.iter().map(|&(d, _)| (d, local[d])).collect();
+
+        // Replace each removed SPC by its last reaction, ramped to zero over
+        // the new step. Use the local CD components to select released DOFs.
+        let mut force = previous.base_physical.f_ext.clone();
+        if self.free_dofs.iter().any(|&d| previous.support_dof_mask[d]) {
+            let old = previous.assembler.assemble_tangent_and_internal_forces(
+                &previous.case, &previous.base_physical, &full, committed,
+            )?;
+            let internal = self.rotation.global_to_local(&old.f_int)?;
+            let mut start = self.rotation.global_to_local(&force)?;
+            for &d in &self.free_dofs {
+                if previous.support_dof_mask[d] {
+                    start[d] = internal[d];
+                }
+            }
+            force = self.rotation.local_to_global(&start)?;
+        }
+        self.start_force = Some(force);
+        Ok(self.free_dofs.iter().map(|&d| local[d]).collect())
+    }
+
+    fn external_force(&self, lambda: f64) -> Vec<f64> {
+        self.base_physical.f_ext.iter().enumerate().map(|(i, &end)| {
+            let start = self.start_force.as_ref().map_or(0.0, |v| v[i]);
+            (1.0 - lambda) * start + lambda * end
+        }).collect()
     }
 
     pub fn initial_committed_state(&self) -> KernelResult<FemMaterialState> {
@@ -387,27 +474,144 @@ impl FemNonlinearEvaluator {
             u_full[dof] = u_free[i];
         }
         for &(dof, g) in &self.prescribed {
-            u_full[dof] = load_factor * g;
+            let start = self.start_prescribed.get(&dof).copied().unwrap_or(0.0);
+            u_full[dof] = (1.0 - load_factor) * start + load_factor * g;
         }
-        u_full
+        if self.rotation.is_empty() {
+            u_full
+        } else {
+            // The pass and the full vector share the immutable, validated DOF layout.
+            self.rotation.local_to_global(&u_full).expect("validated CD blocks")
+        }
     }
 
     fn extract_free_tangent(&self, full_k: &CscMatrix) -> KernelResult<CscMatrix> {
-        let n_free = self.free_dofs.len();
-        let col_ptrs = full_k.col_ptrs();
-        let row_indices = full_k.row_indices();
-        let values = full_k.values();
-        let mut triplets = Vec::new();
-
-        for (new_c, &old_c) in self.free_dofs.iter().enumerate() {
-            for pos in col_ptrs[old_c]..col_ptrs[old_c + 1] {
-                let old_r = row_indices[pos];
-                if let Some(new_r) = self.full_to_free[old_r] {
-                    triplets.push((new_r, new_c, values[pos]));
+        // Free DOFs are in increasing full-layout order. Filtering a canonical
+        // CSC by this monotone map preserves column and row order exactly.
+        let n = self.free_dofs.len();
+        let mut ptr = Vec::with_capacity(n + 1);
+        let mut rows = Vec::with_capacity(full_k.nnz());
+        let mut vals = Vec::with_capacity(full_k.nnz());
+        ptr.push(0);
+        for &c in &self.free_dofs {
+            for i in full_k.col_ptrs()[c]..full_k.col_ptrs()[c + 1] {
+                if let Some(r) = self.full_to_free[full_k.row_indices()[i]] {
+                    rows.push(r);
+                    vals.push(full_k.values()[i]);
                 }
             }
+            ptr.push(rows.len());
         }
-        CscMatrix::from_triplets(n_free, n_free, self.storage, &triplets)
+        CscMatrix::try_new(n, n, full_k.storage(), full_k.device(), ptr, rows, vals)
+    }
+
+    fn reduced_tangent(&self, full: &CscMatrix) -> KernelResult<CscMatrix> {
+        if self.rotation.is_empty() {
+            self.extract_free_tangent(full)
+        } else {
+            self.extract_free_tangent(&self.rotation.transform_matrix(full)?)
+        }
+    }
+
+    fn can_reuse_elastic(&self, committed: &FemMaterialState) -> bool {
+        !self.nlgeom
+            && !self.case.contact_pairs.is_empty()
+            && self.case.thermal_load_sets.is_empty()
+            && self.case.materials.values().all(|m| m.model_plugin_id == plugin_materials::ELASTIC_PLUGIN_ID)
+            && committed.blocks.iter().all(|b| b.num_vars == 0)
+    }
+
+    /// Keep one monotonically-growing immutable CSC stencil per evaluator. Contact
+    /// entries start as structural zeros, so separation never retains a trial force
+    /// or stiffness; when a new contact coupling activates, the cached stencil expands
+    /// once so all subsequent Newton iterations reuse both the stencil and symbolic factor.
+    fn elastic_contact_tangent(&self, delta: &CscMatrix) -> KernelResult<CscMatrix> {
+        let mut guard = self.elastic_free.lock().map_err(|_| {
+            DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::NUMERICAL_FAILURE,
+                "SOL 106 elastic_free stencil cache mutex poisoned",
+            )
+        })?;
+        let base = match guard.as_ref() {
+            Some(k) => k,
+            None => {
+                let elastic = self.reduced_tangent(&self.base_physical.stiffness)?;
+                if delta.nnz() == 0 {
+                    return Ok(elastic);
+                }
+                let pattern = delta.with_updated_values(vec![0.0; delta.nnz()])?;
+                let stencil = crate::sol_ops::combine_sparse_matrices(
+                    &elastic, 1.0, &pattern, 1.0, self.storage,
+                )?;
+                guard.insert(stencil)
+            }
+        };
+        if delta.nnz() == 0 {
+            return Ok(base.clone());
+        }
+        let mut values = base.values().to_vec();
+        let mut missed = false;
+        for col in 0..delta.ncols() {
+            let start = base.col_ptrs()[col];
+            let rows = &base.row_indices()[start..base.col_ptrs()[col + 1]];
+            for i in delta.col_ptrs()[col]..delta.col_ptrs()[col + 1] {
+                match rows.binary_search(&delta.row_indices()[i]) {
+                    Ok(offset) => values[start + offset] += delta.values()[i],
+                    Err(_) => {
+                        missed = true;
+                        break;
+                    }
+                }
+            }
+            if missed {
+                break;
+            }
+        }
+        if !missed {
+            return base.with_updated_values(values);
+        }
+        // Sliding or a newly closed contact pair introduced a coupling outside the current
+        // stencil. Expand and cache the zero-pattern union once so later iterations hit the
+        // fast path and reuse the new symbolic factor.
+        let pattern = delta.with_updated_values(vec![0.0; delta.nnz()])?;
+        let expanded_zero = crate::sol_ops::combine_sparse_matrices(
+            base, 1.0, &pattern, 1.0, self.storage,
+        )?;
+        let out = crate::sol_ops::combine_sparse_matrices(
+            &expanded_zero, 1.0, delta, 1.0, self.storage,
+        )?;
+        *guard = Some(expanded_zero);
+        Ok(out)
+    }
+
+    fn elastic_contact_trial(
+        &self,
+        committed: &FemMaterialState,
+        u_full: &[f64],
+        need_tangent: bool,
+    ) -> KernelResult<(Vec<f64>, FemMaterialState, Option<CscMatrix>)> {
+        let k = &self.base_physical.stiffness;
+        let n = k.nrows();
+        let mut internal = vec![0.0; n];
+        // Include prescribed displacements in K u before local-frame restriction.
+        k.spmv(u_full, &mut internal)?;
+        let mut builder = need_tangent.then(|| plugin_fem::SparseMatrixBuilder::new(n, n, self.storage));
+        let contact = plugin_fem::assemble_contact_contributions(
+            &self.case, &self.base_physical.dof_layout, u_full, &committed.contact,
+            builder.as_mut(), &mut internal,
+        )?;
+        let trial = FemMaterialState {
+            blocks: committed.blocks.clone(),
+            contact: contact.trial_state,
+        };
+        let tangent = if let Some(builder) = builder {
+            let delta = self.reduced_tangent(&builder.freeze()?)?;
+            Some(self.elastic_contact_tangent(&delta)?)
+        } else {
+            None
+        };
+        Ok((internal, trial, tangent))
     }
 
     /// Re-evaluates equilibrium, displacement, reaction, Gauss stress/strain, and plastic `kappa`
@@ -419,28 +623,36 @@ impl FemNonlinearEvaluator {
         load_factor: f64,
     ) -> KernelResult<RecoveredSol106Fields> {
         let u_full = self.expand_full_u(u_free, load_factor);
-        let nl = self.assembler.assemble_tangent_and_internal_forces(
-            &self.case,
-            &self.base_physical,
-            &u_full,
-            committed_state,
-        )?;
-        let f_ext_scaled: Vec<f64> = self
-            .base_physical
-            .f_ext
-            .iter()
-            .map(|&v| load_factor * v)
-            .collect();
-        let reactions_full: Vec<f64> = nl
-            .f_int
-            .iter()
-            .zip(f_ext_scaled.iter())
-            .enumerate()
-            .map(|(d, (&fi, &fe))| {
-                let r_spc = if self.support_dof_mask[d] { fi - fe } else { 0.0 };
-                r_spc + nl.contact.rigid_contact_reactions[d]
-            })
-            .collect();
+        // Recovery still evaluates stresses and internal forces at Gauss points
+        // independently of K u, but never needs a fresh elastic tangent.
+        let (f_int, blocks, contact) = if self.can_reuse_elastic(committed_state) {
+            let mut fields = self.assembler.compute_internal_forces(
+                &self.case, &self.base_physical, &u_full,
+            )?;
+            let contact = plugin_fem::assemble_contact_contributions(
+                &self.case, &self.base_physical.dof_layout, &u_full, &committed_state.contact,
+                None, &mut fields.f_int,
+            )?;
+            (fields.f_int, fields.blocks, contact)
+        } else {
+            let nl = self.assembler.assemble_tangent_and_internal_forces(
+                &self.case, &self.base_physical, &u_full, committed_state,
+            )?;
+            (nl.f_int, nl.blocks, nl.contact)
+        };
+        let f_ext_scaled = self.external_force(load_factor);
+        let residual: Vec<_> = f_int.iter().zip(&f_ext_scaled)
+            .map(|(fi, fe)| fi - fe).collect();
+        let mut support = self.rotation.global_to_local(&residual)?;
+        for (force, &fixed) in support.iter_mut().zip(&self.support_dof_mask) {
+            if !fixed {
+                *force = 0.0;
+            }
+        }
+        let mut reactions_full = self.rotation.local_to_global(&support)?;
+        for (force, contact) in reactions_full.iter_mut().zip(&contact.rigid_contact_reactions) {
+            *force += contact;
+        }
 
         let equilibrium = compute_sol106_equilibrium(
             &self.case,
@@ -461,7 +673,7 @@ impl FemNonlinearEvaluator {
         let mut total_gp = 0usize;
         let mut mean_stress = [0.0_f64; 6];
 
-        for blk in &nl.blocks {
+        for blk in &blocks {
             total_gp += blk.stresses.len();
             for s in &blk.stresses {
                 stress_flat.extend_from_slice(&s.0);
@@ -529,12 +741,12 @@ impl FemNonlinearEvaluator {
             max_displacement: max_disp,
             max_kappa,
             mean_stress,
-            contact_active_count: nl.contact.active_count,
-            contact_stick_count: nl.contact.stick_count,
-            contact_slip_count: nl.contact.slip_count,
-            contact_max_penetration: nl.contact.max_penetration,
-            contact_total_normal_force: nl.contact.total_normal_force,
-            contact_total_tangential_force: nl.contact.total_tangential_force,
+            contact_active_count: contact.active_count,
+            contact_stick_count: contact.stick_count,
+            contact_slip_count: contact.slip_count,
+            contact_max_penetration: contact.max_penetration,
+            contact_total_normal_force: contact.total_normal_force,
+            contact_total_tangential_force: contact.total_tangential_force,
         })
     }
 }
@@ -555,31 +767,30 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
         need_tangent: bool,
     ) -> KernelResult<TrialEvaluation<Self::TrialHandle>> {
         let u_full = self.expand_full_u(u_trial, load_factor);
-        let nl = self.assembler.assemble_tangent_and_internal_forces(
-            &self.case,
-            &self.base_physical,
-            &u_full,
-            committed,
-        )?;
+        let (f_int, trial_state, tangent) = if self.can_reuse_elastic(committed) {
+            self.elastic_contact_trial(committed, &u_full, need_tangent)?
+        } else {
+            let nl = self.assembler.assemble_tangent_and_internal_forces(
+                &self.case, &self.base_physical, &u_full, committed,
+            )?;
+            let tangent = need_tangent.then(|| self.reduced_tangent(&nl.tangent)).transpose()?;
+            (nl.f_int, nl.trial_state, tangent)
+        };
 
         let n_free = self.free_dofs.len();
         let mut f_int_free = Vec::with_capacity(n_free);
         let mut f_ext_free = Vec::with_capacity(n_free);
         let mut residual = Vec::with_capacity(n_free);
 
+        let internal = self.rotation.global_to_local(&f_int)?;
+        let external = self.rotation.global_to_local(&self.external_force(load_factor))?;
         for &dof in &self.free_dofs {
-            let fi = nl.f_int[dof];
-            let fe = load_factor * self.base_physical.f_ext[dof];
+            let fi = internal[dof];
+            let fe = external[dof];
             f_int_free.push(fi);
             f_ext_free.push(fe);
             residual.push(fe - fi);
         }
-
-        let tangent = if need_tangent {
-            Some(self.extract_free_tangent(&nl.tangent)?)
-        } else {
-            None
-        };
 
         Ok(TrialEvaluation {
             tangent,
@@ -588,7 +799,7 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
             residual,
             physical_system: None,
             trial: FemTrialHandle {
-                trial_state: nl.trial_state,
+                trial_state,
             },
         })
     }
@@ -610,6 +821,11 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
             .map(|b| b.data.len() * std::mem::size_of::<f64>() + std::mem::size_of_val(b))
             .sum::<usize>()
             + std::mem::size_of::<FemMaterialState>()
+            + std::mem::size_of_val(committed.contact.u_committed.as_slice())
+            + std::mem::size_of_val(committed.contact.pairs.as_slice())
+            + committed.contact.pairs.iter()
+                .map(|p| std::mem::size_of_val(p.points.as_slice()))
+                .sum::<usize>()
     }
 }
 
@@ -652,6 +868,8 @@ pub struct Sol106IncrementSummary {
 /// Pure-Rust result returned by `run_sol106_incremental` and `solver.nonlinear_loop`.
 #[derive(Clone)]
 pub struct Sol106RunResult {
+    /// Executed in dependency order, including the selected terminal step.
+    pub executed_steps: Vec<u32>,
     pub final_load_factor: f64,
     pub total_iterations: usize,
     pub total_cutbacks: usize,
@@ -733,31 +951,18 @@ pub fn build_sol106_linear_solver_kernel(
     thread_budget: usize,
 ) -> KernelResult<(MatrixStorage, Box<dyn LinearSolver>)> {
     let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
-    match solver.trim().to_ascii_lowercase().as_str() {
-        "faer_lu" | "lu" => {
-            let s = FaerLuSolver::new(FaerLuConfig {
-                deterministic,
-                thread_budget: eff_threads,
-                ..FaerLuConfig::default()
-            })?;
-            Ok((MatrixStorage::General, Box::new(s)))
-        }
-        "faer_llt" | "llt" => {
-            let s = FaerLltSolver::new(FaerLltConfig {
-                deterministic,
-                thread_budget: eff_threads,
-                ..FaerLltConfig::default()
-            })?;
-            Ok((MatrixStorage::SymmetricLower, Box::new(s)))
-        }
-        other => Err(DiagnosticError::new(
-            ErrorDomain::PLUGIN,
-            ErrorCode::INVALID_ARGUMENT,
-            format!(
-                "Unsupported SOL 106 linear solver '{other}' (expected 'faer_lu' or 'faer_llt')"
-            ),
-        )),
+    let choice = crate::LinearSolverChoice::from_plugin_id(
+        solver, 1e-10, 1000, 50, crate::PrecondChoice::Identity,
+    )?;
+    if !choice.is_direct() {
+        return Err(invalid_path("SOL 106 requires a direct linear solver"));
     }
+    let storage = if choice.requires_general_storage() {
+        MatrixStorage::General
+    } else {
+        MatrixStorage::SymmetricLower
+    };
+    Ok((storage, solvers().direct(choice.plugin_id(), SolverOptions::new(deterministic, eff_threads))?))
 }
 
 /// Pure-Rust incremental `SOL 106` driver executing Full/Modified Newton + Backtracking
@@ -768,9 +973,26 @@ pub fn run_sol106_incremental(
     thread_budget: usize,
     cancel: &CancellationToken,
 ) -> KernelResult<Sol106RunResult> {
+    run_sol106_bounded(case, cfg, thread_budget, cancel, DEFAULT_ANCHOR_BYTES, &mut None)
+}
+
+pub(crate) const DEFAULT_ANCHOR_BYTES: usize = 64 * 1024 * 1024;
+pub type RecoveryAnchor = NonlinearAnchor<FemMaterialState>;
+
+pub(crate) fn run_sol106_bounded(
+    case: &CaseIR,
+    cfg: &Sol106Config,
+    thread_budget: usize,
+    cancel: &CancellationToken,
+    anchor_bytes: usize,
+    recovery: &mut Option<RecoveryAnchor>,
+) -> KernelResult<Sol106RunResult> {
+    *recovery = None;
     // Inherit NASTRAN `NLPARM` controls when present on the active subcase / CaseIR and
     // the caller left `Sol106Config` at its default increment/iteration settings.
+    let path = analysis_path(case, cfg.subcase_id)?;
     let mut eff_cfg = cfg.clone();
+    eff_cfg.subcase_id = path.last().copied();
     let default_cfg = Sol106Config::default();
     let active_nlparm = resolve_active_nlparm(case, cfg.subcase_id);
     if let Some(nlp) = active_nlparm {
@@ -790,8 +1012,30 @@ pub fn run_sol106_incremental(
     let cfg = &eff_cfg;
 
     let eff_threads = effective_sol106_thread_budget(thread_budget, cfg.deterministic);
+    // Small-strain, pure linear-elastic, frictionless contact has a mathematically symmetric
+    // tangent `K_elastic + sum(eps_n * n ⊗ n)`. When the caller left SOL 106 at its default
+    // `"faer_lu"` alias (rather than forcing an explicit plugin ID like `"solver.faer_lu"`),
+    // dispatch to symmetric sparse Cholesky (`faer_llt`) for ~3x faster factorization.
+    let effective_solver = if cfg.solver == "faer_lu"
+        && !cfg.nlgeom
+        && !case.nlgeom
+        && !case.contact_pairs.is_empty()
+        && case.thermal_load_sets.is_empty()
+        && case
+            .contact_pairs
+            .iter()
+            .all(|cp| cp.friction_coeff == 0.0)
+        && case
+            .materials
+            .values()
+            .all(|m| m.model_plugin_id == plugin_materials::ELASTIC_PLUGIN_ID)
+    {
+        "faer_llt"
+    } else {
+        cfg.solver.as_str()
+    };
     let (storage, linear_solver) =
-        build_sol106_linear_solver_kernel(&cfg.solver, cfg.deterministic, eff_threads)?;
+        build_sol106_linear_solver_kernel(effective_solver, cfg.deterministic, eff_threads)?;
     let newton = build_newton_config_kernel(
         &cfg.method,
         cfg.rel_tol,
@@ -808,30 +1052,55 @@ pub fn run_sol106_incremental(
         growth_iter_threshold: cfg.growth_iter_threshold,
         max_cutbacks: cfg.max_cutbacks,
     };
-    let (model_version_hash, material_version) = compute_case_anchor_versions(case);
-    let driver = IncrementalNonlinearDriver::new(newton, cutback)?
-        .with_retention(AnchorRetentionPolicy {
-            max_anchors: cfg.max_anchors,
-            max_anchor_bytes: None,
-            retain_all_step_displacements: false,
+    let mut evaluator = FemNonlinearEvaluator::build_step(
+        case, path[0], storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom,
+    )?;
+    let mut initial_committed = evaluator.initial_committed_state()?;
+    let mut initial_u = vec![0.0; evaluator.num_dofs()];
+    let has_augmented_lagrange = case.contact_pairs.iter()
+        .any(|cp| cp.formulation == ContactFormulation::AugmentedLagrange);
+    if has_augmented_lagrange && path.len() > 1 {
+        return Err(invalid_path("Multi-step SOL 106 with augmented contact is unsupported"));
+    }
+
+    let mut prefix_iterations = 0;
+    let mut prefix_cutbacks = 0;
+    let mut prefix_factors = 0;
+    let mut prefix_ms = 0.0;
+    for &next in &path[1..] {
+        let previous = solvers().nonlinear(newton.clone(), cutback.clone())?
+            .with_retention(AnchorRetentionPolicy {
+                max_anchors: 0, max_anchor_bytes: Some(0), retain_all_step_displacements: false,
+            })
+            .run_incremental_with_anchors(
+                initial_committed, &initial_u, 0.0, &[1.0], &evaluator,
+                linear_solver.as_ref(), Some(cancel), None, None,
+            ).map_err(|failure| failure.error)?;
+        prefix_iterations += previous.total_iterations;
+        prefix_cutbacks += previous.total_cutbacks;
+        prefix_factors += previous.total_factorizations;
+        prefix_ms += previous.total_duration_ms;
+        let mut child = FemNonlinearEvaluator::build_step(
+            case, next, storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom,
+        )?;
+        initial_committed = previous.committed_state;
+        initial_u = child.follow(evaluator, previous.final_u, &initial_committed)?;
+        evaluator = child;
+    }
+    let (model_version_hash, material_version) = evaluator.anchor_versions();
+    let retention = AnchorRetentionPolicy {
+        max_anchors: cfg.max_anchors,
+        max_anchor_bytes: Some(anchor_bytes),
+        retain_all_step_displacements: false,
+    };
+    // Only fully augmented targets may enter the contact anchor ring.
+    let driver = solvers().nonlinear(newton, cutback)?
+        .with_retention(if has_augmented_lagrange {
+            AnchorRetentionPolicy { max_anchors: 0, ..retention }
+        } else {
+            retention
         })
         .with_compatibility(model_version_hash, material_version);
-
-    let evaluator = FemNonlinearEvaluator::build_with_nlgeom(
-        case,
-        cfg.subcase_id,
-        storage,
-        cfg.deterministic,
-        cfg.use_bbar,
-        cfg.nlgeom,
-    )?;
-    let initial_committed = evaluator.initial_committed_state()?;
-    let initial_u = vec![0.0; evaluator.num_dofs()];
-
-    let has_augmented_lagrange = case
-        .contact_pairs
-        .iter()
-        .any(|cp| cp.formulation == ContactFormulation::AugmentedLagrange);
 
     if !has_augmented_lagrange {
         let mut summaries = Vec::new();
@@ -868,7 +1137,10 @@ pub fn run_sol106_incremental(
                 None,
                 Some(&mut on_commit),
             )
-            .map_err(|failure| failure.error)?;
+            .map_err(|failure| {
+                *recovery = failure.last_valid_anchor;
+                failure.error.with_context_bool("recovery_anchor_available", recovery.is_some())
+            })?;
 
         let final_fields = evaluator.recover_fields(
             &inc_res.committed_state,
@@ -877,11 +1149,12 @@ pub fn run_sol106_incremental(
         )?;
 
         return Ok(Sol106RunResult {
+            executed_steps: path,
             final_load_factor: inc_res.final_load_factor,
-            total_iterations: inc_res.total_iterations,
-            total_cutbacks: inc_res.total_cutbacks,
-            total_factorizations: inc_res.total_factorizations,
-            total_duration_ms: inc_res.total_duration_ms,
+            total_iterations: prefix_iterations + inc_res.total_iterations,
+            total_cutbacks: prefix_cutbacks + inc_res.total_cutbacks,
+            total_factorizations: prefix_factors + inc_res.total_factorizations,
+            total_duration_ms: prefix_ms + inc_res.total_duration_ms,
             thread_budget: eff_threads,
             fields: final_fields,
             increments: summaries,
@@ -895,20 +1168,6 @@ pub fn run_sol106_incremental(
     // `λ_n <- max(0, λ_n - ε_n g_n)` are updated until `max(-g_n) <= al_penetration_tol`, then
     // committed atomically once both equilibrium and penetration tolerance converge!
     let t_start = std::time::Instant::now();
-    let al_tol = case
-        .contact_pairs
-        .iter()
-        .filter(|cp| cp.formulation == ContactFormulation::AugmentedLagrange)
-        .map(|cp| cp.al_penetration_tol)
-        .fold(f64::INFINITY, f64::min);
-    let al_max_augments = case
-        .contact_pairs
-        .iter()
-        .filter(|cp| cp.formulation == ContactFormulation::AugmentedLagrange)
-        .map(|cp| cp.al_max_augments)
-        .max()
-        .unwrap_or(25);
-
     let max_k_scale = case
         .contact_pairs
         .iter()
@@ -930,9 +1189,9 @@ pub fn run_sol106_incremental(
     let mut total_cutbacks = 0usize;
     let mut total_factorizations = 0usize;
     let mut summaries = Vec::new();
-    let mut anchors = Vec::new();
+    let mut anchors = plugin_solvers::nonlinear::AnchorRing::new(retention);
     let mut path_cursor = Vec::new();
-    let (model_hash_al, mat_ver_al) = compute_case_anchor_versions(case);
+    let (model_hash_al, mat_ver_al) = evaluator.anchor_versions();
 
     for (t_idx, &target_lambda) in cfg.load_targets.iter().enumerate() {
         let step_start_committed = current_committed.clone();
@@ -960,9 +1219,36 @@ pub fn run_sol106_incremental(
         let mut last_res_norm = 0.0_f64;
         let mut last_rel_res = 0.0_f64;
 
-        for aug_iter in 0..al_max_augments {
-            let max_pen = conv_state.contact.max_penetration(case, true);
-            if max_pen <= al_tol {
+        // Check the initial candidate AND the last allowed update before publication.
+        for aug_iter in 0.. {
+            let mut converged = true;
+            for (index, spec) in case.contact_pairs.iter().enumerate() {
+                if spec.formulation != ContactFormulation::AugmentedLagrange {
+                    continue;
+                }
+                let pair = &conv_state.contact.pairs[index];
+                let mut penetration = 0.0_f64;
+                for point in &pair.points {
+                    if !point.gap_n.is_finite() || !point.lambda_n.is_finite() || point.lambda_n < 0.0 {
+                        return Err(DiagnosticError::new(ErrorDomain::PLUGIN, ErrorCode::NUMERICAL_FAILURE,
+                            format!("Invalid contact state for pair {index}")));
+                    }
+                    penetration = penetration.max(-point.gap_n);
+                }
+                if penetration > spec.al_penetration_tol {
+                    if aug_iter >= spec.al_max_augments {
+                        return Err(DiagnosticError::new(
+                            ErrorDomain::PLUGIN, ErrorCode::NUMERICAL_FAILURE,
+                            format!("Augmented contact pair {index} did not converge after {aug_iter} updates: penetration {penetration:e} exceeds {:e}", spec.al_penetration_tol),
+                        ).with_context_usize("contact_pair", index)
+                         .with_context_usize("augments", aug_iter)
+                         .with_context_f64("penetration", penetration)
+                         .with_context_f64("tolerance", spec.al_penetration_tol));
+                    }
+                    converged = false;
+                }
+            }
+            if converged {
                 break;
             }
             // Uzawa update of λ_n on working_base (without prematurely committing plastic/slip history)
@@ -1037,9 +1323,6 @@ pub fn run_sol106_incremental(
                 current_committed.clone(),
                 bytes,
             ));
-            while anchors.len() > cfg.max_anchors {
-                anchors.remove(0);
-            }
         }
         inc_res.anchors.clear();
     }
@@ -1047,6 +1330,7 @@ pub fn run_sol106_incremental(
     let final_fields = evaluator.recover_fields(&current_committed, &current_u, current_lambda)?;
 
     Ok(Sol106RunResult {
+        executed_steps: path,
         final_load_factor: current_lambda,
         total_iterations,
         total_cutbacks,
@@ -1055,9 +1339,62 @@ pub fn run_sol106_incremental(
         thread_budget: eff_threads,
         fields: final_fields,
         increments: summaries,
-        anchors,
+        anchors: anchors.into_vec(),
         path_cursor,
     })
+}
+
+fn invalid_path(message: &str) -> DiagnosticError {
+    DiagnosticError::new(ErrorDomain::PLUGIN, ErrorCode::INVALID_ARGUMENT, message)
+}
+
+/// SOL 106 does not integrate thermal strain. Accept a temperature declaration
+/// only when explicit initial and final fields prove zero change at every node.
+fn validate_isothermal_step(
+    case: &CaseIR,
+    load_id: Option<u32>,
+    initial_id: Option<u32>,
+) -> KernelResult<()> {
+    if load_id.is_none() && initial_id.is_none() {
+        return Ok(());
+    }
+    let load = load_id.and_then(|id| case.thermal_load_sets.get(&id));
+    let initial = initial_id.and_then(|id| case.thermal_load_sets.get(&id));
+    if let (Some(end), Some(start)) = (load, initial) {
+        if start.shell_temp_gradients.is_empty()
+            && end.shell_temp_gradients.is_empty()
+            && (0..case.mesh.num_nodes()).all(|i| {
+                matches!((start.node_temp(NodeId(i)), end.node_temp(NodeId(i))),
+                    (Some(a), Some(b)) if a.is_finite() && a == b)
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid_path("SOL 106 requires complete, identical initial and applied temperature fields"))
+}
+
+fn analysis_path(case: &CaseIR, selected: Option<u32>) -> KernelResult<Vec<u32>> {
+    let AnalysisSequence::SequentialSteps(steps) = &case.analysis else {
+        return Ok(vec![resolve_nonlinear_load_case(case, selected)?.0]);
+    };
+    let mut cursor = selected.or_else(|| steps.last().map(|s| s.id));
+    let mut path = Vec::new();
+    while let Some(id) = cursor {
+        let step = steps.iter().find(|s| s.id == id)
+            .ok_or_else(|| invalid_path(&format!("Missing SOL 106 step {id}")))?;
+        if path.len() >= steps.len() {
+            return Err(invalid_path("Cycle in SOL 106 parent steps"));
+        }
+        validate_isothermal_step(case, step.temp_load_set_id, step.temp_init_set_id)?;
+        path.push(id);
+        cursor = step.parent_step_id;
+    }
+    if path.is_empty() || (selected.is_none() && path.len() != steps.len()) {
+        return Err(invalid_path("No unique SOL 106 step chain. Select a terminal step explicitly"));
+    }
+    path.reverse();
+    Ok(path)
 }
 
 fn resolve_active_nlparm(
@@ -1075,7 +1412,7 @@ fn resolve_active_nlparm(
             }
         }
     }
-    case.nlparms.values().next()
+    None
 }
 
 fn resolve_nonlinear_load_case(
@@ -1100,6 +1437,7 @@ fn resolve_nonlinear_load_case(
                     )
                 })?,
             };
+            validate_isothermal_step(case, lc.temp_load_set_id, lc.temp_init_set_id)?;
             Ok((lc.id, lc.load_set_id, lc.constraint_set_id))
         }
         AnalysisSequence::SequentialSteps(steps) => {

@@ -816,6 +816,10 @@ impl FaerLuSolver {
 }
 
 impl LinearSolver for FaerLuSolver {
+    fn symbolic_analyze_count(&self) -> Option<usize> {
+        Some(self.symbolic_analyze_count())
+    }
+
     fn descriptor(&self) -> PluginDescriptor {
         let mut desc = faer_lu_descriptor();
         desc.deterministic = self.config.deterministic || self.config.thread_budget <= 1;

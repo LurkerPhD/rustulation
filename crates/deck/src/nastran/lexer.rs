@@ -517,7 +517,7 @@ fn expand_lines(
                     "circular INCLUDE cycle detected",
                 ));
             }
-            let content = std::fs::read_to_string(&canon).map_err(|e| {
+            let content = crate::protocol::read_deck_text(&canon).map_err(|e| {
                 DeckError::include_error(
                     source_name,
                     line_no,

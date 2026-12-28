@@ -47,7 +47,7 @@ impl DeckImporter for AbaqusImporter {
         path: &std::path::Path,
         options: &ImportOptions,
     ) -> Result<(CaseIR, ImportReport), DeckError> {
-        let content = std::fs::read_to_string(path)?;
+        let content = crate::protocol::read_deck_text(path)?;
         let mut opts = options.clone();
         if opts.base_dir.is_none() {
             opts.base_dir = path.parent().map(std::path::Path::to_path_buf);
@@ -207,6 +207,7 @@ struct RawSurfaceInteraction {
 
 #[derive(Debug, Clone)]
 struct RawContactPair {
+    surface_to_surface: bool,
     slave_surface: String,
     master_surface: String,
     interaction: String,
@@ -754,6 +755,8 @@ fn build_abaqus_case_ir(
                     let fields = split_csv_fields(&dl.text);
                     if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
                         raw_contact_pairs.push(RawContactPair {
+                            surface_to_surface: block.param("TYPE")
+                                .is_some_and(|ty| ty.eq_ignore_ascii_case("SURFACE TO SURFACE")),
                             slave_surface: fields[0].to_string(),
                             master_surface: fields[1].to_string(),
                             interaction: interaction.clone(),
@@ -763,14 +766,22 @@ fn build_abaqus_case_ir(
                         added += 1;
                     }
                 }
-                report.record(
-                    ReportItem::exact(
+                let target = Some(format!("{interaction} ({added} pair(s))"));
+                let item = if block
+                    .param("TYPE")
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case("SURFACE TO SURFACE"))
+                {
+                    ReportItem::approximate(
                         "*CONTACT PAIR",
-                        Some(format!("{interaction} ({added} pair(s))")),
-                        "Node-to-surface contact pair",
+                        target,
+                        "Surface-to-surface pair mapped to node-to-surface contact",
+                        "Nodal contact, using reference tributary areas for LINEAR pressure and positive lumping on quadratic solid faces",
+                        "Interface traction distribution and displacement may differ",
                     )
-                    .with_source(block.file.clone(), Some(block.line)),
-                );
+                } else {
+                    ReportItem::exact("*CONTACT PAIR", target, "Node-to-surface contact pair")
+                };
+                report.record(item.with_source(block.file.clone(), Some(block.line)));
             }
             "*MATERIAL" => {
                 let name = block
@@ -2941,6 +2952,9 @@ fn build_abaqus_case_ir(
         // Resolve slave nodes from node surface, element-face surface, or NSET
         let s_key = rcp.slave_surface.to_ascii_uppercase();
         let mut slave_set: BTreeSet<NodeId> = BTreeSet::new();
+        let mut areas = BTreeMap::<NodeId, f64>::new();
+        let use_areas = rcp.surface_to_surface && inter.normal_penalty.is_some();
+        let mut visited = BTreeSet::new();
         if let Some(entries) = raw_node_surfaces.get(&s_key) {
             for entry in entries {
                 if let Ok(ext_nid) = entry.parse::<i64>() {
@@ -2969,6 +2983,19 @@ fn build_abaqus_case_ir(
                                 if let Some(local_face) = block.cell_type.canonical_faces().get(*face_idx) {
                                     for &loc in *local_face {
                                         slave_set.insert(conn[loc]);
+                                    }
+                                    if use_areas && visited.insert((eid, *face_idx)) {
+                                        let coords: Vec<_> = local_face.iter()
+                                            .map(|&loc| mesh.coords[conn[loc].0]).collect();
+                                        let section = &properties[&block.property_id].section;
+                                        let weights = crate::quality::contact_reference_areas(&coords, section)
+                                            .ok_or_else(|| DeckError::unsupported_physics_blocked(vec![
+                                                ReportItem::unsupported_physics("*CONTACT PAIR",
+                                                    format!("Cannot integrate reference area of slave element {ext_eid}")),
+                                            ]))?;
+                                        for (&loc, weight) in local_face.iter().zip(weights) {
+                                            *areas.entry(conn[loc]).or_default() += weight;
+                                        }
                                     }
                                 }
                                 break;
@@ -3002,7 +3029,14 @@ fn build_abaqus_case_ir(
             }
         }
 
+        if use_areas && areas.is_empty() {
+            return Err(DeckError::unsupported_physics_blocked(vec![
+                ReportItem::unsupported_physics("*CONTACT PAIR",
+                    "Surface pressure requires a slave element surface with a known area"),
+            ]));
+        }
         contact_pairs.push(ContactPairSpec {
+            slave_areas: areas.into_values().collect(),
             name: format!("{}_{}", inter.name, cp_idx + 1),
             slave_nodes: slave_set.into_iter().collect(),
             master: ContactSurfaceSpec::ElementFaces { faces: master_faces },

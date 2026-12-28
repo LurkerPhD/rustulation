@@ -32,15 +32,15 @@ use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
 use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
     AutoSpcPass, EigenConfig, EigenNormalization, EigenStats, EigenTarget, EigenWindow,
-    EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass, FaerLltConfig,
-    FaerLltSolver, FaerLuConfig, FaerLuSolver, Ic0PrecondPlugin, Ilu0PrecondPlugin,
-    JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver, KrystPcgConfig, KrystPcgSolver,
-    LagrangeConstraintPass, LocalFrameRotationPass, OxiblasMinresConfig, OxiblasMinresSolver,
-    PenaltyConstraintPass, ReorderingPass, ShiftInvertLanczosSolver, SpcEliminationPass,
+    EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass, SolverOptions, solvers,
+    Ic0PrecondPlugin, Ilu0PrecondPlugin,
+    JacobiPrecondPlugin,
+    LagrangeConstraintPass, LocalFrameRotationPass,
+    PenaltyConstraintPass, ReorderingPass, SOLVER_EIGEN_LANCZOS_ID, SpcEliminationPass,
     SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
 };
 use kits::algebra::{
-    IdentityPreconditioner, IterativeLinearSolver, NumericFactor, Preconditioner,
+    IdentityPreconditioner, LinearSolver, NumericFactor, Preconditioner,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,10 +89,31 @@ impl PrecondChoice {
     }
 }
 
+/// Resolved against the startup catalog. Never leak or intern caller-supplied strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct RegisteredSolverId(&'static str);
+
+impl<'de> Deserialize<'de> for RegisteredSolverId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        let descriptor = solvers().descriptor(&name).map_err(serde::de::Error::custom)?;
+        Ok(Self(&descriptor.id))
+    }
+}
+
 /// Linear solver selection for SOL 101 subcases.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "solver", rename_all = "snake_case")]
 pub enum LinearSolverChoice {
+    RegisteredDirect { id: RegisteredSolverId },
+    RegisteredIterative {
+        id: RegisteredSolverId,
+        tol: f64,
+        max_iters: usize,
+        restart: usize,
+        precond: PrecondChoice,
+    },
     FaerLlt,
     FaerLu,
     Pcg {
@@ -120,8 +141,48 @@ impl Default for LinearSolverChoice {
 }
 
 impl LinearSolverChoice {
+    /// Shared by workflow, SDK and MCP. Keep existing wire names for builtins.
+    pub fn from_plugin_id(
+        name: &str, tol: f64, max_iters: usize, restart: usize, precond: PrecondChoice,
+    ) -> KernelResult<Self> {
+        let name = name.trim();
+        let key = name.to_ascii_lowercase();
+        let canonical = match key.as_str() {
+            "faer_llt" | "llt" | "cholesky" | SOLVER_FAER_LLT_ID => SOLVER_FAER_LLT_ID,
+            "faer_lu" | "lu" | SOLVER_FAER_LU_ID => SOLVER_FAER_LU_ID,
+            "pcg" | "cg" | SOLVER_PCG_ID => SOLVER_PCG_ID,
+            "gmres" | SOLVER_GMRES_ID => SOLVER_GMRES_ID,
+            "minres" | SOLVER_MINRES_ID => SOLVER_MINRES_ID,
+            _ => name,
+        };
+        let id = RegisteredSolverId(&solvers().descriptor(canonical)?.id);
+        Ok(match (id.0, solvers().factory(canonical)?) {
+            (SOLVER_FAER_LLT_ID, plugin_solvers::SolverFactory::Direct(_)) => Self::FaerLlt,
+            (SOLVER_FAER_LU_ID, plugin_solvers::SolverFactory::Direct(_)) => Self::FaerLu,
+            (SOLVER_PCG_ID, plugin_solvers::SolverFactory::Iterative(_)) => Self::Pcg { tol, max_iters, precond },
+            (SOLVER_GMRES_ID, plugin_solvers::SolverFactory::Iterative(_)) => Self::Gmres { tol, max_iters, restart, precond },
+            (SOLVER_MINRES_ID, plugin_solvers::SolverFactory::Iterative(_)) => Self::Minres { tol, max_iters, precond },
+            (_, plugin_solvers::SolverFactory::Direct(_)) => Self::RegisteredDirect { id },
+            (_, plugin_solvers::SolverFactory::Iterative(_)) => Self::RegisteredIterative { id, tol, max_iters, restart, precond },
+            _ => return Err(control_error(control_error_code::INVALID_WORKFLOW,
+                format!("'{name}' is not a real linear solver"))),
+        })
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::FaerLu | Self::FaerLlt | Self::RegisteredDirect { .. })
+    }
+
+    pub fn requires_general_storage(&self) -> bool {
+        solvers().descriptor(self.plugin_id()).ok()
+            .and_then(|d| d.solver_capability.as_ref())
+            .is_some_and(|cap| cap.supported_storages.contains(&MatrixStorage::General)
+                && !cap.supported_storages.contains(&MatrixStorage::SymmetricLower))
+    }
+
     pub fn plugin_id(&self) -> &'static str {
         match self {
+            Self::RegisteredDirect { id } | Self::RegisteredIterative { id, .. } => id.0,
             Self::FaerLlt => SOLVER_FAER_LLT_ID,
             Self::FaerLu => SOLVER_FAER_LU_ID,
             Self::Pcg { .. } => SOLVER_PCG_ID,
@@ -132,7 +193,8 @@ impl LinearSolverChoice {
 
     pub fn precond_id(&self) -> Option<&'static str> {
         match self {
-            Self::FaerLlt | Self::FaerLu => None,
+            Self::FaerLlt | Self::FaerLu | Self::RegisteredDirect { .. } => None,
+            Self::RegisteredIterative { precond, .. } => Some(precond.plugin_id()),
             Self::Pcg { precond, .. }
             | Self::Gmres { precond, .. }
             | Self::Minres { precond, .. } => Some(precond.plugin_id()),
@@ -232,11 +294,14 @@ pub fn validate_subcase_solve_config(cfg: &SubcaseSolveConfig) -> KernelResult<(
         }
     }
 
+    match (solvers().factory(cfg.solver.plugin_id())?, cfg.solver.is_direct()) {
+        (plugin_solvers::SolverFactory::Direct(_), true)
+        | (plugin_solvers::SolverFactory::Iterative(_), false) => {}
+        _ => return Err(DiagnosticError::new(ErrorDomain::PLUGIN, ErrorCode::CAPABILITY_MISMATCH,
+            "Solver choice does not match the registered linear solver type")),
+    }
     // Account for automatic ExpandSymmetryPass before backends requiring General storage.
-    let effective_storage = if matches!(
-        cfg.solver,
-        LinearSolverChoice::FaerLu | LinearSolverChoice::Gmres { .. }
-    ) {
+    let effective_storage = if cfg.solver.requires_general_storage() {
         MatrixStorage::General
     } else {
         cfg.storage
@@ -312,11 +377,6 @@ pub struct SymbolicCacheKey {
     pub thread_budget: usize,
 }
 
-enum CachedSolverBackend {
-    Llt(Arc<FaerLltSolver>),
-    Lu(Arc<FaerLuSolver>),
-}
-
 pub(crate) struct CachedFactorization {
     pub(crate) factor: Arc<dyn NumericFactor>,
     pub(crate) reduced_matrix: CscMatrix,
@@ -335,7 +395,7 @@ pub(crate) struct CachedFactorization {
 /// - Complete eviction (`evict_all`) by `SnapshotTree` memory governance before spilling snapshots.
 #[derive(Default)]
 pub struct SolverCache {
-    backends: RwLock<HashMap<SymbolicCacheKey, CachedSolverBackend>>,
+    backends: RwLock<HashMap<SymbolicCacheKey, Arc<dyn LinearSolver>>>,
     factors: RwLock<HashMap<NumericCacheKey, Arc<CachedFactorization>>>,
     symbolic_hits: AtomicUsize,
     symbolic_misses: AtomicUsize,
@@ -442,6 +502,8 @@ pub struct SubcaseResult {
     pub reaction_field: FieldBuffer,
     /// Raw Gauss-point Cauchy stress buffer (`LocationKind::GaussPoint`, shape `[total_gp, 6]`).
     pub stress_gp_field: FieldBuffer,
+    /// Per-internal-element range in the actual flattened Gauss tuple stream.
+    pub gp_ranges: Arc<[std::ops::Range<usize>]>,
     /// Raw Gauss-point engineering strain buffer (`LocationKind::GaussPoint`, shape `[total_gp, 6]`).
     pub strain_gp_field: FieldBuffer,
     /// Element-center averaged Cauchy stress (`LocationKind::ElementCenter`, shape `[num_elems, 6]`).
@@ -783,10 +845,7 @@ fn solve_single_subcase(
         .map(|cs| cs.rows.iter().all(|r| r.kind == ConstraintRowKind::Support && r.terms.len() == 1))
         .unwrap_or(true);
     let can_use_rhs_only_fast_path = matches!(cfg.constraint_method, ConstraintMethod::Elimination)
-        && matches!(
-            cfg.solver,
-            LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu
-        )
+        && cfg.solver.is_direct()
         && is_pure_spc
         && !has_local_frames
         && !cfg.enable_auto_spc
@@ -1050,10 +1109,7 @@ fn solve_single_subcase(
             }
 
             // 4. Explicit ExpandSymmetryPass when backend requires General storage (§3.2).
-            let needs_general = matches!(
-                cfg.solver,
-                LinearSolverChoice::FaerLu | LinearSolverChoice::Gmres { .. }
-            );
+            let needs_general = cfg.solver.requires_general_storage();
             if needs_general && reduced.matrix.storage() != MatrixStorage::General {
                 let exp = Arc::new(ExpandSymmetryPass::new());
                 let (next, tok) = exp.forward(reduced)?;
@@ -1132,6 +1188,8 @@ fn solve_single_subcase(
         };
 
     cancel.check()?;
+
+    kits::algebra::verify_linear_backward_error(backward_error)?;
 
     // Physical-space internal force, Gauss-point stress/strain, and frame-consistent reaction recovery.
     // Constraints (C_s, C_m) live in nodal local CD coordinates (after LocalFrameRotationPass), so:
@@ -1301,6 +1359,7 @@ fn solve_single_subcase(
         von_mises_elem_field,
         max_von_mises,
         max_von_mises_ext_elem,
+        gp_ranges,
     ) = build_stress_and_strain_fields(case, &recovery)?;
 
     // Per-property-group smoothed nodal stresses (never crossing material/property boundaries!).
@@ -1349,6 +1408,7 @@ fn solve_single_subcase(
         reactions: Arc::from(reactions_vec),
         displacement_field,
         reaction_field,
+        gp_ranges,
         stress_gp_field,
         strain_gp_field,
         stress_elem_field,
@@ -1510,11 +1570,25 @@ pub fn verify_subcase_physics(
         }
     }
 
+    // Penalty is approximate. Give it a separate acceptance band (one
+    // per mille of the displacement scale) instead of the exact SPC gate.
+    if let ConstraintMethod::Penalty { alpha, .. } = cfg.constraint_method {
+        let limit = 1e-3 * u_inf.max(g_inf).max(1.0);
+        if max_constraint_residual > limit {
+            return Err(DiagnosticError::new(ErrorDomain::PLUGIN, ErrorCode::NUMERICAL_FAILURE,
+                format!("Penalty constraint residual {max_constraint_residual:e} exceeds {limit:e} for alpha={alpha:e}"))
+                .with_context_f64("max_constraint_residual", max_constraint_residual)
+                .with_context_f64("constraint_tol", limit)
+                .with_context_f64("alpha", alpha));
+        }
+    }
+
     let eq_tol = match cfg.solver {
-        LinearSolverChoice::Pcg { tol, .. }
+        LinearSolverChoice::RegisteredIterative { tol, .. }
+        | LinearSolverChoice::Pcg { tol, .. }
         | LinearSolverChoice::Gmres { tol, .. }
         | LinearSolverChoice::Minres { tol, .. } => (1e3 * tol).max(1e-3),
-        LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu => 1e-3,
+        LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu | LinearSolverChoice::RegisteredDirect { .. } => 1e-3,
     };
     if !equilibrium_with_mpc.force_error.is_finite()
         || !equilibrium_with_mpc.moment_error.is_finite()
@@ -1555,159 +1629,51 @@ pub(crate) fn solve_reduced_system(
     if reduced.active_dof_count == 0 {
         return Ok((0.0, false, None));
     }
-    match cfg.solver {
-        LinearSolverChoice::FaerLlt => {
-            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
-            let solver = get_or_create_llt_solver(cache, sym_key, deterministic, thread_budget)?;
-            let before_analyze = solver.symbolic_analyze_count();
-            let sym = solver.analyze_typed(&reduced.matrix.pattern(), case_versions.pattern)?;
-            let after_analyze = solver.symbolic_analyze_count();
-            let sym_reused = after_analyze == before_analyze;
-            if sym_reused {
-                cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
-            } else {
-                cache.symbolic_misses.fetch_add(1, Ordering::AcqRel);
+    let mut options = SolverOptions::new(deterministic, thread_budget);
+    let id = cfg.solver.plugin_id();
+    cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
+    let factor = match cfg.solver {
+        LinearSolverChoice::FaerLlt | LinearSolverChoice::FaerLu | LinearSolverChoice::RegisteredDirect { .. } => {
+            let cached = cache.backends.read().ok().and_then(|map| map.get(sym_key).cloned());
+            let solver = match cached {
+                Some(instance) => instance,
+                None => {
+                    let instance: Arc<dyn LinearSolver> = solvers().direct(id, options)?.into();
+                    if let Ok(mut map) = cache.backends.write() {
+                        map.insert(sym_key.clone(), instance.clone());
+                    }
+                    instance
+                }
+            };
+            let before = solver.symbolic_analyze_count();
+            let symbolic = solver.analyze(&reduced.matrix.pattern(), case_versions.pattern)?;
+            let reused = before.is_some() && before == solver.symbolic_analyze_count();
+            let counter = if reused { &cache.symbolic_hits } else { &cache.symbolic_misses };
+            counter.fetch_add(1, Ordering::AcqRel);
+            let factor = solver.factorize(symbolic.as_ref(), &reduced.matrix, case_versions.numeric)?;
+            factor.solve(&reduced.rhs, u_out)?;
+            Some((reused, Arc::from(factor)))
+        }
+        LinearSolverChoice::RegisteredIterative { tol, precond, max_iters, .. }
+        | LinearSolverChoice::Pcg { tol, max_iters, precond }
+        | LinearSolverChoice::Gmres { tol, max_iters, precond, .. }
+        | LinearSolverChoice::Minres { tol, max_iters, precond } => {
+            if let LinearSolverChoice::Gmres { restart, .. } | LinearSolverChoice::RegisteredIterative { restart, .. } = cfg.solver {
+                options.restart = restart;
             }
-            let fac = solver.factorize_typed(&sym, &reduced.matrix, case_versions.numeric)?;
-            let stats = fac.solve_with_stats(&reduced.rhs, u_out)?;
-            let fac_arc: Arc<dyn NumericFactor> = Arc::new(fac);
-            Ok((stats.backward_error, sym_reused, Some(fac_arc)))
+            let solver = solvers().iterative(id, options)?;
+            let pc = build_preconditioner(precond, &reduced.matrix)?;
+            solver.solve_assembled(&reduced.matrix, pc.map(Arc::from), &reduced.rhs, u_out, tol, max_iters)?
+                .require_convergence(tol)?;
+            None
         }
-        LinearSolverChoice::FaerLu => {
-            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
-            let solver = get_or_create_lu_solver(cache, sym_key, deterministic, thread_budget)?;
-            let before_analyze = solver.symbolic_analyze_count();
-            let sym = solver.analyze_typed(&reduced.matrix.pattern(), case_versions.pattern)?;
-            let after_analyze = solver.symbolic_analyze_count();
-            let sym_reused = after_analyze == before_analyze;
-            if sym_reused {
-                cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);
-            } else {
-                cache.symbolic_misses.fetch_add(1, Ordering::AcqRel);
-            }
-            let fac = solver.factorize_typed(&sym, &reduced.matrix, case_versions.numeric)?;
-            let stats = fac.solve_with_stats(&reduced.rhs, u_out)?;
-            let fac_arc: Arc<dyn NumericFactor> = Arc::new(fac);
-            Ok((stats.backward_error, sym_reused, Some(fac_arc)))
-        }
-        LinearSolverChoice::Pcg {
-            tol,
-            max_iters,
-            precond,
-        } => {
-            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
-            let solver = KrystPcgSolver::new(KrystPcgConfig { deterministic });
-            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
-            solver.solve(
-                &reduced.matrix,
-                precond_box.as_deref(),
-                &reduced.rhs,
-                u_out,
-                tol,
-                max_iters,
-            )?;
-            let berr = kits::variational::linear_backward_error(
-                &reduced.matrix,
-                u_out,
-                &reduced.rhs,
-            )?;
-            Ok((berr, false, None))
-        }
-        LinearSolverChoice::Gmres {
-            tol,
-            max_iters,
-            restart,
-            precond,
-        } => {
-            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
-            let solver = KrystGmresSolver::try_new(KrystGmresConfig {
-                restart,
-                deterministic,
-            })?;
-            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
-            solver.solve(
-                &reduced.matrix,
-                precond_box.as_deref(),
-                &reduced.rhs,
-                u_out,
-                tol,
-                max_iters,
-            )?;
-            let berr = kits::variational::linear_backward_error(
-                &reduced.matrix,
-                u_out,
-                &reduced.rhs,
-            )?;
-            Ok((berr, false, None))
-        }
-        LinearSolverChoice::Minres {
-            tol,
-            max_iters,
-            precond,
-        } => {
-            cache.numeric_misses.fetch_add(1, Ordering::AcqRel);
-            let solver = OxiblasMinresSolver::try_new(OxiblasMinresConfig::default())?;
-            let precond_box = build_preconditioner(precond, &reduced.matrix)?;
-            solver.solve(
-                &reduced.matrix,
-                precond_box.as_deref(),
-                &reduced.rhs,
-                u_out,
-                tol,
-                max_iters,
-            )?;
-            let berr = kits::variational::linear_backward_error(
-                &reduced.matrix,
-                u_out,
-                &reduced.rhs,
-            )?;
-            Ok((berr, false, None))
-        }
-    }
-}
-
-fn get_or_create_llt_solver(
-    cache: &SolverCache,
-    key: &SymbolicCacheKey,
-    deterministic: bool,
-    thread_budget: usize,
-) -> KernelResult<Arc<FaerLltSolver>> {
-    if let Ok(map) = cache.backends.read() {
-        if let Some(CachedSolverBackend::Llt(s)) = map.get(key) {
-            return Ok(Arc::clone(s));
-        }
-    }
-    let solver = Arc::new(FaerLltSolver::new(FaerLltConfig {
-        deterministic,
-        thread_budget,
-        ..Default::default()
-    })?);
-    if let Ok(mut map) = cache.backends.write() {
-        map.insert(key.clone(), CachedSolverBackend::Llt(Arc::clone(&solver)));
-    }
-    Ok(solver)
-}
-
-fn get_or_create_lu_solver(
-    cache: &SolverCache,
-    key: &SymbolicCacheKey,
-    deterministic: bool,
-    thread_budget: usize,
-) -> KernelResult<Arc<FaerLuSolver>> {
-    if let Ok(map) = cache.backends.read() {
-        if let Some(CachedSolverBackend::Lu(s)) = map.get(key) {
-            return Ok(Arc::clone(s));
-        }
-    }
-    let solver = Arc::new(FaerLuSolver::new(FaerLuConfig {
-        deterministic,
-        thread_budget,
-        ..Default::default()
-    })?);
-    if let Ok(mut map) = cache.backends.write() {
-        map.insert(key.clone(), CachedSolverBackend::Lu(Arc::clone(&solver)));
-    }
-    Ok(solver)
+    };
+    let error = kits::variational::linear_backward_error(&reduced.matrix, u_out, &reduced.rhs)?;
+    kits::algebra::verify_linear_backward_error(error)?;
+    Ok(match factor {
+        Some((reused, factor)) => (error, reused, Some(factor)),
+        None => (error, false, None),
+    })
 }
 
 fn build_preconditioner(
@@ -1867,12 +1833,13 @@ pub(crate) fn build_nodal_vector_field(
 pub(crate) fn build_stress_and_strain_fields(
     case: &CaseIR,
     recovery: &plugin_fem::InternalForceRecovery,
-) -> KernelResult<(FieldBuffer, FieldBuffer, FieldBuffer, FieldBuffer, f64, Option<i64>)> {
+) -> KernelResult<(FieldBuffer, FieldBuffer, FieldBuffer, FieldBuffer, f64, Option<i64>, Arc<[std::ops::Range<usize>]>)> {
     let total_gp: usize = recovery.blocks.iter().map(|b| b.stresses.len()).sum();
     let total_elems: usize = case.mesh.num_elements();
 
     let mut gp_stress_flat = Vec::with_capacity(total_gp * 6);
     let mut gp_strain_flat = Vec::with_capacity(total_gp * 6);
+    let mut gp_ranges = vec![0..0; total_elems];
     let mut elem_stress_flat = Vec::with_capacity(total_elems * 6);
     let mut elem_vm_flat = Vec::with_capacity(total_elems);
 
@@ -1880,6 +1847,24 @@ pub(crate) fn build_stress_and_strain_fields(
     let mut max_vm_ext_elem = None;
 
     for blk in &recovery.blocks {
+        let start = gp_stress_flat.len() / 6;
+        let count = blk.gauss_points_per_elem;
+        if blk.elem_ids.len().checked_mul(count) != Some(blk.stresses.len())
+            || blk.strains.len() != blk.stresses.len()
+        {
+            return Err(domain_error(DOMAIN_VARIATIONAL, DomainErrorCode::InvalidTopology,
+                "Inconsistent element and Gauss field lengths"));
+        }
+        for (local, elem) in blk.elem_ids.iter().enumerate() {
+            let range = gp_ranges.get_mut(elem.0).ok_or_else(|| domain_error(
+                DOMAIN_VARIATIONAL, DomainErrorCode::InvalidTopology, "Invalid recovered element ID"))?;
+            if range.start != range.end {
+                return Err(domain_error(DOMAIN_VARIATIONAL, DomainErrorCode::InvalidTopology,
+                    "Duplicate recovered element ID"));
+            }
+            let offset = start + local * count;
+            *range = offset..offset + count;
+        }
         for s in &blk.stresses {
             gp_stress_flat.extend_from_slice(&s.0);
         }
@@ -1941,6 +1926,7 @@ pub(crate) fn build_stress_and_strain_fields(
         vm_elem,
         max_vm.max(0.0),
         max_vm_ext_elem,
+        gp_ranges.into(),
     ))
 }
 
@@ -2869,8 +2855,8 @@ pub fn run_sol103(
         eigen_cfg.deterministic = deterministic;
         eigen_cfg.thread_budget = eff_threads;
 
-        let solver = ShiftInvertLanczosSolver::new();
-        let sol = solver.solve_modes(&reduced_k.matrix, &reduced_m, &eigen_cfg)?;
+        let solver = solvers().eigen(SOLVER_EIGEN_LANCZOS_ID)?;
+        let sol = solver.solve(&reduced_k.matrix, &reduced_m, &eigen_cfg)?;
 
         let mut recovered_modes = Vec::with_capacity(sol.modes.len());
         for (idx, m) in sol.modes.into_iter().enumerate() {
@@ -3173,19 +3159,19 @@ pub fn run_sol105(
         eigen_cfg.deterministic = deterministic;
         eigen_cfg.thread_budget = eff_threads;
 
-        let solver = ShiftInvertLanczosSolver::new();
+        let solver = solvers().eigen(SOLVER_EIGEN_LANCZOS_ID)?;
         let prefer_positive = v1.map_or(true, |lo| lo >= 0.0)
             && v2.map_or(true, |hi| hi > 0.0)
             && config.shift.map_or(true, |s| s >= 0.0);
         let sol = if prefer_positive {
             let mut pos_cfg = eigen_cfg.clone().with_target(EigenTarget::SmallestPositive);
             pos_cfg.require_convergence = false;
-            match solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &pos_cfg) {
+            match solver.solve(&reduced_k.matrix, &reduced_kg, &pos_cfg) {
                 Ok(pos_sol) if !pos_sol.modes.is_empty() && pos_sol.stats.converged => pos_sol,
-                _ => solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?,
+                _ => solver.solve(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?,
             }
         } else {
-            solver.solve_buckling(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?
+            solver.solve(&reduced_k.matrix, &reduced_kg, &eigen_cfg)?
         };
 
         let mut recovered_modes = Vec::with_capacity(sol.modes.len());

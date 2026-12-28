@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use kits::variational::{
     AnalysisSequence, CaseIR, CellType, ConstraintRowKind, DofKind, ElemId, FrameId, FrameKind,
-    MaterialId, NodeId, PropertyId, SectionSpec, Solid3DFormulation, StepInheritance,
+    MaterialId, NodeId, PropertyId, Quad4Formulation, SectionSpec, Solid3DFormulation, StepInheritance,
 };
 
 use crate::error::DeckError;
@@ -28,6 +28,7 @@ impl DeckExporter for AbaqusExporter {
         options: &ExportOptions,
     ) -> Result<(String, ExportReport), DeckError> {
         case.validate()?;
+        crate::protocol::check_quad8_export(case)?;
         let mut out = String::new();
         let mut report = ExportReport::new(DeckFormat::AbaqusInp);
 
@@ -82,6 +83,13 @@ impl DeckExporter for AbaqusExporter {
 
         for block in &case.mesh.blocks {
             let pspec = &case.properties[&block.property_id];
+            if block.cell_type == CellType::Quad4 && pspec.section.is_shell()
+                && matches!(block.quad4_formulation, Quad4Formulation::Mitc4Plus2017 | Quad4Formulation::Qm6Rbf)
+            {
+                return Err(DeckError::unsupported_physics_blocked(vec![
+                    ReportItem::unsupported_physics("QUAD4TYP", "INP cannot preserve this CaseIR-only Quad4 shell formulation"),
+                ]));
+            }
             let elset_name = sanitize_abaqus_name(&pspec.name, "ELSET", block.property_id.0);
             prop_elset_name.insert(block.property_id, elset_name.clone());
 

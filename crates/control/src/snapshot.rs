@@ -81,6 +81,8 @@ pub struct SnapshotNode {
     pub solve_configs: BTreeMap<u32, SubcaseSolveConfig>,
     pub field_buffers: Vec<FieldBuffer>,
     pub last_result: Option<Arc<Sol101RunResult>>,
+    /// Non-static result identity. Typed payload lives in the snapshot StateBag.
+    pub other_result: Option<(u64, &'static str)>,
     pub tags: BTreeMap<String, String>,
     /// Extensible domain-agnostic artifact bag (§8.1 #1) synchronized with standard slots
     /// such as `"model.mesh"` (`MeshArtifact(Arc<MeshIR>)`) and open to custom FDM/FVM/MPM artifacts.
@@ -150,6 +152,20 @@ pub struct SnapshotTree {
 }
 
 impl SnapshotTree {
+    // Stage only metadata. Mesh, field payloads, results and artifacts remain Arc-shared.
+    // Governance may evict several nodes, so saving just the current node is insufficient.
+    fn staged(&self) -> Self {
+        Self {
+            next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
+            nodes: self.nodes.clone(),
+            insertion_order: self.insertion_order.clone(),
+            current: self.current,
+            default_retention: self.default_retention,
+            checkpoint_store: self.checkpoint_store.clone(),
+            memory_limit_bytes_override: self.memory_limit_bytes_override,
+        }
+    }
+
     /// Creates a new `SnapshotTree` rooted at `base_case` (pinned by default as base anchor).
     pub fn new(
         base_case: CaseIR,
@@ -177,6 +193,7 @@ impl SnapshotTree {
             solve_configs: BTreeMap::new(),
             field_buffers: Vec::new(),
             last_result: None,
+            other_result: None,
             tags: BTreeMap::new(),
             state_bag,
         };
@@ -320,6 +337,15 @@ impl SnapshotTree {
             SLOT_MODEL_MESH,
             Arc::new(MeshArtifact::new(Arc::clone(&case.mesh))),
         );
+        let parent = &self.nodes[&parent_id];
+        let other_result = if parent.versions == versions && last_result.is_none() {
+            parent.other_result
+        } else {
+            if let Some((_, slot)) = parent.other_result {
+                state_bag.remove(slot);
+            }
+            None
+        };
         let id = SnapshotId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let eff_retention = retention.unwrap_or(self.default_retention);
         let node = SnapshotNode {
@@ -336,6 +362,7 @@ impl SnapshotTree {
             solve_configs,
             field_buffers,
             last_result,
+            other_result,
             tags: BTreeMap::new(),
             state_bag,
         };
@@ -649,6 +676,7 @@ impl SnapshotTree {
             node.case = None;
             node.field_buffers.clear();
             node.last_result = None;
+            node.other_result = None;
             node.state_bag.clear();
             node.state = SnapshotStorageState::SpilledToDisk {
                 checkpoint_id: node.id,
@@ -657,6 +685,7 @@ impl SnapshotTree {
             node.case = None;
             node.field_buffers.clear();
             node.last_result = None;
+            node.other_result = None;
             node.state_bag.clear();
             node.state = SnapshotStorageState::Evicted;
         }
@@ -816,7 +845,7 @@ impl EventSink for TeeEventSink {
     }
 }
 
-/// Summary of the most recent failed or rejected SOL 101 solve attempt on a `ControlSession`.
+/// Summary of the most recent failed or rejected solve attempt on a `ControlSession`.
 ///
 /// Stored for diagnostics without mutating the active snapshot's accepted `solve_configs` or
 /// `last_result`.
@@ -844,6 +873,7 @@ pub struct ControlSession {
     control_event_seq: AtomicU64,
     next_attempt_id: AtomicU64,
     last_failed_attempt: Option<FailedAttemptSummary>,
+    pub(crate) recovery_anchor: Option<crate::sol106::RecoveryAnchor>,
 }
 
 impl ControlSession {
@@ -871,10 +901,11 @@ impl ControlSession {
             control_event_seq: AtomicU64::new(1),
             next_attempt_id: AtomicU64::new(1),
             last_failed_attempt: None,
+            recovery_anchor: None,
         })
     }
 
-    /// Returns the most recent failed or rejected SOL 101 solve attempt, if any.
+    /// Returns the most recent failed or rejected solve attempt, if any.
     pub fn last_failed_attempt(&self) -> Option<&FailedAttemptSummary> {
         self.last_failed_attempt.as_ref()
     }
@@ -894,7 +925,7 @@ impl ControlSession {
         self.event_sink.as_deref()
     }
 
-    /// Records a failed or rejected SOL 101 solve attempt WITHOUT mutating active snapshot
+    /// Records a failed or rejected solve attempt WITHOUT mutating active snapshot
     /// `solve_configs` or accepted `last_result` (P0-2 transactional isolation).
     pub fn record_failed_attempt(
         &mut self,
@@ -911,6 +942,73 @@ impl ControlSession {
             error_code: err.code.as_str().to_string(),
             error_message: err.message.clone(),
         });
+    }
+
+    /// Validate and persist the candidate before changing any observable session state.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_snapshot(
+        &mut self,
+        mut candidate: SnapshotTree,
+        actor: &str,
+        kind: &str,
+        summary: &str,
+        metrics: &serde_json::Value,
+        payload: &serde_json::Value,
+        mutation: Option<(&str, &serde_json::Value, &serde_json::Value)>,
+    ) -> KernelResult<()> {
+        candidate.enforce_governance(&self.budget, &self.solver_cache)?;
+        if let Some(store) = &self.sqlite_store {
+            let node = candidate.current();
+            let key = self.db_snapshot_id(node.id);
+            let parent = node.parent_id.map(|p| self.db_snapshot_id(p));
+            store.transaction(|tx| {
+                tx.record_snapshot(&self.session_id, &key, parent.as_deref(),
+                    &node.message, &json!(node.versions), node.pinned, metrics)?;
+                if let Some((target, change, preview)) = mutation {
+                    tx.record_mutation(&self.session_id, target, change, preview,
+                        parent.as_deref(), Some(&key))?;
+                }
+                tx.record_interaction(&self.session_id, actor, kind, summary, payload, Some(&key))?;
+                Ok(())
+            })?;
+        }
+        self.tree = candidate;
+        Ok(())
+    }
+
+    fn execute_nonstatic_attempt(
+        &mut self,
+        spec: &crate::workflow::WorkflowSpec,
+        mut state: StateBag,
+        cancel: &CancellationToken,
+        subcases: &[u32],
+    ) -> KernelResult<crate::workflow::WorkflowRunReport> {
+        let attempt_id = self.allocate_attempt_id();
+        state.insert(crate::sol_ops::SLOT_NONSTATIC_ATTEMPT_ID, Arc::new(AttemptIdArtifact {
+            attempt_id, start_instant: std::time::Instant::now(),
+        }));
+        PortableExecutor::new().execute_on_session_with_state(self, spec, state, None, Some(cancel))
+            .inspect_err(|err| {
+                self.record_failed_attempt(attempt_id, subcases.to_vec(), BTreeMap::new(), err);
+            })
+    }
+
+    pub(crate) fn commit_artifact(
+        &mut self, attempt_id: Option<u64>, slot: &'static str, artifact: Arc<dyn StateArtifact>, metrics: &mut serde_json::Value,
+    ) -> KernelResult<()> {
+        let id = attempt_id.unwrap_or_else(|| self.allocate_attempt_id());
+        let mut staged = self.tree.staged();
+        let node = staged.get_mut(staged.current_id()).expect("active snapshot");
+        if let Some((_, previous)) = node.other_result {
+            node.state_bag.remove(previous);
+        }
+        node.last_result = None;
+        node.field_buffers.clear();
+        node.other_result = Some((id, slot));
+        node.state_bag.insert_dyn(slot, artifact);
+        metrics["attempt_id"] = json!(id);
+        self.publish_snapshot(staged, "solver", slot, &format!("Solved {slot} attempt #{id}"),
+            metrics, metrics, None)
     }
 
     /// Atomically commits a verified `Sol101RunResult` onto the active snapshot with monotonic
@@ -933,19 +1031,19 @@ impl ControlSession {
             all_bufs.extend(sc.field_buffers());
         }
         let res_arc = Arc::new(result);
-        if let Some(n) = self.tree.get_mut(cur_id) {
-            for (&sc_id, cfg) in &res_arc.effective_configs {
-                n.solve_configs.insert(sc_id, cfg.clone());
-            }
-            n.field_buffers = all_bufs;
-            n.last_result = Some(Arc::clone(&res_arc));
+        let mut staged = self.tree.staged();
+        let node = staged.get_mut(cur_id).expect("resident active snapshot");
+        if let Some((_, slot)) = node.other_result.take() {
+            node.state_bag.remove(slot);
         }
-
-        self.tree
-            .enforce_governance(&self.budget, &self.solver_cache)?;
-
+        node.solve_configs.extend(res_arc.effective_configs.clone());
+        node.field_buffers = all_bufs;
+        node.last_result = Some(Arc::clone(&res_arc));
         let metrics = summarize_sol101_metrics(&res_arc);
-        self.record_snapshot_in_sqlite(cur_id, metrics.clone())?;
+        self.publish_snapshot(staged, "solver", "solve_sol101", &format!(
+            "Solved SOL 101 on snapshot #{} attempt #{} ({} subcase(s), {:.2} ms)",
+            cur_id.0, attempt_id, res_arc.subcases.len(), res_arc.elapsed_ms,
+        ), &metrics, &metrics, None)?;
         self.emit_control_event(
             "solve_sol101",
             json!({
@@ -955,18 +1053,6 @@ impl ControlSession {
                 "metrics": metrics,
             }),
         );
-        self.record_interaction(
-            "solver",
-            "solve_sol101",
-            &format!(
-                "Solved SOL 101 on snapshot #{} attempt #{} ({} subcase(s), {:.2} ms)",
-                cur_id.0,
-                attempt_id,
-                res_arc.subcases.len(),
-                res_arc.elapsed_ms
-            ),
-            metrics,
-        )?;
         Ok(res_arc)
     }
 
@@ -1252,7 +1338,11 @@ impl ControlSession {
 
     /// Returns deduplicated memory usage across `SnapshotTree` and `SolverCache`.
     pub fn memory_usage(&self) -> MemoryUsageReport {
-        self.tree.memory_usage(&self.solver_cache)
+        let mut report = self.tree.memory_usage(&self.solver_cache);
+        if let Some(anchor) = &self.recovery_anchor {
+            report.total_bytes = report.total_bytes.saturating_add(anchor.estimated_bytes);
+        }
+        report
     }
 
     /// Manually triggers memory governance enforcement.
@@ -1268,7 +1358,8 @@ impl ControlSession {
         let cur_node = self.tree.get(cur_id).expect("resident").clone();
         let case = cur_node.case.expect("resident has CaseIR");
         let msg = message.into();
-        let new_id = self.tree.commit_child(
+        let mut staged = self.tree.staged();
+        let new_id = staged.commit_child(
             cur_id,
             cur_node.branch_id.clone(),
             cur_node.versions,
@@ -1279,26 +1370,22 @@ impl ControlSession {
             cur_node.last_result.clone(),
             None,
         )?;
-        self.tree.current = new_id;
-        self.tree
-            .enforce_governance(&self.budget, &self.solver_cache)?;
-
+        staged.current = new_id;
         let metrics = cur_node
             .last_result
             .as_deref()
             .map(summarize_sol101_metrics)
             .unwrap_or_else(|| json!({}));
-        self.record_snapshot_in_sqlite(new_id, metrics)?;
-        self.record_interaction(
+        self.publish_snapshot(staged,
             "control",
             "snapshot",
             &format!("Committed snapshot #{}: {}", new_id.0, msg),
-            json!({
+            &metrics, &json!({
                 "parent_snapshot_id": cur_id.0,
                 "snapshot_id": new_id.0,
                 "branch_id": cur_node.branch_id,
                 "message": msg,
-            }),
+            }), None,
         )?;
         Ok(new_id)
     }
@@ -1312,34 +1399,30 @@ impl ControlSession {
     ) -> KernelResult<SnapshotId> {
         let branch = branch_id.into();
         let msg = message.into();
-        let id = self.tree.fork(snapshot_id, branch.clone(), msg.clone())?;
-        if let Some(case) = self.tree.current().case.clone() {
-            self.registry.sync_from_case(&case);
-        }
-        self.tree
-            .enforce_governance(&self.budget, &self.solver_cache)?;
-
-        let metrics = self
-            .tree
+        let mut staged = self.tree.staged();
+        let id = staged.fork(snapshot_id, branch.clone(), msg.clone())?;
+        let metrics = staged
             .get(id)
             .and_then(|n| n.last_result.as_deref())
             .map(summarize_sol101_metrics)
             .unwrap_or_else(|| json!({}));
-        self.record_snapshot_in_sqlite(id, metrics)?;
-        self.record_interaction(
+        self.publish_snapshot(staged,
             "control",
             "fork",
             &format!(
                 "Forked snapshot #{} from #{} on branch '{}': {}",
                 id.0, snapshot_id.0, branch, msg
             ),
-            json!({
+            &metrics, &json!({
                 "parent_snapshot_id": snapshot_id.0,
                 "snapshot_id": id.0,
                 "branch_id": branch,
                 "message": msg,
-            }),
+            }), None,
         )?;
+        if let Some(case) = self.tree.current().case.clone() {
+            self.registry.sync_from_case(&case);
+        }
         Ok(id)
     }
 
@@ -1417,57 +1500,23 @@ impl ControlSession {
         let branch = branch_override.unwrap_or(base_node.branch_id);
         let msg = message.into();
         let new_case_arc = Arc::new(new_case);
-        let new_id = self.tree.commit_child(
-            base_snapshot,
-            branch.clone(),
-            new_versions,
-            msg.clone(),
-            Arc::clone(&new_case_arc),
-            new_configs,
-            base_node.field_buffers,
-            None,
-            None,
+        let mut staged = self.tree.staged();
+        let new_id = staged.commit_child(
+            base_snapshot, branch.clone(), new_versions, msg.clone(),
+            Arc::clone(&new_case_arc), new_configs, Vec::new(), None, None,
         )?;
-        self.tree.current = new_id;
+        staged.current = new_id;
+        let target = format_mutation_target(&mutation);
+        let change = json!(mutation);
+        let diff = json!(preview);
+        self.publish_snapshot(staged, "control", "apply_mutation",
+            &format!("Applied mutation on '{target}' (#{} -> #{}): {msg}", base_snapshot.0, new_id.0),
+            &json!({}), &json!({
+                "target": target, "message": msg, "branch_id": branch,
+                "before_snapshot_id": base_snapshot.0, "after_snapshot_id": new_id.0,
+                "mutation": change, "preview": diff,
+            }), Some((&target, &change, &diff)))?;
         self.registry.sync_from_case(&new_case_arc);
-        self.tree
-            .enforce_governance(&self.budget, &self.solver_cache)?;
-
-        if let Some(store) = &self.sqlite_store {
-            let before_key = self.db_snapshot_id(base_snapshot);
-            let after_key = self.db_snapshot_id(new_id);
-            let target_desc = format_mutation_target(&mutation);
-            let mut_json = serde_json::to_value(&mutation).unwrap_or_else(|_| json!({}));
-            let prev_json = serde_json::to_value(&preview).unwrap_or_else(|_| json!({}));
-            self.record_snapshot_in_sqlite(new_id, json!({}))?;
-            store.record_mutation(
-                &self.session_id,
-                &target_desc,
-                &mut_json,
-                &prev_json,
-                Some(&before_key),
-                Some(&after_key),
-            )?;
-            store.record_interaction(
-                &self.session_id,
-                "control",
-                "apply_mutation",
-                &format!(
-                    "Applied mutation on '{}' (#{} -> #{}): {}",
-                    target_desc, base_snapshot.0, new_id.0, msg
-                ),
-                &json!({
-                    "target": target_desc,
-                    "message": msg,
-                    "branch_id": branch,
-                    "before_snapshot_id": base_snapshot.0,
-                    "after_snapshot_id": new_id.0,
-                    "mutation": mut_json,
-                    "preview": prev_json,
-                }),
-                Some(&after_key),
-            )?;
-        }
 
         Ok((new_id, preview))
     }
@@ -1505,9 +1554,9 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol103.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
@@ -1539,15 +1588,29 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol105.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
                 "SOL 105 workflow did not produce a Sol105RunResult",
             )
         })
+    }
+
+    /// Last retained converged state of a failed standard SOL 106 increment.
+    pub fn last_sol106_recovery_anchor(&self) -> Option<&crate::sol106::RecoveryAnchor> {
+        self.recovery_anchor.as_ref()
+    }
+
+    pub(crate) fn anchor_budget(&self) -> usize {
+        let limit = self.tree.memory_limit_bytes_override.or_else(|| {
+            self.budget().max_memory_mb.map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+        });
+        crate::sol106::DEFAULT_ANCHOR_BYTES.min(
+            limit.map_or(usize::MAX, |bytes| bytes.saturating_sub(self.memory_usage().total_bytes))
+        )
     }
 
     /// Executes `SOL 106` (Material Nonlinear Static) on the active snapshot via the canonical
@@ -1572,9 +1635,9 @@ impl ControlSession {
         }
         let owned_token = CancellationToken::with_budget(&self.budget);
         let cancel_ref = cancel.unwrap_or(&owned_token);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        self.recovery_anchor = None;
+        let selected = config.and_then(|cfg| cfg.subcase_id);
+        let report = self.execute_nonstatic_attempt(&spec, state_bag, cancel_ref, selected.as_slice())?;
         report.last_sol106.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
@@ -1606,9 +1669,9 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol108.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
@@ -1640,9 +1703,9 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol111.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
@@ -1674,9 +1737,9 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol109.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,
@@ -1708,9 +1771,9 @@ impl ControlSession {
         }
         let default_cancel = CancellationToken::new();
         let cancel_ref = cancel.unwrap_or(&default_cancel);
-        let executor = PortableExecutor::new();
-        let report =
-            executor.execute_on_session_with_state(self, &spec, state_bag, None, Some(cancel_ref))?;
+        let report = self.execute_nonstatic_attempt(
+            &spec, state_bag, cancel_ref, subcase_ids.unwrap_or_default(),
+        )?;
         report.last_sol112.ok_or_else(|| {
             control_error(
                 control_error_code::UNSOLVED_SNAPSHOT,

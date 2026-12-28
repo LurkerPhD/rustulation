@@ -653,3 +653,27 @@ fn p0_2_transactional_solve_attempts_never_dirty_solve_configs_and_tag_provenanc
     assert_eq!(sc4.effective_config, cfg_lag_lu);
     assert!((sc4.max_displacement - sc1.max_displacement).abs() < 1e-14);
 }
+
+#[test]
+fn budget_rejection_preserves_accepted_attempt_and_active_model() {
+    let model = control::build_builtin_case(&control::BuiltinModelSpec::UniaxialQuad4 {
+        length: 1.0, nx: 2, ny: 2, e: 1000.0, nu: 0.3, traction: 10.0,
+        thickness: 1.0, units_tag: None,
+    }).unwrap();
+    let mut session = ControlSession::new(model).unwrap();
+    let accepted = session.solve_sol101(None, None).unwrap();
+    let head = session.current_snapshot_id();
+    session.set_memory_limit_bytes_override(Some(1));
+    assert!(session.solve_sol101(None, None).is_err());
+    assert_eq!(session.last_result().unwrap().attempt_id, accepted.attempt_id);
+    assert_ne!(session.last_failed_attempt().unwrap().attempt_id, accepted.attempt_id);
+    let change = control::ModelMutation::ScaleLoad {
+        target: control::EntitySelector::internal_id(1), factor: 2.0,
+    };
+    let err = session.apply_mutation(change, "double load").unwrap_err();
+    assert!(err.message.contains("Memory usage"));
+    assert_eq!(session.current_snapshot_id(), head);
+    session.set_memory_limit_bytes_override(None);
+    let retry = session.solve_sol101(None, None).unwrap();
+    assert_eq!(accepted.subcases[&1].max_displacement, retry.subcases[&1].max_displacement);
+}

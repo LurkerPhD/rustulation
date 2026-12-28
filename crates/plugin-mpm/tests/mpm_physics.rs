@@ -67,6 +67,14 @@ fn elastic_bar_1d_vibration_period_and_energy_conservation() {
     )
     .unwrap();
 
+    let mut bad = stepper.clone();
+    bad.grid.gravity[0] = f64::NAN;
+    assert!(bad.advance_one(0.1 * stepper.critical_dt()).is_err());
+    assert_eq!(bad.step_count(), 0);
+    assert_eq!(bad.current_time(), 0.0);
+    assert_eq!(bad.particles.x, stepper.particles.x);
+    assert_eq!(bad.grid.mass, stepper.grid.mass);
+
     // CFL violation check: dt > cfl_limit * dt_crit must fail cleanly
     let bad_cfg = ChunkConfig {
         max_steps: 5,

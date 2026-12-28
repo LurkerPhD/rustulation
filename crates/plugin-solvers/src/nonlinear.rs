@@ -1388,14 +1388,14 @@ impl<C> NonlinearAnchor<C> {
 
 /// Bounded ring buffer of converged nonlinear anchors enforcing count and optional byte caps.
 #[derive(Debug, Clone)]
-struct AnchorRing<C> {
+pub struct AnchorRing<C> {
     policy: AnchorRetentionPolicy,
     entries: VecDeque<NonlinearAnchor<C>>,
     total_bytes: usize,
 }
 
 impl<C> AnchorRing<C> {
-    fn new(policy: AnchorRetentionPolicy) -> Self {
+    pub fn new(policy: AnchorRetentionPolicy) -> Self {
         Self {
             policy,
             entries: VecDeque::with_capacity(policy.max_anchors.min(16)),
@@ -1403,7 +1403,7 @@ impl<C> AnchorRing<C> {
         }
     }
 
-    fn push(&mut self, anchor: NonlinearAnchor<C>) {
+    pub fn push(&mut self, anchor: NonlinearAnchor<C>) {
         if self.policy.max_anchors == 0 {
             return;
         }
@@ -1436,7 +1436,7 @@ impl<C> AnchorRing<C> {
         self.entries.back()
     }
 
-    fn into_vec(self) -> Vec<NonlinearAnchor<C>> {
+    pub fn into_vec(self) -> Vec<NonlinearAnchor<C>> {
         self.entries.into_iter().collect()
     }
 }
@@ -1725,7 +1725,6 @@ impl IncrementalNonlinearDriver {
         let mut summaries = Vec::new();
         let mut path_cursor = initial_path_cursor;
         let mut anchor_ring = AnchorRing::new(self.retention);
-        let mut last_valid_anchor: Option<NonlinearAnchor<E::CommittedState>> = seed_anchor.clone();
         if let Some(seed) = seed_anchor {
             anchor_ring.push(seed);
         }
@@ -1745,6 +1744,7 @@ impl IncrementalNonlinearDriver {
         macro_rules! abort_with_failure {
             ($err:expr) => {{
                 let mut err_with_anchor = $err;
+                let last_valid_anchor = anchor_ring.latest().cloned();
                 if let Some(ref anc) = last_valid_anchor {
                     err_with_anchor = err_with_anchor
                         .with_context_u64("last_valid_anchor_id", anc.anchor_id)
@@ -1923,19 +1923,20 @@ impl IncrementalNonlinearDriver {
                         }
 
                         // Capture bounded path-aware anchor for this committed step.
-                        let state_bytes = evaluator.estimate_state_bytes(&committed);
-                        let anchor = NonlinearAnchor::new(
-                            &self.compatibility.model_version_hash,
-                            &self.compatibility.material_version,
-                            step_id,
-                            path_cursor.clone(),
-                            current_lambda,
-                            u_committed.clone(),
-                            committed.clone(),
-                            state_bytes,
-                        );
-                        last_valid_anchor = Some(anchor.clone());
-                        anchor_ring.push(anchor);
+                        if self.retention.max_anchors > 0 {
+                            let state_bytes = evaluator.estimate_state_bytes(&committed);
+                            let anchor = NonlinearAnchor::new(
+                                &self.compatibility.model_version_hash,
+                                &self.compatibility.material_version,
+                                step_id,
+                                path_cursor.clone(),
+                                current_lambda,
+                                u_committed.clone(),
+                                committed.clone(),
+                                state_bytes,
+                            );
+                            anchor_ring.push(anchor);
+                        }
 
                         seq += 1;
                         emit_event(
@@ -2064,7 +2065,6 @@ impl IncrementalNonlinearDriver {
             }
         }
 
-        let _ = anchor_ring.latest();
         Ok(IncrementalResult {
             committed_state: committed,
             final_u: u_committed,

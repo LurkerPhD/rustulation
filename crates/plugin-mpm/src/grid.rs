@@ -116,7 +116,9 @@ impl BackgroundGrid {
                 "BackgroundGrid origin and gravity must be finite",
             ));
         }
-        let n = nx * ny;
+        let n = nx.checked_mul(ny)
+            .filter(|&n| n <= isize::MAX as usize / std::mem::size_of::<f64>())
+            .ok_or_else(|| mpm_error(ErrorCode::INVALID_ARGUMENT, "Grid dimensions overflow"))?;
         Ok(Self {
             nx,
             ny,
@@ -162,8 +164,10 @@ impl BackgroundGrid {
         let nx_cells = (lx / dx).round().max(2.0) as usize;
         let ny_cells = (ly / dx).round().max(2.0) as usize;
         // 1 ghost cell on each side => (nx_cells + 2) cells => nx_cells + 3 nodes.
-        let nx = nx_cells + 3;
-        let ny = ny_cells + 3;
+        let padded = |cells: usize| cells.checked_add(3)
+            .ok_or_else(|| mpm_error(ErrorCode::INVALID_ARGUMENT, "Padded grid dimension overflow"));
+        let nx = padded(nx_cells)?;
+        let ny = padded(ny_cells)?;
         walls.pad = 2;
         Self::try_new(nx, ny, dx, [-dx, -dx], walls, gravity)
     }
@@ -194,6 +198,31 @@ impl BackgroundGrid {
         let y_min = self.origin[1] + pad_cells * self.dx;
         let y_max = self.origin[1] + ((self.ny - 1) as f64 - pad_cells) * self.dx;
         [x_min, x_max, y_min, y_max]
+    }
+
+    /// Grid accumulators are overwritten by P2G. Carry only configuration, never
+    /// copy the previous step's nodal data into the trial grid.
+    pub(crate) fn prepare_trial(&self, trial: &mut Option<Self>) -> KernelResult<()> {
+        let n = self.nx.checked_mul(self.ny);
+        if self.nx < 4 || self.ny < 4
+            || [&self.mass, &self.momentum_x, &self.momentum_y, &self.vx, &self.vy, &self.fx, &self.fy]
+                .iter().any(|v| Some(v.len()) != n)
+            || !self.dx.is_finite() || self.dx <= 0.0
+            || !self.mass_tol.is_finite() || self.mass_tol < 0.0
+            || !self.origin.iter().chain(&self.gravity).all(|v| v.is_finite())
+        {
+            return Err(mpm_error(ErrorCode::INVALID_ARGUMENT, "Invalid MPM grid configuration or buffers"));
+        }
+        if trial.as_ref().is_none_or(|g| g.nx != self.nx || g.ny != self.ny) {
+            *trial = Some(Self::try_new(self.nx, self.ny, self.dx, self.origin, self.walls, self.gravity)?);
+        }
+        let target = trial.as_mut().expect("trial grid allocated above");
+        target.dx = self.dx;
+        target.origin = self.origin;
+        target.walls = self.walls;
+        target.gravity = self.gravity;
+        target.mass_tol = self.mass_tol;
+        Ok(())
     }
 
     /// Resets nodal mass, momentum, velocity, and force buffers to zero for the next step.

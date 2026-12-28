@@ -63,7 +63,7 @@ impl DeckImporter for NastranImporter {
         path: &std::path::Path,
         options: &ImportOptions,
     ) -> Result<(CaseIR, ImportReport), DeckError> {
-        let content = std::fs::read_to_string(path)?;
+        let content = crate::protocol::read_deck_text(path)?;
         let mut opts = options.clone();
         if opts.base_dir.is_none() {
             opts.base_dir = path.parent().map(std::path::Path::to_path_buf);
@@ -197,6 +197,7 @@ struct RawElement {
     z_offset: f64,
     shell_orient: RawShellOrient,
     is_kirchhoff: bool,
+    has_drilling_dof: bool,
     beam_aux: Option<RawBeamAux>,
     /// Inline property for `CONROD` `(mid_ext, SectionSpec::Rod { .. })`.
     conrod_prop: Option<(i64, SectionSpec)>,
@@ -817,7 +818,8 @@ fn build_case_ir(
                     }
                 }
             }
-            "CTRIA3" | "CTRIA3K" | "CQUAD4" | "CQUAD4K" | "CQUAD8" | "CTETRA" | "CHEXA"
+            "CTRIA3" | "CTRIA3K" | "CTRIAR" | "CQUAD4" | "CQUAD4K" | "CQUADR" | "CQUAD8"
+            | "CTETRA" | "CHEXA"
             | "CPENTA" | "CPYRAM" | "CPYRA" => {
                 match parse_element(card)? {
                     ElementParseOutcome::Supported { elem, item } => {
@@ -1842,6 +1844,66 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "MDLPRM" => {
+                // `MDLPRM` carries key-value pairs `(NAME1, VAL1, NAME2, VAL2, ...)`.
+                // Pure output/format switches (e.g., `MDLPRM,HDF5,1`) are non-physical and safely
+                // ignored; any unrecognized or physics-affecting key remains Fail-Closed.
+                let mut idx = 0usize;
+                let mut had_any_key = false;
+                while idx < card.fields.len() {
+                    let key = card.fields[idx].trim().to_ascii_uppercase();
+                    if key.is_empty() {
+                        idx += 2;
+                        continue;
+                    }
+                    had_any_key = true;
+                    let val = card
+                        .fields
+                        .get(idx + 1)
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .unwrap_or_default();
+                    if matches!(
+                        key.as_str(),
+                        "HDF5"
+                            | "HDF5OUT"
+                            | "HDF5COMP"
+                            | "HDF5MTX"
+                            | "HDF5PREC"
+                            | "HDF5XDB"
+                            | "PRTMAXIM"
+                    ) {
+                        report.record(
+                            ReportItem::ignored_non_physical(
+                                format!("MDLPRM,{key}"),
+                                format!(
+                                    "Non-physical output format directive MDLPRM,{key},{val} ignored"
+                                ),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    } else {
+                        report.record(
+                            ReportItem::unsupported_physics(
+                                format!("MDLPRM,{key}"),
+                                format!(
+                                    "Unsupported physics-affecting MDLPRM,{key},{val} (Fail-Closed)"
+                                ),
+                            )
+                            .with_source(card.file.clone(), Some(card.line)),
+                        );
+                    }
+                    idx += 2;
+                }
+                if !had_any_key {
+                    report.record(
+                        ReportItem::ignored_non_physical(
+                            "MDLPRM",
+                            "Empty MDLPRM card ignored",
+                        )
+                        .with_source(card.file.clone(), Some(card.line)),
+                    );
+                }
+            }
             other => {
                 report.record(
                     ReportItem::unsupported_physics(
@@ -2290,11 +2352,12 @@ fn build_case_ir(
     let mut blocks_map: BTreeMap<(CellType, PropertyId), ElementBlock> = BTreeMap::new();
     let mut elem_lookup: HashMap<i64, (ElemId, CellType, PropertyId, Vec<NodeId>)> = HashMap::new();
     let mut prop_elems: BTreeMap<PropertyId, Vec<ElemId>> = BTreeMap::new();
-    // Track per-(ext_pid, z_offset_bits, is_kirchhoff) property variants cleanly without mutating
-    // base PropertyIds when all elements share the same (z_offset, is_kirchhoff).
+    // Track per-(ext_pid, z_offset_bits, is_kirchhoff, has_drilling_dof) property variants cleanly
+    // without mutating base PropertyIds when all elements share the same variant.
     let mut next_synth_pid = properties.keys().map(|p| p.0).max().unwrap_or(0) + 1;
-    let mut base_pid_first_variant: HashMap<PropertyId, (u64, bool)> = HashMap::new();
-    let mut shell_variant_pids: HashMap<(PropertyId, u64, bool), PropertyId> = HashMap::new();
+    let mut base_pid_first_variant: HashMap<PropertyId, (u64, bool, bool)> = HashMap::new();
+    let mut shell_variant_pids: HashMap<(PropertyId, u64, bool, bool), PropertyId> =
+        HashMap::new();
 
     for el in &raw_elems {
         if external_ids.elem_ext_to_int.contains_key(&el.eid) {
@@ -2357,15 +2420,15 @@ fn build_case_ir(
         };
 
         let pid = if properties[&base_pid].section.is_shell()
-            && (el.z_offset != 0.0 || el.is_kirchhoff)
+            && (el.z_offset != 0.0 || el.is_kirchhoff || el.has_drilling_dof)
         {
-            let key_variant = (el.z_offset.to_bits(), el.is_kirchhoff);
+            let key_variant = (el.z_offset.to_bits(), el.is_kirchhoff, el.has_drilling_dof);
             if let Some(&first_v) = base_pid_first_variant.get(&base_pid) {
                 if first_v == key_variant {
                     base_pid
                 } else {
                     *shell_variant_pids
-                        .entry((base_pid, key_variant.0, key_variant.1))
+                        .entry((base_pid, key_variant.0, key_variant.1, key_variant.2))
                         .or_insert_with(|| {
                             let spid = PropertyId(next_synth_pid);
                             next_synth_pid += 1;
@@ -2375,15 +2438,24 @@ fn build_case_ir(
                                 SectionSpec::Shell {
                                     z_offset,
                                     shear_material_id,
+                                    k6rot,
                                     ..
                                 } => {
                                     *z_offset = el.z_offset;
                                     if el.is_kirchhoff {
                                         *shear_material_id = None;
                                     }
+                                    if el.has_drilling_dof && *k6rot <= 0.0 {
+                                        *k6rot = 100.0;
+                                    }
                                 }
-                                SectionSpec::CompositeShell { z_offset, .. } => {
+                                SectionSpec::CompositeShell {
+                                    z_offset, k6rot, ..
+                                } => {
                                     *z_offset = el.z_offset;
+                                    if el.has_drilling_dof && *k6rot <= 0.0 {
+                                        *k6rot = 100.0;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2401,15 +2473,24 @@ fn build_case_ir(
                         SectionSpec::Shell {
                             z_offset,
                             shear_material_id,
+                            k6rot,
                             ..
                         } => {
                             *z_offset = el.z_offset;
                             if el.is_kirchhoff {
                                 *shear_material_id = None;
                             }
+                            if el.has_drilling_dof && *k6rot <= 0.0 {
+                                *k6rot = 100.0;
+                            }
                         }
-                        SectionSpec::CompositeShell { z_offset, .. } => {
+                        SectionSpec::CompositeShell {
+                            z_offset, k6rot, ..
+                        } => {
                             *z_offset = el.z_offset;
+                            if el.has_drilling_dof && *k6rot <= 0.0 {
+                                *k6rot = 100.0;
+                            }
                         }
                         _ => {}
                     }
@@ -2420,7 +2501,7 @@ fn build_case_ir(
             if properties[&base_pid].section.is_shell() {
                 base_pid_first_variant
                     .entry(base_pid)
-                    .or_insert((0.0_f64.to_bits(), false));
+                    .or_insert((0.0_f64.to_bits(), false, false));
             }
             base_pid
         };
@@ -4300,6 +4381,28 @@ fn build_case_ir(
                 Some(existing)
             } else {
                 let mut rows = Vec::new();
+                // Deduplicate identical single-term Support SPCs (overlapping SPC/SPC1/SPCADD/GRID:PS
+                // entries on the same (node, dof) with identical enforced displacement are legal in
+                // NASTRAN; conflicting values are preserved so downstream constraint validation
+                // rejects them with `SingularConstraint`).
+                let mut seen_spc: HashMap<(NodeId, DofKind), f64> = HashMap::new();
+                let mut push_support_dedup = |row: LinearConstraintRow| {
+                    if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
+                        let t = row.terms[0];
+                        if t.coeff != 0.0 {
+                            let g = row.rhs / t.coeff;
+                            if let Some(&prev_g) = seen_spc.get(&(t.node, t.dof)) {
+                                let scale = 1.0 + prev_g.abs().max(g.abs());
+                                if (prev_g - g).abs() <= 1e-15 * scale {
+                                    return;
+                                }
+                            } else {
+                                seen_spc.insert((t.node, t.dof), g);
+                            }
+                        }
+                    }
+                    rows.push(row);
+                };
                 if let Some(spc_sid) = sc.spc {
                     let srows = spc_sets.get(&spc_sid).ok_or_else(|| {
                         DeckError::InvalidModel(format!(
@@ -4307,9 +4410,13 @@ fn build_case_ir(
                             sc.id
                         ))
                     })?;
-                    rows.extend(srows.clone());
+                    for r in srows {
+                        push_support_dedup(r.clone());
+                    }
                 }
-                rows.extend(perm_spc_rows.clone());
+                for r in &perm_spc_rows {
+                    push_support_dedup(r.clone());
+                }
                 if let Some(mpc_sid) = sc.mpc {
                     let mrows = mpc_sets.get(&mpc_sid).ok_or_else(|| {
                         DeckError::InvalidModel(format!(
@@ -4641,10 +4748,23 @@ fn parse_case_control(
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
+    let mut in_set_continuation = false;
 
     for cl in lines {
         let text = cl.text.trim();
         let upper = text.to_ascii_uppercase();
+
+        if in_set_continuation {
+            in_set_continuation = text.ends_with(',');
+            report.record(
+                ReportItem::ignored_non_physical(
+                    "SET",
+                    format!("Non-physical Case Control SET continuation `{text}` ignored"),
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
+            continue;
+        }
 
         // SUBCASE <id>
         if let Some(rest) = strip_keyword_prefix(&upper, "SUBCASE") {
@@ -5009,7 +5129,23 @@ fn parse_case_control(
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if key_base == "RESVEC"
+            && (rhs_raw.eq_ignore_ascii_case("NO")
+                || rhs_raw.eq_ignore_ascii_case("NONE")
+                || lhs_raw.to_ascii_uppercase().contains("(NO)"))
+        {
+            report.record(
+                ReportItem::exact(
+                    "RESVEC=NO",
+                    Some("ResidualVectors(disabled)".to_string()),
+                    "Case Control residual vector augmentation explicitly disabled",
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
         } else if is_non_physical_case_control_key(&key_base) {
+            if key_base == "SET" && text.ends_with(',') {
+                in_set_continuation = true;
+            }
             report.record(
                 ReportItem::ignored_non_physical(
                     &key_base,
@@ -5318,10 +5454,10 @@ fn classify_param_card(
                 report.record(
                     ReportItem::approximate(
                         card_tag,
-                        Some("Quad4(MITC4)".to_string()),
+                        Some(format!("Quad4({val_upper})")),
                         format!("Quad4 shell formulation PARAM,QUAD4TYP,{val_upper}"),
-                        "MITC4 (Bathe & Dvorkin 1985) Mindlin-Reissner shell with rigid-link warping projection is used",
-                        "Coarse-mesh warped/distorted quad displacements may differ slightly from MYSTRAN MIN4T/MITC4+",
+                        "Mean-plane MITC4 shear with the original MITC4+ covariant membrane field or MIN4 selective shear",
+                        "Warped-shell director and membrane interpolation conventions vary by solver revision",
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
@@ -5412,6 +5548,31 @@ fn classify_param_card(
         return;
     }
 
+    if param_name == "RESVEC" {
+        let val_upper = param_val.trim().to_ascii_uppercase();
+        if matches!(val_upper.as_str(), "NO" | "NONE") {
+            report.record(
+                ReportItem::exact(
+                    card_tag,
+                    Some("ResidualVectors(disabled)".to_string()),
+                    format!("Residual vector augmentation disabled via PARAM,RESVEC,{val_upper}"),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        } else {
+            report.record(
+                ReportItem::unsupported_physics(
+                    card_tag,
+                    format!(
+                        "Residual vector augmentation PARAM,RESVEC,{param_val} is unsupported (Fail-Closed)"
+                    ),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        }
+        return;
+    }
+
     let is_non_physical_param = param_name.starts_with("PRT")
         || matches!(
             param_name.as_str(),
@@ -5485,6 +5646,7 @@ fn is_non_physical_case_control_key(key: &str) -> bool {
         "ECHO"
             | "SET"
             | "LINE"
+            | "LINES"
             | "PAGE"
             | "ESE"
             | "GPKE"
@@ -5657,6 +5819,7 @@ fn parse_crod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
         z_offset: 0.0,
         shell_orient: RawShellOrient::default(),
         is_kirchhoff: false,
+        has_drilling_dof: false,
         beam_aux: None,
         conrod_prop: None,
         card_name: card.name.clone(),
@@ -5682,6 +5845,7 @@ fn parse_conrod(card: &RawBulkCard) -> Result<RawElement, DeckError> {
         z_offset: 0.0,
         shell_orient: RawShellOrient::default(),
         is_kirchhoff: false,
+        has_drilling_dof: false,
         beam_aux: None,
         conrod_prop: Some((
             mid,
@@ -5813,6 +5977,7 @@ fn parse_cbar_or_cbeam(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckEr
             z_offset: 0.0,
             shell_orient: RawShellOrient::default(),
             is_kirchhoff: false,
+            has_drilling_dof: false,
             beam_aux: Some(RawBeamAux {
                 pid_explicit: pid_opt.is_some(),
                 orient,
@@ -6230,9 +6395,10 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
     let eid = req_i64(card, 0, "EID")?;
     let pid = req_i64(card, 1, "PID")?;
     let is_kirchhoff = matches!(card.name.as_str(), "CTRIA3K" | "CQUAD4K");
+    let has_drilling_dof = matches!(card.name.as_str(), "CTRIAR" | "CQUADR");
     let (corner_count, max_nodes) = match card.name.as_str() {
-        "CTRIA3" | "CTRIA3K" => (3usize, 3usize),
-        "CQUAD4" | "CQUAD4K" => (4, 4),
+        "CTRIA3" | "CTRIA3K" | "CTRIAR" => (3usize, 3usize),
+        "CQUAD4" | "CQUAD4K" | "CQUADR" => (4, 4),
         "CQUAD8" => (4, 8),
         "CTETRA" => (4, 10),
         "CHEXA" => (8, 20),
@@ -6299,14 +6465,14 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
     }
 
     let shell_orient = match card.name.as_str() {
-        "CTRIA3" | "CTRIA3K" => parse_shell_orient_field(card, 5)?,
-        "CQUAD4" | "CQUAD4K" => parse_shell_orient_field(card, 6)?,
+        "CTRIA3" | "CTRIA3K" | "CTRIAR" => parse_shell_orient_field(card, 5)?,
+        "CQUAD4" | "CQUAD4K" | "CQUADR" => parse_shell_orient_field(card, 6)?,
         "CQUAD8" => parse_shell_orient_field(card, 14)?,
         _ => RawShellOrient::default(),
     };
     let z_offset = match card.name.as_str() {
-        "CTRIA3" | "CTRIA3K" => opt_f64(card, 6)?.unwrap_or(0.0),
-        "CQUAD4" | "CQUAD4K" => opt_f64(card, 7)?.unwrap_or(0.0),
+        "CTRIA3" | "CTRIA3K" | "CTRIAR" => opt_f64(card, 6)?.unwrap_or(0.0),
+        "CQUAD4" | "CQUAD4K" | "CQUADR" => opt_f64(card, 7)?.unwrap_or(0.0),
         "CQUAD8" => opt_f64(card, 15)?.unwrap_or(0.0),
         _ => 0.0,
     };
@@ -6330,6 +6496,14 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 format!("Element {eid} -> Tri3 DKT Kirchhoff shell"),
             ),
         ),
+        ("CTRIAR", 3) => (
+            CellType::Tri3,
+            ReportItem::equivalent(
+                "CTRIAR",
+                Some("Tri3(drilling)".to_string()),
+                format!("Element {eid} -> Tri3 shell with active Hughes-Brezzi drilling DOF"),
+            ),
+        ),
         ("CQUAD4", 4) => (
             CellType::Quad4,
             ReportItem::exact(
@@ -6344,6 +6518,14 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 "CQUAD4K",
                 Some("Quad4(Kirchhoff)".to_string()),
                 format!("Element {eid} -> Quad4 Kirchhoff shell"),
+            ),
+        ),
+        ("CQUADR", 4) => (
+            CellType::Quad4,
+            ReportItem::equivalent(
+                "CQUADR",
+                Some("Quad4(drilling)".to_string()),
+                format!("Element {eid} -> Quad4 QM6+MITC4 shell with active drilling DOF"),
             ),
         ),
         ("CQUAD8", 4) => (
@@ -6436,6 +6618,7 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
             z_offset,
             shell_orient,
             is_kirchhoff,
+            has_drilling_dof,
             beam_aux: None,
             conrod_prop: None,
             card_name: card.name.clone(),

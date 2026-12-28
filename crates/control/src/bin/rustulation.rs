@@ -360,6 +360,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                     "model": path.display().to_string(),
                     "sol_type": "SOL 106",
                     "elapsed_ms": result.total_duration_ms,
+                    "executed_steps": result.executed_steps,
                     "final_load_factor": result.final_load_factor,
                     "increments": result.increments.len(),
                     "total_iterations": result.total_iterations,

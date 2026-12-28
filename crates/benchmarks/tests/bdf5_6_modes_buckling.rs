@@ -664,6 +664,7 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
                 connectivity: vec![NodeId(0), NodeId(1)],
                 solid3d_formulation: kits::variational::Solid3DFormulation::default(),
                 quad4_formulation: kits::variational::Quad4Formulation::default(),
+                quad8_formulation: kits::variational::Quad8Formulation::default(),
                 shell_mat_orient: Vec::new(),
                 material_frame_id: None,
                 line2_aux: vec![Line2ElementAux::default()],

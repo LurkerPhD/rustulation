@@ -275,14 +275,6 @@ pub struct EquilibriumMetrics {
     pub moment_error: f64,
 }
 
-fn max_propagate_nan(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else {
-        a.max(b)
-    }
-}
-
 /// Computes normalized force and moment equilibrium errors `e_F` and `e_M` per §7.2.
 ///
 /// Each entry in `nodal_actions` is `(position_x, force_F, moment_M)` containing ALL
@@ -368,58 +360,7 @@ pub fn compute_equilibrium_metrics(
     })
 }
 
-/// Linear system backward error `||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)` per §7.2.
-///
-/// Rejects dimension mismatches and any non-finite entries in `a`, `x`, `b`, or the result.
-pub fn linear_backward_error(a: &CscMatrix, x: &[f64], b: &[f64]) -> KernelResult<f64> {
-    if b.len() != a.nrows() {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::InvalidTopology,
-            format!("RHS length {} != A.nrows() {}", b.len(), a.nrows()),
-        ));
-    }
-    if a.values().iter().any(|v| !v.is_finite())
-        || x.iter().any(|v| !v.is_finite())
-        || b.iter().any(|v| !v.is_finite())
-    {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::NonFiniteValue,
-            "Non-finite entry in A, x, or b during linear_backward_error",
-        ));
-    }
-    let mut ax = vec![0.0; a.nrows()];
-    a.spmv(x, &mut ax)?;
-    let res_inf = ax
-        .iter()
-        .zip(b.iter())
-        .map(|(v, bi)| (v - bi).abs())
-        .fold(0.0_f64, max_propagate_nan);
-    let a_inf = a.norm_inf();
-    let x_inf = x.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
-    let b_inf = b.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
-    let denom = a_inf * x_inf + b_inf;
-    if !res_inf.is_finite() || !denom.is_finite() {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::NonFiniteValue,
-            "Non-finite residual or denominator in linear_backward_error",
-        ));
-    }
-    if denom == 0.0 && res_inf == 0.0 {
-        return Ok(0.0);
-    }
-    let err = res_inf / denom;
-    if !err.is_finite() {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::NonFiniteValue,
-            "Non-finite backward error computed",
-        ));
-    }
-    Ok(err)
-}
+pub use crate::algebra::linear_backward_error;
 
 #[cfg(test)]
 mod tests {

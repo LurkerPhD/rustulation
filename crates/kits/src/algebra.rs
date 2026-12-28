@@ -62,7 +62,7 @@ impl LinearOperator for CsrMatrix {
 }
 
 /// Reusable symbolic analysis handle stamped with its `PatternVersion`.
-pub trait SymbolicFactor: Send + Sync {
+pub trait SymbolicFactor: Send + Sync + std::any::Any {
     fn pattern_version(&self) -> PatternVersion;
     fn backend_id(&self) -> &str;
 }
@@ -93,7 +93,12 @@ pub trait NumericFactor: Send + Sync {
 }
 
 /// Three-stage direct / assembled linear solver protocol (`analyze -> factorize -> solve`).
-pub trait LinearSolver: Send + Sync {
+pub trait LinearSolver: Send + Sync + std::any::Any {
+    /// Optional backend counter for symbolic cache telemetry.
+    fn symbolic_analyze_count(&self) -> Option<usize> {
+        None
+    }
+
     fn descriptor(&self) -> PluginDescriptor;
 
     fn analyze(
@@ -175,8 +180,56 @@ pub struct IterativeSolveStats {
     pub converged: bool,
 }
 
+impl IterativeSolveStats {
+    /// A completed iteration is not necessarily a converged solution. Backends
+    /// report the recomputed residual and may return Ok on iteration exhaustion.
+    pub fn require_convergence(self, tol: f64) -> KernelResult<()> {
+        if !self.converged || !self.final_residual.is_finite()
+            || self.final_residual > (10.0 * tol).max(1e-14)
+        {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::NUMERICAL_FAILURE,
+                format!("Krylov solver did not converge after {} iterations (true residual {:.3e}, tolerance {:.3e})",
+                    self.iterations, self.final_residual, tol),
+            )
+            .with_context_usize("iterations", self.iterations)
+            .with_context_f64("final_residual", self.final_residual)
+            .with_context_f64("tolerance", tol));
+        }
+        Ok(())
+    }
+}
+
+/// Reject inaccurate direct, cached and iterative results before publication.
+/// The ceiling matches the absolute SOL 101 regression gate.
+pub fn verify_linear_backward_error(error: f64) -> KernelResult<()> {
+    if !error.is_finite() || !(0.0..=1e-6).contains(&error) {
+        return Err(DiagnosticError::new(
+            ErrorDomain::PLUGIN,
+            ErrorCode::NUMERICAL_FAILURE,
+            format!("Linear backward error {error:.3e} exceeds the SOL 101 limit 1e-6"),
+        ).with_context_f64("backward_error", error));
+    }
+    Ok(())
+}
+
 /// Matrix-free Krylov / iterative linear solver slot taking an orthogonal `Preconditioner`.
 pub trait IterativeLinearSolver: Send + Sync {
+    /// Use the assembled sparse matrix directly when the backend supports it.
+    /// Owned preconditioners may be passed through to libraries requiring 'static adapters.
+    fn solve_assembled(
+        &self,
+        matrix: &CscMatrix,
+        precond: Option<std::sync::Arc<dyn Preconditioner>>,
+        rhs: &[f64],
+        x: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> KernelResult<IterativeSolveStats> {
+        self.solve(matrix, precond.as_deref(), rhs, x, tol, max_iters)
+    }
+
     fn descriptor(&self) -> PluginDescriptor;
 
     fn solve(
@@ -188,4 +241,66 @@ pub trait IterativeLinearSolver: Send + Sync {
         tol: f64,
         max_iters: usize,
     ) -> KernelResult<IterativeSolveStats>;
+}
+
+fn max_propagate_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// Linear system backward error `||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)` per §7.2.
+///
+/// Rejects dimension mismatches and any non-finite entries in `a`, `x`, `b`, or the result.
+pub fn linear_backward_error(a: &CscMatrix, x: &[f64], b: &[f64]) -> KernelResult<f64> {
+    use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_ALGEBRA};
+    if b.len() != a.nrows() {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::InvalidTopology,
+            format!("RHS length {} != A.nrows() {}", b.len(), a.nrows()),
+        ));
+    }
+    if a.values().iter().any(|v| !v.is_finite())
+        || x.iter().any(|v| !v.is_finite())
+        || b.iter().any(|v| !v.is_finite())
+    {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite entry in A, x, or b during linear_backward_error",
+        ));
+    }
+    let mut ax = vec![0.0; a.nrows()];
+    a.spmv(x, &mut ax)?;
+    let res_inf = ax
+        .iter()
+        .zip(b.iter())
+        .map(|(v, bi)| (v - bi).abs())
+        .fold(0.0_f64, max_propagate_nan);
+    let a_inf = a.norm_inf();
+    let x_inf = x.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
+    let b_inf = b.iter().map(|v| v.abs()).fold(0.0_f64, max_propagate_nan);
+    let denom = a_inf * x_inf + b_inf;
+    if !res_inf.is_finite() || !denom.is_finite() {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite residual or denominator in linear_backward_error",
+        ));
+    }
+    if denom == 0.0 && res_inf == 0.0 {
+        return Ok(0.0);
+    }
+    let err = res_inf / denom;
+    if !err.is_finite() {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite backward error computed",
+        ));
+    }
+    Ok(err)
 }
