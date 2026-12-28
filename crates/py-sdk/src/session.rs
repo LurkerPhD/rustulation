@@ -35,7 +35,7 @@ use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_t
 use crate::field_buffer::PyFieldBuffer;
 use crate::freq_py::{PySol108Result, PySol111Result};
 use crate::sol106::{
-    build_builtin_drucker_prager_case, run_sol106_composite_kernel, PySol106Result,
+    build_builtin_drucker_prager_case, PySol106Result,
     PySol106Stepper,
 };
 use crate::state_bag_py::PyStateBag;
@@ -1118,7 +1118,12 @@ impl PySession {
         })
     }
 
-    /// Returns diagnostic provenance for the most recent failed/rejected SOL 101 attempt, if any.
+    #[getter]
+    fn last_sol106_recovery_anchor(&self) -> Option<crate::sol106::PySol106Anchor> {
+        self.inner.last_sol106_recovery_anchor().cloned().map(crate::sol106::PySol106Anchor::from_kernel)
+    }
+
+    /// Returns diagnostic provenance for the most recent failed/rejected solve attempt, if any.
     #[getter]
     fn last_failed_attempt(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self.inner.last_failed_attempt() {
@@ -1246,7 +1251,7 @@ impl PySession {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve_sol106(
-        &self,
+        &mut self,
         py: Python<'_>,
         load_targets: Vec<f64>,
         method: &str,
@@ -1266,32 +1271,14 @@ impl PySession {
         max_anchors: usize,
         nlgeom: bool,
     ) -> PyResult<PySol106Result> {
-        let case = self.inner.current_case().map_err(diag_to_pyerr)?.clone();
-        let thread_budget = self.inner.budget().max_threads.max(1);
-        py.detach(|| {
-            run_sol106_composite_kernel(
-                &case,
-                &load_targets,
-                method,
-                solver,
-                rel_tol,
-                abs_tol,
-                max_iters,
-                line_search,
-                initial_step_size,
-                min_step_size,
-                max_step_size,
-                cutback_factor,
-                max_cutbacks,
-                subcase_id,
-                deterministic,
-                thread_budget,
-                use_bbar,
-                max_anchors,
-                nlgeom,
-            )
-        })
-        .map_err(diag_to_pyerr)
+        let cfg = control::Sol106Config {
+            load_targets, method: method.into(), solver: solver.into(), rel_tol, abs_tol,
+            max_iters, line_search, initial_step_size, min_step_size, max_step_size,
+            cutback_factor, max_cutbacks, subcase_id, deterministic, use_bbar, max_anchors,
+            nlgeom, ..Default::default()
+        };
+        let res = py.detach(|| self.inner.solve_sol106(Some(&cfg), None)).map_err(diag_to_pyerr)?;
+        Ok(PySol106Result::from_kernel(res))
     }
 
     /// Creates an interactive `Sol106Stepper` for white-box single-increment and single-iteration
@@ -1523,8 +1510,9 @@ impl PySession {
                     "pinned": node.pinned,
                     "state": node.state,
                     "is_current": node.id == cur,
-                    "has_result": node.last_result.is_some(),
-                    "last_attempt_id": node.last_result.as_ref().map(|r| r.attempt_id),
+                    "has_result": node.last_result.is_some() || node.other_result.is_some(),
+                    "result_slot": node.other_result.map(|v| v.1).or_else(|| node.last_result.as_ref().map(|_| "sol101.result")),
+                    "last_attempt_id": node.last_result.as_ref().map(|r| r.attempt_id).or_else(|| node.other_result.map(|v| v.0)),
                     "effective_configs": node.last_result.as_ref().map(|r| &r.effective_configs),
                     "solve_configs": &node.solve_configs,
                 }));
@@ -2387,31 +2375,8 @@ fn build_subcase_solve_config(
         }
     };
 
-    let linear_solver = match solver.trim().to_ascii_lowercase().as_str() {
-        "faer_llt" | "llt" => LinearSolverChoice::FaerLlt,
-        "faer_lu" | "lu" => LinearSolverChoice::FaerLu,
-        "pcg" => LinearSolverChoice::Pcg {
-            tol,
-            max_iters,
-            precond: pc,
-        },
-        "gmres" => LinearSolverChoice::Gmres {
-            tol,
-            max_iters,
-            restart,
-            precond: pc,
-        },
-        "minres" => LinearSolverChoice::Minres {
-            tol,
-            max_iters,
-            precond: pc,
-        },
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "Unknown solver '{other}' (expected 'faer_llt', 'faer_lu', 'pcg', 'gmres', or 'minres')"
-            )));
-        }
-    };
+    let linear_solver = LinearSolverChoice::from_plugin_id(solver, tol, max_iters, restart, pc)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
     Ok(SubcaseSolveConfig {
         constraint_method,

@@ -17,12 +17,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 pub use control::{
-    build_builtin_drucker_prager_case, compute_case_anchor_versions, FemNonlinearEvaluator,
-    FemTrialHandle, RecoveredSol106Fields, Sol106Config, Sol106RunResult,
+    build_builtin_drucker_prager_case, FemNonlinearEvaluator,
+    FemTrialHandle, RecoveredSol106Fields, Sol106RunResult,
 };
 use control::{
     build_newton_config_kernel, build_sol106_linear_solver_kernel, effective_sol106_thread_budget,
-    run_sol106_incremental,
 };
 
 use crate::errors::{diag_to_pyerr, serialize_to_py};
@@ -124,11 +123,11 @@ impl PySol106Anchor {
 #[pyclass(name = "Sol106Result")]
 #[derive(Clone)]
 pub struct PySol106Result {
-    pub(crate) inner: Sol106RunResult,
+    pub(crate) inner: std::sync::Arc<Sol106RunResult>,
 }
 
 impl PySol106Result {
-    pub fn from_kernel(inner: Sol106RunResult) -> Self {
+    pub fn from_kernel(inner: std::sync::Arc<Sol106RunResult>) -> Self {
         Self { inner }
     }
 }
@@ -273,54 +272,6 @@ impl PySol106Result {
     }
 }
 
-/// Thin wrapper delegating directly to `control::run_sol106_incremental`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_sol106_composite_kernel(
-    case: &CaseIR,
-    load_targets: &[f64],
-    method: &str,
-    solver: &str,
-    rel_tol: f64,
-    abs_tol: f64,
-    max_iters: usize,
-    line_search: bool,
-    initial_step_size: f64,
-    min_step_size: f64,
-    max_step_size: f64,
-    cutback_factor: f64,
-    max_cutbacks: usize,
-    subcase_id: Option<u32>,
-    deterministic: bool,
-    thread_budget: usize,
-    use_bbar: bool,
-    max_anchors: usize,
-    nlgeom: bool,
-) -> KernelResult<PySol106Result> {
-    let cfg = Sol106Config {
-        load_targets: load_targets.to_vec(),
-        method: method.to_string(),
-        solver: solver.to_string(),
-        rel_tol,
-        abs_tol,
-        max_iters,
-        line_search,
-        initial_step_size,
-        min_step_size,
-        max_step_size,
-        cutback_factor,
-        max_cutbacks,
-        subcase_id,
-        deterministic,
-        use_bbar,
-        max_anchors,
-        nlgeom,
-        ..Sol106Config::default()
-    };
-    let cancel = CancellationToken::new();
-    let res = run_sol106_incremental(case, &cfg, thread_budget, &cancel)?;
-    Ok(PySol106Result::from_kernel(res))
-}
-
 /// Interactive single-step & single-iteration SOL 106 stepper for white-box Python orchestration (§6.1).
 #[pyclass(name = "Sol106Stepper")]
 pub struct PySol106Stepper {
@@ -360,7 +311,9 @@ impl PySol106Stepper {
         let (storage, _solver_check) =
             build_sol106_linear_solver(solver, deterministic, eff_threads)?;
         let newton_config = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
-        let (model_version_hash, material_version) = compute_case_anchor_versions(case);
+        if case.contact_pairs.iter().any(|pair| pair.formulation == kits::variational::ContactFormulation::AugmentedLagrange) {
+            return Err(PyValueError::new_err("Augmented contact requires solve_sol106 with the outer multiplier loop"));
+        }
         let evaluator = FemNonlinearEvaluator::build_with_nlgeom(
             case,
             subcase_id,
@@ -370,6 +323,7 @@ impl PySol106Stepper {
             nlgeom,
         )
         .map_err(diag_to_pyerr)?;
+        let (model_version_hash, material_version) = evaluator.anchor_versions();
         let committed_state = evaluator.initial_committed_state().map_err(diag_to_pyerr)?;
         let u_committed = vec![0.0; evaluator.num_dofs()];
         let cached_fields = evaluator
@@ -675,7 +629,6 @@ impl PySol106Stepper {
     ) -> bool {
         let expected_path = match &expected_path_prefix {
             Some(p) => p.as_slice(),
-            None if self.path_cursor.is_empty() => anchor.inner.path_cursor.as_slice(),
             None => self.path_cursor.as_slice(),
         };
         anchor.inner.is_compatible_with_tol(
@@ -695,7 +648,6 @@ impl PySol106Stepper {
     ) -> PyResult<()> {
         let expected_path = match &expected_path_prefix {
             Some(p) => p.as_slice(),
-            None if self.path_cursor.is_empty() => anchor.inner.path_cursor.as_slice(),
             None => self.path_cursor.as_slice(),
         };
         anchor

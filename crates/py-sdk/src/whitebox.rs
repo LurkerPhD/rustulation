@@ -34,11 +34,10 @@ use plugin_io::{smooth_element_field_per_property, VtuPvdConfig, VtuPvdSink, LOC
 use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
     AutoSpcPass, EliminationConstraintPass, EquilibrationScalingPass, ExpandSymmetryPass,
-    FaerLltConfig, FaerLltSolver, FaerLuConfig, FaerLuNumericFactor, FaerLuSolver,
+    FaerLltSolver, FaerLuNumericFactor, FaerLuSolver,
     FaerLuSymbolicFactor, FaerNumericFactor, FaerSymbolicFactor, Ic0PrecondPlugin,
-    Ilu0PrecondPlugin, JacobiPrecondPlugin, KrystGmresConfig, KrystGmresSolver, KrystPcgConfig,
-    KrystPcgSolver, LagrangeConstraintPass, LocalFrameRotationPass, OxiblasMinresConfig,
-    OxiblasMinresSolver, PenaltyConstraintPass, ReorderingPass, SpcEliminationPass,
+    Ilu0PrecondPlugin, JacobiPrecondPlugin, LagrangeConstraintPass,
+    LocalFrameRotationPass, PenaltyConstraintPass, ReorderingPass, SpcEliminationPass,
     SOLVER_FAER_LLT_ID, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_MINRES_ID, SOLVER_PCG_ID,
 };
 use pyo3::exceptions::PyValueError;
@@ -1487,6 +1486,7 @@ impl PyNumericFactor {
             .detach(move || fac.solve_rhs_vec(&rhs_vec))
             .map_err(diag_to_pyerr)?;
         let n = u_red.len();
+        kits::algebra::verify_linear_backward_error(berr).map_err(diag_to_pyerr)?;
         let buf = FieldBuffer::new_f64("u_red", vec![n], LocationTag::new("Dof"), None, u_red)
             .map_err(diag_to_pyerr)?;
         Ok((PyFieldBuffer::from_kernel(buf), berr))
@@ -1618,28 +1618,25 @@ impl PyLinearSolver {
             }
         };
 
+        // The white-box factor API exposes backend-specific symbolic/numeric types.
+        let direct = |id| -> PyResult<Box<dyn std::any::Any + Send + Sync>> {
+            let options = plugin_solvers::SolverOptions::new(deterministic, thread_budget);
+            Ok(plugin_solvers::solvers().direct(id, options).map_err(diag_to_pyerr)?)
+        };
         let (canonical_name, kind) = match name.trim().to_ascii_lowercase().as_str() {
-            "faer_llt" | "llt" => {
-                let s = FaerLltSolver::new(FaerLltConfig {
-                    deterministic,
-                    thread_budget,
-                    ..Default::default()
-                })
-                .map_err(diag_to_pyerr)?;
-                ("faer_llt".to_string(), SolverKind::FaerLlt(Arc::new(s)))
+            "faer_llt" | "llt" | SOLVER_FAER_LLT_ID => {
+                let solver = direct(SOLVER_FAER_LLT_ID)?.downcast::<FaerLltSolver>()
+                    .map_err(|_| PyValueError::new_err("White-box factors require faer LLT"))?;
+                ("faer_llt".to_string(), SolverKind::FaerLlt(Arc::from(solver)))
             }
-            "faer_lu" | "lu" => {
-                let s = FaerLuSolver::new(FaerLuConfig {
-                    deterministic,
-                    thread_budget,
-                    ..Default::default()
-                })
-                .map_err(diag_to_pyerr)?;
-                ("faer_lu".to_string(), SolverKind::FaerLu(Arc::new(s)))
+            "faer_lu" | "lu" | SOLVER_FAER_LU_ID => {
+                let solver = direct(SOLVER_FAER_LU_ID)?.downcast::<FaerLuSolver>()
+                    .map_err(|_| PyValueError::new_err("White-box factors require faer LU"))?;
+                ("faer_lu".to_string(), SolverKind::FaerLu(Arc::from(solver)))
             }
-            "pcg" => ("pcg".to_string(), SolverKind::Pcg),
-            "gmres" => ("gmres".to_string(), SolverKind::Gmres),
-            "minres" => ("minres".to_string(), SolverKind::Minres),
+            "pcg" | SOLVER_PCG_ID => ("pcg".to_string(), SolverKind::Pcg),
+            "gmres" | SOLVER_GMRES_ID => ("gmres".to_string(), SolverKind::Gmres),
+            "minres" | SOLVER_MINRES_ID => ("minres".to_string(), SolverKind::Minres),
             other => {
                 return Err(PyValueError::new_err(format!(
                     "Unknown LinearSolver '{other}' (expected 'faer_llt', 'faer_lu', 'pcg', 'gmres', or 'minres')"
@@ -1897,41 +1894,23 @@ impl PyLinearSolver {
                 })
                 .map_err(diag_to_pyerr)?
             }
-            SolverKind::Pcg => py
-                .detach(move || -> KernelResult<(Vec<f64>, f64)> {
-                    let solver = KrystPcgSolver::new(KrystPcgConfig { deterministic });
+            SolverKind::Pcg | SolverKind::Gmres | SolverKind::Minres => {
+                let id = self.plugin_id();
+                let mut options = plugin_solvers::SolverOptions::new(deterministic, self.threads);
+                options.restart = restart;
+                py.detach(move || -> KernelResult<(Vec<f64>, f64)> {
+                    let solver = plugin_solvers::solvers().iterative(id, options)?;
                     let pc = build_precond_arc(precond, &matrix)?;
                     let mut u = vec![0.0_f64; n];
-                    solver.solve_csc(&matrix, pc, &rhs, &mut u, tol, max_iters)?;
+                    solver.solve_assembled(&matrix, pc, &rhs, &mut u, tol, max_iters)?
+                        .require_convergence(tol)?;
                     let berr = linear_backward_error(&matrix, &u, &rhs)?;
                     Ok((u, berr))
-                })
-                .map_err(diag_to_pyerr)?,
-            SolverKind::Gmres => py
-                .detach(move || -> KernelResult<(Vec<f64>, f64)> {
-                    let solver = KrystGmresSolver::try_new(KrystGmresConfig {
-                        restart,
-                        deterministic,
-                    })?;
-                    let pc = build_precond_arc(precond, &matrix)?;
-                    let mut u = vec![0.0_f64; n];
-                    solver.solve_csc(&matrix, pc, &rhs, &mut u, tol, max_iters)?;
-                    let berr = linear_backward_error(&matrix, &u, &rhs)?;
-                    Ok((u, berr))
-                })
-                .map_err(diag_to_pyerr)?,
-            SolverKind::Minres => py
-                .detach(move || -> KernelResult<(Vec<f64>, f64)> {
-                    let solver = OxiblasMinresSolver::try_new(OxiblasMinresConfig::default())?;
-                    let pc = build_precond_arc(precond, &matrix)?;
-                    let mut u = vec![0.0_f64; n];
-                    solver.solve_csc(&matrix, pc.as_deref(), &rhs, &mut u, tol, max_iters)?;
-                    let berr = linear_backward_error(&matrix, &u, &rhs)?;
-                    Ok((u, berr))
-                })
-                .map_err(diag_to_pyerr)?,
+                }).map_err(diag_to_pyerr)?
+            }
         };
 
+        kits::algebra::verify_linear_backward_error(berr).map_err(diag_to_pyerr)?;
         let buf = FieldBuffer::new_f64("u_red", vec![n], LocationTag::new("Dof"), None, u_red)
             .map_err(diag_to_pyerr)?;
         Ok((PyFieldBuffer::from_kernel(buf), berr))

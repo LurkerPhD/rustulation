@@ -193,7 +193,7 @@ impl PyStateBag {
             .ok_or_else(|| {
                 PyKeyError::new_err(format!("No Sol106ResultArtifact in StateBag slot '{slot}'"))
             })?;
-        Ok(PySol106Result::from_kernel((*art.0).clone()))
+        Ok(PySol106Result::from_kernel(art.0.clone()))
     }
 
     /// Extracts committed `Sol108Result` from `slot`.
