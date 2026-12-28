@@ -740,3 +740,55 @@ def test_real_corpus_eigenvalue_f06s_if_present() -> None:
     assert modal[1][0][1] == pytest.approx(-2.808731e-11, rel=1e-12)
     assert modal[1][0][3] == pytest.approx(8.434808e-7, rel=1e-12)
     assert modal[1][2][3] == pytest.approx(59.11978, rel=1e-12)
+
+
+@pytest.mark.parametrize("sol", [101, 103, 105, 106, 108, 109, 111, 112])
+def test_cli_contracts_bind_the_right_measurements(sol):
+    from bdf_gate import summarize_cli_result, evaluate_pass_solve_quality
+    row = dict(subcase_id=1, max_displacement=2., backward_error=1e-12,
+               equilibrium_force_error=1e-13, equilibrium_moment_error=1e-14,
+               max_eigen_residual=1e-9, max_orthogonality_error=1e-9,
+               max_backward_error=1e-11, peak_displacement_mag=4., peak_displacement=5.,
+               frequencies_hz=[0., 10.], modal_frequencies_hz=[150., 250.])
+    payload = dict(sol_type=f"SOL {sol}", subcases=[row])
+    if sol == 106:
+        payload = dict(sol_type="SOL 106", max_displacement=1000., max_kappa=.01,
+                       equilibrium_force_error=1e-15, final_load_factor=1., executed_steps=[1, 2])
+    normalized = summarize_cli_result(payload)
+    assert not evaluate_pass_solve_quality(normalized)
+    if sol == 106:
+        assert normalized["max_displacement"] == 1000.
+        assert normalized["subcases"][0]["subcase_id"] == 2
+    elif sol in [108, 111]:
+        assert normalized["max_displacement"] == 4.
+        assert normalized["max_backward_error"] == 1e-11
+    elif sol in [109, 112]:
+        assert normalized["max_displacement"] == 5.
+    assert evaluate_pass_solve_quality(dict(sol_type=f"SOL {sol}"))
+    with pytest.raises(ValueError):
+        summarize_cli_result(dict(sol_type=f"SOL {sol}", subcases=[{}]))
+
+
+def test_large_finite_eigen_errors_fail_quality_gate():
+    from bdf_gate import evaluate_pass_solve_quality
+    bad = dict(sol_type="SOL 103", max_eigen_residual=1., max_orthogonality_error=2.)
+    assert len(evaluate_pass_solve_quality(bad)) == 2
+
+
+def test_complex_response_requires_matching_nodes_frequencies_subcases_and_phase():
+    from frequency_gate import compare_frequency_tables
+
+    u = [1, 2, 3, 4, 5, 6]
+    ref = {1: {0.0: {7: u}, 12.0: {7: u}}}
+
+    def check(data):
+        return compare_frequency_tables(data, ref, model_nodes=1, ref_path="demo.op2")
+
+    assert check(ref)["status"] == GOLDEN_STATUS_EXACT
+    assert check(ref)["matched_nodes"] == 2
+    assert check({2: ref[1]})["status"] == GOLDEN_STATUS_UNMATCHED
+    assert check({1: {0: {7: u}}})["status"] == GOLDEN_STATUS_UNMATCHED
+    assert check({1: {0: {7: u}, 13: {7: u}}})["status"] == GOLDEN_STATUS_UNMATCHED
+    assert check({1: {0: {7: u}, 12: {8: u}}})["status"] == GOLDEN_STATUS_UNMATCHED
+    shifted = {1: {0: {7: u}, 12: {7: [1, 2, 3, -4, -5, -6]}}}
+    assert check(shifted)["status"] == GOLDEN_STATUS_MISMATCH

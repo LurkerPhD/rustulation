@@ -999,6 +999,52 @@ def _check_finite_number(val: Any) -> bool:
     return math.isfinite(float(val))
 
 
+# Output names differ across static, modal, frequency and transient analyses.
+# Only metrics actually provided by this SOL may be reduced. Never default to zero.
+_STATIC = {
+    "max_displacement": "max_displacement",
+    "max_eq_force_error": "equilibrium_force_error",
+    "max_eq_moment_error": "equilibrium_moment_error",
+    "max_backward_error": "backward_error",
+}
+_EIGEN = {k: k for k in ("max_eigen_residual", "max_orthogonality_error")}
+_FREQ = {"max_displacement": "peak_displacement_mag", "max_backward_error": "max_backward_error"}
+_TRANSIENT = {"max_displacement": "peak_displacement"}
+_SOL_METRICS = {
+    "SOL 101": _STATIC,
+    "SOL 103": _EIGEN,
+    "SOL 105": _EIGEN,
+    "SOL 106": {"max_displacement": "max_displacement", "max_eq_force_error": "equilibrium_force_error",
+                "max_kappa": "max_kappa", "final_load_factor": "final_load_factor"},
+    "SOL 108": _FREQ,
+    "SOL 109": _TRANSIENT,
+    "SOL 111": _FREQ,
+    "SOL 112": _TRANSIENT,
+}
+
+
+def summarize_cli_result(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize one CLI result. A missing or nonfinite measurement is an error."""
+    sol = payload.get("sol_type")
+    if sol not in _SOL_METRICS:
+        raise ValueError(f"Unsupported CLI result type {sol!r}")
+    cases = payload.get("subcases")
+    if sol == "SOL 106" and not cases:
+        sc = {key: payload[key] for key in _SOL_METRICS[sol].values() if key in payload}
+        if payload.get("executed_steps"):
+            sc["subcase_id"] = payload["executed_steps"][-1]
+        cases = [sc]
+    if not isinstance(cases, list) or not cases or not all(isinstance(sc, Mapping) for sc in cases):
+        raise ValueError(f"{sol} requires at least one subcase")
+    result = {"sol_type": sol, "subcases": cases}
+    for dest, key in _SOL_METRICS[sol].items():
+        values = [sc.get(key) for sc in cases]
+        if not all(_check_finite_number(v) for v in values):
+            raise ValueError(f"{sol} has missing or nonfinite {key}")
+        result[dest] = values[-1] if dest == "final_load_factor" else max(abs(v) for v in values)
+    return result
+
+
 def evaluate_pass_solve_quality(
     record: Mapping[str, Any],
     *,
@@ -1014,8 +1060,31 @@ def evaluate_pass_solve_quality(
     failures: list[dict[str, Any]] = []
     did = str(record.get("id", "<unknown>"))
 
+    sol = record.get("sol_type")
+    # Historical baseline records without a SOL tag remain comparable.
+    if sol is not None:
+        if sol not in _SOL_METRICS:
+            failures.append({"id": did, "reason": "unknown_sol_type", "sol_type": sol})
+        for metric in _SOL_METRICS.get(sol, {}):
+            if record.get(metric) is None:
+                failures.append({"id": did, "reason": "missing_metric", "metric": metric})
+        if "subcases" in record:
+            try:
+                normalized = summarize_cli_result(record)
+                for metric in _SOL_METRICS[sol]:
+                    if normalized[metric] != record.get(metric):
+                        failures.append({"id": did, "reason": "inconsistent_metric", "metric": metric})
+            except ValueError as exc:
+                failures.append({"id": did, "reason": "invalid_subcase", "detail": str(exc)})
+    for metric, limit in (("max_eigen_residual", 1e-6), ("max_orthogonality_error", 1e-5)):
+        value = record.get(metric)
+        if _check_finite_number(value) and abs(float(value)) > limit:
+            failures.append({"id": did, "reason": "eigen_metric_exceeds_tol",
+                             "metric": metric, "value": value, "tolerance": limit})
+
     # 1. Finite metric checks (top-level and per-subcase)
     for metric in (
+        "max_kappa", "final_load_factor",
         "max_displacement",
         "max_backward_error",
         "max_eq_force_error",
