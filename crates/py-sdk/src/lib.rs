@@ -41,8 +41,8 @@ use crate::transient_py::{
     PySol109Result, PySol112Result, PyTransientStepPoint, PyTransientSubcaseResult,
 };
 use crate::whitebox::{
-    eval_constitutive_batch_with_python, PyAlgebraicSystem, PyCscMatrix, PyLinearSolver,
-    PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
+    auto_solve, eval_constitutive_batch_with_python, select_solver, PyAlgebraicSystem, PyCscMatrix,
+    PyLinearSolver, PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
     PySymbolicFactor, PyWhiteboxSubcaseResult,
 };
 
@@ -68,6 +68,8 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(freeze_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(replay_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(eval_constitutive_batch_with_python, m)?)?;
+    m.add_function(wrap_pyfunction!(select_solver, m)?)?;
+    m.add_function(wrap_pyfunction!(auto_solve, m)?)?;
     m.add_function(wrap_pyfunction!(run_explicit_chunk_demo, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     m.add_function(wrap_pyfunction!(profiler_enabled, m)?)?;

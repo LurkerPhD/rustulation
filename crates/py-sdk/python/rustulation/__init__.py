@@ -117,6 +117,8 @@ validate_workflow = _ext.validate_workflow
 freeze_portable_workflow = _ext.freeze_portable_workflow
 replay_portable_workflow = _ext.replay_portable_workflow
 eval_constitutive_batch_with_python = _ext.eval_constitutive_batch_with_python
+select_solver = _ext.select_solver
+auto_solve = _ext.auto_solve
 run_explicit_chunk_demo = _ext.run_explicit_chunk_demo
 
 # Native exceptions
@@ -216,6 +218,8 @@ __all__ = [
     "freeze_portable_workflow",
     "replay_portable_workflow",
     "eval_constitutive_batch_with_python",
+    "select_solver",
+    "auto_solve",
     "run_explicit_chunk_demo",
     "RustulationError",
     "UnsupportedAlterCardError",

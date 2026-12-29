@@ -3240,3 +3240,119 @@ pub fn eval_constitutive_batch_with_python(
         as Arc<dyn ConstitutiveModel>;
     run_constitutive_batch_via_trait(py, model, strains, mode, compute_tangents, state)
 }
+
+/// Profiles a bare `CscMatrix` in $O(\text{nnz})$ and returns a catalog-aware ranked `SolverPlan`
+/// dict (`profile`, `primary`, `fallbacks`, `rationale`, `warnings`) releasing the GIL.
+#[pyfunction]
+#[pyo3(signature = (
+    matrix,
+    expected_rhs_count=1,
+    tol=1e-10,
+    max_iters=2000,
+    restart=50,
+    memory_budget_bytes=None,
+    allow_ooc=false,
+    deterministic=false,
+    threads=1,
+    prefer_iterative=false
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn select_solver(
+    py: Python<'_>,
+    matrix: &PyCscMatrix,
+    expected_rhs_count: usize,
+    tol: f64,
+    max_iters: usize,
+    restart: usize,
+    memory_budget_bytes: Option<usize>,
+    allow_ooc: bool,
+    deterministic: bool,
+    threads: usize,
+    prefer_iterative: bool,
+) -> PyResult<Py<PyAny>> {
+    let hints = plugin_solvers::SelectionHints {
+        expected_rhs_count: expected_rhs_count.max(1),
+        tol,
+        max_iters: max_iters.max(1),
+        restart: restart.max(1),
+        memory_budget_bytes,
+        allow_ooc,
+        deterministic,
+        thread_budget: threads.max(1),
+        prefer_iterative,
+        ooc_scratch_dir: None,
+    };
+    let mat = Arc::clone(&matrix.inner);
+    let plan = py
+        .detach(|| plugin_solvers::select_solver_for_matrix(&mat, &hints))
+        .map_err(diag_to_pyerr)?;
+    serialize_to_py(py, &plan)
+}
+
+/// Solves a bare `(CscMatrix, rhs)` linear system via `solver.auto` (matrix profiling + ranked
+/// routing + verified automatic fallback), releasing the GIL. Returns `(solution_field_buffer, report_dict)`.
+#[pyfunction]
+#[pyo3(signature = (
+    matrix,
+    rhs,
+    expected_rhs_count=1,
+    tol=1e-10,
+    max_iters=2000,
+    restart=50,
+    memory_budget_bytes=None,
+    allow_ooc=false,
+    deterministic=false,
+    threads=1,
+    prefer_iterative=false
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn auto_solve(
+    py: Python<'_>,
+    matrix: &PyCscMatrix,
+    rhs: &Bound<'_, PyAny>,
+    expected_rhs_count: usize,
+    tol: f64,
+    max_iters: usize,
+    restart: usize,
+    memory_budget_bytes: Option<usize>,
+    allow_ooc: bool,
+    deterministic: bool,
+    threads: usize,
+    prefer_iterative: bool,
+) -> PyResult<(PyFieldBuffer, Py<PyAny>)> {
+    let (rhs_vec, _) = extract_f64_values_and_shape(rhs)?;
+    let n = matrix.inner.nrows();
+    if rhs_vec.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "RHS length {} != matrix dimension {n}",
+            rhs_vec.len()
+        )));
+    }
+    let hints = plugin_solvers::SelectionHints {
+        expected_rhs_count: expected_rhs_count.max(1),
+        tol,
+        max_iters: max_iters.max(1),
+        restart: restart.max(1),
+        memory_budget_bytes,
+        allow_ooc,
+        deterministic,
+        thread_budget: threads.max(1),
+        prefer_iterative,
+        ooc_scratch_dir: None,
+    };
+    let mat = Arc::clone(&matrix.inner);
+    let mut u = vec![0.0_f64; n];
+    let report = py
+        .detach(|| plugin_solvers::auto_solve_csc(&mat, &rhs_vec, &mut u, &hints))
+        .map_err(diag_to_pyerr)?;
+    let sol_buf = FieldBuffer::new_f64(
+        "auto_solution",
+        vec![n],
+        LocationTag::new("Dof"),
+        None,
+        u,
+    )
+    .map_err(diag_to_pyerr)?;
+    let rep_py = serialize_to_py(py, &report)?;
+    Ok((PyFieldBuffer::from_kernel(sol_buf), rep_py))
+}
