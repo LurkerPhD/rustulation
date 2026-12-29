@@ -9,12 +9,21 @@ into Rust `CscMatrix` (`laplacian`, `poisson`, `heat_step_matrix`), and central-
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
 from . import functional as F
-from ._native import CscMatrix
+from ._native import (
+    CscMatrix,
+    FieldBuffer,
+    fdm_exact_riemann_1d as _native_exact_riemann_1d,
+    fdm_solve_burgers_1d as _native_solve_burgers_1d,
+    fdm_solve_euler_1d as _native_solve_euler_1d,
+    fdm_solve_heat_2d as _native_solve_heat_2d,
+    fdm_solve_poisson_2d as _native_solve_poisson_2d,
+    fdm_solve_sod_shock_tube as _native_solve_sod_shock_tube,
+)
 
 
 @dataclass(frozen=True)
@@ -219,12 +228,46 @@ def solve_poisson(
     rhs: Callable[..., np.ndarray | float] | float = 1.0,
     bc: Callable[..., np.ndarray | float] | float = 0.0,
     diffusivity: float = 1.0,
+    order: int = 2,
     solver: str = "auto",
     precond: str | F.Precond | None = None,
     tol: float = 1e-8,
     max_iters: int = 1000,
 ) -> np.ndarray:
-    """One-call PyTorch-style Dirichlet Poisson solve returning the full grid field."""
+    """One-call PyTorch-style Dirichlet Poisson solve returning the full grid field.
+
+    When `order=4` on a 2D `Grid` with constant Dirichlet boundary value `bc`, dispatches
+    directly to Rust `plugin-fdm`'s 4th-order compact-width 5-point-per-axis elliptic solver.
+    """
+    if order == 4:
+        if g.ndim != 2:
+            raise ValueError(f"4th-order solve_poisson currently supports 2D grids, got ndim={g.ndim}")
+        if callable(bc):
+            raise ValueError("4th-order solve_poisson on Grid currently requires constant scalar `bc`")
+        if diffusivity <= 0.0:
+            raise ValueError(f"diffusivity must be > 0, got {diffusivity}")
+        bc_val = float(bc)
+        rhs_full = g.eval_fn(rhs) / float(diffusivity)
+        # Grid uses (nx, ny) ij-indexing; plugin-fdm uses (ny, nx) row-major interior nodes
+        rhs_inner_yx = np.ascontiguousarray(rhs_full[1:-1, 1:-1].T, dtype=np.float64)
+        rust_solver = "faer_lu" if solver == "auto" else solver
+        res = solve_poisson_2d(
+            rhs_inner_yx,
+            bounds=g.bounds,
+            order=4,
+            layout="node_interior",
+            bc_x="dirichlet",
+            bc_y="dirichlet",
+            bc_x_vals=(bc_val, bc_val),
+            bc_y_vals=(bc_val, bc_val),
+            solver=rust_solver,
+            tol=tol,
+            max_iters=max_iters,
+        )
+        return embed_interior(g, res.u.T.ravel(), bc=bc_val)
+    if order != 2:
+        raise ValueError(f"Unsupported Poisson stencil order {order} (expected 2 or 4)")
+
     A, b = poisson(g, rhs=rhs, bc=bc, diffusivity=diffusivity)
     u_in = F.solve(A, b, solver=solver, precond=precond, tol=tol, max_iters=max_iters)
     return embed_interior(g, u_in, bc=bc)
@@ -237,6 +280,414 @@ def grad(g: Grid, field: np.ndarray) -> tuple[np.ndarray, ...]:
     return (out,) if g.ndim == 1 else tuple(out)
 
 
+@dataclass
+class Euler1DResult:
+    """Result of a Rust `plugin-fdm` 1D Compressible Euler WENO5-JS + SSPRK3 simulation."""
+
+    x_buf: FieldBuffer
+    rho_buf: FieldBuffer
+    velocity_buf: FieldBuffer
+    pressure_buf: FieldBuffer
+    energy_buf: FieldBuffer
+    info: dict[str, Any]
+
+    @property
+    def x(self) -> np.ndarray:
+        return self.x_buf.as_numpy()
+
+    @property
+    def rho(self) -> np.ndarray:
+        return self.rho_buf.as_numpy()
+
+    @property
+    def velocity(self) -> np.ndarray:
+        return self.velocity_buf.as_numpy()
+
+    @property
+    def pressure(self) -> np.ndarray:
+        return self.pressure_buf.as_numpy()
+
+    @property
+    def energy(self) -> np.ndarray:
+        return self.energy_buf.as_numpy()
+
+    @property
+    def final_time(self) -> float:
+        return float(self.info["final_time"])
+
+    @property
+    def steps(self) -> int:
+        return int(self.info["steps"])
+
+    def exact_riemann(
+        self,
+        *,
+        left: tuple[float, float, float] = (1.0, 0.0, 1.0),
+        right: tuple[float, float, float] = (0.125, 0.0, 0.1),
+        gamma: float | None = None,
+        x0: float | None = None,
+        t: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluates Toro's exact 1D Riemann solution `(rho, u, p)` on this result's cell centers."""
+        return exact_riemann_1d(
+            self.x,
+            left=left,
+            right=right,
+            gamma=float(self.info.get("gamma", 1.4)) if gamma is None else gamma,
+            x0=float(self.info.get("diaphragm_x", 0.5)) if x0 is None else x0,
+            t=self.final_time if t is None else t,
+        )
+
+
+@dataclass
+class Poisson2DResult:
+    """Result of a Rust `plugin-fdm` 2D Poisson solve (`u` has shape `(ny, nx)`)."""
+
+    field: FieldBuffer
+    x_buf: FieldBuffer
+    y_buf: FieldBuffer
+    info: dict[str, Any]
+
+    @property
+    def u(self) -> np.ndarray:
+        return self.field.as_numpy()
+
+    @property
+    def x(self) -> np.ndarray:
+        return self.x_buf.as_numpy()
+
+    @property
+    def y(self) -> np.ndarray:
+        return self.y_buf.as_numpy()
+
+    @property
+    def solver_id(self) -> str:
+        return str(self.info["solver_id"])
+
+    @property
+    def iterations(self) -> int | None:
+        val = self.info.get("iterations")
+        return None if val is None else int(val)
+
+    @property
+    def backward_error(self) -> float:
+        return float(self.info["backward_error"])
+
+    @property
+    def relative_residual(self) -> float:
+        return float(self.info["relative_residual"])
+
+    @property
+    def order(self) -> int:
+        return int(self.info["order"])
+
+
+@dataclass
+class Heat2DResult:
+    """Result of a Rust `plugin-fdm` 2D implicit heat diffusion solve (`u` has shape `(ny, nx)`)."""
+
+    field: FieldBuffer
+    x_buf: FieldBuffer
+    y_buf: FieldBuffer
+    info: dict[str, Any]
+
+    @property
+    def u(self) -> np.ndarray:
+        return self.field.as_numpy()
+
+    @property
+    def x(self) -> np.ndarray:
+        return self.x_buf.as_numpy()
+
+    @property
+    def y(self) -> np.ndarray:
+        return self.y_buf.as_numpy()
+
+    @property
+    def final_time(self) -> float:
+        return float(self.info["final_time"])
+
+    @property
+    def steps(self) -> int:
+        return int(self.info["steps"])
+
+    @property
+    def solver_id(self) -> str:
+        return str(self.info["solver_id"])
+
+
+@dataclass
+class Burgers1DResult:
+    """Result of a Rust `plugin-fdm` 1D Viscous Burgers WENO5-JS + SSPRK3 solve."""
+
+    x_buf: FieldBuffer
+    field: FieldBuffer
+    info: dict[str, Any]
+
+    @property
+    def x(self) -> np.ndarray:
+        return self.x_buf.as_numpy()
+
+    @property
+    def u(self) -> np.ndarray:
+        return self.field.as_numpy()
+
+    @property
+    def final_time(self) -> float:
+        return float(self.info["final_time"])
+
+    @property
+    def steps(self) -> int:
+        return int(self.info["steps"])
+
+
+def solve_sod_shock_tube(
+    nx: int = 200,
+    *,
+    t_end: float = 0.2,
+    gamma: float = 1.4,
+    cfl: float = 0.45,
+    diaphragm_x: float = 0.5,
+    x_min: float = 0.0,
+    x_max: float = 1.0,
+    flux: str = "hll",
+    reconstruction: str = "characteristic_weno5",
+    max_steps: int = 200_000,
+) -> Euler1DResult:
+    """Solves the 1D Sod shock tube using Rust `plugin-fdm` WENO5-JS + HLL/Rusanov + SSPRK3."""
+    x_fb, rho_fb, u_fb, p_fb, e_fb, info = _native_solve_sod_shock_tube(
+        nx=nx,
+        t_end=t_end,
+        gamma=gamma,
+        cfl=cfl,
+        diaphragm_x=diaphragm_x,
+        x_min=x_min,
+        x_max=x_max,
+        flux=flux,
+        reconstruction=reconstruction,
+        max_steps=max_steps,
+    )
+    return Euler1DResult(
+        x_buf=x_fb,
+        rho_buf=rho_fb,
+        velocity_buf=u_fb,
+        pressure_buf=p_fb,
+        energy_buf=e_fb,
+        info=dict(info),
+    )
+
+
+def solve_euler_1d(
+    rho0: Sequence[float] | np.ndarray,
+    u0: Sequence[float] | np.ndarray,
+    p0: Sequence[float] | np.ndarray,
+    *,
+    bounds: tuple[float, float] = (0.0, 1.0),
+    t_end: float = 0.2,
+    gamma: float = 1.4,
+    cfl: float = 0.45,
+    bc: str = "zero_gradient",
+    flux: str = "hll",
+    reconstruction: str = "characteristic_weno5",
+    max_steps: int = 200_000,
+) -> Euler1DResult:
+    """Solves 1D Compressible Euler from custom primitive `(rho0, u0, p0)` via Rust WENO5-JS."""
+    x_fb, rho_fb, u_fb, p_fb, e_fb, info = _native_solve_euler_1d(
+        rho0,
+        u0,
+        p0,
+        x_min=float(bounds[0]),
+        x_max=float(bounds[1]),
+        t_end=t_end,
+        gamma=gamma,
+        cfl=cfl,
+        bc=bc,
+        flux=flux,
+        reconstruction=reconstruction,
+        max_steps=max_steps,
+    )
+    return Euler1DResult(
+        x_buf=x_fb,
+        rho_buf=rho_fb,
+        velocity_buf=u_fb,
+        pressure_buf=p_fb,
+        energy_buf=e_fb,
+        info=dict(info),
+    )
+
+
+def exact_riemann_1d(
+    x: Sequence[float] | np.ndarray,
+    *,
+    left: tuple[float, float, float] = (1.0, 0.0, 1.0),
+    right: tuple[float, float, float] = (0.125, 0.0, 0.1),
+    gamma: float = 1.4,
+    x0: float = 0.5,
+    t: float = 0.2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluates Toro's exact analytical 1D ideal-gas Riemann solution `(rho, u, p)`."""
+    rho_fb, u_fb, p_fb = _native_exact_riemann_1d(
+        x, left=left, right=right, gamma=gamma, x0=x0, t=t
+    )
+    return (
+        rho_fb.as_numpy().copy(),
+        u_fb.as_numpy().copy(),
+        p_fb.as_numpy().copy(),
+    )
+
+
+def _eval_2d_rust_grid_field(
+    nx: int,
+    ny: int,
+    bounds: tuple[tuple[float, float], tuple[float, float]],
+    layout: str,
+    fn_or_arr: Callable[[np.ndarray, np.ndarray], np.ndarray] | np.ndarray | float,
+) -> np.ndarray:
+    if not callable(fn_or_arr):
+        arr = np.asarray(fn_or_arr, dtype=np.float64)
+        if arr.ndim == 0:
+            return np.full((ny, nx), float(arr), dtype=np.float64)
+        if arr.shape != (ny, nx):
+            raise ValueError(f"Expected 2D array shape ({ny}, {nx}), got {arr.shape}")
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    (x0, x1), (y0, y1) = bounds
+    if layout.strip().lower() in ("cell_centered", "cell"):
+        dx = (x1 - x0) / nx
+        dy = (y1 - y0) / ny
+        xs = x0 + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+        ys = y0 + (np.arange(ny, dtype=np.float64) + 0.5) * dy
+    else:
+        dx = (x1 - x0) / (nx + 1)
+        dy = (y1 - y0) / (ny + 1)
+        xs = x0 + (np.arange(nx, dtype=np.float64) + 1.0) * dx
+        ys = y0 + (np.arange(ny, dtype=np.float64) + 1.0) * dy
+    xx, yy = np.meshgrid(xs, ys, indexing="xy")
+    return np.ascontiguousarray(np.asarray(fn_or_arr(xx, yy), dtype=np.float64).reshape((ny, nx)))
+
+
+def solve_poisson_2d(
+    rhs: np.ndarray | Callable[[np.ndarray, np.ndarray], np.ndarray] | float,
+    *,
+    nx: int | None = None,
+    ny: int | None = None,
+    bounds: tuple[tuple[float, float], tuple[float, float]] = ((0.0, 1.0), (0.0, 1.0)),
+    order: int = 4,
+    layout: str = "node_interior",
+    bc_x: str = "dirichlet",
+    bc_y: str = "dirichlet",
+    bc_x_vals: tuple[float, float] = (0.0, 0.0),
+    bc_y_vals: tuple[float, float] = (0.0, 0.0),
+    solver: str = "auto",
+    tol: float = 1e-10,
+    max_iters: int = 1000,
+) -> Poisson2DResult:
+    """Solves 2D Poisson `-Delta u = rhs` using Rust `plugin-fdm` (2nd or 4th-order stencils).
+
+    `rhs` may be a 2D array of shape `(ny, nx)` or a callable `rhs(X, Y)` together with `(nx, ny)`.
+    """
+    if isinstance(rhs, np.ndarray) and rhs.ndim == 2:
+        ny_val, nx_val = rhs.shape
+        rhs_arr = np.ascontiguousarray(rhs, dtype=np.float64)
+    else:
+        if nx is None or ny is None:
+            raise ValueError("solve_poisson_2d requires `nx` and `ny` when `rhs` is a callable or scalar")
+        nx_val, ny_val = int(nx), int(ny)
+        rhs_arr = _eval_2d_rust_grid_field(nx_val, ny_val, bounds, layout, rhs)
+
+    field_fb, x_fb, y_fb, info = _native_solve_poisson_2d(
+        rhs_arr,
+        x_bounds=(float(bounds[0][0]), float(bounds[0][1])),
+        y_bounds=(float(bounds[1][0]), float(bounds[1][1])),
+        order=order,
+        layout=layout,
+        bc_x=bc_x,
+        bc_y=bc_y,
+        bc_x_vals=bc_x_vals,
+        bc_y_vals=bc_y_vals,
+        solver=solver,
+        tol=tol,
+        max_iters=max_iters,
+    )
+    return Poisson2DResult(field=field_fb, x_buf=x_fb, y_buf=y_fb, info=dict(info))
+
+
+def solve_heat_2d(
+    u0: np.ndarray | Callable[[np.ndarray, np.ndarray], np.ndarray] | float,
+    *,
+    diffusivity: float,
+    dt: float,
+    steps: int,
+    nx: int | None = None,
+    ny: int | None = None,
+    bounds: tuple[tuple[float, float], tuple[float, float]] = ((0.0, 1.0), (0.0, 1.0)),
+    scheme: str = "crank_nicolson",
+    order: int = 2,
+    layout: str = "node_interior",
+    bc_x: str = "dirichlet",
+    bc_y: str = "dirichlet",
+    bc_x_vals: tuple[float, float] = (0.0, 0.0),
+    bc_y_vals: tuple[float, float] = (0.0, 0.0),
+    solver: str = "auto",
+    tol: float = 1e-10,
+    max_iters: int = 1000,
+) -> Heat2DResult:
+    """Solves 2D Heat equation `du/dt = diffusivity * Delta u` via Rust `plugin-fdm` Crank-Nicolson / BE."""
+    if isinstance(u0, np.ndarray) and u0.ndim == 2:
+        u0_arr = np.ascontiguousarray(u0, dtype=np.float64)
+    else:
+        if nx is None or ny is None:
+            raise ValueError("solve_heat_2d requires `nx` and `ny` when `u0` is a callable or scalar")
+        u0_arr = _eval_2d_rust_grid_field(int(nx), int(ny), bounds, layout, u0)
+
+    field_fb, x_fb, y_fb, info = _native_solve_heat_2d(
+        u0_arr,
+        diffusivity=diffusivity,
+        dt=dt,
+        steps=steps,
+        x_bounds=(float(bounds[0][0]), float(bounds[0][1])),
+        y_bounds=(float(bounds[1][0]), float(bounds[1][1])),
+        scheme=scheme,
+        order=order,
+        layout=layout,
+        bc_x=bc_x,
+        bc_y=bc_y,
+        bc_x_vals=bc_x_vals,
+        bc_y_vals=bc_y_vals,
+        solver=solver,
+        tol=tol,
+        max_iters=max_iters,
+    )
+    return Heat2DResult(field=field_fb, x_buf=x_fb, y_buf=y_fb, info=dict(info))
+
+
+def solve_burgers_1d(
+    u0: Sequence[float] | np.ndarray,
+    *,
+    nu: float = 0.02,
+    t_end: float = 0.5,
+    cfl: float = 0.4,
+    bounds: tuple[float, float] = (0.0, 1.0),
+    bc: str = "zero_gradient",
+    bc_vals: tuple[float, float] = (0.0, 0.0),
+    viscous_order: int = 4,
+    max_steps: int = 200_000,
+) -> Burgers1DResult:
+    """Solves 1D Viscous Burgers `du/dt + d(0.5*u^2)/dx = nu * d^2 u/dx^2` via Rust `plugin-fdm`."""
+    x_fb, field_fb, info = _native_solve_burgers_1d(
+        u0,
+        nu=nu,
+        t_end=t_end,
+        cfl=cfl,
+        x_min=float(bounds[0]),
+        x_max=float(bounds[1]),
+        bc=bc,
+        bc_vals=bc_vals,
+        viscous_order=viscous_order,
+        max_steps=max_steps,
+    )
+    return Burgers1DResult(x_buf=x_fb, field=field_fb, info=dict(info))
+
+
 __all__ = [
     "Grid",
     "grid",
@@ -246,4 +697,14 @@ __all__ = [
     "heat_step_rhs",
     "solve_poisson",
     "grad",
+    "Euler1DResult",
+    "Poisson2DResult",
+    "Heat2DResult",
+    "Burgers1DResult",
+    "solve_sod_shock_tube",
+    "solve_euler_1d",
+    "exact_riemann_1d",
+    "solve_poisson_2d",
+    "solve_heat_2d",
+    "solve_burgers_1d",
 ]

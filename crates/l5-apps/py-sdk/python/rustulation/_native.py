@@ -21,12 +21,15 @@ def _load_native_extension() -> ModuleType:
     except ImportError:
         pass
 
-    pkg_root = Path(__file__).resolve().parents[2]
+    pkg_dir = Path(__file__).resolve().parent
+    pkg_root = pkg_dir.parents[1]
     candidates = [
         pkg_root / "target" / "debug" / "lib_rustulation.so",
         pkg_root / "target" / "release" / "lib_rustulation.so",
         pkg_root / "target" / "debug" / "_rustulation.so",
         pkg_root / "target" / "release" / "_rustulation.so",
+        pkg_dir / "_rustulation.so",
+        *sorted(pkg_dir.glob("_rustulation*.so")),
     ]
     for so_path in candidates:
         if so_path.is_file():
@@ -87,9 +90,25 @@ Expr = _ext.Expr
 ExplicitStepper = _ext.ExplicitStepper
 Profiler = _ext.Profiler
 FvMesh = _ext.FvMesh
+OpenFoamCase = _ext.OpenFoamCase
+MmaOptimizer = _ext.MmaOptimizer
+MpmMaterial = _ext.MpmMaterial
+RigidObstacle = _ext.RigidObstacle
+ParticleCloud = _ext.ParticleCloud
+MpmStepper = _ext.MpmStepper
 profile = _ext.profile
 profiler_enabled = _ext.profiler_enabled
 map_field = _ext.map_field
+load_openfoam_case = _ext.load_openfoam_case
+optim_lbfgsb = _ext.optim_lbfgsb
+optim_nelder_mead = _ext.optim_nelder_mead
+optim_powell = _ext.optim_powell
+fdm_solve_sod_shock_tube = _ext.fdm_solve_sod_shock_tube
+fdm_solve_euler_1d = _ext.fdm_solve_euler_1d
+fdm_exact_riemann_1d = _ext.fdm_exact_riemann_1d
+fdm_solve_poisson_2d = _ext.fdm_solve_poisson_2d
+fdm_solve_heat_2d = _ext.fdm_solve_heat_2d
+fdm_solve_burgers_1d = _ext.fdm_solve_burgers_1d
 
 # Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
 X = Expr.X

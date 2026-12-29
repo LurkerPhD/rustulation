@@ -20,6 +20,8 @@ fem-ir = { path = "../../l4-methods/fem-ir" }
 deck = { path = "../../l4-methods/deck" }
 plugin-fem = { path = "../../l4-methods/plugin-fem" }
 plugin-fvm = { path = "../../l4-methods/plugin-fvm" }
+plugin-fdm = { path = "../../l4-methods/plugin-fdm" }
+plugin-mpm = { path = "../../l4-methods/plugin-mpm" }
 plugin-io = { path = "../../l4-methods/plugin-io" }
 control = { path = "../../l4-methods/control" }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }

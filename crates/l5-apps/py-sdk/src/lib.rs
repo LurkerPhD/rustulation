@@ -5,10 +5,13 @@
 mod deck_io;
 mod eigen_py;
 mod errors;
+mod fdm_py;
 mod fem_nonlinear_py;
 mod field_buffer;
 mod freq_py;
+mod mpm_py;
 mod multiphysics_py;
+mod optim_py;
 mod p2_ext;
 mod profiler_py;
 mod session;
@@ -26,11 +29,17 @@ use crate::eigen_py::{
     PyEigenMode, PySol103Result, PySol103SubcaseResult, PySol105Result, PySol105SubcaseResult,
 };
 use crate::errors::register_exceptions;
+use crate::fdm_py::{
+    fdm_exact_riemann_1d, fdm_solve_burgers_1d, fdm_solve_euler_1d, fdm_solve_heat_2d,
+    fdm_solve_poisson_2d, fdm_solve_sod_shock_tube,
+};
 use crate::field_buffer::PyFieldBuffer;
 use crate::freq_py::{
     PyFreqResponsePoint, PyFreqResponseSubcaseResult, PySol108Result, PySol111Result,
 };
-use crate::multiphysics_py::{map_field, PyFvMesh};
+use crate::mpm_py::{PyMpmMaterial, PyMpmStepper, PyParticleCloud, PyRigidObstacle};
+use crate::multiphysics_py::{load_openfoam_case, map_field, PyFvMesh, PyOpenFoamCase};
+use crate::optim_py::{optim_lbfgsb, optim_nelder_mead, optim_powell, PyMmaOptimizer};
 use crate::p2_ext::{run_explicit_chunk_demo, PyExplicitStepper, PyExpr};
 use crate::profiler_py::{profile, profiler_enabled, PyProfiler};
 use crate::session::{
@@ -76,9 +85,25 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     m.add_function(wrap_pyfunction!(profiler_enabled, m)?)?;
     m.add_function(wrap_pyfunction!(map_field, m)?)?;
+    m.add_function(wrap_pyfunction!(load_openfoam_case, m)?)?;
+    m.add_function(wrap_pyfunction!(optim_lbfgsb, m)?)?;
+    m.add_function(wrap_pyfunction!(optim_nelder_mead, m)?)?;
+    m.add_function(wrap_pyfunction!(optim_powell, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_solve_sod_shock_tube, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_solve_euler_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_exact_riemann_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_solve_poisson_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_solve_heat_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(fdm_solve_burgers_1d, m)?)?;
 
     m.add_class::<PyProfiler>()?;
     m.add_class::<PyFvMesh>()?;
+    m.add_class::<PyOpenFoamCase>()?;
+    m.add_class::<PyMmaOptimizer>()?;
+    m.add_class::<PyMpmMaterial>()?;
+    m.add_class::<PyRigidObstacle>()?;
+    m.add_class::<PyParticleCloud>()?;
+    m.add_class::<PyMpmStepper>()?;
 
     m.add_class::<PyFieldBuffer>()?;
     m.add_class::<PyCscMatrix>()?;
