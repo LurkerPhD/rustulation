@@ -1351,6 +1351,74 @@ impl ControlSession {
             .enforce_governance(&self.budget, &self.solver_cache)
     }
 
+    /// Commits a child snapshot with updated nodal temperatures (`ThermalLoadSet`) while keeping
+    /// the underlying `Arc<MeshIR>` structurally shared and bumping `rhs_version` ONLY so direct
+    /// stiffness symbolic/numeric factorizations remain reusable across coupled FVM->FEM steps!
+    pub fn apply_nodal_temperatures(
+        &mut self,
+        thermal_set_id: u32,
+        nodal_temps: BTreeMap<kits::variational::NodeId, f64>,
+        default_temp: Option<f64>,
+        bind_subcases: bool,
+        message: impl Into<String>,
+    ) -> KernelResult<SnapshotId> {
+        let cur_id = self.tree.current_id();
+        self.tree.ensure_resident(cur_id)?;
+        let cur_node = self.tree.get(cur_id).expect("resident").clone();
+        let base_case = cur_node.case.as_deref().ok_or_else(|| {
+            control_error(
+                control_error_code::SNAPSHOT_EVICTED,
+                "Current snapshot CaseIR is not resident",
+            )
+        })?;
+        let mut next_case = base_case.clone();
+        next_case.thermal_load_sets.insert(
+            thermal_set_id,
+            kits::variational::ThermalLoadSet {
+                id: thermal_set_id,
+                name: format!("coupled_temp_{thermal_set_id}"),
+                default_temp,
+                nodal_temps,
+                shell_temp_gradients: BTreeMap::new(),
+            },
+        );
+        if bind_subcases {
+            if let kits::variational::AnalysisSequence::IndependentCases(ref mut cases) =
+                next_case.analysis
+            {
+                for lc in cases.iter_mut() {
+                    lc.temp_load_set_id = Some(thermal_set_id);
+                }
+            }
+        }
+        next_case.validate()?;
+        let next_versions = cur_node.versions.bump_rhs_only();
+        let msg = message.into();
+        let mut staged = self.tree.staged();
+        let next_id = staged.commit_child(
+            cur_id,
+            cur_node.branch_id.clone(),
+            next_versions,
+            msg.clone(),
+            Arc::new(next_case),
+            cur_node.solve_configs,
+            Vec::new(),
+            None,
+            None,
+        )?;
+        staged.current = next_id;
+        self.publish_snapshot(
+            staged,
+            "control",
+            "apply_nodal_temperatures",
+            &format!("Applied nodal temperature set #{thermal_set_id} -> snapshot #{}", next_id.0),
+            &json!({ "thermal_set_id": thermal_set_id }),
+            &json!({ "message": msg }),
+            None,
+        )?;
+        Ok(next_id)
+    }
+
     /// Commits an explicit child snapshot of the current HEAD with `message` and switches HEAD to it.
     pub fn snapshot(&mut self, message: impl Into<String>) -> KernelResult<SnapshotId> {
         let cur_id = self.tree.current_id();

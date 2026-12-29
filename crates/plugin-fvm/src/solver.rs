@@ -10,8 +10,8 @@ use std::sync::Arc;
 use control::{
     control_error, control_error_code, DomainAdapter, DomainCatalog, DomainEntityEntry,
     DomainMutationPreview, GenericMutation, MutationDiff, MutationDiffEntry, MutationWarning,
-    OperatorContext, OperatorRegistry, StateArtifact, StateBag, StateDiff, WarningSeverity,
-    WorkflowOperator,
+    OperatorContext, OperatorRegistry, PointCloudFieldArtifact, StateArtifact, StateBag,
+    StateDiff, WarningSeverity, WorkflowOperator,
 };
 use control::PrecondChoice;
 use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag};
@@ -854,6 +854,20 @@ impl WorkflowOperator for FvmSolveScalarTransportOperator {
             "location": res.phi.meta().location.as_str(),
         });
 
+        let cloud_slot = ctx
+            .outputs
+            .get("point_cloud")
+            .map(String::as_str)
+            .unwrap_or("fvm.phi_cloud");
+        let cell_centers: Arc<[[f64; 3]]> = Arc::from(art.mesh.cell_centers.clone());
+        let phi_field = res.phi.clone();
+        ctx.state_bag.insert(
+            cloud_slot.to_string(),
+            Arc::new(PointCloudFieldArtifact {
+                points: cell_centers,
+                field: phi_field,
+            }),
+        );
         ctx.state_bag
             .insert(result_slot.to_string(), Arc::new(FvmResultArtifact { result: res }));
 

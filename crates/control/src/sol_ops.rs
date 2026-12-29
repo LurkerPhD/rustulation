@@ -492,6 +492,46 @@ impl StateArtifact for ReducedSystemArtifact {
     }
 }
 
+/// Generic domain-agnostic point-cloud field artifact (`points: Arc<[[f64; 3]]>`, `field: FieldBuffer`)
+/// stored in `StateBag` so independent numerical method plugins (FVM, MPM, FEM, Python) can
+/// exchange physical fields zero-copy via `transfer.map_field` with ZERO cross-plugin dependencies.
+#[derive(Debug, Clone)]
+pub struct PointCloudFieldArtifact {
+    pub points: Arc<[[f64; 3]]>,
+    pub field: FieldBuffer,
+}
+
+impl StateArtifact for PointCloudFieldArtifact {
+    fn type_tag(&self) -> &'static str {
+        "transfer.point_cloud_field"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.points.len() * 24 + self.field.len() * 8
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Generic mapped `FieldBuffer` artifact stored in `StateBag` by `transfer.map_field`.
+#[derive(Debug, Clone)]
+pub struct FieldBufferArtifact {
+    pub field: FieldBuffer,
+    pub transfer_report: Option<kits::transfer::TransferReport>,
+}
+
+impl StateArtifact for FieldBufferArtifact {
+    fn type_tag(&self) -> &'static str {
+        "transfer.field_buffer"
+    }
+    fn memory_bytes(&self) -> usize {
+        self.field.len() * 8 + 128
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Reusable direct-solver symbolic analysis handle stored in `StateBag` by `solver.analyze`
 /// and consumed zero-copy via `Arc` pointer by `solver.factorize`.
 #[derive(Clone)]
@@ -992,6 +1032,8 @@ pub fn register_builtin_sol_operators(registry: &mut OperatorRegistry) {
         Arc::new(SolverIterativeOperator),
         Arc::new(SolverSelectOperator),
         Arc::new(SolverAutoOperator),
+        Arc::new(TransferMapFieldOperator),
+        Arc::new(FemApplyNodalTemperatureOperator),
         Arc::new(SolverLinearOperator),
         Arc::new(SolverEigenOperator),
         Arc::new(SolverFreqDirectOperator),
@@ -3254,6 +3296,199 @@ impl WorkflowOperator for SolverAutoOperator {
             "attempts": report.attempts,
             "rationale": report.plan.rationale,
             "warnings": report.plan.warnings,
+        }))
+    }
+}
+
+// ============================================================================
+// 4d. Cross-Method Zero-Copy Field Transfer (`transfer.map_field`) &
+//     Thermal Injection (`fem.apply_nodal_temperature`) for FVM x FEM Coupling
+// ============================================================================
+
+/// Domain-agnostic field transfer micro-operator (`transfer.map_field`).
+///
+/// Maps a [`PointCloudFieldArtifact`] from any source solver (e.g. FVM cell temperatures or MPM
+/// particle fields) onto target coordinates (either an explicit `PointCloudFieldArtifact` target
+/// slot OR the active FEM `ControlSession`'s mesh nodes) using [`kits::transfer::FieldTransferPlan`].
+/// Stores the resulting zero-copy [`FieldBufferArtifact`] in `StateBag`.
+#[derive(Debug, Default)]
+pub struct TransferMapFieldOperator;
+
+impl WorkflowOperator for TransferMapFieldOperator {
+    fn op_id(&self) -> &str {
+        "transfer.map_field"
+    }
+
+    fn requires_session(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let src_slot = slot_in(ctx, "source", "fvm.phi_cloud");
+        let dst_pts_slot = ctx.inputs.get("target_points").map(String::as_str);
+        let out_slot = slot_out(ctx, "mapped", "transfer.mapped_field").to_string();
+
+        let src = ctx
+            .state_bag
+            .get::<PointCloudFieldArtifact>(src_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Operator 'transfer.map_field' missing PointCloudFieldArtifact in slot '{src_slot}'"
+                    ),
+                )
+            })?
+            .clone();
+
+        let (dst_points, default_loc): (Vec<[f64; 3]>, LocationTag) = if let Some(slot) =
+            dst_pts_slot
+        {
+            let target = ctx
+                .state_bag
+                .get::<PointCloudFieldArtifact>(slot)
+                .ok_or_else(|| {
+                    control_error(
+                        control_error_code::INVALID_WORKFLOW,
+                        format!(
+                            "Operator 'transfer.map_field' missing target PointCloudFieldArtifact in slot '{slot}'"
+                        ),
+                    )
+                })?;
+            (target.points.to_vec(), target.field.meta().location.clone())
+        } else if let Some(session) = ctx.session.as_deref() {
+            let case = session.current_case()?;
+            (case.mesh.coords.clone(), LocationTag::new("Node"))
+        } else {
+            return Err(control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'transfer.map_field' requires either inputs['target_points'] or an active ControlSession",
+            ));
+        };
+
+        let method = match param_str(ctx.params, "method", "inverse_distance")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "nearest" => kits::transfer::TransferMethod::Nearest,
+            "shepard" | "shepard_radius" => kits::transfer::TransferMethod::ShepardRadius {
+                radius: param_f64(ctx.params, "radius", 1.0),
+                power: param_f64(ctx.params, "power", 2.0),
+            },
+            _ => kits::transfer::TransferMethod::InverseDistance {
+                k: param_usize(ctx.params, "k", 4).max(1),
+                power: param_f64(ctx.params, "power", 2.0),
+            },
+        };
+
+        let dst_name = param_str(ctx.params, "field_name", "mapped_temperature");
+        let dst_loc = ctx
+            .params
+            .get("location")
+            .and_then(|v| v.as_str())
+            .map(LocationTag::new)
+            .unwrap_or(default_loc);
+
+        let plan = kits::transfer::FieldTransferPlan::build(&src.points, &dst_points, method)?;
+        let (mapped_buf, report) = plan.apply(&src.field, dst_name, dst_loc)?;
+
+        let out_json = serde_json::to_value(&report).map_err(|e| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!("Failed to serialize TransferReport: {e}"),
+            )
+        })?;
+        ctx.state_bag.insert(
+            out_slot,
+            Arc::new(FieldBufferArtifact {
+                field: mapped_buf,
+                transfer_report: Some(report),
+            }),
+        );
+        Ok(out_json)
+    }
+}
+
+/// Injects a mapped nodal temperature `FieldBufferArtifact` from `StateBag` into the active FEM
+/// `ControlSession` as a `ThermalLoadSet` (bumping `rhs_version` only so existing stiffness
+/// symbolic/numeric factorizations stay warm across coupled FVM->FEM steps!).
+#[derive(Debug, Default)]
+pub struct FemApplyNodalTemperatureOperator;
+
+impl WorkflowOperator for FemApplyNodalTemperatureOperator {
+    fn op_id(&self) -> &str {
+        "fem.apply_nodal_temperature"
+    }
+
+    fn requires_session(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
+        ctx.cancel.check()?;
+        let field_slot = slot_in(ctx, "temperature", "transfer.mapped_field");
+        let field_art = ctx
+            .state_bag
+            .get::<FieldBufferArtifact>(field_slot)
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    format!(
+                        "Operator 'fem.apply_nodal_temperature' missing FieldBufferArtifact in slot '{field_slot}'"
+                    ),
+                )
+            })?
+            .clone();
+
+        let vals = field_art.field.as_f64_slice()?;
+        let session = ctx.session.as_deref_mut().ok_or_else(|| {
+            control_error(
+                control_error_code::INVALID_WORKFLOW,
+                "Operator 'fem.apply_nodal_temperature' requires an active ControlSession",
+            )
+        })?;
+        let n_nodes = session.current_case()?.mesh.num_nodes();
+        if vals.len() != n_nodes {
+            return Err(control_error(
+                control_error_code::INVALID_WORKFLOW,
+                format!(
+                    "Mapped temperature field length {} != FEM mesh node count {n_nodes}",
+                    vals.len()
+                ),
+            ));
+        }
+
+        let scale = param_f64(ctx.params, "scale", 1.0);
+        let offset = param_f64(ctx.params, "offset", 0.0);
+        let thermal_set_id = param_opt_u32(ctx.params, "thermal_set_id").unwrap_or(9001);
+        let bind_subcases = param_bool(ctx.params, "bind_subcases", true);
+
+        let mut nodal_temps = BTreeMap::new();
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for (i, &v) in vals.iter().enumerate() {
+            let t = v * scale + offset;
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+            nodal_temps.insert(kits::variational::NodeId(i), t);
+        }
+
+        let snap_id = session.apply_nodal_temperatures(
+            thermal_set_id,
+            nodal_temps,
+            None,
+            bind_subcases,
+            format!("apply_nodal_temperature(set={thermal_set_id})"),
+        )?;
+
+        Ok(serde_json::json!({
+            "snapshot_id": snap_id.0,
+            "thermal_set_id": thermal_set_id,
+            "num_nodes": n_nodes,
+            "t_min": t_min,
+            "t_max": t_max,
         }))
     }
 }
