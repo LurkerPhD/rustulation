@@ -661,7 +661,7 @@ fn validate_batch_buffers(
 // Unified Material Factory & Plugin Descriptors
 // ============================================================================
 
-/// Instantiates any built-in `plugin-materials` constitutive model from a `CaseIR` `MaterialSpec`.
+/// Instantiates any built-in `plugin-materials` constitutive model from a `MaterialSpec`.
 pub fn constitutive_model_from_spec(spec: &MaterialSpec) -> KernelResult<Arc<dyn ConstitutiveModel>> {
     match spec.model_plugin_id.as_str() {
         ELASTIC_PLUGIN_ID => Ok(Arc::new(Elastic::from_spec(spec)?)),
@@ -673,6 +673,21 @@ pub fn constitutive_model_from_spec(spec: &MaterialSpec) -> KernelResult<Arc<dyn
         SVK_PLUGIN_ID | SVK_PLUGIN_ALIAS => Ok(Arc::new(SaintVenantKirchhoff::from_spec(spec)?)),
         NEO_HOOKEAN_PLUGIN_ID | NEO_HOOKEAN_PLUGIN_ALIAS => {
             Ok(Arc::new(NeoHookean::from_spec(spec)?))
+        }
+        crate::MOONEY_RIVLIN_PLUGIN_ID | crate::MOONEY_RIVLIN_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::MooneyRivlin::from_spec(spec)?))
+        }
+        crate::YEOH_PLUGIN_ID | crate::YEOH_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::Yeoh::from_spec(spec)?))
+        }
+        crate::OGDEN_PLUGIN_ID | crate::OGDEN_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::Ogden::from_spec(spec)?))
+        }
+        crate::PRONY_VISCOELASTIC_PLUGIN_ID | crate::PRONY_VISCOELASTIC_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::PronyViscoelastic::from_spec(spec)?))
+        }
+        crate::NORTON_BAILEY_CREEP_PLUGIN_ID | crate::NORTON_BAILEY_CREEP_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::NortonBaileyCreep::from_spec(spec)?))
         }
         other => Err(domain_error(
             DOMAIN_MATERIALS,

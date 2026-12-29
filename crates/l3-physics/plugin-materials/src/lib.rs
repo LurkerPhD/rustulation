@@ -2,11 +2,13 @@
 
 pub mod anisotropic;
 pub mod c_abi;
+pub mod creep;
 pub mod drucker_prager;
 pub mod dynamic_loader;
 pub mod elastic;
 pub mod hyperelastic;
 pub mod j2_plastic;
+pub mod viscoelastic;
 
 pub use anisotropic::{
     anisotropic2d_plugin_descriptor, anisotropic3d_plugin_descriptor,
@@ -19,6 +21,11 @@ pub use anisotropic::{
     ANISOTROPIC2D_PLUGIN_ID, ANISOTROPIC3D_PLUGIN_ID, MAT9_UPPER_KEYS, ORTHOTROPIC2D_PLUGIN_ID,
 };
 pub use c_abi::CAbiConstitutiveAdapter;
+pub use creep::{
+    norton_bailey_creep_plugin_descriptor, CreepHardeningLaw, NortonBaileyCreep,
+    NortonBaileyPointResult, NortonBaileyPointState, NORTON_BAILEY_CREEP_PLUGIN_ALIAS,
+    NORTON_BAILEY_CREEP_PLUGIN_ID, NORTON_BAILEY_NUM_STATE_VARS,
+};
 pub use drucker_prager::{
     drucker_prager_plugin_descriptor, DruckerPrager, DruckerPragerPointResult,
     DruckerPragerPointState, ReturnBranch, DRUCKER_PRAGER_NUM_STATE_VARS, DRUCKER_PRAGER_PLUGIN_ID,
@@ -29,13 +36,19 @@ pub use dynamic_loader::{
 };
 pub use elastic::{elastic_plugin_descriptor, Elastic, ELASTIC_PLUGIN_ID};
 pub use hyperelastic::{
-    finite_strain_model_from_spec, neo_hookean_plugin_descriptor, svk_plugin_descriptor,
-    NeoHookean, SaintVenantKirchhoff, NEO_HOOKEAN_PLUGIN_ALIAS, NEO_HOOKEAN_PLUGIN_ID,
-    SVK_PLUGIN_ALIAS, SVK_PLUGIN_ID,
+    finite_strain_model_from_spec, mooney_rivlin_plugin_descriptor, neo_hookean_plugin_descriptor,
+    ogden_plugin_descriptor, svk_plugin_descriptor, yeoh_plugin_descriptor, MooneyRivlin,
+    NeoHookean, Ogden, OgdenTerm, SaintVenantKirchhoff, Yeoh, MOONEY_RIVLIN_PLUGIN_ALIAS,
+    MOONEY_RIVLIN_PLUGIN_ID, NEO_HOOKEAN_PLUGIN_ALIAS, NEO_HOOKEAN_PLUGIN_ID, OGDEN_PLUGIN_ALIAS,
+    OGDEN_PLUGIN_ID, SVK_PLUGIN_ALIAS, SVK_PLUGIN_ID, YEOH_PLUGIN_ALIAS, YEOH_PLUGIN_ID,
 };
 pub use j2_plastic::{
     j2_plastic_plugin_descriptor, J2Plastic, J2PointResult, J2PointState,
     J2_PLASTIC_NUM_STATE_VARS, J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
+};
+pub use viscoelastic::{
+    prony_viscoelastic_plugin_descriptor, PronyBranch, PronyPointResult, PronyPointState,
+    PronyViscoelastic, PRONY_VISCOELASTIC_PLUGIN_ALIAS, PRONY_VISCOELASTIC_PLUGIN_ID,
 };
 
 use kernel::plugin::PluginRegistry;
@@ -56,6 +69,11 @@ pub fn register_plugins(registry: &mut PluginRegistry) -> KernelResult<()> {
     registry.register(j2_plastic_plugin_descriptor())?;
     registry.register(svk_plugin_descriptor())?;
     registry.register(neo_hookean_plugin_descriptor())?;
+    registry.register(mooney_rivlin_plugin_descriptor())?;
+    registry.register(yeoh_plugin_descriptor())?;
+    registry.register(ogden_plugin_descriptor())?;
+    registry.register(prony_viscoelastic_plugin_descriptor())?;
+    registry.register(norton_bailey_creep_plugin_descriptor())?;
     Ok(())
 }
 
@@ -653,5 +671,229 @@ mod tests {
         assert!(dp.deterministic);
         assert_eq!(dp.param_schema["properties"]["phi_deg"]["exclusiveMaximum"], 90.0);
         assert_eq!(dp.param_schema["properties"]["c"]["minimum"], 0.0);
+
+        for id in [
+            MOONEY_RIVLIN_PLUGIN_ID,
+            YEOH_PLUGIN_ID,
+            OGDEN_PLUGIN_ID,
+            PRONY_VISCOELASTIC_PLUGIN_ID,
+            NORTON_BAILEY_CREEP_PLUGIN_ID,
+        ] {
+            let d = registry.get(id).unwrap_or_else(|| panic!("{id} registered"));
+            assert_eq!(d.slot, "material");
+            assert!(d.deterministic);
+        }
+    }
+
+    #[test]
+    fn industrial_l3_models_parameter_validation_and_spec_dispatch() {
+        use continuum::{MaterialId, MaterialSpec};
+
+        // Mooney-Rivlin validation
+        assert!(MooneyRivlin::try_new(0.4, 0.1, 0.02).is_ok());
+        assert!(MooneyRivlin::try_new(0.4, -0.4, 0.02).is_err()); // C10 + C01 <= 0
+        assert!(MooneyRivlin::try_new(0.4, 0.1, 0.0).is_err()); // D1 <= 0
+        assert!(MooneyRivlin::try_new(f64::NAN, 0.1, 0.02).is_err());
+
+        // Yeoh validation
+        assert!(Yeoh::try_new(0.35, -0.04, 0.008, 0.02, 0.0, 0.0).is_ok());
+        assert!(Yeoh::try_new(0.0, 0.0, 0.0, 0.02, 0.0, 0.0).is_err()); // C10 <= 0
+        assert!(Yeoh::try_new(0.35, 0.0, 0.0, 0.02, -0.1, 0.0).is_err()); // D2 < 0
+
+        // Ogden validation
+        assert!(Ogden::try_new(vec![OgdenTerm::new(0.6, 1.3)], 100.0).is_ok());
+        assert!(Ogden::try_new(vec![], 100.0).is_err());
+        assert!(Ogden::try_new(vec![OgdenTerm::new(0.6, 0.0)], 100.0).is_err());
+        assert!(Ogden::try_new(vec![OgdenTerm::new(-0.6, 2.0)], 100.0).is_err()); // mu0 <= 0
+        assert!(Ogden::try_new(vec![OgdenTerm::new(0.6, 2.0)], 0.0).is_err()); // K <= 0
+
+        // Prony viscoelastic validation
+        assert!(PronyViscoelastic::try_new(1000.0, 2000.0, vec![PronyBranch::shear(0.3, 1.0)]).is_ok());
+        assert!(PronyViscoelastic::try_new(1000.0, 2000.0, vec![]).is_err());
+        assert!(PronyViscoelastic::try_new(1000.0, 2000.0, vec![PronyBranch::shear(1.0, 1.0)]).is_err());
+        assert!(PronyViscoelastic::try_new(1000.0, 2000.0, vec![PronyBranch::shear(0.3, 0.0)]).is_err());
+
+        // Norton-Bailey creep validation
+        assert!(NortonBaileyCreep::try_new(200e3, 0.3, 1e-12, 3.0, -0.5, CreepHardeningLaw::TimeHardening).is_ok());
+        assert!(NortonBaileyCreep::try_new(200e3, 0.3, 1e-12, 3.0, -1.0, CreepHardeningLaw::TimeHardening).is_err());
+        assert!(NortonBaileyCreep::try_new(200e3, 0.3, 0.0, 3.0, 0.0, CreepHardeningLaw::TimeHardening).is_err());
+        assert!(NortonBaileyCreep::try_new(200e3, 0.3, 1e-12, 0.0, 0.0, CreepHardeningLaw::StrainHardening).is_err());
+
+        // Spec factory dispatch (both finite-strain and small-strain)
+        let mr_spec = MaterialSpec {
+            id: MaterialId(10),
+            name: "rubber_mr".into(),
+            model_plugin_id: MOONEY_RIVLIN_PLUGIN_ID.into(),
+            params: BTreeMap::from([("C10".into(), 0.4), ("C01".into(), 0.1), ("D1".into(), 0.02)]),
+            aliases: vec![],
+        };
+        assert_eq!(finite_strain_model_from_spec(&mr_spec).unwrap().id(), MOONEY_RIVLIN_PLUGIN_ID);
+        assert_eq!(constitutive_model_from_spec(&mr_spec).unwrap().id(), MOONEY_RIVLIN_PLUGIN_ID);
+
+        let yeoh_spec = MaterialSpec {
+            id: MaterialId(11),
+            name: "rubber_yeoh".into(),
+            model_plugin_id: YEOH_PLUGIN_ID.into(),
+            params: BTreeMap::from([
+                ("C10".into(), 0.35),
+                ("C20".into(), -0.04),
+                ("C30".into(), 0.008),
+                ("D1".into(), 0.02),
+            ]),
+            aliases: vec![],
+        };
+        assert_eq!(finite_strain_model_from_spec(&yeoh_spec).unwrap().id(), YEOH_PLUGIN_ID);
+        assert_eq!(constitutive_model_from_spec(&yeoh_spec).unwrap().id(), YEOH_PLUGIN_ID);
+
+        let ogden_spec = MaterialSpec {
+            id: MaterialId(12),
+            name: "rubber_ogden".into(),
+            model_plugin_id: OGDEN_PLUGIN_ID.into(),
+            params: BTreeMap::from([
+                ("K".into(), 100.0),
+                ("mu1".into(), 0.618),
+                ("alpha1".into(), 1.3),
+                ("mu2".into(), -0.01),
+                ("alpha2".into(), -2.0),
+            ]),
+            aliases: vec![],
+        };
+        assert_eq!(finite_strain_model_from_spec(&ogden_spec).unwrap().id(), OGDEN_PLUGIN_ID);
+        assert_eq!(constitutive_model_from_spec(&ogden_spec).unwrap().id(), OGDEN_PLUGIN_ID);
+
+        let prony_spec = MaterialSpec {
+            id: MaterialId(13),
+            name: "polymer_prony".into(),
+            model_plugin_id: PRONY_VISCOELASTIC_PLUGIN_ID.into(),
+            params: BTreeMap::from([
+                ("E".into(), 3000.0),
+                ("nu".into(), 0.35),
+                ("g1".into(), 0.3),
+                ("tau1".into(), 2.0),
+                ("g2".into(), 0.2),
+                ("tau2".into(), 20.0),
+                ("dt".into(), 0.5),
+            ]),
+            aliases: vec![],
+        };
+        assert_eq!(constitutive_model_from_spec(&prony_spec).unwrap().id(), PRONY_VISCOELASTIC_PLUGIN_ID);
+
+        let creep_spec = MaterialSpec {
+            id: MaterialId(14),
+            name: "alloy_creep".into(),
+            model_plugin_id: NORTON_BAILEY_CREEP_PLUGIN_ID.into(),
+            params: BTreeMap::from([
+                ("E".into(), 150_000.0),
+                ("nu".into(), 0.3),
+                ("A".into(), 1e-12),
+                ("n".into(), 3.2),
+                ("m".into(), -0.4),
+                ("strain_hardening".into(), 1.0),
+                ("dt".into(), 10.0),
+            ]),
+            aliases: vec![],
+        };
+        assert_eq!(constitutive_model_from_spec(&creep_spec).unwrap().id(), NORTON_BAILEY_CREEP_PLUGIN_ID);
+    }
+
+    #[test]
+    fn prony_and_creep_soa_state_transaction_immutability() {
+        // Verify committed_state is strictly read-only across repeated trial evaluations
+        let prony = PronyViscoelastic::from_young_poisson(
+            2000.0,
+            0.35,
+            vec![PronyBranch::new(0.3, 0.1, 1.5), PronyBranch::new(0.2, 0.0, 10.0)],
+        )
+        .unwrap();
+        let committed = prony.initial_soa_state(2);
+        let strains = [
+            EngineeringStrain::from_components(1e-3, -3e-4, 2e-4, 5e-4, 0.0, 0.0),
+            EngineeringStrain::from_components(-2e-3, 1e-3, 0.0, -4e-4, 3e-4, 1e-4),
+        ];
+        let mut s1 = [Stress::ZERO; 2];
+        let mut trial1 = prony.initial_soa_state(2);
+        prony
+            .evaluate_batch_with_dt(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &strains,
+                    committed_state: Some(&committed),
+                },
+                0.75,
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s1,
+                    tangents: None,
+                    trial_state: Some(&mut trial1),
+                },
+            )
+            .unwrap();
+        assert!(committed.iter().all(|&v| v == 0.0));
+        let mut s2 = [Stress::ZERO; 2];
+        let mut trial2 = prony.initial_soa_state(2);
+        prony
+            .evaluate_batch_with_dt(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &strains,
+                    committed_state: Some(&committed),
+                },
+                0.75,
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut s2,
+                    tangents: None,
+                    trial_state: Some(&mut trial2),
+                },
+            )
+            .unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(trial1, trial2);
+
+        let creep = NortonBaileyCreep::try_new(
+            150_000.0,
+            0.3,
+            1e-11,
+            3.0,
+            -0.3,
+            CreepHardeningLaw::StrainHardening,
+        )
+        .unwrap();
+        let c_committed = NortonBaileyCreep::initial_soa_state(2);
+        let mut cs1 = [Stress::ZERO; 2];
+        let mut ctrial1 = NortonBaileyCreep::initial_soa_state(2);
+        creep
+            .evaluate_batch_with_dt(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &strains,
+                    committed_state: Some(&c_committed),
+                },
+                5.0,
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut cs1,
+                    tangents: None,
+                    trial_state: Some(&mut ctrial1),
+                },
+            )
+            .unwrap();
+        assert!(c_committed.iter().all(|&v| v == 0.0));
+        let mut cs2 = [Stress::ZERO; 2];
+        let mut ctrial2 = NortonBaileyCreep::initial_soa_state(2);
+        creep
+            .evaluate_batch_with_dt(
+                &ConstitutiveBatchInput {
+                    mode: AnalysisMode::Solid3D,
+                    strains: &strains,
+                    committed_state: Some(&c_committed),
+                },
+                5.0,
+                &mut ConstitutiveBatchOutput {
+                    stresses: &mut cs2,
+                    tangents: None,
+                    trial_state: Some(&mut ctrial2),
+                },
+            )
+            .unwrap();
+        assert_eq!(cs1, cs2);
+        assert_eq!(ctrial1, ctrial2);
     }
 }

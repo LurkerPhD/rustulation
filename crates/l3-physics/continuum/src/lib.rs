@@ -1061,6 +1061,48 @@ impl DeformationGradient {
             0.5 * (sig[2][0] + sig[0][2]),
         ]))
     }
+
+    /// Computes the 1st Piola-Kirchhoff (nominal) stress tensor `P = F S` in row-major 3×3 order.
+    #[inline]
+    pub fn first_piola_kirchhoff_from_pk2(&self, pk2: Stress) -> [f64; 9] {
+        let f = self.to_matrix();
+        let s = pk2.to_matrix();
+        let mut p = [0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                p[3 * i + j] = f[i][0] * s[0][j] + f[i][1] * s[1][j] + f[i][2] * s[2][j];
+            }
+        }
+        p
+    }
+
+    /// Computes `(J, I1_bar, I2_bar)` where `J = det(F) > 0`, `C_bar = J^(-2/3) C`,
+    /// `I1_bar = tr(C_bar)`, and `I2_bar = 0.5 * (I1_bar^2 - tr(C_bar^2))`.
+    pub fn isochoric_invariants(&self) -> KernelResult<(f64, f64, f64)> {
+        if self.0.iter().any(|v| !v.is_finite()) {
+            return Err(domain_error(
+                DOMAIN_CONTINUUM,
+                DomainErrorCode::NonFiniteValue,
+                "Non-finite component in DeformationGradient::isochoric_invariants",
+            ));
+        }
+        let j = self.det();
+        if !j.is_finite() || j <= 0.0 {
+            return Err(domain_error(
+                DOMAIN_CONTINUUM,
+                DomainErrorCode::NegativeJacobian,
+                format!("Non-positive Jacobian det(F) = {j} in isochoric_invariants"),
+            ));
+        }
+        let [c00, c11, c22, c01, c12, c20] = self.right_cauchy_green();
+        let i1 = c00 + c11 + c22;
+        let tr_c2 = c00 * c00 + c11 * c11 + c22 * c22 + 2.0 * (c01 * c01 + c12 * c12 + c20 * c20);
+        let i2 = 0.5 * (i1 * i1 - tr_c2);
+        let jm23 = j.powf(-2.0 / 3.0);
+        let i1_bar = jm23 * i1;
+        let i2_bar = jm23 * jm23 * i2;
+        Ok((j, i1_bar, i2_bar))
+    }
 }
 
 /// Finite-strain constitutive model protocol operating on contiguous SoA batches of
@@ -1261,5 +1303,33 @@ mod tests {
             }
         }
         assert!((s.contract_engineering_strain(&e_eng) - full_dot).abs() < 1e-15);
+    }
+
+    #[test]
+    fn deformation_gradient_pk1_and_isochoric_invariants_are_exact() {
+        let f = DeformationGradient::from_rows([[1.5, 0.2, 0.0], [0.0, 0.8, 0.1], [0.0, 0.0, 1.1]]);
+        let (j, i1_bar, i2_bar) = f.isochoric_invariants().unwrap();
+        assert!((j - 1.5 * 0.8 * 1.1).abs() < 1e-14);
+        // Isochoric invariants are strictly invariant under uniform scaling F -> alpha * F
+        let scale = 2.3_f64;
+        let f_scaled = DeformationGradient(f.0.map(|v| v * scale));
+        let (j_s, i1_s, i2_s) = f_scaled.isochoric_invariants().unwrap();
+        assert!((j_s - j * scale.powi(3)).abs() < 1e-12);
+        assert!((i1_bar - i1_s).abs() < 1e-13);
+        assert!((i2_bar - i2_s).abs() < 1e-13);
+
+        // Verify relation P = F S and Cauchy = (1/J) P F^T
+        let pk2 = Stress::from_components(12.0, -4.0, 7.5, 3.2, -1.5, 2.1);
+        let pk1 = f.first_piola_kirchhoff_from_pk2(pk2);
+        let cauchy = f.push_forward_pk2_to_cauchy(pk2).unwrap().to_matrix();
+        let fm = f.to_matrix();
+        for i in 0..3 {
+            for k in 0..3 {
+                let pf_t =
+                    (pk1[3 * i] * fm[k][0] + pk1[3 * i + 1] * fm[k][1] + pk1[3 * i + 2] * fm[k][2])
+                        / j;
+                assert!((pf_t - cauchy[i][k]).abs() < 1e-13);
+            }
+        }
     }
 }
