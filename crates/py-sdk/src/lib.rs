@@ -5,12 +5,13 @@
 mod deck_io;
 mod eigen_py;
 mod errors;
+mod fem_nonlinear_py;
 mod field_buffer;
 mod freq_py;
+mod multiphysics_py;
 mod p2_ext;
 mod profiler_py;
 mod session;
-mod sol106;
 mod state_bag_py;
 mod transient_py;
 mod whitebox;
@@ -29,13 +30,14 @@ use crate::field_buffer::PyFieldBuffer;
 use crate::freq_py::{
     PyFreqResponsePoint, PyFreqResponseSubcaseResult, PySol108Result, PySol111Result,
 };
+use crate::multiphysics_py::{map_field, PyFvMesh};
 use crate::p2_ext::{run_explicit_chunk_demo, PyExplicitStepper, PyExpr};
 use crate::profiler_py::{profile, profiler_enabled, PyProfiler};
 use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
     PySol101Result, PySubcaseResult,
 };
-use crate::sol106::{PyNonlinearTrial, PySol106Anchor, PySol106Result, PySol106Stepper};
+use crate::fem_nonlinear_py::{PyNonlinearTrial, PySol106Anchor, PySol106Result, PySol106Stepper};
 use crate::state_bag_py::PyStateBag;
 use crate::transient_py::{
     PySol109Result, PySol112Result, PyTransientStepPoint, PyTransientSubcaseResult,
@@ -73,8 +75,10 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_explicit_chunk_demo, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     m.add_function(wrap_pyfunction!(profiler_enabled, m)?)?;
+    m.add_function(wrap_pyfunction!(map_field, m)?)?;
 
     m.add_class::<PyProfiler>()?;
+    m.add_class::<PyFvMesh>()?;
 
     m.add_class::<PyFieldBuffer>()?;
     m.add_class::<PyCscMatrix>()?;

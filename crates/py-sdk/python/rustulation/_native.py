@@ -86,8 +86,10 @@ StateBag = _ext.StateBag
 Expr = _ext.Expr
 ExplicitStepper = _ext.ExplicitStepper
 Profiler = _ext.Profiler
+FvMesh = _ext.FvMesh
 profile = _ext.profile
 profiler_enabled = _ext.profiler_enabled
+map_field = _ext.map_field
 
 # Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
 X = Expr.X

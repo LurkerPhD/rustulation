@@ -26,7 +26,7 @@ use crate::evaluation::{evaluate_target, GoldenTarget, TargetEvalReport};
 use crate::mutation::ModelMutation;
 use crate::registry::{EntityKind, EntitySelector, ModelCatalog};
 use crate::snapshot::ControlSession;
-use crate::sol106::{build_builtin_drucker_prager_case, Sol106RunResult};
+use crate::fem_nonlinear::{build_builtin_drucker_prager_case, Sol106RunResult};
 use crate::sol_ops::{
     register_builtin_sol_operators, resolve_subcase_iterations, ActiveSubcaseArtifact,
     AttemptIdArtifact, BaseDirArtifact, Sol101ResultArtifact, Sol103ResultArtifact,

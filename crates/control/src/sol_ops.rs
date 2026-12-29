@@ -34,7 +34,7 @@ use plugin_solvers::{
 };
 
 use crate::error::{control_error, control_error_code};
-use crate::sol106::{run_sol106_bounded, Sol106Config, Sol106RunResult};
+use crate::fem_nonlinear::{run_sol106_bounded, Sol106Config, Sol106RunResult};
 use crate::solver_runner::{
     build_complex_nodal_fields, build_fem_assembler, build_nodal_vector_field, build_preconditioner,
     build_reduced_nodal_blocks, build_stress_and_strain_fields, cached_default_plugin_registry,
@@ -859,7 +859,7 @@ impl StateArtifact for Sol106ResultArtifact {
     fn memory_bytes(&self) -> usize {
         let f = &self.0.fields;
         let fields = [&f.displacement, &f.reaction, &f.stress_gp, &f.strain_gp, &f.kappa_gp];
-        self.0.increments.len() * std::mem::size_of::<crate::sol106::Sol106IncrementSummary>()
+        self.0.increments.len() * std::mem::size_of::<crate::fem_nonlinear::Sol106IncrementSummary>()
             + self.0.anchors.iter().map(|a| a.estimated_bytes).sum::<usize>()
             + fields.iter().map(|f| f.len() * 8).sum::<usize>()
     }

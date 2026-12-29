@@ -141,6 +141,15 @@ def check_rust_firewall() -> list[str]:
             if sym in text:
                 errors.append(f"[mcp-firewall] Forbidden plugin symbol '{sym}' in {rs_file.relative_to(REPO_ROOT)}")
 
+    # Upper-layer NASTRAN SOL sequence numbers (sol101/sol106/...) belong in Python orchestration,
+    # never as Rust engine module filenames under `crates/*/src/`.
+    for rs_file in sorted((REPO_ROOT / "crates").glob("*/src/**/*.rs")):
+        stem = rs_file.stem.lower()
+        if stem.startswith(("sol10", "sol11", "sol_10", "sol_11")):
+            errors.append(
+                f"[layer-naming] Upper-layer SOL sequence module '{rs_file.relative_to(REPO_ROOT)}' must not live in Rust `src/`; use domain-general module naming (e.g. `nonlinear.rs`)."
+            )
+
     return errors
 
 

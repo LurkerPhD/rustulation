@@ -36,7 +36,7 @@ use crate::mutation::{
 };
 use crate::preflight::{preflight_analyze, PreflightReport};
 use crate::registry::{EntityKind, EntityRegistry, EntitySelector, ModelCatalog};
-use crate::sol106::{Sol106Config, Sol106RunResult};
+use crate::fem_nonlinear::{Sol106Config, Sol106RunResult};
 use crate::sol_ops::{
     AttemptIdArtifact, Sol101OverrideConfigsArtifact, Sol103ConfigArtifact, Sol105ConfigArtifact,
     Sol106ConfigArtifact, Sol108ConfigArtifact, Sol109ConfigArtifact, Sol111ConfigArtifact,
@@ -873,7 +873,7 @@ pub struct ControlSession {
     control_event_seq: AtomicU64,
     next_attempt_id: AtomicU64,
     last_failed_attempt: Option<FailedAttemptSummary>,
-    pub(crate) recovery_anchor: Option<crate::sol106::RecoveryAnchor>,
+    pub(crate) recovery_anchor: Option<crate::fem_nonlinear::RecoveryAnchor>,
 }
 
 impl ControlSession {
@@ -1668,7 +1668,7 @@ impl ControlSession {
     }
 
     /// Last retained converged state of a failed standard SOL 106 increment.
-    pub fn last_sol106_recovery_anchor(&self) -> Option<&crate::sol106::RecoveryAnchor> {
+    pub fn last_sol106_recovery_anchor(&self) -> Option<&crate::fem_nonlinear::RecoveryAnchor> {
         self.recovery_anchor.as_ref()
     }
 
@@ -1676,7 +1676,7 @@ impl ControlSession {
         let limit = self.tree.memory_limit_bytes_override.or_else(|| {
             self.budget().max_memory_mb.map(|mb| (mb as usize).saturating_mul(1024 * 1024))
         });
-        crate::sol106::DEFAULT_ANCHOR_BYTES.min(
+        crate::fem_nonlinear::DEFAULT_ANCHOR_BYTES.min(
             limit.map_or(usize::MAX, |bytes| bytes.saturating_sub(self.memory_usage().total_bytes))
         )
     }

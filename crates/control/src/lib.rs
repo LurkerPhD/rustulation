@@ -13,12 +13,12 @@
 pub mod domain_adapter;
 pub mod error;
 pub mod evaluation;
+pub mod fem_nonlinear;
 pub mod mutation;
 pub mod preflight;
 pub mod profiling;
 pub mod registry;
 pub mod snapshot;
-pub mod sol106;
 pub mod sol_ops;
 pub mod solver_runner;
 pub mod state_bag;
@@ -55,7 +55,7 @@ pub use snapshot::{
     FailedAttemptSummary, MemoryUsageReport, RaceParallelReport, SnapshotNode,
     SnapshotStorageState, SnapshotTree,
 };
-pub use sol106::{
+pub use fem_nonlinear::{
     build_builtin_drucker_prager_case, build_newton_config_kernel,
     build_sol106_linear_solver_kernel, compute_case_anchor_versions,
     effective_sol106_thread_budget, run_sol106_incremental, FemNonlinearEvaluator, FemTrialHandle,

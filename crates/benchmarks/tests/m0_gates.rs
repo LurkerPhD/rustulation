@@ -219,6 +219,33 @@ fn m0_workspace_layer_firewall() {
             );
         }
     }
+
+    // Upper-layer SOL sequence numbers belong in Python orchestration, never as Rust engine modules.
+    for crate_name in workspace_crates {
+        let src_dir = workspace_root.join(format!("crates/{crate_name}/src"));
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                !(stem.starts_with("sol10")
+                    || stem.starts_with("sol11")
+                    || stem.starts_with("sol_10")
+                    || stem.starts_with("sol_11")),
+                "Upper-layer SOL module '{}' must not live in Rust engine `src/`",
+                path.display()
+            );
+        }
+    }
 }
 
 #[test]

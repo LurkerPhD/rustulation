@@ -21,8 +21,8 @@ Rustulation is a white-box, microkernel-layered Rust/Python numerical simulation
    - `L4 control`: orchestrates `L1–L3` crates; NEVER depends on `mcp`, `plugin-fvm`, or `plugin-mpm`, and NEVER `pub use plugin_*::` directly in `crates/control/src/lib.rs` (wrap behind a `control`-owned facade such as `ControlProfiler`).
    - `L4 plugin-fvm` / `plugin-mpm`: NEVER directly depend on `plugin-fem`, each other, or `mcp`. Cross-method coupling happens strictly in-process through `kits::transfer` + `StateBag` `Arc` handles.
    - `L5 mcp`: depends ONLY on `kernel`, `kits`, `deck`, `control` — zero direct or re-exported `plugin_*` symbols in `crates/mcp/src/`.
-2. **Single Unified White-Box SOL Pipeline**:
-   - All SOL sequences (`101/103/105/106/108/109/111/112` and any future SOL) MUST flow through registered fine-grained `OperatorRegistry` micro-operators + `StateBag` + `PortableExecutor`. Never add a parallel black-box solver path.
+2. **Single Unified White-Box SOL Pipeline & Layer Naming**:
+   - All SOL sequences (`101/103/105/106/108/109/111/112` and any future SOL) are upper-layer orchestration sequences authored in Python (`crates/py-sdk/python/rustulation/`) and frozen to `crates/control/workflows/`, flowing through registered fine-grained `OperatorRegistry` micro-operators + `StateBag` + `PortableExecutor`. Never add a parallel black-box solver path, and never create SOL-numbered Rust engine modules (`sol10*.rs` / `sol11*.rs`) under `crates/*/src/`.
 3. **Zero-Copy & Read-Only Safety Invariants**:
    - Direct 3-stage factors (`analyze`/`factorize`/`solve`) and iterative preconditioners (`precond.setup`) share immutable `Arc` handles in `StateBag` keyed by `VersionChain`.
    - `SnapshotTree` shares `Arc<MeshIR>` across branches; MCP failure diagnostic probes (`crates/mcp/src/diagnosis.rs`) MUST remain strictly read-only (zero mutation to active session snapshots) and budget-bounded.

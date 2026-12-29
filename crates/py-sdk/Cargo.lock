@@ -1166,6 +1166,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-fvm"
+version = "0.1.0"
+dependencies = [
+ "control",
+ "kernel",
+ "kits",
+ "plugin-solvers",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-io"
 version = "0.1.0"
 dependencies = [
@@ -1296,6 +1308,7 @@ dependencies = [
  "kits",
  "numpy",
  "plugin-fem",
+ "plugin-fvm",
  "plugin-io",
  "plugin-materials",
  "plugin-solvers",

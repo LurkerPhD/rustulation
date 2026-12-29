@@ -16,6 +16,7 @@ kernel = { path = "../kernel" }
 kits = { path = "../kits" }
 deck = { path = "../deck" }
 plugin-fem = { path = "../plugin-fem" }
+plugin-fvm = { path = "../plugin-fvm" }
 plugin-materials = { path = "../plugin-materials" }
 plugin-solvers = { path = "../plugin-solvers" }
 plugin-io = { path = "../plugin-io" }

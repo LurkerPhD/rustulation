@@ -34,7 +34,7 @@ use crate::eigen_py::{PySol103Result, PySol105Result};
 use crate::errors::{deck_to_pyerr, diag_to_pyerr, py_to_deserialize, serialize_to_py};
 use crate::field_buffer::PyFieldBuffer;
 use crate::freq_py::{PySol108Result, PySol111Result};
-use crate::sol106::{
+use crate::fem_nonlinear_py::{
     build_builtin_drucker_prager_case, PySol106Result,
     PySol106Stepper,
 };
@@ -1119,8 +1119,8 @@ impl PySession {
     }
 
     #[getter]
-    fn last_sol106_recovery_anchor(&self) -> Option<crate::sol106::PySol106Anchor> {
-        self.inner.last_sol106_recovery_anchor().cloned().map(crate::sol106::PySol106Anchor::from_kernel)
+    fn last_sol106_recovery_anchor(&self) -> Option<crate::fem_nonlinear_py::PySol106Anchor> {
+        self.inner.last_sol106_recovery_anchor().cloned().map(crate::fem_nonlinear_py::PySol106Anchor::from_kernel)
     }
 
     /// Returns diagnostic provenance for the most recent failed/rejected solve attempt, if any.
@@ -1334,6 +1334,55 @@ impl PySession {
             nlgeom,
             custom_map,
         )
+    }
+
+    /// Returns all mesh node coordinates as a zero-copy `FieldBuffer` of shape `[num_nodes, 3]`.
+    fn node_coords(&self) -> PyResult<PyFieldBuffer> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let mut flat = Vec::with_capacity(case.mesh.coords.len() * 3);
+        for c in &case.mesh.coords {
+            flat.extend_from_slice(c);
+        }
+        let fb = kernel::data_plane::FieldBuffer::new_f64(
+            "mesh.node_coords",
+            vec![case.mesh.coords.len(), 3],
+            kernel::data_plane::LocationTag::new("node"),
+            None,
+            flat,
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    /// Commits a child snapshot with updated nodal temperatures (`ThermalLoadSet`), keeping
+    /// `Arc<MeshIR>` shared and bumping `rhs_version` ONLY so direct stiffness factors stay reusable.
+    #[pyo3(signature = (temperatures, thermal_set_id=9001, default_temp=None, bind_subcases=true, message="apply nodal temperatures"))]
+    fn apply_nodal_temperatures(
+        &mut self,
+        temperatures: Vec<f64>,
+        thermal_set_id: u32,
+        default_temp: Option<f64>,
+        bind_subcases: bool,
+        message: &str,
+    ) -> PyResult<u64> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let n_nodes = case.mesh.coords.len();
+        if temperatures.len() != n_nodes {
+            return Err(PyValueError::new_err(format!(
+                "temperatures length {} does not match mesh num_nodes {}",
+                temperatures.len(),
+                n_nodes
+            )));
+        }
+        let mut map = std::collections::BTreeMap::new();
+        for (idx, t) in temperatures.into_iter().enumerate() {
+            map.insert(kits::variational::NodeId(idx), t);
+        }
+        let snap = self
+            .inner
+            .apply_nodal_temperatures(thermal_set_id, map, default_temp, bind_subcases, message)
+            .map_err(diag_to_pyerr)?;
+        Ok(snap.0)
     }
 
     /// Returns this session's unique identifier.

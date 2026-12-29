@@ -14,7 +14,23 @@ Exposes:
 
 from __future__ import annotations
 
-from . import ops, sol_101, sol_103, sol_105, sol_106, sol_108, sol_109, sol_111, sol_112, trace
+from . import (
+    fdm,
+    fem,
+    functional,
+    functional as F,
+    fvm,
+    ops,
+    sol_101,
+    sol_103,
+    sol_105,
+    sol_106,
+    sol_108,
+    sol_109,
+    sol_111,
+    sol_112,
+    trace,
+)
 from ._native import (
     AlgebraicSystem,
     BudgetExhaustedError,
@@ -30,6 +46,7 @@ from ._native import (
     FieldBuffer,
     FreqResponsePoint,
     FreqResponseSubcaseResult,
+    FvMesh,
     ImportReport,
     LinearSolver,
     NonlinearTrial,
@@ -81,6 +98,7 @@ from ._native import (
     import_bdf_str,
     import_inp,
     import_inp_str,
+    map_field,
     profile,
     profiler_enabled,
     replay_portable_workflow,
@@ -145,8 +163,15 @@ __all__ = [
     "Expr",
     "ExplicitStepper",
     "Profiler",
+    "FvMesh",
     "profile",
     "profiler_enabled",
+    "map_field",
+    "F",
+    "functional",
+    "fem",
+    "fvm",
+    "fdm",
     "X",
     "Y",
     "Z",

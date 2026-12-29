@@ -26,7 +26,7 @@ use crate::errors::{diag_to_pyerr, py_to_deserialize, serialize_to_py};
 use crate::field_buffer::{extract_f64_values_and_shape, PyFieldBuffer};
 use crate::freq_py::{PySol108Result, PySol111Result};
 use crate::session::PySol101Result;
-use crate::sol106::PySol106Result;
+use crate::fem_nonlinear_py::PySol106Result;
 use crate::transient_py::{PySol109Result, PySol112Result};
 use crate::whitebox::{PyAlgebraicSystem, PyCscMatrix};
 
