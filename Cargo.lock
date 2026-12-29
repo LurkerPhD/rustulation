@@ -98,6 +98,7 @@ dependencies = [
  "fem-ir",
  "kernel",
  "kits",
+ "plugin-fdm",
  "plugin-fem",
  "plugin-fvm",
  "plugin-io",
@@ -1941,6 +1942,19 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "plugin-fdm"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "kits",
+ "plugin-solvers",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
 
 [[package]]
 name = "plugin-fem"

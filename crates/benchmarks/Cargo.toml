@@ -22,5 +22,6 @@ serde_json = { workspace = true }
 [dev-dependencies]
 plugin-fvm = { workspace = true }
 plugin-mpm = { workspace = true }
+plugin-fdm = { workspace = true }
 quick-xml = "0.43.0"
 ratatui = "0.30.2"

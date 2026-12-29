@@ -4,7 +4,7 @@
 Enforces:
 1. No upward dependencies (`layer(dep) <= 4`: never depend on `l5-apps`).
 2. Strict horizontal isolation among L4 numerical method plugins (`plugin-fem`, `plugin-fvm`,
-   `plugin-mpm`, future `plugin-fdm` MUST NEVER depend on each other).
+   `plugin-mpm`, `plugin-fdm` MUST NEVER depend on each other).
 3. Non-FEM method plugins MUST NEVER depend on `fem-ir`, `deck`, `plugin-io`, or `control`,
    and MUST NEVER reference `fem_ir` / `MeshIR` / `CaseIR` / `ControlSession` in code.
 4. `control` MUST NEVER depend on non-FEM method plugins (`plugin-fvm`, `plugin-mpm`, ...)
@@ -38,6 +38,7 @@ FORBIDDEN_CONTROL_REEXPORTS = (
     "pub use plugin_solvers::",
     "pub use plugin_fvm::",
     "pub use plugin_mpm::",
+    "pub use plugin_fdm::",
 )
 
 NON_FEM_FORBIDDEN_IDENTS = (
