@@ -34,7 +34,7 @@ use kernel::pass::VersionChain;
 use kernel::plugin::PluginRegistry;
 use kernel::session::CancellationToken;
 use kernel::telemetry::{DiagnosticError, ErrorCode, KernelResult};
-use kits::continuum::{
+use continuum::{
     AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
     EngineeringStrain, MaterialStateLayout, Stress,
 };

@@ -18,7 +18,7 @@ use kernel::data_plane::{FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::PluginRegistry;
 use kernel::telemetry::{ErrorCode, ErrorDomain};
-use kits::continuum::{
+use continuum::{
     AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
     EngineeringStrain, Stress,
 };

@@ -318,8 +318,8 @@ fn bdf4_mat8_mat2_rotated_theta_mcid_and_mat9_rotated_cordm() {
         [0.0, 0.0, g12],
     ];
     let theta_rad = 30.0_f64.to_radians();
-    let q_rot = kits::continuum::rotate_stiffness_2d(&q_local, theta_rad);
-    let gs_rot = kits::continuum::rotate_shear_2x2(&[[g1z, 0.0], [0.0, g2z]], theta_rad);
+    let q_rot = continuum::rotate_stiffness_2d(&q_local, theta_rad);
+    let gs_rot = continuum::rotate_shear_2x2(&[[g1z, 0.0], [0.0, g2z]], theta_rad);
     let c30 = theta_rad.cos();
     let s30 = theta_rad.sin();
 
@@ -407,7 +407,7 @@ ENDDATA
         }
     }
     let basis = [[c30, s30, 0.0], [-s30, c30, 0.0], [0.0, 0.0, 1.0]];
-    let d_glob_flat = kits::continuum::rotate_stiffness_3d(&d_loc_flat, &basis);
+    let d_glob_flat = continuum::rotate_stiffness_3d(&d_loc_flat, &basis);
     let mut d_glob = [[0.0_f64; 6]; 6];
     for i in 0..6 {
         for j in 0..6 {

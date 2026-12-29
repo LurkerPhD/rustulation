@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 kernel = { workspace = true }
 kits = { workspace = true }
+continuum = { workspace = true }
 fem-ir = { workspace = true }
 deck = { workspace = true }
 plugin-fem = { workspace = true }
@@ -19,6 +20,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-plugin-fvm = { path = "../plugin-fvm" }
+plugin-fvm = { workspace = true }
+plugin-mpm = { workspace = true }
 quick-xml = "0.43.0"
 ratatui = "0.30.2"

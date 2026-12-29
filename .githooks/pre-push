@@ -17,4 +17,4 @@ echo "[pre-push] 4/5 Zero-third-party-solver cleanliness check..."
 RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-features
 
 echo "[pre-push] 5/5 Python SDK regression tests..."
-pytest -q crates/py-sdk/tests
+pytest -q crates/l5-apps/py-sdk/tests

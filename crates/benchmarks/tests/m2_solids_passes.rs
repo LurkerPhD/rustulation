@@ -13,7 +13,7 @@ use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::PluginRegistry;
 use kernel::telemetry::{ErrorCode, MemoryEventSink};
-use kits::continuum::{ConstitutiveModel, Stress};
+use continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::DomainErrorCode;
 use fem_ir::builtin::generate_hex8_grid;
 use fem_ir::solver::{LinearSolver, Preconditioner};

@@ -19,7 +19,7 @@ use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::ExpectedDefiniteness;
 use kernel::telemetry::ErrorCode;
-use kits::continuum::ConstitutiveModel;
+use continuum::ConstitutiveModel;
 use fem_ir::builtin::generate_quad4_grid;
 use fem_ir::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind, ConstraintSet, ConstraintTerm,

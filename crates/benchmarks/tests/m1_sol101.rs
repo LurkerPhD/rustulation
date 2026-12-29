@@ -15,7 +15,7 @@ use kernel::plugin::{
     SystemProperties, KERNEL_PROTOCOL_VERSION,
 };
 use kernel::telemetry::{ErrorCode, KernelResult};
-use kits::continuum::{ConstitutiveModel, Stress};
+use continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::DomainErrorCode;
 use fem_ir::builtin::{generate_distorted_quad4_patch_2x2, generate_quad4_grid};
 use fem_ir::{

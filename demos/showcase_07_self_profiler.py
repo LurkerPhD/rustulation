@@ -19,7 +19,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = REPO_ROOT / "demos" / "out"
-sys.path.insert(0, str(REPO_ROOT / "crates" / "py-sdk" / "python"))
+sys.path.insert(0, str(REPO_ROOT / "crates" / "l5-apps" / "py-sdk" / "python"))
 
 import rustulation as rl  # noqa: E402
 

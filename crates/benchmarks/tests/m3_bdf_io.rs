@@ -27,7 +27,7 @@ use kernel::data_plane::{FieldBuffer, LocationTag, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::PluginRegistry;
 use kernel::telemetry::{Event, EventKind, EventSink};
-use kits::continuum::{ConstitutiveModel, Stress};
+use continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_GLOBAL, LOC_NODE};
 use fem_ir::solver::{ResultKey, ResultSink};
 use fem_ir::{

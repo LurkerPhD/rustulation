@@ -23,7 +23,7 @@ use control::{
     Sol112Config, SOL_109_WORKFLOW_JSON, SOL_112_WORKFLOW_JSON,
 };
 use deck::{import_deck_str, DeckFormat, ImportOptions};
-use kits::continuum::{
+use continuum::{
     AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
     EngineeringStrain, Stress,
 };

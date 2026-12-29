@@ -14,7 +14,7 @@ use kernel::pass::VersionChain;
 use kernel::plugin::Symmetry;
 use kernel::session::{Budget, CancellationToken};
 use kernel::telemetry::{ErrorCode, KernelResult};
-use kits::continuum::ConstitutiveModel;
+use continuum::ConstitutiveModel;
 use kits::diagnostics::{domain_error, DomainErrorCode};
 use fem_ir::builtin::{generate_hex8_grid, generate_quad4_grid};
 use fem_ir::system::{
@@ -548,7 +548,7 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
     let s_peak = extract_gp0_stress(&state_peak.material);
     assert!((s_peak[0] - (-q_peak)).abs() < 1e-9);
     assert!(s_peak[1].abs() < 1e-9 && s_peak[2].abs() < 1e-9);
-    let f_peak = dp.yield_function(&kits::continuum::Stress(s_peak), kappas_peak[0]);
+    let f_peak = dp.yield_function(&continuum::Stress(s_peak), kappas_peak[0]);
     assert!(
         f_peak.abs() < 1e-9 * dp.xi() * c0,
         "Yield surface violation at plastic peak: f = {f_peak}"
@@ -680,7 +680,7 @@ fn m5_gate1_uniaxial_and_triaxial_loading_unloading_hex8_and_plane_strain() {
     assert!(k_t_peak > 1e-4);
     assert!((s_t_peak[0] - (-(p0 + dq_peak))).abs() < 1e-8);
     assert!((s_t_peak[1] - (-p0)).abs() < 1e-8 && (s_t_peak[2] - (-p0)).abs() < 1e-8);
-    assert!(dp.yield_function(&kits::continuum::Stress(s_t_peak), k_t_peak).abs() < 1e-8 * dp.xi() * c0);
+    assert!(dp.yield_function(&continuum::Stress(s_t_peak), k_t_peak).abs() < 1e-8 * dp.xi() * c0);
     assert_nonlinear_equilibrium(&eval_t, &res_t_peak.committed_state, p0 + dq_peak, 1.0);
 
     let res_t_un = driver

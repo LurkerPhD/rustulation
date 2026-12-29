@@ -18,7 +18,7 @@ use kernel::data_plane::MatrixStorage;
 use kernel::pass::VersionChain;
 use kernel::plugin::{CommSideEffect, ThreadSafety};
 use kernel::telemetry::ErrorCode;
-use kits::continuum::{AnalysisMode, ConstitutiveModel, Stress};
+use continuum::{AnalysisMode, ConstitutiveModel, Stress};
 use kits::diagnostics::LocationKind;
 use fem_ir::builtin::{
     generate_distorted_quad4_patch_2x2, generate_hex8_grid, generate_quad4_grid,

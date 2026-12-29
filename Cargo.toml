@@ -1,22 +1,29 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kernel",
-    "crates/kits",
-    "crates/fem-ir",
-    "crates/deck",
-    "crates/plugin-fem",
-    "crates/plugin-materials",
-    "crates/plugin-solvers",
-    "crates/plugin-io",
-    "crates/plugin-tui",
-    "crates/plugin-mpm",
-    "crates/plugin-fvm",
-    "crates/control",
-    "crates/mcp",
+    # L1 Foundation & Protocol
+    "crates/l1-foundation/kernel",
+    # L2 Pure Math
+    "crates/l2-math/kits",
+    "crates/l2-math/plugin-solvers",
+    # L3 Pointwise/Batch Physics
+    "crates/l3-physics/continuum",
+    "crates/l3-physics/plugin-materials",
+    # L4 Numerical Methods & Domain IO
+    "crates/l4-methods/fem-ir",
+    "crates/l4-methods/plugin-fem",
+    "crates/l4-methods/plugin-fvm",
+    "crates/l4-methods/plugin-mpm",
+    "crates/l4-methods/plugin-io",
+    "crates/l4-methods/deck",
+    "crates/l4-methods/control",
+    # L5 Apps & Interaction
+    "crates/l5-apps/mcp",
+    "crates/l5-apps/plugin-tui",
+    # Cross-layer verification & benchmarks
     "crates/benchmarks",
 ]
-exclude = ["crates/py-sdk"]
+exclude = ["crates/l5-apps/py-sdk"]
 
 [workspace.package]
 version = "0.1.0"
@@ -29,13 +36,16 @@ serde_json = "1"
 rayon = "1"
 thiserror = "2"
 
-kernel = { path = "crates/kernel" }
-kits = { path = "crates/kits" }
-fem-ir = { path = "crates/fem-ir" }
-deck = { path = "crates/deck" }
-plugin-fem = { path = "crates/plugin-fem" }
-plugin-materials = { path = "crates/plugin-materials" }
-plugin-solvers = { path = "crates/plugin-solvers" }
-plugin-io = { path = "crates/plugin-io" }
-plugin-tui = { path = "crates/plugin-tui" }
-control = { path = "crates/control" }
+kernel = { path = "crates/l1-foundation/kernel" }
+kits = { path = "crates/l2-math/kits" }
+plugin-solvers = { path = "crates/l2-math/plugin-solvers" }
+continuum = { path = "crates/l3-physics/continuum" }
+plugin-materials = { path = "crates/l3-physics/plugin-materials" }
+fem-ir = { path = "crates/l4-methods/fem-ir" }
+plugin-fem = { path = "crates/l4-methods/plugin-fem" }
+plugin-fvm = { path = "crates/l4-methods/plugin-fvm" }
+plugin-mpm = { path = "crates/l4-methods/plugin-mpm" }
+plugin-io = { path = "crates/l4-methods/plugin-io" }
+deck = { path = "crates/l4-methods/deck" }
+control = { path = "crates/l4-methods/control" }
+plugin-tui = { path = "crates/l5-apps/plugin-tui" }

@@ -1,0 +1,13 @@
+[package]
+name = "plugin-mpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernel = { workspace = true }
+kits = { workspace = true }
+continuum = { workspace = true }
+plugin-materials = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -28,7 +28,7 @@ use control::{run_sol106_incremental, ControlSession, FemNonlinearEvaluator, Sol
 use deck::{import_deck_path, import_deck_str, DeckFormat, ImportOptions};
 use kernel::data_plane::MatrixStorage;
 use kernel::session::CancellationToken;
-use kits::continuum::FiniteStrainConstitutiveModel;
+use continuum::FiniteStrainConstitutiveModel;
 use fem_ir::builtin::{generate_hex8_grid, generate_quad4_grid};
 use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, ContactFormulation,

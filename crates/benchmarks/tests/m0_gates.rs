@@ -8,7 +8,7 @@ use kernel::data_plane::{CscMatrix, FieldBuffer, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::PluginRegistry;
 use kernel::session::compute_thread_budget;
-use kits::continuum::Stress;
+use continuum::Stress;
 use kits::diagnostics::LocationKind;
 use fem_ir::builtin::generate_quad4_grid;
 use fem_ir::{
@@ -47,8 +47,9 @@ fn m0_compile_time_dependency_firewall() {
         .parent()
         .unwrap();
 
-    // 1. kernel Cargo.toml firewall
-    let kernel_toml = fs::read_to_string(workspace_root.join("crates/kernel/Cargo.toml")).unwrap();
+    // 1. L1 kernel Cargo.toml firewall
+    let kernel_toml =
+        fs::read_to_string(workspace_root.join("crates/l1-foundation/kernel/Cargo.toml")).unwrap();
     let kernel_deps = parse_dependencies_section(&kernel_toml);
     let allowed_kernel: BTreeSet<String> = ["serde", "serde_json", "rayon", "thiserror"]
         .into_iter()
@@ -56,12 +57,13 @@ fn m0_compile_time_dependency_firewall() {
         .collect();
     assert!(
         kernel_deps.is_subset(&allowed_kernel),
-        "Forbidden dependencies in crates/kernel/Cargo.toml: {:?}",
+        "Forbidden dependencies in crates/l1-foundation/kernel/Cargo.toml: {:?}",
         kernel_deps.difference(&allowed_kernel).collect::<Vec<_>>()
     );
 
-    // 2. kits Cargo.toml firewall
-    let kits_toml = fs::read_to_string(workspace_root.join("crates/kits/Cargo.toml")).unwrap();
+    // 2. L2 kits Cargo.toml firewall
+    let kits_toml =
+        fs::read_to_string(workspace_root.join("crates/l2-math/kits/Cargo.toml")).unwrap();
     let kits_deps = parse_dependencies_section(&kits_toml);
     let allowed_kits: BTreeSet<String> = ["kernel", "serde", "thiserror"]
         .into_iter()
@@ -69,11 +71,11 @@ fn m0_compile_time_dependency_firewall() {
         .collect();
     assert!(
         kits_deps.is_subset(&allowed_kits),
-        "Forbidden dependencies in crates/kits/Cargo.toml: {:?}",
+        "Forbidden dependencies in crates/l2-math/kits/Cargo.toml: {:?}",
         kits_deps.difference(&allowed_kits).collect::<Vec<_>>()
     );
 
-    // 3. Scan crates/kernel/src/*.rs for zero physics/domain terms or static Rank field.
+    // 3. Scan crates/l1-foundation/kernel/src/*.rs for zero physics/domain terms or static Rank field.
     let forbidden_terms = [
         "GaussPoint",
         "NegativeJacobian",
@@ -85,7 +87,7 @@ fn m0_compile_time_dependency_firewall() {
         "DofOwner",
         "ElementBlock",
     ];
-    let kernel_src = workspace_root.join("crates/kernel/src");
+    let kernel_src = workspace_root.join("crates/l1-foundation/kernel/src");
     for entry in fs::read_dir(&kernel_src).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
@@ -100,14 +102,32 @@ fn m0_compile_time_dependency_firewall() {
                 path.display()
             );
         }
-        // Ensure no static `Rank` enum/struct/field exists in kernel::plugin.
         if path.file_name().and_then(|s| s.to_str()) == Some("plugin.rs") {
             assert!(
-                !text.contains("enum Rank") && !text.contains("struct Rank") && !text.contains("pub rank:"),
+                !text.contains("enum Rank")
+                    && !text.contains("struct Rank")
+                    && !text.contains("pub rank:"),
                 "Static Rank capability field is forbidden in kernel/src/plugin.rs"
             );
         }
     }
+}
+
+fn parse_package_name(cargo_toml: &str) -> String {
+    let mut in_pkg = false;
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_pkg = line == "[package]";
+            continue;
+        }
+        if in_pkg && line.starts_with("name") {
+            if let Some((_, rhs)) = line.split_once('=') {
+                return rhs.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    panic!("Missing [package] name in Cargo.toml");
 }
 
 #[test]
@@ -118,72 +138,159 @@ fn m0_workspace_layer_firewall() {
         .parent()
         .unwrap();
 
-    let workspace_crates: BTreeSet<&str> = [
-        "kernel",
-        "kits",
-        "fem-ir",
-        "deck",
-        "plugin-fem",
-        "plugin-materials",
-        "plugin-solvers",
-        "plugin-io",
-        "plugin-tui",
-        "plugin-fvm",
-        "plugin-mpm",
-        "control",
-        "mcp",
-        "benchmarks",
-    ]
-    .into_iter()
-    .collect();
-
-    // Exact unidirectional 5-layer dependency whitelist per workspace crate.
-    let allowed_ws_deps: &[(&str, &[&str])] = &[
-        ("kernel", &[]),
-        ("kits", &["kernel"]),
-        ("plugin-solvers", &["kernel", "kits"]),
-        ("plugin-materials", &["kernel", "kits"]),
-        ("fem-ir", &["kernel", "kits"]),
-        ("deck", &["kernel", "kits", "fem-ir"]),
-        ("plugin-fem", &["kernel", "kits", "fem-ir"]),
-        ("plugin-io", &["kernel", "kits", "fem-ir"]),
-        ("plugin-tui", &["kernel"]),
-        (
-            "control",
-            &[
-                "kernel",
-                "kits",
-                "fem-ir",
-                "deck",
-                "plugin-fem",
-                "plugin-materials",
-                "plugin-solvers",
-                "plugin-io",
-            ],
-        ),
-        ("plugin-fvm", &["kernel", "kits", "plugin-solvers"]),
-        ("plugin-mpm", &["kernel", "kits", "plugin-materials"]),
-        ("mcp", &["kernel", "kits", "fem-ir", "deck", "control"]),
+    // Automatically discover every crate and its layer number from `crates/l{1..5}-*/`.
+    let layer_dirs = [
+        (1usize, "l1-foundation"),
+        (2, "l2-math"),
+        (3, "l3-physics"),
+        (4, "l4-methods"),
+        (5, "l5-apps"),
     ];
-
-    for (crate_name, allowed) in allowed_ws_deps {
-        let toml_path = workspace_root.join(format!("crates/{crate_name}/Cargo.toml"));
-        let toml_text = fs::read_to_string(&toml_path).unwrap();
-        let deps = parse_dependencies_section(&toml_text);
-        let allowed_set: BTreeSet<String> = allowed.iter().map(|s| (*s).to_string()).collect();
-        let forbidden: Vec<String> = deps
-            .into_iter()
-            .filter(|d| workspace_crates.contains(d.as_str()) && !allowed_set.contains(d))
-            .collect();
+    let mut layered_crates: BTreeMap<String, (usize, std::path::PathBuf)> = BTreeMap::new();
+    for (layer_num, dir_name) in layer_dirs {
+        let layer_root = workspace_root.join("crates").join(dir_name);
         assert!(
-            forbidden.is_empty(),
-            "Layer firewall violated in crates/{crate_name}/Cargo.toml: forbidden workspace deps {forbidden:?}"
+            layer_root.is_dir(),
+            "Missing layer directory {}",
+            layer_root.display()
         );
+        let agents_md = layer_root.join("AGENTS.md");
+        assert!(
+            agents_md.is_file() && fs::metadata(&agents_md).unwrap().len() >= 40,
+            "Missing per-layer AGENTS.md at {}",
+            agents_md.display()
+        );
+        for entry in fs::read_dir(&layer_root).unwrap() {
+            let sub = entry.unwrap().path();
+            if !sub.is_dir() {
+                continue;
+            }
+            let toml_path = sub.join("Cargo.toml");
+            if !toml_path.is_file() {
+                continue;
+            }
+            let pkg = parse_package_name(&fs::read_to_string(&toml_path).unwrap());
+            layered_crates.insert(pkg, (layer_num, sub));
+        }
+    }
+
+    let fem_only_l4: BTreeSet<&str> = ["fem-ir", "plugin-fem", "deck", "plugin-io", "control"]
+        .into_iter()
+        .collect();
+
+    for (crate_name, (layer_num, crate_dir)) in &layered_crates {
+        let toml_text = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+        let deps = parse_dependencies_section(&toml_text);
+        let ws_deps: Vec<&String> = deps
+            .iter()
+            .filter(|d| layered_crates.contains_key(d.as_str()))
+            .collect();
+
+        // 1. Automatic unidirectional rule: layer(dep) <= layer(crate); L1 has 0 workspace deps.
+        for dep in &ws_deps {
+            let dep_layer = layered_crates[dep.as_str()].0;
+            assert!(
+                dep_layer <= *layer_num,
+                "Layer firewall violated: L{layer_num} `{crate_name}` cannot depend upward on L{dep_layer} `{dep}`"
+            );
+            assert!(
+                *layer_num > 1,
+                "L1 `{crate_name}` must have ZERO workspace deps, found `{dep}`"
+            );
+        }
+
+        // 2. L4 horizontal method isolation
+        if *layer_num == 4 && crate_name.starts_with("plugin-") && crate_name != "plugin-io" {
+            for dep in &ws_deps {
+                let dep_layer = layered_crates[dep.as_str()].0;
+                assert!(
+                    !(dep_layer == 4 && dep.starts_with("plugin-")),
+                    "L4 method plugin `{crate_name}` must not depend on sibling L4 plugin `{dep}`"
+                );
+            }
+            if crate_name != "plugin-fem" {
+                for dep in &ws_deps {
+                    assert!(
+                        !fem_only_l4.contains(dep.as_str()),
+                        "Non-FEM L4 method `{crate_name}` must not depend on FEM/control crate `{dep}`"
+                    );
+                }
+            }
+        }
+
+        // 3. L5 mcp & plugin-tui strict rules
+        if crate_name == "plugin-tui" {
+            for dep in &ws_deps {
+                assert_eq!(
+                    dep.as_str(),
+                    "kernel",
+                    "L5 `plugin-tui` must depend ONLY on `kernel`, found `{dep}`"
+                );
+            }
+        }
+        if crate_name == "mcp" {
+            let allowed_mcp: BTreeSet<&str> = ["kernel", "kits", "fem-ir", "deck", "control"]
+                .into_iter()
+                .collect();
+            for dep in &ws_deps {
+                assert!(
+                    allowed_mcp.contains(dep.as_str()),
+                    "L5 `mcp` has forbidden workspace dep `{dep}`"
+                );
+            }
+        }
+
+        // 4. L2 math zero continuum/fem_ir; L3 physics & non-FEM L4 zero fem_ir; ban SOL-numbered Rust modules
+        let src_dir = crate_dir.join("src");
+        if src_dir.is_dir() {
+            for entry in fs::read_dir(&src_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap();
+                if *layer_num == 2 {
+                    assert!(
+                        !text.contains("continuum::")
+                            && !text.contains("use continuum")
+                            && !text.contains("fem_ir::")
+                            && !text.contains("use fem_ir"),
+                        "L2 math crate `{crate_name}` must not reference physics/FEM in {}",
+                        path.display()
+                    );
+                }
+                if *layer_num == 3
+                    || (*layer_num == 4
+                        && crate_name.starts_with("plugin-")
+                        && crate_name != "plugin-fem"
+                        && crate_name != "plugin-io")
+                {
+                    assert!(
+                        !text.contains("fem_ir::") && !text.contains("use fem_ir"),
+                        "Crate `{crate_name}` must not import `fem_ir` in {}",
+                        path.display()
+                    );
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                assert!(
+                    !(stem.starts_with("sol10")
+                        || stem.starts_with("sol11")
+                        || stem.starts_with("sol_10")
+                        || stem.starts_with("sol_11")),
+                    "Upper-layer SOL module '{}' must not live in Rust engine `src/`",
+                    path.display()
+                );
+            }
+        }
     }
 
     // Prevent `control` from re-exporting raw `plugin_*` types across the L4 -> L5 boundary.
     let control_lib =
-        fs::read_to_string(workspace_root.join("crates/control/src/lib.rs")).unwrap();
+        fs::read_to_string(workspace_root.join("crates/l4-methods/control/src/lib.rs")).unwrap();
     for forbidden_reexport in [
         "pub use plugin_io::",
         "pub use plugin_fem::",
@@ -194,12 +301,12 @@ fn m0_workspace_layer_firewall() {
     ] {
         assert!(
             !control_lib.contains(forbidden_reexport),
-            "crates/control/src/lib.rs must wrap plugin types behind a control facade instead of `{forbidden_reexport}`"
+            "control/src/lib.rs must wrap plugin types behind a control facade instead of `{forbidden_reexport}`"
         );
     }
 
-    // Ensure `crates/mcp/src/` never names any `plugin_*` crate or `TraceProfilerPlugin`.
-    let mcp_src = workspace_root.join("crates/mcp/src");
+    // Ensure `l5-apps/mcp/src/` never names any `plugin_*` crate or `TraceProfilerPlugin`.
+    let mcp_src = workspace_root.join("crates/l5-apps/mcp/src");
     for entry in fs::read_dir(&mcp_src).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
@@ -218,57 +325,6 @@ fn m0_workspace_layer_firewall() {
             assert!(
                 !text.contains(forbidden_sym),
                 "Forbidden plugin symbol `{forbidden_sym}` leaked into {}",
-                path.display()
-            );
-        }
-    }
-
-    // L2 math (`kits`, `plugin-solvers`), L3 physics (`plugin-materials`), and non-FEM L4 plugins
-    // (`plugin-fvm`, `plugin-mpm`) must NEVER import `fem_ir`.
-    for non_fem_crate in [
-        "kits",
-        "plugin-solvers",
-        "plugin-materials",
-        "plugin-fvm",
-        "plugin-mpm",
-    ] {
-        let src_dir = workspace_root.join(format!("crates/{non_fem_crate}/src"));
-        for entry in fs::read_dir(&src_dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = fs::read_to_string(&path).unwrap();
-            assert!(
-                !text.contains("fem_ir::") && !text.contains("use fem_ir"),
-                "Non-FEM crate `{non_fem_crate}` must not import `fem_ir` in {}",
-                path.display()
-            );
-        }
-    }
-
-    // Upper-layer SOL sequence numbers belong in Python orchestration, never as Rust engine modules.
-    for crate_name in workspace_crates {
-        let src_dir = workspace_root.join(format!("crates/{crate_name}/src"));
-        if !src_dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&src_dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            assert!(
-                !(stem.starts_with("sol10")
-                    || stem.starts_with("sol11")
-                    || stem.starts_with("sol_10")
-                    || stem.starts_with("sol_11")),
-                "Upper-layer SOL module '{}' must not live in Rust engine `src/`",
                 path.display()
             );
         }

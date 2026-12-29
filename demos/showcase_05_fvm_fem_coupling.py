@@ -21,13 +21,13 @@ def run_showcase() -> dict:
     # 1. Verify compile-time cross-method isolation truthfully:
     #    - `plugin-fvm` has ZERO direct dependency on `plugin-fem` in Cargo.toml or src/
     #    - `plugin-fem` has ZERO (direct or transitive) dependency on `plugin-fvm`
-    fvm_cargo = (REPO_ROOT / "crates" / "plugin-fvm" / "Cargo.toml").read_text(encoding="utf-8")
+    fvm_cargo = (REPO_ROOT / "crates" / "l4-methods" / "plugin-fvm" / "Cargo.toml").read_text(encoding="utf-8")
     fvm_direct_dep_fem = any(
         line.strip().startswith("plugin-fem") for line in fvm_cargo.splitlines()
     )
     fvm_src_refs_fem = any(
         "plugin_fem" in p.read_text(encoding="utf-8")
-        for p in (REPO_ROOT / "crates" / "plugin-fvm" / "src").rglob("*.rs")
+        for p in (REPO_ROOT / "crates" / "l4-methods" / "plugin-fvm" / "src").rglob("*.rs")
     )
     fem_tree = subprocess.run(
         ["cargo", "tree", "-p", "plugin-fem", "--prefix", "none"],
