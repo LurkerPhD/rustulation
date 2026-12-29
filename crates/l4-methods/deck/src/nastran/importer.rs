@@ -18,9 +18,9 @@ use fem_ir::{
     PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Quad4Formulation, Rload1, Rload2,
     RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
     ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SuportDof,
-    SurfaceTraction,
-    TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, Tload1, Tload2, TstepSpec,
-    VaryingSurfaceTraction,
+    SurfaceTraction, TabDmp1, TableD1, TableInterpMode, ThermalAnalysisMode, ThermalBoundarySet,
+    ThermalConvectionBc, ThermalDirichletBc, ThermalFluxBc, ThermalLoadSet, ThermalMaterialSpec,
+    Tload1, Tload2, TstepSpec, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -523,6 +523,7 @@ fn build_case_ir(
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut model_name = String::from("nastran_model");
     let mut sol_type = SolutionType::Static101;
+    let mut thermal_mode: Option<ThermalAnalysisMode> = None;
 
     // --- 1. Executive Control ---
     if let Some(ref sol) = parsed.executive.sol {
@@ -595,6 +596,24 @@ fn build_case_ir(
                     "SOL",
                     Some("SOL 112".to_string()),
                     format!("Modal transient response analysis (SOL {sol} -> SOL 112)"),
+                ));
+            }
+            "153" | "SESTATHT" | "HEAT" | "STATHT" => {
+                sol_type = SolutionType::Static101;
+                thermal_mode = Some(ThermalAnalysisMode::Steady);
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 153".to_string()),
+                    format!("Steady-state thermal conduction analysis (SOL {sol} -> SOL 153)"),
+                ));
+            }
+            "159" | "SETRANHT" | "TRANHT" => {
+                sol_type = SolutionType::Static101;
+                thermal_mode = Some(ThermalAnalysisMode::Transient);
+                report.record(ReportItem::exact(
+                    "SOL",
+                    Some("SOL 159".to_string()),
+                    format!("Transient thermal conduction analysis (SOL {sol} -> SOL 159)"),
                 ));
             }
             other => {
@@ -708,6 +727,12 @@ fn build_case_ir(
     let mut raw_mats1s: BTreeMap<i64, RawMats1> = BTreeMap::new();
     let mut raw_suports: Vec<(i64, Vec<DofKind>)> = Vec::new();
     let mut raw_suport1s: BTreeMap<i64, Vec<(i64, Vec<DofKind>)>> = BTreeMap::new();
+    let mut raw_mat4s: BTreeMap<i64, ThermalMaterialSpec> = BTreeMap::new();
+    let mut raw_pconvs: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut raw_chbdyes: BTreeMap<i64, (i64, usize)> = BTreeMap::new();
+    let mut raw_chbdygs: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut raw_convs: Vec<(i64, i64, i64)> = Vec::new(); // (eid, pconid, ta1_gid)
+    let mut raw_qbdy1s: Vec<(i64, f64, Vec<i64>)> = Vec::new(); // (sid, q0, eids)
 
     for card in &parsed.bulk_cards {
         match card.name.as_str() {
@@ -988,6 +1013,138 @@ fn build_case_ir(
                         "MAT9",
                         Some(format!("Material({mid})")),
                         "3D general anisotropic linear elastic material",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MAT4" => {
+                let mid_ext = req_i64(card, 0, "MID")?;
+                let k = opt_f64(card, 1)?.unwrap_or(0.0);
+                let cp = opt_f64(card, 2)?.unwrap_or(0.0);
+                let rho = opt_f64(card, 3)?.unwrap_or(1.0);
+                let h = opt_f64(card, 4)?;
+                let mid_u32 = u32::try_from(mid_ext).map_err(|_| {
+                    DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("MAT4"),
+                        format!("MAT4 MID {mid_ext} must be non-negative u32"),
+                    )
+                })?;
+                raw_mat4s.insert(
+                    mid_ext,
+                    ThermalMaterialSpec {
+                        id: MaterialId(mid_u32),
+                        conductivity: k,
+                        specific_heat: cp,
+                        density: rho,
+                        convection_h: h,
+                    },
+                );
+                report.record(
+                    ReportItem::exact(
+                        "MAT4",
+                        Some(format!("ThermalMaterial({mid_ext})")),
+                        "Isotropic heat-transfer material (MAT4)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "PCONV" => {
+                let pconid = req_i64(card, 0, "PCONID")?;
+                let mid = req_i64(card, 1, "MID")?;
+                raw_pconvs.insert(pconid, mid);
+                report.record(
+                    ReportItem::exact(
+                        "PCONV",
+                        Some(format!("PCONV({pconid})")),
+                        "Thermal convection boundary property",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CHBDYE" => {
+                let eid = req_i64(card, 0, "EID")?;
+                let eid2 = req_i64(card, 1, "EID2")?;
+                let side = req_i64(card, 2, "SIDE")?;
+                if side < 1 {
+                    return Err(DeckError::parse_error(
+                        card.file.as_deref(),
+                        card.line,
+                        Some("CHBDYE"),
+                        format!("CHBDYE {eid} SIDE must be >= 1, got {side}"),
+                    ));
+                }
+                raw_chbdyes.insert(eid, (eid2, (side - 1) as usize));
+                report.record(
+                    ReportItem::exact(
+                        "CHBDYE",
+                        Some(format!("CHBDYE({eid})")),
+                        "Element-referenced thermal boundary surface element",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CHBDYG" => {
+                let eid = req_i64(card, 0, "EID")?;
+                let mut gids = Vec::new();
+                for f_idx in 8..card.fields.len() {
+                    if let Some(g) = opt_i64(card, f_idx)? {
+                        if g > 0 {
+                            gids.push(g);
+                        }
+                    }
+                }
+                if gids.is_empty() {
+                    for f_idx in 3..card.fields.len().min(8) {
+                        if let Some(g) = opt_i64(card, f_idx)? {
+                            if g > 0 {
+                                gids.push(g);
+                            }
+                        }
+                    }
+                }
+                raw_chbdygs.insert(eid, gids);
+                report.record(
+                    ReportItem::exact(
+                        "CHBDYG",
+                        Some(format!("CHBDYG({eid})")),
+                        "Grid-referenced thermal boundary surface element",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "CONV" => {
+                let eid = req_i64(card, 0, "EID")?;
+                let pconid = req_i64(card, 1, "PCONID")?;
+                let ta1 = opt_i64(card, 4)?.unwrap_or(0);
+                raw_convs.push((eid, pconid, ta1));
+                report.record(
+                    ReportItem::exact(
+                        "CONV",
+                        Some(format!("CONV(EID={eid})")),
+                        "Free convection Robin thermal boundary condition",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "QBDY1" => {
+                let sid = req_i64(card, 0, "SID")?;
+                let q0 = opt_f64(card, 1)?.unwrap_or(0.0);
+                let mut eids = Vec::new();
+                for f_idx in 2..card.fields.len() {
+                    if let Some(e) = opt_i64(card, f_idx)? {
+                        if e > 0 {
+                            eids.push(e);
+                        }
+                    }
+                }
+                raw_qbdy1s.push((sid, q0, eids));
+                report.record(
+                    ReportItem::exact(
+                        "QBDY1",
+                        Some(format!("QBDY1(SID={sid})")),
+                        "Uniform surface heat flux thermal load",
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
@@ -2239,6 +2396,33 @@ fn build_case_ir(
         external_ids.mat_ext_to_int.insert(ext_mid, mid);
         materials.insert(mid, mat);
     }
+    // Pure thermal MAT4-only materials (no matching MAT1) get a minimal MaterialSpec stub
+    // carrying thermal params so PSOLID/PSHELL material ID resolution & CaseIR::validate succeed!
+    for (&ext_mid, tmat) in &raw_mat4s {
+        if !external_ids.mat_ext_to_int.contains_key(&ext_mid) {
+            let mid = tmat.id;
+            let mut params = BTreeMap::new();
+            params.insert("E".to_string(), 1.0);
+            params.insert("nu".to_string(), 0.0);
+            params.insert("k".to_string(), tmat.conductivity);
+            params.insert("cp".to_string(), tmat.specific_heat);
+            params.insert("rho".to_string(), tmat.density);
+            if let Some(h) = tmat.convection_h {
+                params.insert("h".to_string(), h);
+            }
+            let mat = MaterialSpec {
+                id: mid,
+                name: format!("MAT4_{ext_mid}"),
+                model_plugin_id: ELASTIC_PLUGIN_ID.to_string(),
+                params,
+                aliases: vec![format!("MAT4_{ext_mid}")],
+            };
+            external_ids.mat_int_to_ext.insert(mid, ext_mid);
+            external_ids.mat_ext_to_int.insert(ext_mid, mid);
+            materials.insert(mid, mat);
+        }
+    }
+
     for (ext_mid, m1) in &raw_mats1s {
         if !external_ids.mat_ext_to_int.contains_key(ext_mid) {
             return Err(DeckError::parse_error(
@@ -4728,6 +4912,133 @@ fn build_case_ir(
     }
     for (sc_id, sid) in subcase_suport1s {
         case.set_subcase_suport1_id(sc_id, sid);
+    }
+
+    // Resolve thermal analysis mode, MAT4 materials, and thermal BCs (CONV / QBDY1 / TEMP / SPC).
+    if let Some(tm) = thermal_mode {
+        case.set_thermal_analysis_mode(tm);
+    }
+    for tmat in raw_mat4s.values() {
+        case.set_thermal_material(tmat);
+    }
+    if thermal_mode.is_some() || !raw_mat4s.is_empty() || !raw_convs.is_empty() || !raw_qbdy1s.is_empty() {
+        // Helper to resolve a CHBDYE / CHBDYG surface element ID to `(ElemId, face_idx)`.
+        let resolve_surface_face = |surf_eid: i64| -> Option<(ElemId, usize)> {
+            if let Some(&(solid_ext, fidx)) = raw_chbdyes.get(&surf_eid) {
+                let eid = case.mesh.external_ids.internal_elem_id(solid_ext)?;
+                return Some((eid, fidx));
+            }
+            if let Some(gids) = raw_chbdygs.get(&surf_eid) {
+                let target: BTreeSet<NodeId> = gids
+                    .iter()
+                    .filter_map(|&g| case.mesh.external_ids.internal_node_id(g))
+                    .collect();
+                if !target.is_empty() {
+                    for block in &case.mesh.blocks {
+                        let faces = block.cell_type.canonical_faces();
+                        for (li, &eid) in block.elem_ids.iter().enumerate() {
+                            let conn = block.nodes_of(li);
+                            for (fi, &floc) in faces.iter().enumerate() {
+                                if floc.len() == target.len()
+                                    && floc.iter().all(|&k| target.contains(&conn[k]))
+                                {
+                                    return Some((eid, fi));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Lookup nodal temperature across all parsed TEMP / TEMPD load sets
+        let lookup_grid_temp = |ext_gid: i64| -> Option<f64> {
+            let nid = case.mesh.external_ids.internal_node_id(ext_gid)?;
+            for tls in case.thermal_load_sets.values() {
+                if let Some(&t) = tls.nodal_temps.get(&nid) {
+                    return Some(t);
+                }
+            }
+            for tls in case.thermal_load_sets.values() {
+                if let Some(t) = tls.default_temp {
+                    return Some(t);
+                }
+            }
+            None
+        };
+
+        let mut bc_set = ThermalBoundarySet {
+            id: 1,
+            dirichlet: Vec::new(),
+            convection: Vec::new(),
+            fluxes: Vec::new(),
+            sources: Vec::new(),
+        };
+
+        // Collect ambient grid IDs used by CONV so they aren't confused with structural Dirichlet nodes
+        let mut ambient_nodes: BTreeSet<NodeId> = BTreeSet::new();
+        for &(surf_eid, pconid, ta1_gid) in &raw_convs {
+            if let Some(nid) = case.mesh.external_ids.internal_node_id(ta1_gid) {
+                ambient_nodes.insert(nid);
+            }
+            let Some((elem, face_idx)) = resolve_surface_face(surf_eid) else {
+                continue;
+            };
+            let h = raw_pconvs
+                .get(&pconid)
+                .and_then(|mid| raw_mat4s.get(mid))
+                .and_then(|m| m.convection_h)
+                .unwrap_or(0.0);
+            let t_ambient = lookup_grid_temp(ta1_gid).unwrap_or(0.0);
+            bc_set.convection.push(ThermalConvectionBc {
+                elem,
+                face_idx,
+                h,
+                t_ambient,
+            });
+        }
+
+        for &(_sid, q0, ref eids) in &raw_qbdy1s {
+            for &surf_eid in eids {
+                if let Some((elem, face_idx)) = resolve_surface_face(surf_eid) {
+                    bc_set.fluxes.push(ThermalFluxBc {
+                        elem,
+                        face_idx,
+                        flux: q0,
+                    });
+                }
+            }
+        }
+
+        // Fixed boundary temperatures from SPC rows (component 1 = Tx in thermal BDF)
+        let mut dirichlet_map: BTreeMap<NodeId, f64> = BTreeMap::new();
+        for cs in case.constraint_sets.values() {
+            for row in cs.support_rows() {
+                if row.terms.len() == 1 && row.terms[0].dof == DofKind::Tx {
+                    let nid = row.terms[0].node;
+                    if !ambient_nodes.contains(&nid) {
+                        let val = row.rhs / row.terms[0].coeff;
+                        dirichlet_map.insert(nid, val);
+                    }
+                }
+            }
+        }
+        // If no SPC-based Dirichlet temperatures were specified on a thermal model,
+        // accept TEMP cards on mesh-attached (non-ambient) nodes as Dirichlet BCs.
+        if dirichlet_map.is_empty() {
+            for tls in case.thermal_load_sets.values() {
+                for (&nid, &t) in &tls.nodal_temps {
+                    if !ambient_nodes.contains(&nid) {
+                        dirichlet_map.insert(nid, t);
+                    }
+                }
+            }
+        }
+        for (node, temperature) in dirichlet_map {
+            bc_set.dirichlet.push(ThermalDirichletBc { node, temperature });
+        }
+        case.set_thermal_bc_set(&bc_set);
     }
 
     case.validate()?;

@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod csv;
 pub mod error;
 pub mod events;
+pub mod f06;
 pub mod memory_probe;
 pub mod profiler;
 #[cfg(feature = "sqlite")]
@@ -18,6 +19,10 @@ pub use checkpoint::{
 };
 pub use csv::{CsvSink, IO_EXPORT_CSV_ID};
 pub use error::{IoPluginError, DOMAIN_IO};
+pub use f06::{
+    export_f06_displacements, export_f06_eigenvalues, export_f06_spc_forces, write_f06_file,
+    F06Config, IO_EXPORT_F06_ID,
+};
 pub use events::{
     read_events_jsonl, render_static_dashboard_from_dir, render_static_dashboard_html,
     summarize_events, write_static_dashboard_html, BranchSummary, EquilibriumSummary,
@@ -298,6 +303,36 @@ pub fn xdmf_binary_descriptor() -> PluginDescriptor {
     desc
 }
 
+/// Static `PluginDescriptor` for `io.export_f06`.
+pub fn export_f06_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        IO_EXPORT_F06_ID,
+        RESULT_SINK_SLOT,
+        crate_version(),
+        "NASTRAN-compatible .f06 tabular text exporter (displacements, SPC forces, real eigenvalues)",
+    );
+    desc.provides = vec![RESULT_SINK_SLOT.to_string(), "io.f06".to_string()];
+    desc.requires = vec!["mesh_ir".to_string()];
+    desc.read_slots = BTreeSet::from(["mesh_ir".to_string(), "field_buffer".to_string()]);
+    desc.write_slots = BTreeSet::from(["f06_output".to_string()]);
+    desc.param_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "NASTRAN .f06 Text Exporter Configuration",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "title": { "type": "string" },
+            "subtitle": { "type": "string" },
+            "label": { "type": "string" }
+        }
+    });
+    desc.deterministic = true;
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Invocation;
+    desc
+}
+
 /// Returns all static `PluginDescriptor`s exposed by `plugin-io`.
 pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
     #[allow(unused_mut)]
@@ -305,6 +340,7 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         export_vtu_descriptor(),
         xdmf_binary_descriptor(),
         export_csv_descriptor(),
+        export_f06_descriptor(),
         memory_probe_descriptor(),
         jsonl_events_descriptor(),
         checkpoint_dir_descriptor(),
@@ -517,6 +553,7 @@ mod tests {
         assert!(reg.get(IO_EXPORT_VTU_ID).is_some());
         assert!(reg.get(IO_XDMF_PLUGIN_ID).is_some());
         assert!(reg.get(IO_EXPORT_CSV_ID).is_some());
+        assert!(reg.get(IO_EXPORT_F06_ID).is_some());
         assert!(reg.get(IO_MEMORY_PROBE_ID).is_some());
         assert!(reg.get(IO_JSONL_EVENTS_ID).is_some());
         assert!(reg.get(IO_CHECKPOINT_DIR_ID).is_some());
@@ -525,7 +562,7 @@ mod tests {
             assert!(reg.get(IO_SQLITE_STORE_ID).is_some());
             assert_eq!(reg.by_slot(SESSION_STORE_SLOT).len(), 1);
         }
-        assert_eq!(reg.by_slot(RESULT_SINK_SLOT).len(), 4);
+        assert_eq!(reg.by_slot(RESULT_SINK_SLOT).len(), 5);
         assert_eq!(reg.by_slot(EVENT_SINK_SLOT).len(), 1);
         assert_eq!(reg.by_slot(CHECKPOINT_STORE_SLOT).len(), 1);
     }

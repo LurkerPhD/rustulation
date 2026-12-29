@@ -2,6 +2,7 @@
 //! and `plugin-io`, plus version-keyed `SolverCache` supporting symbolic reuse and safe
 //! multi-subcase / RHS-only factorization reuse (§3.3, §4.3, §6.2).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +28,10 @@ use fem_ir::{
     RecoveryStack, ResultKey, ResultSink, SectionSpec, SystemPass, SystemSolution, UndoPayload,
     UndoToken,
 };
-use plugin_fem::{ExtraNeumannLoads, FemAssembler, FemAssemblyConfig};
+use plugin_fem::{
+    assemble_mass_matrix, solve_inertia_relief, ExtraNeumannLoads, FemAssembler, FemAssemblyConfig,
+    InertiaReliefConfig, TieConstraintBuilder,
+};
 use plugin_io::{smooth_element_field_per_property, LOC_NODE_SMOOTHED};
 use plugin_materials::constitutive_model_from_spec;
 use plugin_solvers::{
@@ -639,6 +643,70 @@ pub(crate) fn constraint_structure_signature(
     hasher.finish()
 }
 
+/// Automatically expands any `*TIE` (`TieConstraintSpec`) entries on `case` via
+/// [`TieConstraintBuilder`] into `InternalMpc` rows attached to every subcase's `ConstraintSet`.
+fn expand_case_ties_if_present(case: &CaseIR) -> KernelResult<Cow<'_, CaseIR>> {
+    let tie_specs = case.tie_specs();
+    if tie_specs.is_empty() {
+        return Ok(Cow::Borrowed(case));
+    }
+    let mut expanded = case.clone();
+    let mut next_cid = expanded
+        .constraint_sets
+        .values()
+        .flat_map(|cs| cs.rows.iter().map(|r| r.id.0))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let builder = TieConstraintBuilder::default();
+    let mut all_tie_rows = Vec::new();
+    for spec in &tie_specs {
+        let out = builder.build(&expanded.mesh, spec, &mut next_cid)?;
+        all_tie_rows.extend(out.rows);
+    }
+    if all_tie_rows.is_empty() {
+        return Ok(Cow::Borrowed(case));
+    }
+
+    // Ensure every existing ConstraintSet receives the tie rows; if any subcase/step has
+    // `constraint_set_id == None`, create a dedicated ConstraintSet for it.
+    for cs in expanded.constraint_sets.values_mut() {
+        cs.rows.extend(all_tie_rows.iter().cloned());
+    }
+    let needs_default_cs = match &expanded.analysis {
+        AnalysisSequence::IndependentCases(cases) => {
+            cases.iter().any(|lc| lc.constraint_set_id.is_none())
+        }
+        AnalysisSequence::SequentialSteps(steps) => {
+            steps.iter().any(|st| st.constraint_set_id.is_none())
+        }
+    };
+    if needs_default_cs {
+        let new_id = expanded.constraint_sets.keys().max().copied().unwrap_or(0) + 1;
+        let mut cs = ConstraintSet::new(new_id, "TIE_AUTO");
+        cs.rows = all_tie_rows;
+        expanded.constraint_sets.insert(new_id, cs);
+        match &mut expanded.analysis {
+            AnalysisSequence::IndependentCases(cases) => {
+                for lc in cases {
+                    if lc.constraint_set_id.is_none() {
+                        lc.constraint_set_id = Some(new_id);
+                    }
+                }
+            }
+            AnalysisSequence::SequentialSteps(steps) => {
+                for st in steps {
+                    if st.constraint_set_id.is_none() {
+                        st.constraint_set_id = Some(new_id);
+                    }
+                }
+            }
+        }
+    }
+    expanded.set_tie_specs(&[]);
+    Ok(Cow::Owned(expanded))
+}
+
 /// Executes SOL 101 across requested subcases (or all subcases if `subcase_ids` is `None`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_sol101(
@@ -655,6 +723,9 @@ pub fn run_sol101(
     let start = Instant::now();
     cancel.check()?;
     case.validate()?;
+
+    let expanded_case = expand_case_ties_if_present(case)?;
+    let case = expanded_case.as_ref();
 
     let registry = build_default_plugin_registry()?;
     let load_cases = resolve_subcases_to_run(case, subcase_ids)?;
@@ -820,11 +891,15 @@ fn solve_single_subcase(
         None => None,
     };
 
+    let suport_dofs = case.effective_suport_dofs(lc.id);
+    let is_inertia_relief = !suport_dofs.is_empty();
+
     let has_local_frames = !case.mesh.node_frames.is_empty();
     let is_pure_spc = cset
         .map(|cs| cs.rows.iter().all(|r| r.kind == ConstraintRowKind::Support && r.terms.len() == 1))
         .unwrap_or(true);
-    let can_use_rhs_only_fast_path = matches!(cfg.constraint_method, ConstraintMethod::Elimination)
+    let can_use_rhs_only_fast_path = !is_inertia_relief
+        && matches!(cfg.constraint_method, ConstraintMethod::Elimination)
         && cfg.solver.is_direct()
         && is_pure_spc
         && !has_local_frames
@@ -874,7 +949,64 @@ fn solve_single_subcase(
         symbolic_reused,
         factorization_reused,
         support_dof_mask,
-    ) = if let Some(entry) = cached_hit {
+    ) = if is_inertia_relief {
+        cancel.check()?;
+        let mut ir_assembler = FemAssembler::new(FemAssemblyConfig {
+            storage: MatrixStorage::General,
+            deterministic: cfg.deterministic || thread_budget <= 1,
+            subcase_id: lc.id,
+        });
+        for (&mat_id, spec) in &case.materials {
+            if let Ok(model) = constitutive_model_from_spec(spec) {
+                ir_assembler.register_material(mat_id, model);
+            }
+        }
+        let mut physical = ir_assembler.assemble_physical_system_with_thermal(
+            case,
+            lc.load_set_id,
+            &ExtraNeumannLoads::default(),
+            lc.constraint_set_id,
+            lc.temp_load_set_id,
+            lc.temp_init_set_id,
+            versions,
+        )?;
+        let mass = assemble_mass_matrix(
+            case,
+            &physical.dof_layout,
+            MatrixStorage::General,
+            case.coupled_mass,
+        )?;
+        let lu = plugin_solvers::faer_lu::FaerLuSolver::new(
+            plugin_solvers::faer_lu::FaerLuConfig::default(),
+        )?;
+        let ir_res = solve_inertia_relief(
+            &physical,
+            &mass,
+            &suport_dofs,
+            &lu,
+            InertiaReliefConfig::default(),
+        )?;
+        // Replace f_ext with the self-equilibrated d'Alembert load `f_eq = f_ext - M a`
+        // so physical-space equilibrium and zero SUPORT reactions (`< 1e-10`) verify cleanly!
+        physical.f_ext = ir_res.f_equilibrated;
+        let mut support_dof_mask = vec![false; physical.dof_layout.num_dofs()];
+        for &d in &ir_res.suport_dof_indices {
+            if d < support_dof_mask.len() {
+                support_dof_mask[d] = true;
+            }
+        }
+        (
+            physical,
+            ir_res.u,
+            None,
+            None,
+            None,
+            ir_res.residual_error,
+            false,
+            false,
+            support_dof_mask,
+        )
+    } else if let Some(entry) = cached_hit {
             cancel.check()?;
             cache.numeric_hits.fetch_add(1, Ordering::AcqRel);
             cache.symbolic_hits.fetch_add(1, Ordering::AcqRel);

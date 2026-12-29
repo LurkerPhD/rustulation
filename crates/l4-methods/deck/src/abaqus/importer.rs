@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fem_ir::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
-    ConstraintTerm, ContactFormulation, ContactPairSpec, ContactSurfaceSpec, DofKind,
-    EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind,
-    GroupId, IndependentLoadCase, Line2ElementAux, LinearConstraintRow, LoadSet, LocalFrame,
-    MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec,
-    SectionSpec, SequentialStep, Solid3DFormulation, SolutionType, StepInheritance,
-    SurfaceTraction, ThermalLoadSet, TieConstraintSpec, TieMasterSurface,
+    ConstraintTerm, ContactFormulation, ContactPairSpec, ContactSurfaceSpec,
+    CouplingConstraintSpec, CouplingKind, CouplingWeightMethod, DofKind, EigenMethodSpec,
+    EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, GroupId,
+    IndependentLoadCase, Line2ElementAux, LinearConstraintRow, LoadSet, LocalFrame, MaterialId,
+    MaterialSpec, MeshIR, ModelChangeKind, ModelChangeSpec, MortarContactPairSpec, NodalLoad,
+    NodeId, PhysicalGroup, PreTensionSectionSpec, PropertyId, PropertySpec, SectionSpec,
+    SequentialStep, Solid3DFormulation, SolutionType, StepInheritance, SurfaceTraction,
+    ThermalLoadSet, TieConstraintSpec, TieMasterSurface,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
 use crate::error::DeckError;
+use crate::nastran::rbe3::{expand_rbe3_to_mpc_rows, Rbe3Entry};
 use crate::protocol::{DeckFormat, DeckImporter, ImportOptions};
 use crate::quality::inspect_mesh_quality;
 use crate::report::{ImportReport, ReportItem};
@@ -227,6 +230,39 @@ struct RawTieSpec {
 }
 
 #[derive(Debug, Clone)]
+struct RawPreTensionSection {
+    name: String,
+    surface: Option<String>,
+    element: Option<String>,
+    ref_node_target: String,
+    normal: Option<[f64; 3]>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawModelChange {
+    step_id: u32,
+    kind: ModelChangeKind,
+    stress_free: bool,
+    targets: Vec<String>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawCoupling {
+    name: String,
+    ref_node_target: String,
+    surface: String,
+    kind: Option<CouplingKind>,
+    weight_method: CouplingWeightMethod,
+    dof_ranges: Vec<(u8, u8)>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawStep {
     name: String,
     procedure: StepProcedure,
@@ -258,6 +294,10 @@ fn build_abaqus_case_ir(
     let mut raw_interactions: BTreeMap<String, RawSurfaceInteraction> = BTreeMap::new();
     let mut raw_contact_pairs: Vec<RawContactPair> = Vec::new();
     let mut raw_ties: Vec<RawTieSpec> = Vec::new();
+    let mut raw_pretensions: Vec<RawPreTensionSection> = Vec::new();
+    let mut raw_model_changes: Vec<RawModelChange> = Vec::new();
+    let mut raw_couplings: Vec<RawCoupling> = Vec::new();
+    let mut current_coupling_idx: Option<usize> = None;
     let mut raw_materials: BTreeMap<String, (String, String, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut raw_sections: Vec<RawSolidSection> = Vec::new();
     let mut raw_beam_sections: Vec<RawBeamSection> = Vec::new();
@@ -475,6 +515,243 @@ fn build_abaqus_case_ir(
                         "*TIE",
                         Some(format!("{tie_name} ({added} pair(s))")),
                         "Surface-to-surface kinematic *TIE constraint",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*PRE-TENSION SECTION" => {
+                let ref_node_target = block
+                    .param("NODE")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*PRE-TENSION SECTION"),
+                            "*PRE-TENSION SECTION missing NODE=<ref_node>",
+                        )
+                    })?
+                    .to_string();
+                let surface = block.param("SURFACE").map(str::to_string);
+                let element = block.param("ELEMENT").map(str::to_string);
+                let name = block
+                    .param("NAME")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("PRETENSION_{}", raw_pretensions.len() + 1));
+                let mut normal = None;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() >= 2 {
+                        let nx = parse_f64(fields[0], dl, "*PRE-TENSION SECTION")?;
+                        let ny = parse_f64(fields[1], dl, "*PRE-TENSION SECTION")?;
+                        let nz = fields
+                            .get(2)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_f64(s, dl, "*PRE-TENSION SECTION"))
+                            .transpose()?
+                            .unwrap_or(0.0);
+                        normal = Some([nx, ny, nz]);
+                    }
+                }
+                raw_pretensions.push(RawPreTensionSection {
+                    name: name.clone(),
+                    surface,
+                    element,
+                    ref_node_target,
+                    normal,
+                    file: block.file.clone(),
+                    line: block.line,
+                });
+                report.record(
+                    ReportItem::exact(
+                        "*PRE-TENSION SECTION",
+                        Some(name),
+                        "Bolt pre-tension section constraint",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*MODEL CHANGE" => {
+                let is_remove = block.has_flag("REMOVE");
+                let is_add = block.has_flag("ADD") || block.param("ADD").is_some();
+                if !is_remove && !is_add {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*MODEL CHANGE",
+                            "*MODEL CHANGE requires REMOVE or ADD parameter",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
+                let kind = if is_remove {
+                    ModelChangeKind::Remove
+                } else {
+                    ModelChangeKind::Add
+                };
+                let stress_free = match block.param("ADD").map(|s| s.trim().to_ascii_uppercase()) {
+                    Some(ref s) if s == "WITH STRAIN" => false,
+                    _ => true,
+                };
+                let step_id = if in_step {
+                    raw_steps.len().max(1) as u32
+                } else {
+                    1
+                };
+                let mut targets = Vec::new();
+                for dl in &block.data_lines {
+                    for tok in split_csv_fields(&dl.text) {
+                        if !tok.is_empty() {
+                            targets.push(tok.to_string());
+                        }
+                    }
+                }
+                raw_model_changes.push(RawModelChange {
+                    step_id,
+                    kind,
+                    stress_free,
+                    targets,
+                    file: block.file.clone(),
+                    line: block.line,
+                });
+                report.record(
+                    ReportItem::exact(
+                        "*MODEL CHANGE",
+                        Some(format!(
+                            "STEP {step_id} {}",
+                            if is_remove { "REMOVE" } else { "ADD" }
+                        )),
+                        "Staged element birth/death *MODEL CHANGE",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*COUPLING" => {
+                let name = block
+                    .param("CONSTRAINT NAME")
+                    .or_else(|| block.param("NAME"))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("COUPLING_{}", raw_couplings.len() + 1));
+                let ref_node_target = block
+                    .param("REF NODE")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*COUPLING"),
+                            "*COUPLING missing REF NODE=<node_or_nset>",
+                        )
+                    })?
+                    .to_string();
+                let surface = block
+                    .param("SURFACE")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*COUPLING"),
+                            "*COUPLING missing SURFACE=<name>",
+                        )
+                    })?
+                    .to_string();
+                let idx = raw_couplings.len();
+                raw_couplings.push(RawCoupling {
+                    name: name.clone(),
+                    ref_node_target,
+                    surface,
+                    kind: None,
+                    weight_method: CouplingWeightMethod::Uniform,
+                    dof_ranges: Vec::new(),
+                    file: block.file.clone(),
+                    line: block.line,
+                });
+                current_coupling_idx = Some(idx);
+                report.record(
+                    ReportItem::exact(
+                        "*COUPLING",
+                        Some(name),
+                        "Surface-to-reference-node *COUPLING constraint",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*KINEMATIC" => {
+                let Some(idx) = current_coupling_idx else {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*KINEMATIC",
+                            "*KINEMATIC without preceding *COUPLING",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                };
+                let c = &mut raw_couplings[idx];
+                c.kind = Some(CouplingKind::Kinematic);
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first().filter(|s| !s.is_empty()) {
+                        let d1 = parse_i64(f0, dl, "*KINEMATIC")?.clamp(1, 6) as u8;
+                        let d2 = fields
+                            .get(1)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_i64(s, dl, "*KINEMATIC"))
+                            .transpose()?
+                            .map(|v| v.clamp(1, 6) as u8)
+                            .unwrap_or(d1);
+                        c.dof_ranges.push((d1, d2));
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*KINEMATIC",
+                        Some(c.name.clone()),
+                        "Rigid kinematic coupling (RBE2)",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*DISTRIBUTING" => {
+                let Some(idx) = current_coupling_idx else {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*DISTRIBUTING",
+                            "*DISTRIBUTING without preceding *COUPLING",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                };
+                let c = &mut raw_couplings[idx];
+                c.kind = Some(CouplingKind::Distributing);
+                c.weight_method = match block
+                    .param("WEIGHTING METHOD")
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .as_deref()
+                {
+                    Some("LINEAR") => CouplingWeightMethod::Linear,
+                    Some("QUADRATIC") => CouplingWeightMethod::Quadratic,
+                    Some("CUBIC") => CouplingWeightMethod::Cubic,
+                    _ => CouplingWeightMethod::Uniform,
+                };
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first().filter(|s| !s.is_empty()) {
+                        let d1 = parse_i64(f0, dl, "*DISTRIBUTING")?.clamp(1, 6) as u8;
+                        let d2 = fields
+                            .get(1)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_i64(s, dl, "*DISTRIBUTING"))
+                            .transpose()?
+                            .map(|v| v.clamp(1, 6) as u8)
+                            .unwrap_or(d1);
+                        c.dof_ranges.push((d1, d2));
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*DISTRIBUTING",
+                        Some(c.name.clone()),
+                        "Weighted distributing coupling (RBE3)",
                     )
                     .with_source(block.file.clone(), Some(block.line)),
                 );
@@ -2548,6 +2825,247 @@ fn build_abaqus_case_ir(
         }
     }
 
+    // --- Resolve *COUPLING (*KINEMATIC -> RBE2, *DISTRIBUTING -> RBE3) ---
+    let mut coupling_specs: Vec<CouplingConstraintSpec> = Vec::with_capacity(raw_couplings.len());
+    for (c_idx, rc) in raw_couplings.iter().enumerate() {
+        let ref_node = if let Ok(ext_nid) = rc.ref_node_target.parse::<i64>() {
+            mesh.external_ids.internal_node_id(ext_nid).ok_or_else(|| {
+                DeckError::parse_error(
+                    rc.file.as_deref(),
+                    rc.line,
+                    Some("*COUPLING"),
+                    format!("*COUPLING `{}` references undefined REF NODE {ext_nid}", rc.name),
+                )
+            })?
+        } else {
+            let nset_key = rc.ref_node_target.to_ascii_uppercase();
+            resolved_nsets
+                .get(&nset_key)
+                .and_then(|s| s.iter().next().copied())
+                .ok_or_else(|| {
+                    DeckError::parse_error(
+                        rc.file.as_deref(),
+                        rc.line,
+                        Some("*COUPLING"),
+                        format!(
+                            "*COUPLING `{}` references undefined REF NODE NSET `{}`",
+                            rc.name, rc.ref_node_target
+                        ),
+                    )
+                })?
+        };
+
+        let s_key = rc.surface.to_ascii_uppercase();
+        let mut surf_nodes_set: BTreeSet<NodeId> = BTreeSet::new();
+        if let Some(entries) = raw_node_surfaces.get(&s_key) {
+            for entry in entries {
+                if let Ok(ext_nid) = entry.parse::<i64>() {
+                    if let Some(nid) = mesh.external_ids.internal_node_id(ext_nid) {
+                        surf_nodes_set.insert(nid);
+                    }
+                } else if let Some(ns) = resolved_nsets.get(&entry.to_ascii_uppercase()) {
+                    surf_nodes_set.extend(ns.iter().copied());
+                }
+            }
+        } else if let Some(face_pairs) = raw_surfaces.get(&s_key) {
+            for (target, face_idx) in face_pairs {
+                let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                    vec![ext_eid]
+                } else {
+                    resolved_elsets_ext
+                        .get(&target.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for ext_eid in target_eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        for block in &mesh.blocks {
+                            if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
+                                let conn = block.nodes_of(pos);
+                                if let Some(lf) = block.cell_type.canonical_faces().get(*face_idx) {
+                                    for &loc in *lf {
+                                        surf_nodes_set.insert(conn[loc]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ns) = resolved_nsets.get(&s_key) {
+            surf_nodes_set.extend(ns.iter().copied());
+        } else {
+            return Err(DeckError::parse_error(
+                rc.file.as_deref(),
+                rc.line,
+                Some("*COUPLING"),
+                format!("*COUPLING `{}` references undefined SURFACE/NSET `{}`", rc.name, rc.surface),
+            ));
+        }
+        surf_nodes_set.remove(&ref_node);
+        let surface_nodes: Vec<NodeId> = surf_nodes_set.into_iter().collect();
+        if surface_nodes.is_empty() {
+            continue;
+        }
+
+        let max_mesh_dim = mesh
+            .blocks
+            .iter()
+            .map(|b| b.cell_type.dimension())
+            .max()
+            .unwrap_or(3);
+        let mut coupled_dofs: Vec<DofKind> = Vec::new();
+        if rc.dof_ranges.is_empty() {
+            if max_mesh_dim <= 2 {
+                coupled_dofs.extend([DofKind::Tx, DofKind::Ty, DofKind::Rz]);
+            } else {
+                coupled_dofs.extend([
+                    DofKind::Tx,
+                    DofKind::Ty,
+                    DofKind::Tz,
+                    DofKind::Rx,
+                    DofKind::Ry,
+                    DofKind::Rz,
+                ]);
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for &(d1, d2) in &rc.dof_ranges {
+                for code in d1.min(d2)..=d1.max(d2) {
+                    let dk = match code {
+                        1 => DofKind::Tx,
+                        2 => DofKind::Ty,
+                        3 => DofKind::Tz,
+                        4 => DofKind::Rx,
+                        5 => DofKind::Ry,
+                        6 => DofKind::Rz,
+                        _ => continue,
+                    };
+                    if seen.insert(dk) {
+                        coupled_dofs.push(dk);
+                    }
+                }
+            }
+        }
+
+        let kind = rc.kind.unwrap_or(CouplingKind::Kinematic);
+        let weights = vec![1.0; surface_nodes.len()];
+
+        match kind {
+            CouplingKind::Kinematic => {
+                // Exact RBE2 rigid kinematic coupling: u_s = u_ref + θ_ref × (x_s - x_ref)
+                let p_ref = mesh.coords[ref_node.0];
+                let has_rx = coupled_dofs.contains(&DofKind::Rx);
+                let has_ry = coupled_dofs.contains(&DofKind::Ry);
+                let has_rz = coupled_dofs.contains(&DofKind::Rz);
+                for &sn in &surface_nodes {
+                    let ps = mesh.coords[sn.0];
+                    let r = [ps[0] - p_ref[0], ps[1] - p_ref[1], ps[2] - p_ref[2]];
+                    if coupled_dofs.contains(&DofKind::Tx) {
+                        let mut terms = vec![
+                            ConstraintTerm { node: sn, dof: DofKind::Tx, coeff: 1.0 },
+                            ConstraintTerm { node: ref_node, dof: DofKind::Tx, coeff: -1.0 },
+                        ];
+                        if has_ry && r[2].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Ry, coeff: -r[2] });
+                        }
+                        if has_rz && r[1].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Rz, coeff: r[1] });
+                        }
+                        equation_rows.push(LinearConstraintRow {
+                            id: ConstraintId(next_constraint_row_id),
+                            kind: ConstraintRowKind::InternalMpc,
+                            terms,
+                            rhs: 0.0,
+                            label: Some(format!("COUPLING_KINEMATIC:{}", rc.name)),
+                        });
+                        next_constraint_row_id += 1;
+                    }
+                    if coupled_dofs.contains(&DofKind::Ty) {
+                        let mut terms = vec![
+                            ConstraintTerm { node: sn, dof: DofKind::Ty, coeff: 1.0 },
+                            ConstraintTerm { node: ref_node, dof: DofKind::Ty, coeff: -1.0 },
+                        ];
+                        if has_rx && r[2].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Rx, coeff: r[2] });
+                        }
+                        if has_rz && r[0].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Rz, coeff: -r[0] });
+                        }
+                        equation_rows.push(LinearConstraintRow {
+                            id: ConstraintId(next_constraint_row_id),
+                            kind: ConstraintRowKind::InternalMpc,
+                            terms,
+                            rhs: 0.0,
+                            label: Some(format!("COUPLING_KINEMATIC:{}", rc.name)),
+                        });
+                        next_constraint_row_id += 1;
+                    }
+                    if coupled_dofs.contains(&DofKind::Tz) && max_mesh_dim >= 3 {
+                        let mut terms = vec![
+                            ConstraintTerm { node: sn, dof: DofKind::Tz, coeff: 1.0 },
+                            ConstraintTerm { node: ref_node, dof: DofKind::Tz, coeff: -1.0 },
+                        ];
+                        if has_rx && r[1].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Rx, coeff: -r[1] });
+                        }
+                        if has_ry && r[0].abs() > 1e-15 {
+                            terms.push(ConstraintTerm { node: ref_node, dof: DofKind::Ry, coeff: r[0] });
+                        }
+                        equation_rows.push(LinearConstraintRow {
+                            id: ConstraintId(next_constraint_row_id),
+                            kind: ConstraintRowKind::InternalMpc,
+                            terms,
+                            rhs: 0.0,
+                            label: Some(format!("COUPLING_KINEMATIC:{}", rc.name)),
+                        });
+                        next_constraint_row_id += 1;
+                    }
+                }
+            }
+            CouplingKind::Distributing => {
+                // Exact RBE3 weighted distributing coupling via shared nastran::rbe3 machinery!
+                let trans_dofs: &[DofKind] = if max_mesh_dim <= 2 {
+                    &[DofKind::Tx, DofKind::Ty]
+                } else {
+                    &[DofKind::Tx, DofKind::Ty, DofKind::Tz]
+                };
+                let mut indep = Vec::with_capacity(surface_nodes.len() * trans_dofs.len());
+                for (&sn, &w) in surface_nodes.iter().zip(weights.iter()) {
+                    for &dk in trans_dofs {
+                        indep.push(Rbe3Entry {
+                            node: sn,
+                            dof: dk,
+                            weight: w,
+                        });
+                    }
+                }
+                let rbe3_rows = expand_rbe3_to_mpc_rows(
+                    &mesh,
+                    (c_idx + 1) as i64,
+                    ref_node,
+                    &coupled_dofs,
+                    &indep,
+                    &mut next_constraint_row_id,
+                    rc.file.as_deref(),
+                    rc.line,
+                )?;
+                equation_rows.extend(rbe3_rows);
+            }
+        }
+
+        coupling_specs.push(CouplingConstraintSpec {
+            name: rc.name.clone(),
+            ref_node,
+            surface_nodes,
+            weights,
+            kind,
+            weight_method: rc.weight_method,
+            dofs: coupled_dofs,
+        });
+    }
+
     // --- Resolve Sequential Steps with OP=MOD (Inherit) vs OP=NEW (Replace / Clear) ---
     let mut active_bcs: BTreeMap<(NodeId, DofKind), f64> = BTreeMap::new();
     apply_boundaries(
@@ -3052,6 +3570,7 @@ fn build_abaqus_case_ir(
     let default_auto_penalty = if max_e_mat > 0.0 { 10.0 * max_e_mat } else { 1.0e6 };
 
     let mut contact_pairs: Vec<ContactPairSpec> = Vec::with_capacity(raw_contact_pairs.len());
+    let mut mortar_contact_pairs: Vec<MortarContactPairSpec> = Vec::new();
     for (cp_idx, rcp) in raw_contact_pairs.iter().enumerate() {
         let int_key = rcp.interaction.to_ascii_uppercase();
         let Some(inter) = raw_interactions.get(&int_key) else {
@@ -3060,6 +3579,7 @@ fn build_abaqus_case_ir(
         // Resolve slave nodes from node surface, element-face surface, or NSET
         let s_key = rcp.slave_surface.to_ascii_uppercase();
         let mut slave_set: BTreeSet<NodeId> = BTreeSet::new();
+        let mut slave_faces_vec: Vec<(ElemId, usize)> = Vec::new();
         let mut areas = BTreeMap::<NodeId, f64>::new();
         let use_areas = rcp.surface_to_surface && inter.normal_penalty.is_some();
         let mut visited = BTreeSet::new();
@@ -3085,6 +3605,7 @@ fn build_abaqus_case_ir(
                 };
                 for ext_eid in target_eids {
                     if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        slave_faces_vec.push((eid, *face_idx));
                         for block in &mesh.blocks {
                             if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
                                 let conn = block.nodes_of(pos);
@@ -3143,13 +3664,29 @@ fn build_abaqus_case_ir(
                     "Surface pressure requires a slave element surface with a known area"),
             ]));
         }
+        let pair_name = format!("{}_{}", inter.name, cp_idx + 1);
+        let penalty_val = inter.normal_penalty.unwrap_or(default_auto_penalty);
+        if rcp.surface_to_surface && !slave_faces_vec.is_empty() && !master_faces.is_empty() {
+            mortar_contact_pairs.push(MortarContactPairSpec {
+                name: pair_name.clone(),
+                slave_faces: slave_faces_vec,
+                master_faces: master_faces.clone(),
+                formulation: inter.formulation,
+                normal_penalty: penalty_val,
+                friction_coeff: inter.friction_coeff,
+                tangential_penalty: inter.tangential_penalty,
+                al_penetration_tol: 1e-9,
+                al_max_augments: 25,
+                position_tolerance: None,
+            });
+        }
         contact_pairs.push(ContactPairSpec {
             slave_areas: areas.into_values().collect(),
-            name: format!("{}_{}", inter.name, cp_idx + 1),
+            name: pair_name,
             slave_nodes: slave_set.into_iter().collect(),
             master: ContactSurfaceSpec::ElementFaces { faces: master_faces },
             formulation: inter.formulation,
-            normal_penalty: inter.normal_penalty.unwrap_or(default_auto_penalty),
+            normal_penalty: penalty_val,
             friction_coeff: inter.friction_coeff,
             tangential_penalty: inter.tangential_penalty,
             al_penetration_tol: 1e-9,
@@ -3248,6 +3785,183 @@ fn build_abaqus_case_ir(
         });
     }
 
+    // --- Resolve *PRE-TENSION SECTION -> Vec<PreTensionSectionSpec> ---
+    let mut pretension_specs: Vec<PreTensionSectionSpec> =
+        Vec::with_capacity(raw_pretensions.len());
+    for rp in &raw_pretensions {
+        let ref_node = if let Ok(ext_nid) = rp.ref_node_target.parse::<i64>() {
+            mesh.external_ids.internal_node_id(ext_nid).ok_or_else(|| {
+                DeckError::parse_error(
+                    rp.file.as_deref(),
+                    rp.line,
+                    Some("*PRE-TENSION SECTION"),
+                    format!(
+                        "*PRE-TENSION SECTION `{}` references undefined NODE {ext_nid}",
+                        rp.name
+                    ),
+                )
+            })?
+        } else {
+            let nset_key = rp.ref_node_target.to_ascii_uppercase();
+            resolved_nsets
+                .get(&nset_key)
+                .and_then(|s| s.iter().next().copied())
+                .ok_or_else(|| {
+                    DeckError::parse_error(
+                        rp.file.as_deref(),
+                        rp.line,
+                        Some("*PRE-TENSION SECTION"),
+                        format!(
+                            "*PRE-TENSION SECTION `{}` references undefined NODE NSET `{}`",
+                            rp.name, rp.ref_node_target
+                        ),
+                    )
+                })?
+        };
+        let mut surface_faces: Vec<(ElemId, usize)> = Vec::new();
+        let mut section_nodes_set: BTreeSet<NodeId> = BTreeSet::new();
+        if let Some(ref surf_name) = rp.surface {
+            let s_key = surf_name.to_ascii_uppercase();
+            if let Some(face_pairs) = raw_surfaces.get(&s_key) {
+                for (target, face_idx) in face_pairs {
+                    let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                        vec![ext_eid]
+                    } else {
+                        resolved_elsets_ext
+                            .get(&target.to_ascii_uppercase())
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    for ext_eid in target_eids {
+                        if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                            surface_faces.push((eid, *face_idx));
+                            for block in &mesh.blocks {
+                                if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
+                                    let conn = block.nodes_of(pos);
+                                    if let Some(lf) =
+                                        block.cell_type.canonical_faces().get(*face_idx)
+                                    {
+                                        for &loc in *lf {
+                                            section_nodes_set.insert(conn[loc]);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(entries) = raw_node_surfaces.get(&s_key) {
+                for entry in entries {
+                    if let Ok(ext_nid) = entry.parse::<i64>() {
+                        if let Some(nid) = mesh.external_ids.internal_node_id(ext_nid) {
+                            section_nodes_set.insert(nid);
+                        }
+                    } else if let Some(ns) = resolved_nsets.get(&entry.to_ascii_uppercase()) {
+                        section_nodes_set.extend(ns.iter().copied());
+                    }
+                }
+            } else if let Some(ns) = resolved_nsets.get(&s_key) {
+                section_nodes_set.extend(ns.iter().copied());
+            } else {
+                return Err(DeckError::parse_error(
+                    rp.file.as_deref(),
+                    rp.line,
+                    Some("*PRE-TENSION SECTION"),
+                    format!(
+                        "*PRE-TENSION SECTION `{}` references undefined SURFACE `{surf_name}`",
+                        rp.name
+                    ),
+                ));
+            }
+        } else if let Some(ref elem_target) = rp.element {
+            let target_eids: Vec<i64> = if let Ok(ext_eid) = elem_target.parse::<i64>() {
+                vec![ext_eid]
+            } else {
+                resolved_elsets_ext
+                    .get(&elem_target.to_ascii_uppercase())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            for ext_eid in target_eids {
+                if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                    for block in &mesh.blocks {
+                        if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
+                            section_nodes_set.extend(block.nodes_of(pos).iter().copied());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let preload_force = load_sets.values().find_map(|ls| {
+            ls.nodal_loads
+                .iter()
+                .find(|nl| nl.node == ref_node && nl.dof == DofKind::Tx)
+                .map(|nl| nl.value)
+        });
+        let preload_displacement = constraint_sets.values().find_map(|cs| {
+            cs.support_rows()
+                .find(|r| {
+                    r.terms.len() == 1
+                        && r.terms[0].node == ref_node
+                        && r.terms[0].dof == DofKind::Tx
+                })
+                .map(|r| r.rhs)
+        });
+        pretension_specs.push(PreTensionSectionSpec {
+            name: rp.name.clone(),
+            ref_node,
+            normal: rp.normal.unwrap_or([0.0, 0.0, 1.0]),
+            surface_faces,
+            cut_node_pairs: Vec::new(),
+            section_nodes: section_nodes_set.into_iter().collect(),
+            preload_force,
+            preload_displacement,
+        });
+    }
+
+    // --- Resolve *MODEL CHANGE -> Vec<ModelChangeSpec> ---
+    let mut model_change_specs: Vec<ModelChangeSpec> = Vec::with_capacity(raw_model_changes.len());
+    for rmc in &raw_model_changes {
+        let mut elem_ids: Vec<ElemId> = Vec::new();
+        for tok in &rmc.targets {
+            if let Ok(ext_eid) = tok.parse::<i64>() {
+                if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                    elem_ids.push(eid);
+                } else {
+                    return Err(DeckError::parse_error(
+                        rmc.file.as_deref(),
+                        rmc.line,
+                        Some("*MODEL CHANGE"),
+                        format!("*MODEL CHANGE references undefined element {ext_eid}"),
+                    ));
+                }
+            } else {
+                let key = tok.to_ascii_uppercase();
+                let Some(eids) = resolved_elsets_ext.get(&key) else {
+                    return Err(DeckError::parse_error(
+                        rmc.file.as_deref(),
+                        rmc.line,
+                        Some("*MODEL CHANGE"),
+                        format!("*MODEL CHANGE references undefined ELSET `{tok}`"),
+                    ));
+                };
+                for &ext_eid in eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        elem_ids.push(eid);
+                    }
+                }
+            }
+        }
+        model_change_specs.push(ModelChangeSpec {
+            step_id: rmc.step_id,
+            kind: rmc.kind,
+            elem_ids,
+            stress_free: rmc.stress_free,
+        });
+    }
+
     let auto_spc = if properties.values().any(|p| p.section.is_1d()) {
         Some(true)
     } else {
@@ -3296,6 +4010,18 @@ fn build_abaqus_case_ir(
 
     if !tie_specs.is_empty() {
         case.set_tie_specs(&tie_specs);
+    }
+    if !mortar_contact_pairs.is_empty() {
+        case.set_mortar_contact_pairs(&mortar_contact_pairs);
+    }
+    if !pretension_specs.is_empty() {
+        case.set_pretension_sections(&pretension_specs);
+    }
+    if !model_change_specs.is_empty() {
+        case.set_model_changes(&model_change_specs);
+    }
+    if !coupling_specs.is_empty() {
+        case.set_coupling_constraints(&coupling_specs);
     }
 
     case.validate()?;

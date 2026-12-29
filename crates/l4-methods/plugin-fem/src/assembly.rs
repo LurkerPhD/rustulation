@@ -39,6 +39,7 @@ use crate::beam::{
 use crate::constraints::assemble_constraint_matrices;
 use crate::contact::{assemble_contact_contributions, ContactAssemblyOutput, ContactState};
 use crate::nlgeom::assemble_total_lagrangian_into;
+use crate::prestressed::ElementActivityMask;
 use crate::discrete::{
     bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
     point_mass_rforce_load, rforce_acceleration_at, scalar_spring_vector,
@@ -121,6 +122,48 @@ use crate::wedge6::{
     WEDGE6_GAUSS_POINTS, WEDGE6_GAUSS_WEIGHTS,
 };
 
+/// Extracts a sub-block containing only elements at `local_indices` while preserving all
+/// per-element auxiliary metadata (`line2_aux`, `shell_mat_orient`, formulations, custom kernel).
+fn slice_element_block(block: &ElementBlock, local_indices: &[usize]) -> ElementBlock {
+    let npe = block.cell_type.num_nodes();
+    let mut elem_ids = Vec::with_capacity(local_indices.len());
+    let mut connectivity = Vec::with_capacity(local_indices.len() * npe);
+    let mut line2_aux = if block.line2_aux.len() == block.elem_ids.len() {
+        Vec::with_capacity(local_indices.len())
+    } else {
+        Vec::new()
+    };
+    let mut shell_mat_orient = if block.shell_mat_orient.len() == block.elem_ids.len() {
+        Vec::with_capacity(local_indices.len())
+    } else {
+        Vec::new()
+    };
+    for &li in local_indices {
+        elem_ids.push(block.elem_ids[li]);
+        connectivity.extend_from_slice(block.nodes_of(li));
+        if !block.line2_aux.is_empty() && li < block.line2_aux.len() {
+            line2_aux.push(block.line2_aux[li]);
+        }
+        if !block.shell_mat_orient.is_empty() && li < block.shell_mat_orient.len() {
+            shell_mat_orient.push(block.shell_mat_orient[li]);
+        }
+    }
+    ElementBlock {
+        cell_type: block.cell_type,
+        property_id: block.property_id,
+        elem_ids,
+        connectivity,
+        solid3d_formulation: block.solid3d_formulation,
+        quad4_formulation: block.quad4_formulation,
+        quad8_formulation: block.quad8_formulation,
+        line2_aux,
+        shell_mat_orient,
+        material_frame_id: block.material_frame_id,
+        kernel_id: block.kernel_id.clone(),
+        kernel_params: block.kernel_params.clone(),
+    }
+}
+
 /// Active thermal load context resolved from `CaseIR.thermal_load_sets`.
 #[derive(Clone, Copy)]
 struct ThermalContext<'a> {
@@ -202,6 +245,17 @@ impl SparseMatrixBuilder {
         if keep {
             self.triplets.push((row, col, value));
         }
+    }
+
+    /// Alias for [`Self::add_entry`].
+    #[inline]
+    pub fn add(&mut self, row: usize, col: usize, value: f64) {
+        self.add_entry(row, col, value);
+    }
+
+    /// Returns accumulated `(row, col, value)` triplets prior to freezing.
+    pub fn triplets(&self) -> &[(usize, usize, f64)] {
+        &self.triplets
     }
 
     /// Scatters an `N x N` element matrix into the builder using global DOF indices.
@@ -457,6 +511,7 @@ pub struct FemAssembler {
     use_bbar: bool,
     nlgeom: bool,
     hex8_formulation_override: Option<Solid3DFormulation>,
+    activity_mask: Option<ElementActivityMask>,
     materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
     finite_materials: BTreeMap<MaterialId, Arc<dyn FiniteStrainConstitutiveModel>>,
     element_kernels: ElementRegistry,
@@ -469,10 +524,30 @@ impl FemAssembler {
             use_bbar: false,
             nlgeom: false,
             hex8_formulation_override: None,
+            activity_mask: None,
             materials: BTreeMap::new(),
             finite_materials: BTreeMap::new(),
             element_kernels: ElementRegistry::new(),
         }
+    }
+
+    /// Attaches an [`ElementActivityMask`] (built over L1 `EntitySet`) for staged element
+    /// birth/death (`*MODEL CHANGE, REMOVE/ADD`): deactivated elements contribute negligible
+    /// stabilization stiffness (`1e-9`) and zero body/thermal loads, while stress-free
+    /// reactivated elements subtract their birth reference displacement `u_birth`.
+    pub fn with_activity_mask(mut self, mask: ElementActivityMask) -> Self {
+        self.activity_mask = Some(mask);
+        self
+    }
+
+    /// Sets or clears the active [`ElementActivityMask`] on this assembler.
+    pub fn set_activity_mask(&mut self, mask: Option<ElementActivityMask>) {
+        self.activity_mask = mask;
+    }
+
+    /// Returns the active [`ElementActivityMask`], if configured.
+    pub fn activity_mask(&self) -> Option<&ElementActivityMask> {
+        self.activity_mask.as_ref()
     }
 
     /// Registers a custom Rust [`ElementKernel`] plugin for blocks specifying `block.kernel_id`.
@@ -1021,6 +1096,7 @@ impl FemAssembler {
             use_bbar: self.use_bbar,
             nlgeom: self.nlgeom,
             hex8_formulation_override: self.hex8_formulation_override,
+            activity_mask: self.activity_mask.clone(),
             materials: self.materials.clone(),
             finite_materials: self.finite_materials.clone(),
             element_kernels: self.element_kernels.clone(),
@@ -1161,7 +1237,7 @@ impl FemAssembler {
             if block.num_elems() == 0 {
                 continue;
             }
-            let sym = self.eval_block_dispatch(
+            let sym = self.eval_block_with_activity(
                 case,
                 block_index,
                 block,
@@ -1314,7 +1390,7 @@ impl FemAssembler {
         let mut recovered_blocks = Vec::with_capacity(case.mesh.blocks.len());
 
         for (block_index, block) in case.mesh.blocks.iter().enumerate() {
-            let res = self.eval_block_dispatch(
+            let res = self.eval_block_with_activity(
                 case,
                 block_index,
                 block,
@@ -1886,6 +1962,284 @@ impl FemAssembler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Universal activity-mask & stress-free birth-displacement wrapper around
+    /// [`Self::eval_block_dispatch`]. Zero overhead when `self.activity_mask` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_block_with_activity(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let Some(mask) = &self.activity_mask else {
+            return self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                thermal_ctx,
+                f_ext,
+                want_recovery,
+            );
+        };
+
+        let all_active_no_birth = block
+            .elem_ids
+            .iter()
+            .all(|&eid| mask.is_active(eid) && mask.birth_displacement(eid).is_none());
+        if all_active_no_birth {
+            return self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                thermal_ctx,
+                f_ext,
+                want_recovery,
+            );
+        }
+
+        // Partition local element indices in this block into:
+        // 1. Active without birth displacement
+        // 2. Deactivated (scaled by mask.deactivated_scale(), zero external body/thermal load)
+        // 3. Active with stress-free birth displacement (evaluated per unique birth vector)
+        let mut active_plain: Vec<usize> = Vec::new();
+        let mut dead_indices: Vec<usize> = Vec::new();
+        let mut born_indices: Vec<(usize, &[f64])> = Vec::new();
+        for (li, &eid) in block.elem_ids.iter().enumerate() {
+            if !mask.is_active(eid) {
+                dead_indices.push(li);
+            } else if let Some(ub) = mask.birth_displacement(eid) {
+                born_indices.push((li, ub));
+            } else {
+                active_plain.push(li);
+            }
+        }
+
+        let mut all_sym = true;
+        let gp_per_elem = gauss_points_per_cell(block.cell_type);
+        let n_elems = block.num_elems();
+        let mut merged_recovery: Option<BlockGaussRecovery> = None;
+
+        let mut merge_rec = |indices: &[usize], sub_rec: BlockGaussRecovery, scale: f64| {
+            let target = merged_recovery.get_or_insert_with(|| BlockGaussRecovery {
+                block_index,
+                cell_type: sub_rec.cell_type,
+                property_id: sub_rec.property_id,
+                material_id: sub_rec.material_id,
+                gauss_points_per_elem: sub_rec.gauss_points_per_elem,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids: vec![None; n_elems],
+                gauss_coords: vec![[0.0; 3]; n_elems * gp_per_elem],
+                strains: vec![EngineeringStrain([0.0; 6]); n_elems * gp_per_elem],
+                stresses: vec![Stress([0.0; 6]); n_elems * gp_per_elem],
+            });
+            let gpe = sub_rec.gauss_points_per_elem;
+            for (sub_i, &orig_i) in indices.iter().enumerate() {
+                target.external_elem_ids[orig_i] = sub_rec.external_elem_ids[sub_i];
+                for g in 0..gpe {
+                    let dst = orig_i * gpe + g;
+                    let src = sub_i * gpe + g;
+                    target.gauss_coords[dst] = sub_rec.gauss_coords[src];
+                    let mut st = sub_rec.strains[src];
+                    let mut sg = sub_rec.stresses[src];
+                    if (scale - 1.0).abs() > 0.0 {
+                        for k in 0..6 {
+                            st.0[k] *= scale;
+                            sg.0[k] *= scale;
+                        }
+                    }
+                    target.strains[dst] = st;
+                    target.stresses[dst] = sg;
+                }
+            }
+        };
+
+        // 1. Plain active elements
+        if !active_plain.is_empty() {
+            let sub = slice_element_block(block, &active_plain);
+            let out = self.eval_block_dispatch(
+                case,
+                block_index,
+                &sub,
+                dof_layout,
+                u,
+                None,
+                require_sym,
+                builder.as_deref_mut(),
+                f_int.as_deref_mut(),
+                load_set,
+                thermal_ctx,
+                f_ext.as_deref_mut(),
+                want_recovery,
+            )?;
+            all_sym &= out.is_symmetric;
+            if let Some(rec) = out.recovery {
+                merge_rec(&active_plain, rec, 1.0);
+            }
+        }
+
+        // 2. Deactivated elements: stabilization stiffness `scale * K_e`, zero body/thermal load
+        if !dead_indices.is_empty() {
+            let scale = mask.deactivated_scale();
+            let sub = slice_element_block(block, &dead_indices);
+            let mut tmp_k = builder
+                .as_ref()
+                .map(|b| SparseMatrixBuilder::new(b.nrows(), b.ncols(), b.storage()));
+            let mut tmp_fint = f_int.as_ref().map(|fi| vec![0.0; fi.len()]);
+            let out = self.eval_block_dispatch(
+                case,
+                block_index,
+                &sub,
+                dof_layout,
+                u,
+                None,
+                require_sym,
+                tmp_k.as_mut(),
+                tmp_fint.as_deref_mut(),
+                None,
+                None,
+                None,
+                want_recovery,
+            )?;
+            all_sym &= out.is_symmetric;
+            if let (Some(dst_k), Some(src_k)) = (builder.as_deref_mut(), tmp_k) {
+                for &(r, c, v) in src_k.triplets() {
+                    dst_k.add_entry(r, c, scale * v);
+                }
+            }
+            if let (Some(dst_f), Some(src_f)) = (f_int.as_deref_mut(), tmp_fint) {
+                for (d, s) in dst_f.iter_mut().zip(src_f.iter()) {
+                    *d += scale * *s;
+                }
+            }
+            if let Some(rec) = out.recovery {
+                merge_rec(&dead_indices, rec, scale);
+            }
+        }
+
+        // 3. Stress-free reactivated elements:
+        //    - Stiffness K_e is full (`1.0`).
+        //    - In linear assembly (`f_ext.is_some()`), add birth-strain correction `+K_e u_birth`
+        //      to `f_ext` so `K_e (u - u_birth)` produces zero stress at `u = u_birth`!
+        //    - In recovery (`f_int` / stresses), evaluate at `u_eff = u - u_birth`!
+        for (li, u_birth) in born_indices {
+            if u_birth.len() != u.len() {
+                return Err(domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Birth displacement length {} != DOF count {} for {:?}",
+                        u_birth.len(),
+                        u.len(),
+                        block.elem_ids[li]
+                    ),
+                ));
+            }
+            let single = [li];
+            let sub = slice_element_block(block, &single);
+
+            // Evaluate stiffness + normal external loads (body/thermal) if requested
+            if builder.is_some() || f_ext.is_some() {
+                let out = self.eval_block_dispatch(
+                    case,
+                    block_index,
+                    &sub,
+                    dof_layout,
+                    u,
+                    None,
+                    require_sym,
+                    builder.as_deref_mut(),
+                    None,
+                    load_set,
+                    thermal_ctx,
+                    f_ext.as_deref_mut(),
+                    false,
+                )?;
+                all_sym &= out.is_symmetric;
+
+                // Add `+K_e u_birth` to `f_ext` (computed universally via f_int(u_birth) with zero thermal load!)
+                if let Some(fe) = f_ext.as_deref_mut() {
+                    let mut f_birth = vec![0.0; u.len()];
+                    self.eval_block_dispatch(
+                        case,
+                        block_index,
+                        &sub,
+                        dof_layout,
+                        u_birth,
+                        None,
+                        false,
+                        None,
+                        Some(&mut f_birth),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )?;
+                    for (dst, &fb) in fe.iter_mut().zip(f_birth.iter()) {
+                        *dst += fb;
+                    }
+                }
+            }
+
+            // Evaluate stress/internal force relative to u_birth: u_eff = u - u_birth
+            if f_int.is_some() || want_recovery {
+                let u_eff: Vec<f64> = u
+                    .iter()
+                    .zip(u_birth.iter())
+                    .map(|(&ui, &ubi)| ui - ubi)
+                    .collect();
+                let out = self.eval_block_dispatch(
+                    case,
+                    block_index,
+                    &sub,
+                    dof_layout,
+                    &u_eff,
+                    None,
+                    false,
+                    None,
+                    f_int.as_deref_mut(),
+                    None,
+                    thermal_ctx,
+                    None,
+                    want_recovery,
+                )?;
+                all_sym &= out.is_symmetric;
+                if let Some(rec) = out.recovery {
+                    merge_rec(&single, rec, 1.0);
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: all_sym,
+            recovery: merged_recovery,
+            trial_state: None,
+        })
+    }
+
     fn eval_block_dispatch(
         &self,
         case: &CaseIR,

@@ -1062,6 +1062,369 @@ fn clip_polygon_2d(subject: &[[f64; 2]], clip_ccw: &[[f64; 2]]) -> Vec<[f64; 2]>
     output
 }
 
+/// Raw Wohlmuth dual-mortar surface matrices shared between `*TIE` and surface-to-surface Mortar contact.
+#[derive(Debug, Clone)]
+pub(crate) struct DualMortarRaw {
+    /// Diagonal mortar area/length `D_j = ∫_{Γ_s} N_j^S dΓ` per slave node.
+    pub diag_d: BTreeMap<NodeId, f64>,
+    /// Sparse coupling matrix `M_{j,a} = ∫_{Γ_s ∩ Γ_m} Φ_j^S N_a^M dΓ`.
+    pub mortar_m: BTreeMap<NodeId, BTreeMap<NodeId, f64>>,
+    /// Area-weighted unit contact normal at each slave node pointing FROM master INTO slave (`-n_slave_outward`).
+    pub contact_normals: BTreeMap<NodeId, [f64; 3]>,
+    /// Maximum geometric distance encountered during overlap integration at each slave node.
+    #[allow(dead_code)]
+    pub max_node_dist: BTreeMap<NodeId, f64>,
+    /// Spatial dimension (`2` for 2D edge mortar, `3` for 3D face mortar).
+    pub spatial_dim: usize,
+}
+
+/// Computes exact raw Wohlmuth dual-mortar matrices `(D, M)` and contact normals over
+/// `slave_faces` vs `master_faces` using L2 [`KdTree3D`] + Sutherland-Hodgman polygon clipping.
+pub(crate) fn compute_dual_mortar_raw(
+    mesh: &MeshIR,
+    slave_faces: &[(ElemId, usize)],
+    master_faces: &[(ElemId, usize)],
+    position_tolerance: Option<f64>,
+    auto_tol_fraction: f64,
+) -> KernelResult<DualMortarRaw> {
+    let master_prims = resolve_master_primitives(
+        mesh,
+        &TieMasterSurface::ElementFaces {
+            faces: master_faces.to_vec(),
+        },
+    )?;
+    if master_prims.is_empty() {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            "Dual-mortar interface has empty master surface",
+        ));
+    }
+
+    let mut vertex_to_prims: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    let mut prim_centroids = Vec::with_capacity(master_prims.len());
+    let mut prim_radii = Vec::with_capacity(master_prims.len());
+    for (p_idx, prim) in master_prims.iter().enumerate() {
+        let c = prim.centroid(mesh);
+        let r = prim.bounding_radius(mesh, c);
+        prim_centroids.push(c);
+        prim_radii.push(r);
+        for &nid in prim.nodes() {
+            vertex_to_prims.entry(nid).or_default().push(p_idx);
+        }
+    }
+    let mut tree_points: Vec<[f64; 3]> =
+        Vec::with_capacity(vertex_to_prims.len() + master_prims.len());
+    let mut tree_point_prims: Vec<Vec<usize>> =
+        Vec::with_capacity(vertex_to_prims.len() + master_prims.len());
+    for (&nid, plist) in &vertex_to_prims {
+        tree_points.push(mesh.coords[nid.0]);
+        tree_point_prims.push(plist.clone());
+    }
+    for (p_idx, &c) in prim_centroids.iter().enumerate() {
+        tree_points.push(c);
+        tree_point_prims.push(vec![p_idx]);
+    }
+    let kdtree = KdTree3D::build(&tree_points)?;
+    let max_master_radius = prim_radii.iter().copied().fold(0.0_f64, f64::max);
+
+    let slave_prims = resolve_master_primitives(
+        mesh,
+        &TieMasterSurface::ElementFaces {
+            faces: slave_faces.to_vec(),
+        },
+    )?;
+
+    let mut diag_d: BTreeMap<NodeId, f64> = BTreeMap::new();
+    let mut mortar_m: BTreeMap<NodeId, BTreeMap<NodeId, f64>> = BTreeMap::new();
+    let mut normal_accum: BTreeMap<NodeId, [f64; 3]> = BTreeMap::new();
+    let mut max_node_dist: BTreeMap<NodeId, f64> = BTreeMap::new();
+    let mut spatial_dim = 2usize;
+
+    const GL3_PTS: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+    const GL3_WTS: [f64; 3] = [
+        0.555_555_555_555_555_6,
+        0.888_888_888_888_888_8,
+        0.555_555_555_555_555_6,
+    ];
+
+    for sprim in &slave_prims {
+        let sc = sprim.centroid(mesh);
+        let sr = sprim.bounding_radius(mesh, sc);
+        let tol = position_tolerance
+            .unwrap_or_else(|| (auto_tol_fraction * (2.0 * sr).max(1e-12)).max(1e-6));
+        let search_r = sr + max_master_radius * 2.0 + tol + 1e-12;
+
+        let mut cand_masters: HashSet<usize> = HashSet::new();
+        for (pt_idx, _) in kdtree.within_radius(sc, search_r) {
+            for &mp_idx in &tree_point_prims[pt_idx] {
+                cand_masters.insert(mp_idx);
+            }
+        }
+        if cand_masters.is_empty() {
+            continue;
+        }
+
+        match sprim {
+            MasterPrimitive::Line2(sn) => {
+                let p0 = mesh.coords[sn[0].0];
+                let p1 = mesh.coords[sn[1].0];
+                let edge_vec = sub3(p1, p0);
+                let len = norm3(edge_vec);
+                if len <= 1e-15 {
+                    continue;
+                }
+                let t_dir = [edge_vec[0] / len, edge_vec[1] / len, edge_vec[2] / len];
+                // Canonical 2D CCW edge outward normal is [dy/L, -dx/L, 0], so contact normal
+                // pointing from master into slave is -n_slave = [-dy/L, dx/L, 0].
+                let n_contact = [-edge_vec[1] / len, edge_vec[0] / len, 0.0];
+                for &snid in sn {
+                    *diag_d.entry(snid).or_insert(0.0) += 0.5 * len;
+                    let na = normal_accum.entry(snid).or_insert([0.0; 3]);
+                    na[0] += 0.5 * len * n_contact[0];
+                    na[1] += 0.5 * len * n_contact[1];
+                }
+
+                for &mp_idx in &cand_masters {
+                    let mprim = &master_prims[mp_idx];
+                    let (q0, q1) = match mprim {
+                        MasterPrimitive::Line2(mn) => (mesh.coords[mn[0].0], mesh.coords[mn[1].0]),
+                        MasterPrimitive::Line3(mn) => (mesh.coords[mn[0].0], mesh.coords[mn[1].0]),
+                        _ => continue,
+                    };
+                    let u0 = dot3(sub3(q0, p0), t_dir) / len;
+                    let u1 = dot3(sub3(q1, p0), t_dir) / len;
+                    let ua = u0.min(u1).max(0.0);
+                    let ub = u0.max(u1).min(1.0);
+                    if ub - ua <= 1e-13 {
+                        continue;
+                    }
+                    let mid = 0.5 * (ua + ub);
+                    let half = 0.5 * (ub - ua);
+                    for (gp, &xi) in GL3_PTS.iter().enumerate() {
+                        let u = mid + half * xi;
+                        let x_gp = [
+                            p0[0] + u * edge_vec[0],
+                            p0[1] + u * edge_vec[1],
+                            p0[2] + u * edge_vec[2],
+                        ];
+                        let (_, d2, wm) = mprim.project(mesh, x_gp);
+                        let dist = d2.sqrt();
+                        if dist > tol {
+                            continue;
+                        }
+                        let w_gp = len * half * GL3_WTS[gp];
+                        let phi = [2.0 - 3.0 * u, 3.0 * u - 1.0];
+                        for (si, &snid) in sn.iter().enumerate() {
+                            let d_entry = max_node_dist.entry(snid).or_insert(0.0);
+                            *d_entry = d_entry.max(dist);
+                            let row = mortar_m.entry(snid).or_default();
+                            for (&mnid, &wma) in mprim.nodes().iter().zip(wm.iter()) {
+                                *row.entry(mnid).or_insert(0.0) += w_gp * phi[si] * wma;
+                            }
+                        }
+                    }
+                }
+            }
+            MasterPrimitive::Tri3(sn) => {
+                spatial_dim = 3;
+                let pts = [mesh.coords[sn[0].0], mesh.coords[sn[1].0], mesh.coords[sn[2].0]];
+                let v1 = sub3(pts[1], pts[0]);
+                let v2 = sub3(pts[2], pts[0]);
+                let n_raw = cross3(v1, v2);
+                let two_area = norm3(n_raw);
+                if two_area <= 1e-15 {
+                    continue;
+                }
+                let area = 0.5 * two_area;
+                // Canonical face outward normal is e3 = (v1 x v2) / |v1 x v2|;
+                // contact normal pointing from master into slave is -e3.
+                let e3 = [n_raw[0] / two_area, n_raw[1] / two_area, n_raw[2] / two_area];
+                let n_contact = [-e3[0], -e3[1], -e3[2]];
+                let l1 = norm3(v1);
+                let e1 = [v1[0] / l1, v1[1] / l1, v1[2] / l1];
+                let e2 = cross3(e3, e1);
+                let origin = pts[0];
+
+                let mut m_e = vec![vec![area / 12.0; 3]; 3];
+                for i in 0..3 {
+                    m_e[i][i] = area / 6.0;
+                }
+                let d_e = vec![area / 3.0; 3];
+                let Some(a_e) = compute_dual_basis_matrix(&m_e, &d_e) else {
+                    continue;
+                };
+                for i in 0..3 {
+                    *diag_d.entry(sn[i]).or_insert(0.0) += d_e[i];
+                    let na = normal_accum.entry(sn[i]).or_insert([0.0; 3]);
+                    for k in 0..3 {
+                        na[k] += d_e[i] * n_contact[k];
+                    }
+                }
+
+                let proj_2d = |p: [f64; 3]| -> [f64; 2] {
+                    let d = sub3(p, origin);
+                    [dot3(d, e1), dot3(d, e2)]
+                };
+                let slave_poly = ensure_ccw_2d(pts.iter().map(|&p| proj_2d(p)).collect());
+
+                for &mp_idx in &cand_masters {
+                    let mprim = &master_prims[mp_idx];
+                    let m_corners: Vec<[f64; 3]> = match mprim {
+                        MasterPrimitive::Tri3(n) => n.iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Quad4(n) => n.iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Tri6(n) => n[..3].iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Quad8(n) => n[..4].iter().map(|id| mesh.coords[id.0]).collect(),
+                        _ => continue,
+                    };
+                    let master_poly = ensure_ccw_2d(m_corners.iter().map(|&p| proj_2d(p)).collect());
+                    let clipped = clip_polygon_2d(&master_poly, &slave_poly);
+                    if clipped.len() < 3 || polygon_area_2d(&clipped).abs() <= 1e-14 * area {
+                        continue;
+                    }
+                    integrate_mortar_polygon_3d(
+                        mesh,
+                        origin,
+                        e1,
+                        e2,
+                        &clipped,
+                        sprim,
+                        sn,
+                        &a_e,
+                        mprim,
+                        tol,
+                        &mut mortar_m,
+                        &mut max_node_dist,
+                    );
+                }
+            }
+            MasterPrimitive::Quad4(sn) => {
+                spatial_dim = 3;
+                let pts = [
+                    mesh.coords[sn[0].0],
+                    mesh.coords[sn[1].0],
+                    mesh.coords[sn[2].0],
+                    mesh.coords[sn[3].0],
+                ];
+                let d1 = sub3(pts[2], pts[0]);
+                let d2 = sub3(pts[3], pts[1]);
+                let n_raw = cross3(d1, d2);
+                let n_len = norm3(n_raw);
+                if n_len <= 1e-15 {
+                    continue;
+                }
+                let e3 = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
+                let n_contact = [-e3[0], -e3[1], -e3[2]];
+                let e01 = sub3(pts[1], pts[0]);
+                let e01_proj = sub3(
+                    e01,
+                    [
+                        e3[0] * dot3(e01, e3),
+                        e3[1] * dot3(e01, e3),
+                        e3[2] * dot3(e01, e3),
+                    ],
+                );
+                let l1 = norm3(e01_proj);
+                if l1 <= 1e-15 {
+                    continue;
+                }
+                let e1 = [e01_proj[0] / l1, e01_proj[1] / l1, e01_proj[2] / l1];
+                let e2 = cross3(e3, e1);
+                let origin = pts[0];
+
+                let mut m_e = vec![vec![0.0; 4]; 4];
+                let mut d_e = vec![0.0; 4];
+                let mut slave_area = 0.0;
+                for (gp, &(xi, eta)) in QUAD4_GAUSS_POINTS.iter().enumerate() {
+                    let s = quad4_shape(xi, eta);
+                    let mut dx_dxi = [0.0; 3];
+                    let mut dx_deta = [0.0; 3];
+                    for a in 0..4 {
+                        for k in 0..3 {
+                            dx_dxi[k] += s.dn_dxi[a] * pts[a][k];
+                            dx_deta[k] += s.dn_deta[a] * pts[a][k];
+                        }
+                    }
+                    let da = norm3(cross3(dx_dxi, dx_deta)) * QUAD4_GAUSS_WEIGHTS[gp];
+                    slave_area += da;
+                    for i in 0..4 {
+                        d_e[i] += da * s.n[i];
+                        for j in 0..4 {
+                            m_e[i][j] += da * s.n[i] * s.n[j];
+                        }
+                    }
+                }
+                if slave_area <= 1e-15 {
+                    continue;
+                }
+                let Some(a_e) = compute_dual_basis_matrix(&m_e, &d_e) else {
+                    continue;
+                };
+                for i in 0..4 {
+                    *diag_d.entry(sn[i]).or_insert(0.0) += d_e[i];
+                    let na = normal_accum.entry(sn[i]).or_insert([0.0; 3]);
+                    for k in 0..3 {
+                        na[k] += d_e[i] * n_contact[k];
+                    }
+                }
+
+                let proj_2d = |p: [f64; 3]| -> [f64; 2] {
+                    let d = sub3(p, origin);
+                    [dot3(d, e1), dot3(d, e2)]
+                };
+                let slave_poly = ensure_ccw_2d(pts.iter().map(|&p| proj_2d(p)).collect());
+
+                for &mp_idx in &cand_masters {
+                    let mprim = &master_prims[mp_idx];
+                    let m_corners: Vec<[f64; 3]> = match mprim {
+                        MasterPrimitive::Tri3(n) => n.iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Quad4(n) => n.iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Tri6(n) => n[..3].iter().map(|id| mesh.coords[id.0]).collect(),
+                        MasterPrimitive::Quad8(n) => n[..4].iter().map(|id| mesh.coords[id.0]).collect(),
+                        _ => continue,
+                    };
+                    let master_poly = ensure_ccw_2d(m_corners.iter().map(|&p| proj_2d(p)).collect());
+                    let clipped = clip_polygon_2d(&master_poly, &slave_poly);
+                    if clipped.len() < 3 || polygon_area_2d(&clipped).abs() <= 1e-14 * slave_area {
+                        continue;
+                    }
+                    integrate_mortar_polygon_3d(
+                        mesh,
+                        origin,
+                        e1,
+                        e2,
+                        &clipped,
+                        sprim,
+                        sn,
+                        &a_e,
+                        mprim,
+                        tol,
+                        &mut mortar_m,
+                        &mut max_node_dist,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut contact_normals = BTreeMap::new();
+    for (nid, n) in normal_accum {
+        let len = norm3(n);
+        if len > 1e-15 {
+            contact_normals.insert(nid, [n[0] / len, n[1] / len, n[2] / len]);
+        }
+    }
+
+    Ok(DualMortarRaw {
+        diag_d,
+        mortar_m,
+        contact_normals,
+        max_node_dist,
+        spatial_dim,
+    })
+}
+
 /// Computes exact Surface-to-Surface Dual-Mortar coupling weights `W_{j,a} = M_{j,a} / D_j`
 /// for slave nodes belonging to `slave_faces`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

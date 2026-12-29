@@ -3,6 +3,7 @@
 pub mod arc_length;
 pub mod assembly;
 pub mod beam;
+pub mod cms;
 pub mod constraints;
 pub mod contact;
 pub mod discrete;
@@ -12,7 +13,9 @@ pub mod hex20;
 pub mod hex8;
 pub mod inertia_relief;
 pub mod mass;
+pub mod mortar_contact;
 pub mod nlgeom;
+pub mod prestressed;
 pub mod pyramid5;
 pub mod quad4;
 pub mod quad8;
@@ -20,6 +23,7 @@ pub mod shell;
 pub mod smoothing;
 pub mod tet10;
 pub mod tet4;
+pub mod thermal;
 pub mod tie;
 pub mod tri3;
 pub mod tri6;
@@ -49,6 +53,25 @@ pub use beam::{
 pub use inertia_relief::{
     build_geometric_rigid_body_modes, solve_inertia_relief, InertiaReliefConfig,
     InertiaReliefResult,
+};
+pub use cms::{
+    build_craig_bampton, solve_full_sparse_eigenmodes, CmsConfig, CmsModalResult,
+    CraigBamptonModel,
+};
+pub use mortar_contact::{
+    assemble_mortar_contact_contributions, solve_mortar_contact, MortarAssemblyOutput,
+    MortarContactConfig, MortarContactGeometry, MortarContactMethod, MortarContactResult,
+    MortarContactState, MortarNodeOperator, MortarNodeState,
+};
+pub use prestressed::{
+    activity_mask_from_case, compute_pretension_section_force, ElementActivityMask,
+    PreTensionBuildOutput, PreTensionBuilder, DEFAULT_DEACTIVATED_ELEMENT_SCALE,
+};
+pub use thermal::{
+    apply_thermal_field_to_structural_case, assemble_thermal_system,
+    build_thermal_load_set_from_temperatures, solve_steady_thermal, solve_transient_thermal,
+    SteadyThermalResult, ThermalSystem, ThermalTimeIntegrator, TransientThermalConfig,
+    TransientThermalResult,
 };
 pub use tie::{TieBuildOutput, TieConstraintBuilder, TiedSlaveProjection};
 pub use geom_stiff::{

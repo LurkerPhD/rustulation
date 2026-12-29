@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use kernel::data_plane::LocationTag;
+use kernel::selection::EntitySet;
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
@@ -2435,19 +2437,17 @@ impl CaseIR {
     }
 
     /// Resolves effective inertia-relief `SUPORT` DOFs for `subcase_id`:
-    /// uses `SUPORT1` bound to `subcase_id` if present, combined with global `SUPORT` if any.
+    /// uses `SUPORT1` bound to `subcase_id` when defined (NASTRAN subcase override),
+    /// otherwise falls back to global `SUPORT` DOFs.
     pub fn effective_suport_dofs(&self, subcase_id: u32) -> Vec<SuportDof> {
-        let mut out = self.suport_dofs();
         if let Some(sid) = self.subcase_suport1_id(subcase_id) {
             if let Some(s1) = self.suport1_set(sid) {
-                for d in s1.dofs {
-                    if !out.contains(&d) {
-                        out.push(d);
-                    }
+                if !s1.dofs.is_empty() {
+                    return s1.dofs;
                 }
             }
         }
-        out
+        self.suport_dofs()
     }
 
     /// Returns `true` when this case defines any `SUPORT` or `SUPORT1` inertia-relief DOFs.
@@ -2503,12 +2503,353 @@ impl CaseIR {
                 .insert(format!("{META_TIE_PREFIX}{idx}"), encode_tie_spec(spec));
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Wave 16: Surface-to-Surface Mortar Contact Pairs
+    // ------------------------------------------------------------------------
+
+    /// Returns all surface-to-surface Mortar contact pair specs recorded on this case.
+    pub fn mortar_contact_pairs(&self) -> Vec<MortarContactPairSpec> {
+        let mut indexed: Vec<(usize, MortarContactPairSpec)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let idx = k.strip_prefix(META_MORTAR_PREFIX)?.parse::<usize>().ok()?;
+                let spec = decode_mortar_contact_spec(v)?;
+                Some((idx, spec))
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Appends a surface-to-surface Mortar contact pair spec to this case.
+    pub fn add_mortar_contact_pair(&mut self, spec: &MortarContactPairSpec) {
+        let next_idx = self
+            .metadata
+            .keys()
+            .filter_map(|k| k.strip_prefix(META_MORTAR_PREFIX)?.parse::<usize>().ok())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        self.metadata.insert(
+            format!("{META_MORTAR_PREFIX}{next_idx}"),
+            encode_mortar_contact_spec(spec),
+        );
+    }
+
+    /// Replaces all surface-to-surface Mortar contact pair specs on this case.
+    pub fn set_mortar_contact_pairs(&mut self, specs: &[MortarContactPairSpec]) {
+        let old: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|k| k.starts_with(META_MORTAR_PREFIX))
+            .cloned()
+            .collect();
+        for k in old {
+            self.metadata.remove(&k);
+        }
+        for (idx, spec) in specs.iter().enumerate() {
+            self.metadata.insert(
+                format!("{META_MORTAR_PREFIX}{idx}"),
+                encode_mortar_contact_spec(spec),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 16: Bolt Pre-Tension Sections (*PRE-TENSION SECTION)
+    // ------------------------------------------------------------------------
+
+    /// Returns all bolt pre-tension section specifications recorded on this case.
+    pub fn pretension_sections(&self) -> Vec<PreTensionSectionSpec> {
+        let mut indexed: Vec<(usize, PreTensionSectionSpec)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let idx = k
+                    .strip_prefix(META_PRETENSION_PREFIX)?
+                    .parse::<usize>()
+                    .ok()?;
+                let spec = decode_pretension_spec(v)?;
+                Some((idx, spec))
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Appends a bolt pre-tension section specification to this case.
+    pub fn add_pretension_section(&mut self, spec: &PreTensionSectionSpec) {
+        let next_idx = self
+            .metadata
+            .keys()
+            .filter_map(|k| {
+                k.strip_prefix(META_PRETENSION_PREFIX)?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        self.metadata.insert(
+            format!("{META_PRETENSION_PREFIX}{next_idx}"),
+            encode_pretension_spec(spec),
+        );
+    }
+
+    /// Replaces all bolt pre-tension section specifications on this case.
+    pub fn set_pretension_sections(&mut self, specs: &[PreTensionSectionSpec]) {
+        let old: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|k| k.starts_with(META_PRETENSION_PREFIX))
+            .cloned()
+            .collect();
+        for k in old {
+            self.metadata.remove(&k);
+        }
+        for (idx, spec) in specs.iter().enumerate() {
+            self.metadata.insert(
+                format!("{META_PRETENSION_PREFIX}{idx}"),
+                encode_pretension_spec(spec),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 16: Element Birth/Death (*MODEL CHANGE, REMOVE/ADD)
+    // ------------------------------------------------------------------------
+
+    /// Returns all element birth/death model-change specifications recorded on this case.
+    pub fn model_changes(&self) -> Vec<ModelChangeSpec> {
+        let mut indexed: Vec<(usize, ModelChangeSpec)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let idx = k
+                    .strip_prefix(META_MODEL_CHANGE_PREFIX)?
+                    .parse::<usize>()
+                    .ok()?;
+                let spec = decode_model_change_spec(v)?;
+                Some((idx, spec))
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Appends a `*MODEL CHANGE` specification to this case.
+    pub fn add_model_change(&mut self, spec: &ModelChangeSpec) {
+        let next_idx = self
+            .metadata
+            .keys()
+            .filter_map(|k| {
+                k.strip_prefix(META_MODEL_CHANGE_PREFIX)?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        self.metadata.insert(
+            format!("{META_MODEL_CHANGE_PREFIX}{next_idx}"),
+            encode_model_change_spec(spec),
+        );
+    }
+
+    /// Replaces all `*MODEL CHANGE` specifications on this case.
+    pub fn set_model_changes(&mut self, specs: &[ModelChangeSpec]) {
+        let old: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|k| k.starts_with(META_MODEL_CHANGE_PREFIX))
+            .cloned()
+            .collect();
+        for k in old {
+            self.metadata.remove(&k);
+        }
+        for (idx, spec) in specs.iter().enumerate() {
+            self.metadata.insert(
+                format!("{META_MODEL_CHANGE_PREFIX}{idx}"),
+                encode_model_change_spec(spec),
+            );
+        }
+    }
+
+    /// Computes the active L1 [`EntitySet`] (`LocationTag::new("Cell")`) of element indices
+    /// active at `up_to_step` by sequentially applying all `ModelChangeSpec`s with `step_id <= up_to_step`.
+    pub fn active_element_set_for_step(&self, up_to_step: u32) -> KernelResult<EntitySet> {
+        let loc = LocationTag::new("Cell");
+        let mut active = EntitySet::all(loc.clone(), self.mesh.num_elements());
+        let mut changes: Vec<ModelChangeSpec> = self
+            .model_changes()
+            .into_iter()
+            .filter(|c| c.step_id <= up_to_step)
+            .collect();
+        changes.sort_by_key(|c| c.step_id);
+        for ch in changes {
+            let delta = EntitySet::new(
+                loc.clone(),
+                ch.elem_ids.iter().map(|e| e.0).collect(),
+            );
+            active = match ch.kind {
+                ModelChangeKind::Remove => active.difference(&delta)?,
+                ModelChangeKind::Add => active.union(&delta)?,
+            };
+        }
+        Ok(active)
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 16: Thermal Conduction (MAT4, CONV, TEMP, SOL 153/159)
+    // ------------------------------------------------------------------------
+
+    /// Returns the thermal analysis mode (`Steady` for SOL 153 / `Transient` for SOL 159), if set.
+    pub fn thermal_analysis_mode(&self) -> Option<ThermalAnalysisMode> {
+        match self.metadata.get(META_THERMAL_MODE).map(String::as_str) {
+            Some("steady") => Some(ThermalAnalysisMode::Steady),
+            Some("transient") => Some(ThermalAnalysisMode::Transient),
+            _ => None,
+        }
+    }
+
+    /// Sets the thermal analysis mode (`Steady` for SOL 153 / `Transient` for SOL 159).
+    pub fn set_thermal_analysis_mode(&mut self, mode: ThermalAnalysisMode) {
+        let val = match mode {
+            ThermalAnalysisMode::Steady => "steady",
+            ThermalAnalysisMode::Transient => "transient",
+        };
+        self.metadata
+            .insert(META_THERMAL_MODE.to_string(), val.to_string());
+    }
+
+    /// Stores a NASTRAN `MAT4` thermal material property spec keyed by `MaterialId`.
+    pub fn set_thermal_material(&mut self, mat: &ThermalMaterialSpec) {
+        self.metadata.insert(
+            format!("{META_THERMAL_MAT_PREFIX}{}", mat.id.0),
+            encode_thermal_material(mat),
+        );
+    }
+
+    /// Returns the thermal material spec for `mat_id`, if defined.
+    pub fn thermal_material(&self, mat_id: MaterialId) -> Option<ThermalMaterialSpec> {
+        let raw = self
+            .metadata
+            .get(&format!("{META_THERMAL_MAT_PREFIX}{}", mat_id.0))?;
+        decode_thermal_material(mat_id, raw)
+    }
+
+    /// Returns all thermal material specs (`MAT4`) defined on this case.
+    pub fn thermal_materials(&self) -> BTreeMap<MaterialId, ThermalMaterialSpec> {
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.metadata {
+            if let Some(id_s) = k.strip_prefix(META_THERMAL_MAT_PREFIX) {
+                if let Ok(id) = id_s.parse::<u32>() {
+                    let mid = MaterialId(id);
+                    if let Some(m) = decode_thermal_material(mid, v) {
+                        out.insert(mid, m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Stores a thermal boundary condition set (Dirichlet temps, Robin convection, heat flux, volumetric heat).
+    pub fn set_thermal_bc_set(&mut self, set: &ThermalBoundarySet) {
+        self.metadata.insert(
+            format!("{META_THERMAL_BC_PREFIX}{}", set.id),
+            encode_thermal_bc_set(set),
+        );
+    }
+
+    /// Returns the thermal boundary condition set for `sid`, if defined.
+    pub fn thermal_bc_set(&self, sid: u32) -> Option<ThermalBoundarySet> {
+        let raw = self.metadata.get(&format!("{META_THERMAL_BC_PREFIX}{sid}"))?;
+        decode_thermal_bc_set(sid, raw)
+    }
+
+    /// Returns all thermal boundary condition sets defined on this case.
+    pub fn thermal_bc_sets(&self) -> BTreeMap<u32, ThermalBoundarySet> {
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.metadata {
+            if let Some(id_s) = k.strip_prefix(META_THERMAL_BC_PREFIX) {
+                if let Ok(sid) = id_s.parse::<u32>() {
+                    if let Some(bc) = decode_thermal_bc_set(sid, v) {
+                        out.insert(sid, bc);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 16: *COUPLING Kinematic / Distributing Constraints
+    // ------------------------------------------------------------------------
+
+    /// Returns all `*COUPLING` constraint specifications recorded on this case.
+    pub fn coupling_constraints(&self) -> Vec<CouplingConstraintSpec> {
+        let mut indexed: Vec<(usize, CouplingConstraintSpec)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let idx = k.strip_prefix(META_COUPLING_PREFIX)?.parse::<usize>().ok()?;
+                let spec = decode_coupling_spec(v)?;
+                Some((idx, spec))
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Appends a `*COUPLING` constraint specification to this case.
+    pub fn add_coupling_constraint(&mut self, spec: &CouplingConstraintSpec) {
+        let next_idx = self
+            .metadata
+            .keys()
+            .filter_map(|k| k.strip_prefix(META_COUPLING_PREFIX)?.parse::<usize>().ok())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        self.metadata.insert(
+            format!("{META_COUPLING_PREFIX}{next_idx}"),
+            encode_coupling_spec(spec),
+        );
+    }
+
+    /// Replaces all `*COUPLING` constraint specifications on this case.
+    pub fn set_coupling_constraints(&mut self, specs: &[CouplingConstraintSpec]) {
+        let old: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|k| k.starts_with(META_COUPLING_PREFIX))
+            .cloned()
+            .collect();
+        for k in old {
+            self.metadata.remove(&k);
+        }
+        for (idx, spec) in specs.iter().enumerate() {
+            self.metadata.insert(
+                format!("{META_COUPLING_PREFIX}{idx}"),
+                encode_coupling_spec(spec),
+            );
+        }
+    }
 }
 
 const META_SUPORT_DEFAULT: &str = "fem_ir.suport.default";
 const META_SUPORT1_PREFIX: &str = "fem_ir.suport1.";
 const META_SUBCASE_SUPORT1_PREFIX: &str = "fem_ir.subcase_suport1.";
 const META_TIE_PREFIX: &str = "fem_ir.tie.";
+const META_MORTAR_PREFIX: &str = "fem_ir.mortar_contact.";
+const META_PRETENSION_PREFIX: &str = "fem_ir.pretension.";
+const META_MODEL_CHANGE_PREFIX: &str = "fem_ir.model_change.";
+const META_THERMAL_MODE: &str = "fem_ir.thermal.mode";
+const META_THERMAL_MAT_PREFIX: &str = "fem_ir.thermal_mat.";
+const META_THERMAL_BC_PREFIX: &str = "fem_ir.thermal_bc.";
+const META_COUPLING_PREFIX: &str = "fem_ir.coupling.";
 
 /// Single statically-determinate reference DOF entry from NASTRAN `SUPORT` / `SUPORT1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2749,6 +3090,548 @@ fn decode_tie_spec(s: &str) -> Option<TieConstraintSpec> {
         master,
         position_tolerance,
         coupled_dofs,
+    })
+}
+
+// ============================================================================
+// Wave 16 Strongly-Typed IR Specs & Codecs
+// ============================================================================
+
+/// Surface-to-surface Wohlmuth dual-mortar contact pair specification
+/// (`*CONTACT PAIR, TYPE=SURFACE TO SURFACE`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MortarContactPairSpec {
+    pub name: String,
+    /// Slave element faces `(ElemId, canonical_face_idx)` carrying dual basis functions.
+    pub slave_faces: Vec<(ElemId, usize)>,
+    /// Master element faces `(ElemId, canonical_face_idx)`.
+    pub master_faces: Vec<(ElemId, usize)>,
+    /// Contact enforcement formulation (`Penalty` or `AugmentedLagrange`).
+    #[serde(default)]
+    pub formulation: ContactFormulation,
+    /// Normal penalty / augmentation parameter `ε_n > 0` (pressure per unit penetration).
+    pub normal_penalty: f64,
+    /// Coulomb friction coefficient `μ >= 0` (`0.0` = frictionless).
+    #[serde(default)]
+    pub friction_coeff: f64,
+    /// Optional tangential penalty parameter `ε_t > 0` (defaults to `normal_penalty`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangential_penalty: Option<f64>,
+    /// Maximum allowed weighted penetration for Augmented-Lagrange convergence.
+    #[serde(default = "default_contact_al_tol")]
+    pub al_penetration_tol: f64,
+    /// Maximum outer Uzawa / active-set iterations.
+    #[serde(default = "default_contact_al_max_iters")]
+    pub al_max_augments: usize,
+    /// Optional geometric proximity tolerance for master-slave face pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_tolerance: Option<f64>,
+}
+
+/// Bolt pre-tension section specification (`*PRE-TENSION SECTION`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreTensionSectionSpec {
+    pub name: String,
+    /// Reference node whose scalar `Tx` DOF represents the bolt tightening displacement `u_pre`.
+    pub ref_node: NodeId,
+    /// Unit axial normal vector pointing from `-` side to `+` side of the bolt cut plane.
+    pub normal: [f64; 3],
+    /// Optional element faces defining the cut cross-section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_faces: Vec<(ElemId, usize)>,
+    /// Optional split-cut coincident node pairs `(plus_node, minus_node)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_node_pairs: Vec<(NodeId, NodeId)>,
+    /// Optional single-sided section nodes (when paired externally or auto-matched).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_nodes: Vec<NodeId>,
+    /// Optional prescribed axial preload force `F_pre` (applied to `ref_node` `Tx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_force: Option<f64>,
+    /// Optional prescribed tightening displacement `u_pre` (SPC on `ref_node` `Tx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_displacement: Option<f64>,
+}
+
+/// Kind of staged element activity change (`*MODEL CHANGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelChangeKind {
+    /// Deactivate elements (`*MODEL CHANGE, REMOVE`).
+    Remove,
+    /// Reactivate elements (`*MODEL CHANGE, ADD`).
+    Add,
+}
+
+/// Staged element birth/death specification (`*MODEL CHANGE, REMOVE/ADD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChangeSpec {
+    /// 1-based analysis step / stage ID where this change takes effect.
+    pub step_id: u32,
+    pub kind: ModelChangeKind,
+    /// Elements removed or reactivated in this stage.
+    pub elem_ids: Vec<ElemId>,
+    /// When `true` (default for `ADD`), reactivated elements enter stress-free
+    /// relative to the deformed configuration at reactivation.
+    pub stress_free: bool,
+}
+
+/// Thermal analysis execution mode (`SOL 153` steady-state vs `SOL 159` transient).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThermalAnalysisMode {
+    Steady,
+    Transient,
+}
+
+/// Isotropic heat-transfer material property (`MAT4` in NASTRAN).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalMaterialSpec {
+    pub id: MaterialId,
+    /// Thermal conductivity `k > 0` (W / (m·K)).
+    pub conductivity: f64,
+    /// Specific heat capacity `c_p >= 0` (J / (kg·K)).
+    pub specific_heat: f64,
+    /// Mass density `ρ >= 0` (kg / m³).
+    pub density: f64,
+    /// Optional convection film coefficient `h >= 0` (W / (m²·K), NASTRAN `MAT4` field 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convection_h: Option<f64>,
+}
+
+/// Fixed nodal temperature Dirichlet boundary condition (`TEMP` / `SPC` in thermal solve).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalDirichletBc {
+    pub node: NodeId,
+    pub temperature: f64,
+}
+
+/// Robin surface convection boundary condition `q_n = -h (T - T_ambient)` (`CONV` / `PCONV`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalConvectionBc {
+    pub elem: ElemId,
+    pub face_idx: usize,
+    pub h: f64,
+    pub t_ambient: f64,
+}
+
+/// Neumann surface heat flux boundary condition (positive = heat entering body).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalFluxBc {
+    pub elem: ElemId,
+    pub face_idx: usize,
+    pub flux: f64,
+}
+
+/// Uniform volumetric heat generation `q_vol` (W / m³) in an element.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalVolumetricSource {
+    pub elem: ElemId,
+    pub q_vol: f64,
+}
+
+/// Named thermal boundary condition set for steady (`SOL 153`) and transient (`SOL 159`) conduction.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThermalBoundarySet {
+    pub id: u32,
+    pub dirichlet: Vec<ThermalDirichletBc>,
+    pub convection: Vec<ThermalConvectionBc>,
+    pub fluxes: Vec<ThermalFluxBc>,
+    pub sources: Vec<ThermalVolumetricSource>,
+}
+
+/// Kind of Abaqus `*COUPLING` constraint (`*KINEMATIC` -> RBE2, `*DISTRIBUTING` -> RBE3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CouplingKind {
+    Kinematic,
+    Distributing,
+}
+
+/// Weighting method for `*COUPLING, *DISTRIBUTING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CouplingWeightMethod {
+    #[default]
+    Uniform,
+    Linear,
+    Quadratic,
+    Cubic,
+}
+
+/// Surface-to-reference-node coupling constraint (`*COUPLING` + `*KINEMATIC` / `*DISTRIBUTING`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CouplingConstraintSpec {
+    pub name: String,
+    pub ref_node: NodeId,
+    pub surface_nodes: Vec<NodeId>,
+    /// Optional per-surface-node weights (empty = uniform `1.0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<f64>,
+    pub kind: CouplingKind,
+    #[serde(default)]
+    pub weight_method: CouplingWeightMethod,
+    /// Coupled DOFs (empty = all 6 DOFs `Tx..Rz`).
+    #[serde(default)]
+    pub dofs: Vec<DofKind>,
+}
+
+fn encode_faces_list(faces: &[(ElemId, usize)]) -> String {
+    faces
+        .iter()
+        .map(|&(e, f)| format!("{}:{}", e.0, f))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_faces_list(s: &str) -> Vec<(ElemId, usize)> {
+    s.split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let (e, f) = seg.split_once(':')?;
+            Some((ElemId(e.parse::<usize>().ok()?), f.parse::<usize>().ok()?))
+        })
+        .collect()
+}
+
+fn encode_mortar_contact_spec(spec: &MortarContactPairSpec) -> String {
+    let name_esc = spec.name.replace('|', "_").replace('\n', " ");
+    let form_tag = match spec.formulation {
+        ContactFormulation::Penalty => "P",
+        ContactFormulation::AugmentedLagrange => "AL",
+    };
+    let tp_s = spec
+        .tangential_penalty
+        .map(|v| format!("{v:.17e}"))
+        .unwrap_or_default();
+    let tol_s = spec
+        .position_tolerance
+        .map(|v| format!("{v:.17e}"))
+        .unwrap_or_default();
+    format!(
+        "{name_esc}|{form_tag}|{:.17e}|{:.17e}|{tp_s}|{:.17e}|{}|{tol_s}|{}|{}",
+        spec.normal_penalty,
+        spec.friction_coeff,
+        spec.al_penetration_tol,
+        spec.al_max_augments,
+        encode_faces_list(&spec.slave_faces),
+        encode_faces_list(&spec.master_faces),
+    )
+}
+
+fn decode_mortar_contact_spec(s: &str) -> Option<MortarContactPairSpec> {
+    let p: Vec<&str> = s.splitn(10, '|').collect();
+    if p.len() < 10 {
+        return None;
+    }
+    let formulation = match p[1] {
+        "AL" => ContactFormulation::AugmentedLagrange,
+        _ => ContactFormulation::Penalty,
+    };
+    Some(MortarContactPairSpec {
+        name: p[0].to_string(),
+        formulation,
+        normal_penalty: p[2].parse().ok()?,
+        friction_coeff: p[3].parse().ok()?,
+        tangential_penalty: if p[4].is_empty() { None } else { p[4].parse().ok() },
+        al_penetration_tol: p[5].parse().ok()?,
+        al_max_augments: p[6].parse().ok()?,
+        position_tolerance: if p[7].is_empty() { None } else { p[7].parse().ok() },
+        slave_faces: decode_faces_list(p[8]),
+        master_faces: decode_faces_list(p[9]),
+    })
+}
+
+fn encode_pretension_spec(spec: &PreTensionSectionSpec) -> String {
+    let name_esc = spec.name.replace('|', "_").replace('\n', " ");
+    let pairs_s = spec
+        .cut_node_pairs
+        .iter()
+        .map(|&(a, b)| format!("{}:{}", a.0, b.0))
+        .collect::<Vec<_>>()
+        .join(";");
+    let nodes_s = spec
+        .section_nodes
+        .iter()
+        .map(|n| n.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let pf_s = spec
+        .preload_force
+        .map(|v| format!("{v:.17e}"))
+        .unwrap_or_default();
+    let pd_s = spec
+        .preload_displacement
+        .map(|v| format!("{v:.17e}"))
+        .unwrap_or_default();
+    format!(
+        "{name_esc}|{}|{:.17e},{:.17e},{:.17e}|{}|{pairs_s}|{nodes_s}|{pf_s}|{pd_s}",
+        spec.ref_node.0,
+        spec.normal[0],
+        spec.normal[1],
+        spec.normal[2],
+        encode_faces_list(&spec.surface_faces),
+    )
+}
+
+fn decode_pretension_spec(s: &str) -> Option<PreTensionSectionSpec> {
+    let p: Vec<&str> = s.splitn(8, '|').collect();
+    if p.len() < 8 {
+        return None;
+    }
+    let ref_node = NodeId(p[1].parse().ok()?);
+    let n_parts: Vec<f64> = p[2].split(',').filter_map(|v| v.parse().ok()).collect();
+    if n_parts.len() != 3 {
+        return None;
+    }
+    let cut_node_pairs = p[4]
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let (a, b) = seg.split_once(':')?;
+            Some((NodeId(a.parse().ok()?), NodeId(b.parse().ok()?)))
+        })
+        .collect();
+    let section_nodes = p[5]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|v| v.parse().ok().map(NodeId))
+        .collect();
+    Some(PreTensionSectionSpec {
+        name: p[0].to_string(),
+        ref_node,
+        normal: [n_parts[0], n_parts[1], n_parts[2]],
+        surface_faces: decode_faces_list(p[3]),
+        cut_node_pairs,
+        section_nodes,
+        preload_force: if p[6].is_empty() { None } else { p[6].parse().ok() },
+        preload_displacement: if p[7].is_empty() { None } else { p[7].parse().ok() },
+    })
+}
+
+fn encode_model_change_spec(spec: &ModelChangeSpec) -> String {
+    let kind_s = match spec.kind {
+        ModelChangeKind::Remove => "R",
+        ModelChangeKind::Add => "A",
+    };
+    let sf_s = if spec.stress_free { "1" } else { "0" };
+    let elems_s = spec
+        .elem_ids
+        .iter()
+        .map(|e| e.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{}|{kind_s}|{sf_s}|{elems_s}", spec.step_id)
+}
+
+fn decode_model_change_spec(s: &str) -> Option<ModelChangeSpec> {
+    let p: Vec<&str> = s.splitn(4, '|').collect();
+    if p.len() < 4 {
+        return None;
+    }
+    let kind = match p[1] {
+        "R" => ModelChangeKind::Remove,
+        "A" => ModelChangeKind::Add,
+        _ => return None,
+    };
+    let elem_ids = p[3]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|v| v.parse().ok().map(ElemId))
+        .collect();
+    Some(ModelChangeSpec {
+        step_id: p[0].parse().ok()?,
+        kind,
+        stress_free: p[2] != "0",
+        elem_ids,
+    })
+}
+
+fn encode_thermal_material(m: &ThermalMaterialSpec) -> String {
+    let h_s = m
+        .convection_h
+        .map(|v| format!("{v:.17e}"))
+        .unwrap_or_default();
+    format!(
+        "{:.17e}|{:.17e}|{:.17e}|{h_s}",
+        m.conductivity, m.specific_heat, m.density
+    )
+}
+
+fn decode_thermal_material(id: MaterialId, s: &str) -> Option<ThermalMaterialSpec> {
+    let p: Vec<&str> = s.splitn(4, '|').collect();
+    if p.len() < 4 {
+        return None;
+    }
+    Some(ThermalMaterialSpec {
+        id,
+        conductivity: p[0].parse().ok()?,
+        specific_heat: p[1].parse().ok()?,
+        density: p[2].parse().ok()?,
+        convection_h: if p[3].is_empty() { None } else { p[3].parse().ok() },
+    })
+}
+
+fn encode_thermal_bc_set(bc: &ThermalBoundarySet) -> String {
+    let dir_s = bc
+        .dirichlet
+        .iter()
+        .map(|d| format!("{}:{:.17e}", d.node.0, d.temperature))
+        .collect::<Vec<_>>()
+        .join(";");
+    let conv_s = bc
+        .convection
+        .iter()
+        .map(|c| format!("{}:{}:{:.17e}:{:.17e}", c.elem.0, c.face_idx, c.h, c.t_ambient))
+        .collect::<Vec<_>>()
+        .join(";");
+    let flux_s = bc
+        .fluxes
+        .iter()
+        .map(|f| format!("{}:{}:{:.17e}", f.elem.0, f.face_idx, f.flux))
+        .collect::<Vec<_>>()
+        .join(";");
+    let src_s = bc
+        .sources
+        .iter()
+        .map(|s| format!("{}:{:.17e}", s.elem.0, s.q_vol))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{dir_s}|{conv_s}|{flux_s}|{src_s}")
+}
+
+fn decode_thermal_bc_set(id: u32, s: &str) -> Option<ThermalBoundarySet> {
+    let p: Vec<&str> = s.splitn(4, '|').collect();
+    if p.len() < 4 {
+        return None;
+    }
+    let dirichlet = p[0]
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let (n, t) = seg.split_once(':')?;
+            Some(ThermalDirichletBc {
+                node: NodeId(n.parse().ok()?),
+                temperature: t.parse().ok()?,
+            })
+        })
+        .collect();
+    let convection = p[1]
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let mut it = seg.split(':');
+            Some(ThermalConvectionBc {
+                elem: ElemId(it.next()?.parse().ok()?),
+                face_idx: it.next()?.parse().ok()?,
+                h: it.next()?.parse().ok()?,
+                t_ambient: it.next()?.parse().ok()?,
+            })
+        })
+        .collect();
+    let fluxes = p[2]
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let mut it = seg.split(':');
+            Some(ThermalFluxBc {
+                elem: ElemId(it.next()?.parse().ok()?),
+                face_idx: it.next()?.parse().ok()?,
+                flux: it.next()?.parse().ok()?,
+            })
+        })
+        .collect();
+    let sources = p[3]
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .filter_map(|seg| {
+            let (e, q) = seg.split_once(':')?;
+            Some(ThermalVolumetricSource {
+                elem: ElemId(e.parse().ok()?),
+                q_vol: q.parse().ok()?,
+            })
+        })
+        .collect();
+    Some(ThermalBoundarySet {
+        id,
+        dirichlet,
+        convection,
+        fluxes,
+        sources,
+    })
+}
+
+fn encode_coupling_spec(spec: &CouplingConstraintSpec) -> String {
+    let name_esc = spec.name.replace('|', "_").replace('\n', " ");
+    let kind_s = match spec.kind {
+        CouplingKind::Kinematic => "K",
+        CouplingKind::Distributing => "D",
+    };
+    let wm_s = match spec.weight_method {
+        CouplingWeightMethod::Uniform => "U",
+        CouplingWeightMethod::Linear => "L",
+        CouplingWeightMethod::Quadratic => "Q",
+        CouplingWeightMethod::Cubic => "C",
+    };
+    let nodes_s = spec
+        .surface_nodes
+        .iter()
+        .map(|n| n.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let w_s = spec
+        .weights
+        .iter()
+        .map(|w| format!("{w:.17e}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let dofs_s = spec
+        .dofs
+        .iter()
+        .map(|&d| dof_to_code(d).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{name_esc}|{}|{kind_s}|{wm_s}|{nodes_s}|{w_s}|{dofs_s}",
+        spec.ref_node.0
+    )
+}
+
+fn decode_coupling_spec(s: &str) -> Option<CouplingConstraintSpec> {
+    let p: Vec<&str> = s.splitn(7, '|').collect();
+    if p.len() < 7 {
+        return None;
+    }
+    let kind = match p[2] {
+        "K" => CouplingKind::Kinematic,
+        "D" => CouplingKind::Distributing,
+        _ => return None,
+    };
+    let weight_method = match p[3] {
+        "L" => CouplingWeightMethod::Linear,
+        "Q" => CouplingWeightMethod::Quadratic,
+        "C" => CouplingWeightMethod::Cubic,
+        _ => CouplingWeightMethod::Uniform,
+    };
+    let surface_nodes = p[4]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|v| v.parse().ok().map(NodeId))
+        .collect();
+    let weights = p[5]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let dofs = p[6]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|v| code_to_dof(v.parse().ok()?))
+        .collect();
+    Some(CouplingConstraintSpec {
+        name: p[0].to_string(),
+        ref_node: NodeId(p[1].parse().ok()?),
+        surface_nodes,
+        weights,
+        kind,
+        weight_method,
+        dofs,
     })
 }
 
