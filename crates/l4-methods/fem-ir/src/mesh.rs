@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use kernel::data_plane::LocationTag;
+use kernel::selection::EntitySet;
 use kernel::telemetry::KernelResult;
+use kits::spatial::{select_points, GeometryPredicate};
 use serde::{Deserialize, Serialize};
 
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
@@ -456,6 +459,12 @@ pub struct ElementBlock {
     /// Optional material coordinate frame (`PSOLID.CORDM`) for 3D solid blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_frame_id: Option<FrameId>,
+    /// Optional custom Rust `ElementKernel` plugin identifier registered in `ElementRegistry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_id: Option<String>,
+    /// Optional scalar parameters forwarded directly to the custom `ElementKernel`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kernel_params: BTreeMap<String, f64>,
 }
 
 impl ElementBlock {
@@ -471,7 +480,20 @@ impl ElementBlock {
             line2_aux: Vec::new(),
             shell_mat_orient: Vec::new(),
             material_frame_id: None,
+            kernel_id: None,
+            kernel_params: BTreeMap::new(),
         }
+    }
+
+    /// Binds this element block to a custom Rust `ElementKernel` plugin ID and scalar parameters.
+    pub fn with_custom_kernel(
+        mut self,
+        kernel_id: impl Into<String>,
+        params: BTreeMap<String, f64>,
+    ) -> Self {
+        self.kernel_id = Some(kernel_id.into());
+        self.kernel_params = params;
+        self
     }
 
     pub fn with_solid3d_formulation(mut self, formulation: Solid3DFormulation) -> Self {
@@ -765,6 +787,18 @@ fn add_scaled3(a: [f64; 3], sa: f64, b: [f64; 3], sb: f64) -> [f64; 3] {
     ]
 }
 
+/// Element inclusion rule when lifting a point predicate onto finite elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    /// Element is selected if its geometric centroid satisfies the predicate.
+    Centroid,
+    /// Element is selected if ALL of its corner/element nodes satisfy the predicate.
+    AllNodes,
+    /// Element is selected if ANY of its nodes satisfies the predicate.
+    AnyNode,
+}
+
 /// Named node/element group carrying semantic names and aliases (e.g. `$ HMNAME`, `$ ANSA_NAME`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalGroup {
@@ -915,6 +949,175 @@ impl MeshIR {
         self.groups
             .iter()
             .find(|g| g.name == name || g.aliases.iter().any(|a| a == name))
+    }
+
+    /// Computes `[x, y, z]` geometric centroids for all elements in flat block order.
+    pub fn element_centroids(&self) -> Vec<[f64; 3]> {
+        let mut out = Vec::with_capacity(self.num_elements());
+        for block in &self.blocks {
+            let nn = block.cell_type.num_nodes();
+            let inv = 1.0 / (nn as f64);
+            for e in 0..block.num_elems() {
+                let conn = &block.connectivity[e * nn..(e + 1) * nn];
+                let mut c = [0.0_f64; 3];
+                for &nid in conn {
+                    let p = self.coords[nid.0];
+                    c[0] += p[0];
+                    c[1] += p[1];
+                    c[2] += p[2];
+                }
+                out.push([c[0] * inv, c[1] * inv, c[2] * inv]);
+            }
+        }
+        out
+    }
+
+    /// Computes geometric measure (length for 1D, area for 2D, volume for 3D) for all elements
+    /// in flat block order, suitable for subdomain scalar integration `\int_\Omega f d\Omega`.
+    pub fn element_measures(&self) -> Vec<f64> {
+        fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+            [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+        }
+        fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        }
+        fn norm3(v: [f64; 3]) -> f64 {
+            (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+        }
+        fn tet_vol(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
+            let ab = sub3(b, a);
+            let ac = sub3(c, a);
+            let ad = sub3(d, a);
+            dot3(ab, cross3(ac, ad)).abs() / 6.0
+        }
+
+        let mut out = Vec::with_capacity(self.num_elements());
+        for block in &self.blocks {
+            let nn = block.cell_type.num_nodes();
+            for e in 0..block.num_elems() {
+                let conn = &block.connectivity[e * nn..(e + 1) * nn];
+                let p = |k: usize| self.coords[conn[k].0];
+                let m = match block.cell_type {
+                    CellType::Line2 => norm3(sub3(p(1), p(0))),
+                    CellType::Tri3 => 0.5 * norm3(cross3(sub3(p(1), p(0)), sub3(p(2), p(0)))),
+                    CellType::Quad4 | CellType::Quad8 => {
+                        let a1 = 0.5 * norm3(cross3(sub3(p(1), p(0)), sub3(p(2), p(0))));
+                        let a2 = 0.5 * norm3(cross3(sub3(p(2), p(0)), sub3(p(3), p(0))));
+                        a1 + a2
+                    }
+                    CellType::Tet4 | CellType::Tet10 => tet_vol(p(0), p(1), p(2), p(3)),
+                    CellType::Pyramid5 => {
+                        tet_vol(p(0), p(1), p(2), p(4)) + tet_vol(p(0), p(2), p(3), p(4))
+                    }
+                    CellType::Wedge6 | CellType::Wedge15 => {
+                        tet_vol(p(0), p(1), p(2), p(3))
+                            + tet_vol(p(1), p(2), p(3), p(4))
+                            + tet_vol(p(2), p(3), p(4), p(5))
+                    }
+                    CellType::Hex8 | CellType::Hex20 => {
+                        // Exact 6-tetrahedron decomposition of hexahedron corners 0..8.
+                        tet_vol(p(0), p(1), p(3), p(4))
+                            + tet_vol(p(1), p(2), p(3), p(6))
+                            + tet_vol(p(1), p(4), p(5), p(6))
+                            + tet_vol(p(3), p(4), p(6), p(7))
+                            + tet_vol(p(1), p(3), p(4), p(6))
+                    }
+                };
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// Selects nodes satisfying a declarative L2 [`GeometryPredicate`].
+    pub fn select_nodes(&self, pred: &GeometryPredicate) -> KernelResult<EntitySet> {
+        select_points(&self.coords, LocationTag::new("Node"), pred)
+    }
+
+    /// Selects elements (by flat global element index `0..self.num_elements()`) satisfying
+    /// a declarative L2 [`GeometryPredicate`] under [`SelectionMode`].
+    pub fn select_elements(
+        &self,
+        pred: &GeometryPredicate,
+        mode: SelectionMode,
+    ) -> KernelResult<EntitySet> {
+        match mode {
+            SelectionMode::Centroid => {
+                let centroids = self.element_centroids();
+                select_points(&centroids, LocationTag::new("Element"), pred)
+            }
+            SelectionMode::AllNodes | SelectionMode::AnyNode => {
+                let node_set = self.select_nodes(pred)?;
+                let mut elem_hits = Vec::new();
+                let mut flat_idx = 0usize;
+                for block in &self.blocks {
+                    let nn = block.cell_type.num_nodes();
+                    for e in 0..block.num_elems() {
+                        let conn = &block.connectivity[e * nn..(e + 1) * nn];
+                        let matched = match mode {
+                            SelectionMode::AllNodes => {
+                                conn.iter().all(|nid| node_set.contains(nid.0))
+                            }
+                            SelectionMode::AnyNode => {
+                                conn.iter().any(|nid| node_set.contains(nid.0))
+                            }
+                            SelectionMode::Centroid => unreachable!(),
+                        };
+                        if matched {
+                            elem_hits.push(flat_idx);
+                        }
+                        flat_idx += 1;
+                    }
+                }
+                Ok(EntitySet::new(LocationTag::new("Element"), elem_hits))
+            }
+        }
+    }
+
+    /// Integrates a per-element scalar field over a selected subdomain `domain`:
+    /// `\int_\Omega f \, d\Omega = \sum_{e \in \Omega} |K_e| f_e`.
+    pub fn integrate_element_scalar(
+        &self,
+        domain: &EntitySet,
+        elem_values: &[f64],
+    ) -> KernelResult<f64> {
+        let n_elems = self.num_elements();
+        if elem_values.len() != n_elems {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "integrate_element_scalar expected {} values, got {}",
+                    n_elems,
+                    elem_values.len()
+                ),
+            ));
+        }
+        let measures = self.element_measures();
+        let mut acc = 0.0_f64;
+        for &idx in domain.as_slice() {
+            if idx >= n_elems {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!("EntitySet element index {idx} out of bounds (num_elements={n_elems})"),
+                ));
+            }
+            let val = elem_values[idx];
+            if !val.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite element value at index {idx}"),
+                ));
+            }
+            acc += measures[idx] * val;
+        }
+        Ok(acc)
     }
 
     /// Validates coordinates, element block connectivities, unique element IDs, and node frames.

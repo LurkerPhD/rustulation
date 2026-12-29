@@ -9,3 +9,6 @@ Mesh-free, element-free constitutive laws and continuum mechanics shared across 
 1. Allowed workspace dependencies: **`l1-foundation`, `l2-math`, and `l3-physics` ONLY**.
 2. **FORBIDDEN**: any dependency on `l4-methods` (`fem-ir`, `plugin-fem`, `plugin-fvm`, `plugin-mpm`, `control`) or `l5-apps`.
 3. Every constitutive model operates strictly on pointwise/batch strain/stress/state arrays — zero mesh, element topology, or DOF concepts.
+
+## Layer Hard Gate
+- Run before any commit touching L3: `python3 crates/l3-physics/gate.py`

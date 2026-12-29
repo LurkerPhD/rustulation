@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use kernel::data_plane::{DeviceKind, MatrixStorage, SparsityPattern};
+use kernel::data_plane::{DeviceKind, LocationTag, MatrixStorage, SparsityPattern};
+use kernel::selection::EntitySet;
 use kernel::telemetry::{ErrorCode, KernelResult};
+use kits::spatial::{select_points, GeometryPredicate};
 use serde::{Deserialize, Serialize};
 
 use crate::fvm_error;
@@ -1007,6 +1009,84 @@ fn polygon_centroid_and_area(points: &[[f64; 3]], verts: &[usize]) -> ([f64; 3],
         avg
     };
     (center, total_area_vec)
+}
+
+impl FvMesh {
+    /// Selects cells whose geometric centers satisfy `pred`, returning an L1 [`EntitySet`].
+    pub fn select_cells(&self, pred: &GeometryPredicate) -> KernelResult<EntitySet> {
+        select_points(&self.cell_centers, LocationTag::new("Cell"), pred)
+    }
+
+    /// Selects faces whose geometric centers satisfy `pred`, returning an L1 [`EntitySet`].
+    pub fn select_faces(&self, pred: &GeometryPredicate) -> KernelResult<EntitySet> {
+        select_points(&self.face_centers, LocationTag::new("Face"), pred)
+    }
+
+    /// Integrates a cell-centered scalar field over a selected subdomain `domain`:
+    /// `\int_\Omega \phi \, dV = \sum_{c \in \Omega} V_c \phi_c`.
+    pub fn integrate_cells(&self, domain: &EntitySet, cell_values: &[f64]) -> KernelResult<f64> {
+        if cell_values.len() != self.num_cells() {
+            return Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                format!(
+                    "integrate_cells expected {} values, got {}",
+                    self.num_cells(),
+                    cell_values.len()
+                ),
+            ));
+        }
+        let mut acc = 0.0_f64;
+        for &c in domain.as_slice() {
+            if c >= self.num_cells() {
+                return Err(fvm_error(
+                    ErrorCode::INVALID_ARGUMENT,
+                    format!("Cell index {c} out of bounds (num_cells={})", self.num_cells()),
+                ));
+            }
+            let v = cell_values[c];
+            if !v.is_finite() {
+                return Err(fvm_error(
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Non-finite cell value at index {c}"),
+                ));
+            }
+            acc += self.cell_volumes[c] * v;
+        }
+        Ok(acc)
+    }
+
+    /// Integrates a face-centered scalar flux over a selected face set `faces`:
+    /// `\int_\Gamma q \, dA = \sum_{f \in \Gamma} |S_f| q_f`.
+    pub fn integrate_faces(&self, faces: &EntitySet, face_values: &[f64]) -> KernelResult<f64> {
+        if face_values.len() != self.num_faces() {
+            return Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                format!(
+                    "integrate_faces expected {} values, got {}",
+                    self.num_faces(),
+                    face_values.len()
+                ),
+            ));
+        }
+        let mut acc = 0.0_f64;
+        for &f in faces.as_slice() {
+            if f >= self.num_faces() {
+                return Err(fvm_error(
+                    ErrorCode::INVALID_ARGUMENT,
+                    format!("Face index {f} out of bounds (num_faces={})", self.num_faces()),
+                ));
+            }
+            let v = face_values[f];
+            if !v.is_finite() {
+                return Err(fvm_error(
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Non-finite face value at index {f}"),
+                ));
+            }
+            acc += self.face_area_mags[f] * v;
+        }
+        Ok(acc)
+    }
 }
 
 #[cfg(test)]

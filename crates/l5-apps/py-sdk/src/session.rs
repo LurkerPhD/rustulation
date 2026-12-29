@@ -2077,6 +2077,66 @@ impl PySession {
             .record_failed_attempt(attempt_id, subcases, attempted_configs, &diag);
         Ok(())
     }
+
+    /// Selects node indices satisfying a declarative L2 `GeometryPredicate` dict.
+    fn select_nodes(&self, py: Python<'_>, predicate: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let pred: kits::spatial::GeometryPredicate = py_to_deserialize(py, predicate)?;
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let set = case.mesh.select_nodes(&pred).map_err(diag_to_pyerr)?;
+        Ok(set.as_slice().to_vec())
+    }
+
+    /// Selects flat element indices satisfying a declarative L2 `GeometryPredicate` dict
+    /// under `mode` (`"centroid"`, `"all_nodes"`, or `"any_node"`).
+    #[pyo3(signature = (predicate, mode="centroid"))]
+    fn select_elements(
+        &self,
+        py: Python<'_>,
+        predicate: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Vec<usize>> {
+        let pred: kits::spatial::GeometryPredicate = py_to_deserialize(py, predicate)?;
+        let sel_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "centroid" => fem_ir::SelectionMode::Centroid,
+            "all_nodes" | "all" => fem_ir::SelectionMode::AllNodes,
+            "any_node" | "any" => fem_ir::SelectionMode::AnyNode,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown selection mode '{other}' (expected 'centroid', 'all_nodes', or 'any_node')"
+                )))
+            }
+        };
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let set = case
+            .mesh
+            .select_elements(&pred, sel_mode)
+            .map_err(diag_to_pyerr)?;
+        Ok(set.as_slice().to_vec())
+    }
+
+    /// Returns `(N_elem, 3)` geometric centroids for all elements in flat block order.
+    fn element_centroids(&self) -> PyResult<Vec<[f64; 3]>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        Ok(case.mesh.element_centroids())
+    }
+
+    /// Returns geometric measures (length/area/volume) for all elements in flat block order.
+    fn element_measures(&self) -> PyResult<Vec<f64>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        Ok(case.mesh.element_measures())
+    }
+
+    /// Integrates a per-element scalar field over `elem_indices`: `\sum_{e \in \Omega} |K_e| * f_e`.
+    fn integrate_elements(&self, elem_indices: Vec<usize>, values: Vec<f64>) -> PyResult<f64> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let set = kernel::selection::EntitySet::new(
+            kernel::data_plane::LocationTag::new("Element"),
+            elem_indices,
+        );
+        case.mesh
+            .integrate_element_scalar(&set, &values)
+            .map_err(diag_to_pyerr)
+    }
 }
 
 /// Top-level PyO3 function validating a `WorkflowSpec` JSON/dict.

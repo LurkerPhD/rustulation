@@ -13,3 +13,6 @@ Method-specific discretization, assembly, domain IR, domain-specific IO, and met
    - Cross-method coupling flows strictly in-process through `kits::transfer` + L1 `StateBag` `Arc` handles.
 3. `control/src/lib.rs` MUST NEVER `pub use plugin_*::` directly across the L4 → L5 boundary (wrap behind a `control`-owned facade).
 4. **No SOL-numbered Rust engine modules** (`sol10*.rs` / `sol11*.rs`): NASTRAN SOL sequences are upper-layer Python workflows in `l5-apps/py-sdk` frozen to `control/workflows/`.
+
+## Layer Hard Gate
+- Run before any commit touching L4: `python3 crates/l4-methods/gate.py`

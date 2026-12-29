@@ -6,5 +6,6 @@
 pub mod algebra;
 pub mod diagnostics;
 pub mod expr;
+pub mod spatial;
 pub mod time;
 pub mod transfer;

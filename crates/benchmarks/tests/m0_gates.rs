@@ -160,6 +160,12 @@ fn m0_workspace_layer_firewall() {
             "Missing per-layer AGENTS.md at {}",
             agents_md.display()
         );
+        let gate_py = layer_root.join("gate.py");
+        assert!(
+            gate_py.is_file() && fs::metadata(&gate_py).unwrap().len() >= 40,
+            "Missing per-layer hard gate at {}",
+            gate_py.display()
+        );
         for entry in fs::read_dir(&layer_root).unwrap() {
             let sub = entry.unwrap().path();
             if !sub.is_dir() {

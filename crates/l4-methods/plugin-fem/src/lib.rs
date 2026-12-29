@@ -5,6 +5,7 @@ pub mod beam;
 pub mod constraints;
 pub mod contact;
 pub mod discrete;
+pub mod element_kernel;
 pub mod geom_stiff;
 pub mod hex20;
 pub mod hex8;
@@ -46,6 +47,9 @@ pub use mass::{
 pub use constraints::{
     assemble_constraint_matrices, assemble_constraint_matrices_with_pruned_count, expand_rbe3_rows,
     AssembledConstraints, MpcBuilder, Rbe2Spec, Rbe3IndependentDof, Rbe3Spec,
+};
+pub use element_kernel::{
+    ElementEvalContext, ElementEvalOutput, ElementKernel, ElementRegistry, DOMAIN_ELEMENT_KERNEL,
 };
 pub use contact::{
     assemble_contact_contributions, ContactAssemblyOutput, ContactPairState, ContactPointState,

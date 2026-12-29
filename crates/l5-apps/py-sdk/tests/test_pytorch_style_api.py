@@ -140,3 +140,33 @@ def test_fdm_2d_poisson_amg_and_implicit_heat_factor_reuse_and_field_transfer():
     mapped = F.map_field(g.coords, u_fdm.ravel(), query_pts, method="idw", k=4)
     np.testing.assert_allclose(mapped[0], 1.0, rtol=2e-3)
     np.testing.assert_allclose(mapped[1], np.sin(np.pi * 0.25), rtol=5e-3)
+
+
+def test_geometric_selection_and_subdomain_integration_fem_and_fvm():
+    """Verify L1 EntitySet + L2 kits::spatial (KdTree3D/GeometryPredicate) + L4 FEM/FVM
+    subdomain integration exposed through `rl.geo`."""
+    # 1. FEM 2D bar [0, 2] x [0, 1] on 8x4 Quad4 mesh -> total area = 2.0
+    sess = rl.Session.from_builtin_uniaxial(
+        length=2.0, nx=8, ny=4, e=200e3, nu=0.3, traction=10.0, thickness=1.0
+    )
+    # Right half (x >= 1.0) intersected with y in [0, 0.5] -> area = 1.0 * 0.5 = 0.5 (height=2.0, dy=0.5)
+    pred = rl.geo.half_space((1.0, 0.0), (1.0, 0.0)) & rl.geo.box((0.0, 0.0, -1.0), (2.0, 0.5, 1.0))
+    dom = sess.select_elements(pred.to_dict(), mode="centroid")
+    assert len(dom) == 4  # 4 cells in x * 1 cell in y (dy=0.5)
+
+    # Integrate f(x, y) = 2*x + 1 over [1, 2] x [0, 0.5]:
+    # \int_0^{0.5} \int_1^2 (2x + 1) dx dy = 0.5 * [x^2 + x]_1^2 = 0.5 * (6 - 2) = 2.0
+    centroids = np.asarray(sess.element_centroids())
+    f_vals = (2.0 * centroids[:, 0] + 1.0).tolist()
+    integral = sess.integrate_elements(dom, f_vals)
+    assert abs(integral - 2.0) < 1e-12
+
+    # 2. FVM 2D box [0, 2] x [0, 1] x [0, 1] on 8x4 mesh -> select & integrate
+    fmesh = rl.fvm.box_mesh(2.0, 1.0, 8, 4)
+    fdom = fmesh.select_cells(pred.to_dict())
+    assert len(fdom) == 8
+    fcenters = fmesh.cell_centers().as_numpy()
+    f_fvm = (2.0 * fcenters[:, 0] + 1.0).tolist()
+    fvm_integral = fmesh.integrate_cells(fdom, f_fvm)
+    assert abs(fvm_integral - 2.0) < 1e-12
+

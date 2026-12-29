@@ -12,6 +12,7 @@ pub mod operator;
 pub mod pass;
 pub mod plugin;
 pub mod profiler;
+pub mod selection;
 pub mod session;
 pub mod state_bag;
 pub mod telemetry;

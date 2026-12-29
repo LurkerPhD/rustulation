@@ -668,6 +668,8 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
                 shell_mat_orient: Vec::new(),
                 material_frame_id: None,
                 line2_aux: vec![Line2ElementAux::default()],
+                kernel_id: None,
+                kernel_params: BTreeMap::new(),
             }],
             groups: Vec::new(),
             frames: BTreeMap::new(),

@@ -352,6 +352,38 @@ impl PyFvMesh {
         ))
     }
 
+    /// Selects cell indices whose centroids satisfy a declarative `GeometryPredicate` dict.
+    fn select_cells(&self, py: Python<'_>, predicate: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let pred: kits::spatial::GeometryPredicate =
+            crate::errors::py_to_deserialize(py, predicate)?;
+        let set = self.inner.select_cells(&pred).map_err(diag_to_pyerr)?;
+        Ok(set.as_slice().to_vec())
+    }
+
+    /// Selects face indices whose centers satisfy a declarative `GeometryPredicate` dict.
+    fn select_faces(&self, py: Python<'_>, predicate: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let pred: kits::spatial::GeometryPredicate =
+            crate::errors::py_to_deserialize(py, predicate)?;
+        let set = self.inner.select_faces(&pred).map_err(diag_to_pyerr)?;
+        Ok(set.as_slice().to_vec())
+    }
+
+    /// Integrates a cell-centered scalar field over `cell_indices`: `\sum_{c \in S} V_c * val[c]`.
+    fn integrate_cells(&self, cell_indices: Vec<usize>, values: Vec<f64>) -> PyResult<f64> {
+        let set = kernel::selection::EntitySet::new(LocationTag::new("Cell"), cell_indices);
+        self.inner
+            .integrate_cells(&set, &values)
+            .map_err(diag_to_pyerr)
+    }
+
+    /// Integrates a face-centered scalar field over `face_indices`: `\sum_{f \in S} |S_f| * val[f]`.
+    fn integrate_faces(&self, face_indices: Vec<usize>, values: Vec<f64>) -> PyResult<f64> {
+        let set = kernel::selection::EntitySet::new(LocationTag::new("Face"), face_indices);
+        self.inner
+            .integrate_faces(&set, &values)
+            .map_err(diag_to_pyerr)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "FvMesh(num_cells={}, patches={:?})",

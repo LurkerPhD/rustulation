@@ -13,3 +13,6 @@ Domain-agnostic microkernel primitives only:
 2. `kernel/Cargo.toml` external dependencies are strictly capped at `{serde, serde_json, rayon, thiserror}`.
 3. **Zero physics, continuum, mesh, element, or domain-IO terms** (`Stress`, `EngineeringStrain`, `ConstitutiveModel`, `GaussPoint`, `MeshIR`, `CaseIR`, `DofOwner`, `ElementBlock`, `Rank`).
 4. Domain-specific IO (`.bdf`/`.inp` deck parsers, VTU/XDMF exporters) MUST live in `l4-methods/`, never here.
+
+## Layer Hard Gate
+- Run before any commit touching L1: `python3 crates/l1-foundation/gate.py`

@@ -44,6 +44,7 @@ use crate::discrete::{
     point_mass_rforce_load, rforce_acceleration_at, scalar_spring_vector,
     scatter_scalar_mass_gravity,
 };
+use crate::element_kernel::{ElementEvalContext, ElementKernel, ElementRegistry};
 use crate::hex20::{
     hex20_element_body_forces, hex20_element_internal_forces, hex20_element_stiffness,
     hex20_gauss_points, hex20_gauss_rule, hex20_shape, hex20_strain_at, quad8_face_3d_pressure,
@@ -450,6 +451,7 @@ pub struct FemAssembler {
     hex8_formulation_override: Option<Solid3DFormulation>,
     materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
     finite_materials: BTreeMap<MaterialId, Arc<dyn FiniteStrainConstitutiveModel>>,
+    element_kernels: ElementRegistry,
 }
 
 impl FemAssembler {
@@ -461,7 +463,24 @@ impl FemAssembler {
             hex8_formulation_override: None,
             materials: BTreeMap::new(),
             finite_materials: BTreeMap::new(),
+            element_kernels: ElementRegistry::new(),
         }
+    }
+
+    /// Registers a custom Rust [`ElementKernel`] plugin for blocks specifying `block.kernel_id`.
+    pub fn with_element_kernel(mut self, kernel: Arc<dyn ElementKernel>) -> KernelResult<Self> {
+        self.element_kernels.register(kernel)?;
+        Ok(self)
+    }
+
+    /// Mutable registration of a custom Rust [`ElementKernel`] plugin.
+    pub fn register_element_kernel(&mut self, kernel: Arc<dyn ElementKernel>) -> KernelResult<()> {
+        self.element_kernels.register(kernel)
+    }
+
+    /// Accesses the registered custom [`ElementRegistry`].
+    pub fn element_kernels(&self) -> &ElementRegistry {
+        &self.element_kernels
     }
 
     /// Enables or disables Total Lagrangian finite-strain (`NLGEOM`) nonlinear assembly.
@@ -607,6 +626,130 @@ impl FemAssembler {
     /// - `SectionSpec::Shell` blocks activate all 6 DOFs `[Tx, Ty, Tz, Rx, Ry, Rz]`.
     /// - 2D solid blocks (`Solid2DPlaneStress` / `Solid2DPlaneStrain`) activate `[Tx, Ty]`.
     /// - 3D solid blocks (`Solid3D`) activate `[Tx, Ty, Tz]`.
+    /// Builds a deterministic serial `DofLayout` from `CaseIR` using `self.element_kernels`
+    /// for any custom `ElementKernel` blocks, falling back to built-in section DOF rules.
+    pub fn build_dof_layout_for_case_with_kernels(
+        &self,
+        case: &CaseIR,
+        constraint_set: Option<&ConstraintSet>,
+    ) -> KernelResult<DofLayout> {
+        if self.element_kernels.is_empty()
+            && case.mesh.blocks.iter().all(|b| b.kernel_id.is_none())
+        {
+            return Self::build_dof_layout_for_case(case, constraint_set);
+        }
+        case.validate()?;
+        let mut builder = DofLayoutBuilder::new();
+        for block in &case.mesh.blocks {
+            if let Some(ref kid) = block.kernel_id {
+                let kernel = self.element_kernels.get(kid).ok_or_else(|| {
+                    kernel::telemetry::DiagnosticError::new(
+                        kernel::telemetry::ErrorDomain::PLUGIN,
+                        kernel::telemetry::ErrorCode::PLUGIN_NOT_FOUND,
+                        format!("Custom ElementKernel '{kid}' is not registered in FemAssembler"),
+                    )
+                })?;
+                if kernel.supported_cell_type() != block.cell_type {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Custom ElementKernel '{kid}' expects {:?}, but block has {:?}",
+                            kernel.supported_cell_type(),
+                            block.cell_type
+                        ),
+                    ));
+                }
+                let dofs = kernel.node_dofs();
+                for &nid in &block.connectivity {
+                    builder.activate_node_dofs(nid, dofs);
+                }
+                continue;
+            }
+            let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing PropertySpec for {:?}", block.property_id),
+                )
+            })?;
+            match &prop.section {
+                SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. } => {
+                    const SHELL_6DOFS: [DofKind; 6] = [
+                        DofKind::Tx,
+                        DofKind::Ty,
+                        DofKind::Tz,
+                        DofKind::Rx,
+                        DofKind::Ry,
+                        DofKind::Rz,
+                    ];
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &SHELL_6DOFS);
+                    }
+                }
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. } => {
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
+                    }
+                }
+                SectionSpec::Solid3D => {
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
+                    }
+                }
+                SectionSpec::Rod {
+                    torsional_constant, ..
+                } => {
+                    if *torsional_constant > 0.0 {
+                        const ROD_6DOFS: [DofKind; 6] = [
+                            DofKind::Tx,
+                            DofKind::Ty,
+                            DofKind::Tz,
+                            DofKind::Rx,
+                            DofKind::Ry,
+                            DofKind::Rz,
+                        ];
+                        for &nid in &block.connectivity {
+                            builder.activate_node_dofs(nid, &ROD_6DOFS);
+                        }
+                    } else {
+                        for &nid in &block.connectivity {
+                            builder.activate_node_dofs(
+                                nid,
+                                &[DofKind::Tx, DofKind::Ty, DofKind::Tz],
+                            );
+                        }
+                    }
+                }
+                SectionSpec::Beam { .. } => {
+                    const BEAM_6DOFS: [DofKind; 6] = [
+                        DofKind::Tx,
+                        DofKind::Ty,
+                        DofKind::Tz,
+                        DofKind::Rx,
+                        DofKind::Ry,
+                        DofKind::Rz,
+                    ];
+                    for &nid in &block.connectivity {
+                        builder.activate_node_dofs(nid, &BEAM_6DOFS);
+                    }
+                }
+            }
+        }
+        if let Some(cset) = constraint_set {
+            for row in &cset.rows {
+                for term in &row.terms {
+                    if row.kind != fem_ir::ConstraintRowKind::Support || row.terms.len() > 1 {
+                        builder.activate_node_dofs(term.node, &[term.dof]);
+                    }
+                }
+            }
+        }
+        Ok(builder.build_serial())
+    }
+
     /// - Internal MPC/RBE2 rows activate any additional referenced DOFs on demand.
     pub fn build_dof_layout_for_case(
         case: &CaseIR,
@@ -801,7 +944,7 @@ impl FemAssembler {
                 )
             })?;
             let num_gp = block.num_elems() * gauss_points_per_cell(block.cell_type);
-            let num_vars = if prop.section.is_1d() {
+            let num_vars = if block.kernel_id.is_some() || prop.section.is_1d() {
                 0
             } else {
                 self.resolve_material(prop.material_id)?
@@ -872,6 +1015,7 @@ impl FemAssembler {
             hex8_formulation_override: self.hex8_formulation_override,
             materials: self.materials.clone(),
             finite_materials: self.finite_materials.clone(),
+            element_kernels: self.element_kernels.clone(),
         };
         sub_assembler.assemble_physical_system_with_thermal(
             case,
@@ -974,7 +1118,7 @@ impl FemAssembler {
             None => None,
         };
 
-        let dof_layout = Self::build_dof_layout_for_case(case, constraint_set)?;
+        let dof_layout = self.build_dof_layout_for_case_with_kernels(case, constraint_set)?;
         let n_dofs = dof_layout.num_dofs();
         let approx_triplets = estimate_triplet_capacity_for_case(case, self.config.storage);
 
@@ -1523,6 +1667,217 @@ impl FemAssembler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn eval_custom_kernel_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        kernel_id: &str,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let kernel = self.element_kernels.get(kernel_id).ok_or_else(|| {
+            kernel::telemetry::DiagnosticError::new(
+                kernel::telemetry::ErrorDomain::PLUGIN,
+                kernel::telemetry::ErrorCode::PLUGIN_NOT_FOUND,
+                format!("Custom ElementKernel '{kernel_id}' is not registered in FemAssembler"),
+            )
+        })?;
+        if kernel.supported_cell_type() != block.cell_type {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "Custom ElementKernel '{kernel_id}' expects {:?}, got {:?}",
+                    kernel.supported_cell_type(),
+                    block.cell_type
+                ),
+            ));
+        }
+
+        let prop = case.properties.get(&block.property_id);
+        let mat_id = prop.map(|p| p.material_id);
+        let mat_model = mat_id.and_then(|id| self.materials.get(&id).map(|m| m.as_ref()));
+        let mat_params = mat_id.and_then(|id| case.materials.get(&id).map(|m| &m.params));
+
+        let node_dofs = kernel.node_dofs();
+        let n_nodes = block.cell_type.num_nodes();
+        let ndof_e = n_nodes * node_dofs.len();
+        let need_tangent = builder.is_some();
+
+        let eval_one = |local_idx: usize| -> KernelResult<(Vec<usize>, crate::element_kernel::ElementEvalOutput)> {
+            let elem_id = block.elem_ids[local_idx];
+            let conn = &block.connectivity[local_idx * n_nodes..(local_idx + 1) * n_nodes];
+            let mut coords = Vec::with_capacity(n_nodes);
+            let mut edofs = Vec::with_capacity(ndof_e);
+            let mut u_elem = Vec::with_capacity(ndof_e);
+            for &nid in conn {
+                coords.push(case.mesh.coord(nid));
+                for &dk in node_dofs {
+                    let dof = dof_layout.node_dof(nid, dk).ok_or_else(|| {
+                        domain_error(
+                            DOMAIN_FEM,
+                            DomainErrorCode::InvalidTopology,
+                            format!(
+                                "Custom ElementKernel '{kernel_id}' missing DOF ({nid:?}, {dk:?})"
+                            ),
+                        )
+                    })?;
+                    edofs.push(dof);
+                    u_elem.push(u[dof]);
+                }
+            }
+            let ctx = ElementEvalContext {
+                elem_id,
+                coords: &coords,
+                u_elem: &u_elem,
+                material: mat_model,
+                material_params: mat_params,
+                kernel_params: &block.kernel_params,
+            };
+            let out = kernel.evaluate(&ctx, need_tangent)?;
+            if need_tangent {
+                let ke = out.ke.as_ref().ok_or_else(|| {
+                    domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!("Custom ElementKernel '{kernel_id}' omitted tangent Ke when need_tangent=true"),
+                    )
+                })?;
+                if ke.len() != ndof_e * ndof_e || ke.iter().any(|v| !v.is_finite()) {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::NonFiniteValue,
+                        format!(
+                            "Custom ElementKernel '{kernel_id}' returned invalid Ke (len={}, expected {})",
+                            ke.len(),
+                            ndof_e * ndof_e
+                        ),
+                    ));
+                }
+                if require_sym && !out.is_symmetric {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Custom ElementKernel '{kernel_id}' returned unsymmetric tangent under symmetric storage"
+                        ),
+                    ));
+                }
+            }
+            if let Some(ref fi) = out.fe_int {
+                if fi.len() != ndof_e || fi.iter().any(|v| !v.is_finite()) {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Custom ElementKernel '{kernel_id}' returned invalid fe_int"),
+                    ));
+                }
+            }
+            if let Some(ref fe) = out.fe_ext {
+                if fe.len() != ndof_e || fe.iter().any(|v| !v.is_finite()) {
+                    return Err(domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Custom ElementKernel '{kernel_id}' returned invalid fe_ext"),
+                    ));
+                }
+            }
+            Ok((edofs, out))
+        };
+
+        let results: Vec<(Vec<usize>, crate::element_kernel::ElementEvalOutput)> =
+            if self.config.deterministic || block.num_elems() < 32 {
+                (0..block.num_elems())
+                    .map(eval_one)
+                    .collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..block.num_elems())
+                    .into_par_iter()
+                    .map(eval_one)
+                    .collect::<KernelResult<Vec<_>>>()?
+            };
+
+        let mut all_sym = true;
+        for (edofs, out) in results {
+            all_sym &= out.is_symmetric;
+            if let (Some(ref mut b), Some(ref ke)) = (builder.as_deref_mut(), out.ke) {
+                for r in 0..ndof_e {
+                    let gr = edofs[r];
+                    let row_off = r * ndof_e;
+                    for c in 0..ndof_e {
+                        let val = ke[row_off + c];
+                        if val != 0.0 {
+                            b.add_entry(gr, edofs[c], val);
+                        }
+                    }
+                }
+            }
+            if let (Some(ref mut fi_glob), Some(ref fi)) = (f_int.as_deref_mut(), out.fe_int) {
+                for (r, &gr) in edofs.iter().enumerate() {
+                    fi_glob[gr] += fi[r];
+                }
+            }
+            if let (Some(ref mut fe_glob), Some(ref fe)) = (f_ext.as_deref_mut(), out.fe_ext) {
+                for (r, &gr) in edofs.iter().enumerate() {
+                    fe_glob[gr] += fe[r];
+                }
+            }
+        }
+
+        let num_gp = block.num_elems() * gauss_points_per_cell(block.cell_type);
+        let recovery = if want_recovery {
+            let mut gauss_coords = Vec::with_capacity(block.num_elems());
+            for local_idx in 0..block.num_elems() {
+                let conn = &block.connectivity[local_idx * n_nodes..(local_idx + 1) * n_nodes];
+                let mut c = [0.0; 3];
+                for &nid in conn {
+                    let p = case.mesh.coord(nid);
+                    c[0] += p[0];
+                    c[1] += p[1];
+                    c[2] += p[2];
+                }
+                let inv = 1.0 / (n_nodes as f64);
+                gauss_coords.push([c[0] * inv, c[1] * inv, c[2] * inv]);
+            }
+            let external_elem_ids = block
+                .elem_ids
+                .iter()
+                .map(|&eid| case.mesh.external_ids.external_elem_id(eid))
+                .collect();
+            Some(BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id.unwrap_or(MaterialId(0)),
+                gauss_points_per_elem: 1,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains: vec![EngineeringStrain::ZERO; block.num_elems()],
+                stresses: vec![Stress::ZERO; block.num_elems()],
+            })
+        } else {
+            None
+        };
+        Ok(BlockEvalOutput {
+            is_symmetric: all_sym,
+            recovery,
+            trial_state: Some(BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars: 0,
+                data: Vec::new(),
+            }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_block_dispatch(
         &self,
         case: &CaseIR,
@@ -1539,6 +1894,21 @@ impl FemAssembler {
         f_ext: Option<&mut [f64]>,
         want_recovery: bool,
     ) -> KernelResult<BlockEvalOutput> {
+        if let Some(ref kernel_id) = block.kernel_id {
+            return self.eval_custom_kernel_block(
+                case,
+                block_index,
+                block,
+                kernel_id,
+                dof_layout,
+                u,
+                require_sym,
+                builder,
+                f_int,
+                f_ext,
+                want_recovery,
+            );
+        }
         let section_opt = case.properties.get(&block.property_id).map(|p| &p.section);
         if let Some(SectionSpec::Rod { .. }) = section_opt {
             return self.eval_rod_block(

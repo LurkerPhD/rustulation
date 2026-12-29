@@ -7,13 +7,14 @@
 //! MPM particle fields -> background grid / FEM nodes).
 
 use std::any::Any;
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use kernel::data_plane::{DType, DeviceKind, FieldBuffer, LocationTag};
 use kernel::state_bag::StateArtifact;
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use serde::{Deserialize, Serialize};
+
+use crate::spatial::KdTree3D;
 
 /// Error domain for cross-method field transfer operations.
 pub const DOMAIN_TRANSFER: &str = "kits.transfer";
@@ -115,14 +116,6 @@ fn transfer_err(code: impl Into<String>, msg: impl Into<String>) -> DiagnosticEr
     DiagnosticError::new(ErrorDomain::new(DOMAIN_TRANSFER).as_str(), code, msg)
 }
 
-#[inline]
-fn dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
 impl FieldTransferPlan {
     /// Builds a reusable sparse interpolation plan from `src_points` to `dst_points`.
     pub fn build(
@@ -175,55 +168,36 @@ impl FieldTransferPlan {
 
         let n_src = src_points.len();
         let n_dst = dst_points.len();
+        let tree = KdTree3D::build(src_points)?;
         let mut row_ptrs = Vec::with_capacity(n_dst + 1);
         row_ptrs.push(0);
         let mut src_indices = Vec::new();
         let mut weights = Vec::new();
         let mut max_nearest_d2 = 0.0_f64;
 
-        let mut scratch: Vec<(usize, f64)> = Vec::with_capacity(n_src);
-
         for &dp in dst_points {
             match method {
                 TransferMethod::Nearest => {
-                    let mut best_i = 0usize;
-                    let mut best_d2 = f64::INFINITY;
-                    for (si, &sp) in src_points.iter().enumerate() {
-                        let d2 = dist_sq(dp, sp);
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_i = si;
-                        }
-                    }
+                    let (best_i, best_d2) = tree.nearest(dp).expect("non-empty src_points");
                     max_nearest_d2 = max_nearest_d2.max(best_d2);
                     src_indices.push(best_i);
                     weights.push(1.0);
                 }
                 TransferMethod::InverseDistance { k, power } => {
                     let k_eff = k.min(n_src);
-                    scratch.clear();
-                    for (si, &sp) in src_points.iter().enumerate() {
-                        scratch.push((si, dist_sq(dp, sp)));
-                    }
-                    if k_eff < n_src {
-                        scratch.select_nth_unstable_by(k_eff - 1, |a, b| {
-                            a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal)
-                        });
-                        scratch.truncate(k_eff);
-                    }
-                    scratch.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-                    let nearest_d2 = scratch[0].1;
+                    let neighbors = tree.k_nearest(dp, k_eff);
+                    let nearest_d2 = neighbors[0].1;
                     max_nearest_d2 = max_nearest_d2.max(nearest_d2);
 
                     if nearest_d2 <= 1e-28 {
                         // Exact coincidence: reproduce source value identically.
-                        src_indices.push(scratch[0].0);
+                        src_indices.push(neighbors[0].0);
                         weights.push(1.0);
                     } else {
                         let half_p = 0.5 * power;
                         let mut w_sum = 0.0_f64;
                         let start = weights.len();
-                        for &(si, d2) in &scratch {
+                        for &(si, d2) in &neighbors {
                             let w = d2.powf(-half_p);
                             src_indices.push(si);
                             weights.push(w);
@@ -235,29 +209,17 @@ impl FieldTransferPlan {
                     }
                 }
                 TransferMethod::ShepardRadius { radius, power } => {
-                    let r2 = radius * radius;
-                    let mut best_i = 0usize;
-                    let mut best_d2 = f64::INFINITY;
-                    scratch.clear();
-                    for (si, &sp) in src_points.iter().enumerate() {
-                        let d2 = dist_sq(dp, sp);
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_i = si;
-                        }
-                        if d2 <= r2 {
-                            scratch.push((si, d2));
-                        }
-                    }
+                    let (best_i, best_d2) = tree.nearest(dp).expect("non-empty src_points");
                     max_nearest_d2 = max_nearest_d2.max(best_d2);
-                    if scratch.is_empty() || best_d2 <= 1e-28 {
+                    let neighbors = tree.within_radius(dp, radius);
+                    if neighbors.is_empty() || best_d2 <= 1e-28 {
                         src_indices.push(best_i);
                         weights.push(1.0);
                     } else {
                         let half_p = 0.5 * power;
                         let mut w_sum = 0.0_f64;
                         let start = weights.len();
-                        for &(si, d2) in &scratch {
+                        for &(si, d2) in &neighbors {
                             let w = d2.powf(-half_p);
                             src_indices.push(si);
                             weights.push(w);

@@ -10,3 +10,6 @@ Method-agnostic & physics-agnostic mathematics shared by FEM, FVM, FDM, MPM, and
 2. **FORBIDDEN**: any dependency on `l3-physics` (`continuum`, `plugin-materials`), `l4-methods` (`fem-ir`, `plugin-fem`, `plugin-fvm`, `plugin-mpm`, `control`), or `l5-apps`.
 3. **Zero `MeshIR` / `CaseIR` / `DofLayout` / `PhysicalSystem` / `ConstitutiveModel`** concepts.
 4. `plugin-solvers` MUST keep compiling cleanly with `--no-default-features` and stay Apache-2.0 clean.
+
+## Layer Hard Gate
+- Run before any commit touching L2: `python3 crates/l2-math/gate.py`

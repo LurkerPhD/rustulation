@@ -11,3 +11,6 @@ User-facing and AI-facing application surfaces built strictly atop L1–L4:
 2. `mcp/src/diagnosis.rs` failure probes MUST remain strictly read-only (0 snapshot mutation) and budget-bounded.
 3. `plugin-tui` depends ONLY on `kernel` (L1 telemetry events).
 4. `py-sdk/python/rustulation/` MUST maintain an acyclic import DAG (`_native` leaf ← `trace` ← `ops` ← `sol_*` ← `__init__`). Sibling modules import native symbols from `._native`, never from `.`.
+
+## Layer Hard Gate
+- Run before any commit touching L5: `python3 crates/l5-apps/gate.py`
