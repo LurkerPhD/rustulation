@@ -40,6 +40,6 @@ Rustulation is a white-box, 5-layer micro-operator numerical simulation framewor
    - `crates/l5-apps/py-sdk/python/rustulation/` maintains a strict cycle-free import DAG (`_native` leaf ← `trace` ← `ops` ← `sol_*` ← `__init__`).
 5. **Apache-2.0 & Hardware Neutrality**:
    - Core workspace stays Apache-2.0 clean and compiles with `--no-default-features` on `plugin-solvers`.
-6. **Git Hooks & Visualization Tooling**:
+6. **Git Hooks & Generated Outputs**:
    - Never bypass `.githooks/pre-commit` or `.githooks/pre-push` (`--no-verify` is forbidden).
-   - `archify` is visualization-only, never a commit gate. Never commit generated runtime outputs (`demos/out/*`, `.sqlite`, `.perfetto.json`, `.folded`, `*.visual-check.*`, `*.delivery.json`).
+   - Never commit generated runtime outputs (`demos/out/*`, `.sqlite`, `.perfetto.json`, `.folded`, `*.visual-check.*`, `*.delivery.json`).
