@@ -39,6 +39,7 @@ pub use mutation::{
     apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
     MutationDiffEntry, MutationPreview, MutationWarning, SnapshotDiff, WarningSeverity,
 };
+pub use plugin_io::{ProfileReport, ProfilerConfig, TraceProfilerPlugin};
 pub use preflight::{
     preflight_analyze, PreflightMemoryEstimate, PreflightModelSummary, PreflightReport,
     RecipeOption, ESTIMATE_STAGE_SYMBOLIC_GRAPH_HEURISTIC,

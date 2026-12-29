@@ -1156,3 +1156,63 @@ ENDDATA
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_solve_supports_adaptive_auto_solver_amg_and_opt_in_profiling() {
+    let dir = temp_dir("mcp_auto_profile");
+    let trace_path = dir.join("mcp_auto.trace.json");
+    let mut server = McpServer::new();
+
+    let (is_err, load) = tool_call(
+        &mut server,
+        1,
+        "load_deck",
+        json!({ "preset": "uniaxial_quad4", "nx": 8, "ny": 4 }),
+    );
+    assert!(!is_err, "load failed: {load}");
+    let sid = load["session_id"].as_str().unwrap().to_string();
+
+    // 1. Default solve (profile omitted -> no profile_report overhead)
+    let (is_err, ref_solve) = tool_call(&mut server, 2, "solve", json!({ "session_id": sid }));
+    assert!(!is_err, "ref solve failed: {ref_solve}");
+    assert!(ref_solve.get("profile_report").is_none());
+    let u_ref = ref_solve["max_displacement"].as_f64().unwrap();
+
+    // 2. Adaptive solver="auto" with opt-in profile=true + trace_path
+    let (is_err, auto_solve) = tool_call(
+        &mut server,
+        3,
+        "solve",
+        json!({
+            "session_id": sid,
+            "solver": "auto",
+            "profile": true,
+            "trace_path": trace_path.to_str().unwrap()
+        }),
+    );
+    assert!(!is_err, "auto solve failed: {auto_solve}");
+    let u_auto = auto_solve["max_displacement"].as_f64().unwrap();
+    assert!((u_auto - u_ref).abs() <= 1e-11 * (1.0 + u_ref.abs()));
+    assert!(auto_solve.get("auto_solver_plan").is_some());
+    assert!(auto_solve["profile_report"]["span_count"].as_u64().unwrap() >= 5);
+    assert!(trace_path.is_file());
+
+    // 3. Explicit PCG + AMG preconditioner through MCP
+    let (is_err, amg_solve) = tool_call(
+        &mut server,
+        4,
+        "solve",
+        json!({
+            "session_id": sid,
+            "solver": "pcg",
+            "precond": "amg",
+            "tol": 1e-11,
+            "max_iters": 500
+        }),
+    );
+    assert!(!is_err, "amg solve failed: {amg_solve}");
+    let u_amg = amg_solve["max_displacement"].as_f64().unwrap();
+    assert!((u_amg - u_ref).abs() <= 1e-9 * (1.0 + u_ref.abs()));
+
+    let _ = fs::remove_dir_all(&dir);
+}

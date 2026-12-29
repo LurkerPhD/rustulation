@@ -92,6 +92,35 @@ pub struct EvaluationRecord {
     pub report_json: String,
 }
 
+/// Hardware-specific solver telemetry row used by `solver.auto` for self-calibration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolverBenchmarkRecord {
+    pub id: i64,
+    pub timestamp: String,
+    pub matrix_class: String,
+    pub dim: usize,
+    pub nnz: usize,
+    pub graph_dim: f64,
+    pub diag_spread: f64,
+    pub solver_id: String,
+    pub precond_id: Option<String>,
+    pub wall_ms: f64,
+    pub peak_rss_kb: Option<u64>,
+    pub iterations: Option<usize>,
+    pub backward_error: Option<f64>,
+    pub succeeded: bool,
+}
+
+/// Data-driven local hardware solver recommendation derived from historical SQLite runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolverCalibrationRecommendation {
+    pub solver_id: String,
+    pub precond_id: Option<String>,
+    pub sample_count: usize,
+    pub success_rate: f64,
+    pub avg_wall_ms: f64,
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -155,6 +184,26 @@ CREATE TABLE IF NOT EXISTS evaluations (
     max_rel_err REAL,
     report_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS solver_benchmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    matrix_class TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    nnz INTEGER NOT NULL,
+    graph_dim REAL NOT NULL,
+    diag_spread REAL NOT NULL,
+    solver_id TEXT NOT NULL,
+    precond_id TEXT,
+    wall_ms REAL NOT NULL,
+    peak_rss_kb INTEGER,
+    iterations INTEGER,
+    backward_error REAL,
+    succeeded INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_solver_benchmarks_lookup
+    ON solver_benchmarks(matrix_class, dim, succeeded);
 
 CREATE INDEX IF NOT EXISTS idx_interactions_session_seq ON interactions(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_interactions_session_kind ON interactions(session_id, kind);
@@ -805,6 +854,97 @@ impl SqliteSessionStore {
         }
     }
 
+    /// Records a solver benchmark telemetry row for local hardware self-calibration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_solver_benchmark(
+        &self,
+        matrix_class: &str,
+        dim: usize,
+        nnz: usize,
+        graph_dim: f64,
+        diag_spread: f64,
+        solver_id: &str,
+        precond_id: Option<&str>,
+        wall_ms: f64,
+        peak_rss_kb: Option<u64>,
+        iterations: Option<usize>,
+        backward_error: Option<f64>,
+        succeeded: bool,
+    ) -> KernelResult<i64> {
+        let conn = self.lock_conn()?;
+        let ts = now_rfc3339_utc();
+        conn.execute(
+            "INSERT INTO solver_benchmarks (
+                timestamp, matrix_class, dim, nnz, graph_dim, diag_spread,
+                solver_id, precond_id, wall_ms, peak_rss_kb, iterations, backward_error, succeeded
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                ts,
+                matrix_class,
+                dim as i64,
+                nnz as i64,
+                graph_dim,
+                diag_spread,
+                solver_id,
+                precond_id,
+                wall_ms,
+                peak_rss_kb.map(|v| v as i64),
+                iterations.map(|v| v as i64),
+                backward_error,
+                if succeeded { 1i64 } else { 0i64 },
+            ],
+        )
+        .map_err(|e| sqlite_err(format!("Failed to record solver benchmark: {e}")))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Queries recorded solver telemetry within a similar scale band `[dim/4, dim*4]` and same
+    /// `matrix_class`, returning the fastest reliable (`success_rate >= 0.8`) backend on this host.
+    pub fn recommend_calibrated_solver(
+        &self,
+        matrix_class: &str,
+        dim: usize,
+        graph_dim: f64,
+    ) -> KernelResult<Option<SolverCalibrationRecommendation>> {
+        let conn = self.lock_conn()?;
+        let dim_lo = (dim / 4).max(1) as i64;
+        let dim_hi = dim.saturating_mul(4).max(16) as i64;
+        let g_lo = graph_dim - 0.8;
+        let g_hi = graph_dim + 0.8;
+        let mut stmt = conn
+            .prepare(
+                "SELECT solver_id, precond_id,
+                        COUNT(*) AS total_cnt,
+                        SUM(succeeded) AS ok_cnt,
+                        AVG(CASE WHEN succeeded = 1 THEN wall_ms END) AS avg_ok_ms
+                 FROM solver_benchmarks
+                 WHERE matrix_class = ?1
+                   AND dim BETWEEN ?2 AND ?3
+                   AND graph_dim BETWEEN ?4 AND ?5
+                 GROUP BY solver_id, precond_id
+                 HAVING ok_cnt > 0 AND (CAST(ok_cnt AS REAL) / CAST(total_cnt AS REAL)) >= 0.8
+                 ORDER BY avg_ok_ms ASC
+                 LIMIT 1",
+            )
+            .map_err(|e| sqlite_err(format!("Failed to prepare calibration query: {e}")))?;
+        let row = stmt
+            .query_row(params![matrix_class, dim_lo, dim_hi, g_lo, g_hi], |r| {
+                let total_cnt: i64 = r.get(2)?;
+                let ok_cnt: i64 = r.get(3)?;
+                let avg_ms: f64 = r.get(4)?;
+                Ok(SolverCalibrationRecommendation {
+                    solver_id: r.get(0)?,
+                    precond_id: r.get(1)?,
+                    sample_count: total_cnt as usize,
+                    success_rate: ok_cnt as f64 / total_cnt.max(1) as f64,
+                    avg_wall_ms: avg_ms,
+                })
+            })
+            .optional()
+            .map_err(|e| sqlite_err(format!("Failed to query solver calibration: {e}")))?;
+        Ok(row)
+    }
+
     /// Runs a passive WAL checkpoint to flush WAL frames into the main database file.
     pub fn flush(&self) -> KernelResult<()> {
         let conn = self.lock_conn()?;
@@ -1264,5 +1404,89 @@ mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("db-wal"));
         let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn solver_benchmarks_calibrate_fastest_reliable_backend() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        // Record slower direct runs and faster PCG+AMG runs on 100k 3D SPD class.
+        for ms in [1200.0, 1100.0] {
+            store
+                .record_solver_benchmark(
+                    "symmetric_positive_candidate",
+                    100_000,
+                    2_500_000,
+                    2.9,
+                    1e3,
+                    "solver.faer_llt",
+                    None,
+                    ms,
+                    Some(2_000_000),
+                    None,
+                    Some(1e-15),
+                    true,
+                )
+                .unwrap();
+        }
+        for ms in [320.0, 340.0] {
+            store
+                .record_solver_benchmark(
+                    "symmetric_positive_candidate",
+                    120_000,
+                    3_000_000,
+                    3.0,
+                    1e3,
+                    "solver.pcg",
+                    Some("precond.amg"),
+                    ms,
+                    Some(400_000),
+                    Some(18),
+                    Some(1e-11),
+                    true,
+                )
+                .unwrap();
+        }
+        // Unreliable fast backend (only 50% success rate) must be ignored!
+        store
+            .record_solver_benchmark(
+                "symmetric_positive_candidate",
+                110_000,
+                2_800_000,
+                2.95,
+                1e3,
+                "solver.pcg",
+                Some("precond.jacobi"),
+                50.0,
+                Some(200_000),
+                Some(2000),
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .record_solver_benchmark(
+                "symmetric_positive_candidate",
+                110_000,
+                2_800_000,
+                2.95,
+                1e3,
+                "solver.pcg",
+                Some("precond.jacobi"),
+                60.0,
+                Some(200_000),
+                Some(20),
+                Some(1e-10),
+                true,
+            )
+            .unwrap();
+
+        let rec = store
+            .recommend_calibrated_solver("symmetric_positive_candidate", 110_000, 3.0)
+            .unwrap()
+            .expect("should return calibrated recommendation");
+        assert_eq!(rec.solver_id, "solver.pcg");
+        assert_eq!(rec.precond_id.as_deref(), Some("precond.amg"));
+        assert_eq!(rec.sample_count, 2);
+        assert!((rec.success_rate - 1.0).abs() < 1e-12);
     }
 }

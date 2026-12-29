@@ -36,7 +36,8 @@ pub use profiler::{
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     EvaluationRecord, EventRecord, InteractionRecord, MutationRecord, SessionRecord,
-    SnapshotRecord, SqliteEventSink, SqliteSessionStore, IO_SQLITE_STORE_ID,
+    SnapshotRecord, SolverBenchmarkRecord, SolverCalibrationRecommendation, SqliteEventSink,
+    SqliteSessionStore, IO_SQLITE_STORE_ID,
 };
 pub use vtu::{
     decode_vtk_binary_uncompressed, decode_vtk_binary_zlib, decode_vtk_f64_array,

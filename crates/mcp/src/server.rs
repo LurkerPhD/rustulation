@@ -10,11 +10,13 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use control::{
-    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlSession,
-    FreqResponseSubcaseResult, GoldenTarget, LinearSolverChoice, ModelMutation, PrecondChoice,
-    Sol101RunResult, Sol103Config, Sol103RunResult, Sol105Config, Sol105RunResult, Sol106Config,
-    Sol106RunResult, Sol108Config, Sol108RunResult, Sol109Config, Sol109RunResult, Sol111Config,
-    Sol111RunResult, Sol112Config, Sol112RunResult, SubcaseSolveConfig, TransientSubcaseResult,
+    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlSession, ExecutionTier,
+    FreqResponseSubcaseResult, GoldenTarget, LinearSolverChoice, ModelMutation, PortableExecutor,
+    PrecondChoice, Sol101ResultArtifact, Sol101RunResult, Sol103Config, Sol103RunResult,
+    Sol105Config, Sol105RunResult, Sol106Config, Sol106RunResult, Sol108Config, Sol108RunResult,
+    Sol109Config, Sol109RunResult, Sol111Config, Sol111RunResult, Sol112Config, Sol112RunResult,
+    SolverPlanArtifact, StateBag, SubcaseSolveConfig, TraceProfilerPlugin, TransientSubcaseResult,
+    WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, ImportReport};
 use kernel::session::{Budget, CancellationToken, SnapshotId};
@@ -476,9 +478,14 @@ impl McpServer {
     }
 
     // ------------------------------------------------------------------------
-    // Tool 4: solve (SOL 101 / 103 / 105 / 106 / 108 / 111)
+    // Tool 4: solve (SOL 101 / 103 / 105 / 106 / 108 / 111 / 109 / 112 + solver="auto" + opt-in profile)
     // ------------------------------------------------------------------------
     fn tool_solve(&mut self, args: &Map<String, Value>) -> KernelResult<Value> {
+        let enable_profile = optional_bool(args, "profile")?.unwrap_or(false);
+        let trace_path = optional_str(args, "trace_path")?.map(str::to_string);
+        let profiler = enable_profile.then(TraceProfilerPlugin::with_defaults);
+        let _prof_guard = profiler.as_ref().map(|p| p.activate());
+
         let (sid, session) = self.get_session_mut(args)?;
         let sol_type = match args.get("sol").filter(|v| !v.is_null()) {
             Some(v) => parse_solution_type(v)?,
@@ -487,7 +494,158 @@ impl McpServer {
         let subcases = optional_u32_vec(args, "subcases")?;
         let cancel = CancellationToken::with_budget(session.budget());
 
-        match sol_type {
+        let is_auto_solver = args
+            .get("solver")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "auto" | "solver.auto"));
+
+        let mut out = match sol_type {
+            SolutionType::Static101 if is_auto_solver => {
+                let prefer_iter = optional_bool(args, "prefer_iterative")?.unwrap_or(false);
+                let det = optional_bool(args, "deterministic")?.unwrap_or(false);
+                let tol = optional_f64(args, "tol")?.unwrap_or(1e-10);
+                let max_iters = optional_usize(args, "max_iters")?.unwrap_or(2000);
+                let allow_ooc = optional_bool(args, "allow_ooc")?.unwrap_or(false);
+                let auto_spec = WorkflowSpec {
+                    schema_version: "1.0".to_string(),
+                    name: "mcp_sol101_auto".to_string(),
+                    tier: ExecutionTier::Portable,
+                    budget: session.budget().clone(),
+                    nodes: vec![
+                        WorkflowNode::new(
+                            "for_each_subcase",
+                            WorkflowNodeKind::ForEachSubcase {
+                                subcases: subcases.clone(),
+                                selection: "static".to_string(),
+                                body: vec![
+                                    WorkflowNode::new(
+                                        "assemble",
+                                        WorkflowNodeKind::OpInvocation {
+                                            op_id: "fem.assemble_linear".to_string(),
+                                            inputs: BTreeMap::new(),
+                                            outputs: BTreeMap::from([(
+                                                "physical".to_string(),
+                                                "sol.physical".to_string(),
+                                            )]),
+                                            params: json!({}),
+                                        },
+                                    ),
+                                    WorkflowNode::new(
+                                        "pass_apply",
+                                        WorkflowNodeKind::OpInvocation {
+                                            op_id: "pass.apply".to_string(),
+                                            inputs: BTreeMap::from([(
+                                                "physical".to_string(),
+                                                "sol.physical".to_string(),
+                                            )]),
+                                            outputs: BTreeMap::from([(
+                                                "algebraic".to_string(),
+                                                "sol.algebraic".to_string(),
+                                            )]),
+                                            params: json!({ "pass": "elimination" }),
+                                        },
+                                    )
+                                    .depends_on("assemble"),
+                                    WorkflowNode::new(
+                                        "auto_solve",
+                                        WorkflowNodeKind::OpInvocation {
+                                            op_id: "solver.auto".to_string(),
+                                            inputs: BTreeMap::from([
+                                                ("physical".to_string(), "sol.physical".to_string()),
+                                                ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                            ]),
+                                            outputs: BTreeMap::from([
+                                                ("plan".to_string(), "solver.plan".to_string()),
+                                                ("solution".to_string(), "sol.solution".to_string()),
+                                            ]),
+                                            params: json!({
+                                                "tol": tol,
+                                                "max_iters": max_iters,
+                                                "deterministic": det,
+                                                "prefer_iterative": prefer_iter,
+                                                "allow_ooc": allow_ooc,
+                                            }),
+                                        },
+                                    )
+                                    .depends_on("pass_apply"),
+                                    WorkflowNode::new(
+                                        "pass_recover",
+                                        WorkflowNodeKind::OpInvocation {
+                                            op_id: "pass.recover".to_string(),
+                                            inputs: BTreeMap::from([
+                                                ("physical".to_string(), "sol.physical".to_string()),
+                                                ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                                ("solution".to_string(), "sol.solution".to_string()),
+                                            ]),
+                                            outputs: BTreeMap::from([(
+                                                "displacement".to_string(),
+                                                "sol.displacement".to_string(),
+                                            )]),
+                                            params: json!({ "mode": "displacement" }),
+                                        },
+                                    )
+                                    .depends_on("auto_solve"),
+                                    WorkflowNode::new(
+                                        "recover_fields",
+                                        WorkflowNodeKind::OpInvocation {
+                                            op_id: "fem.recover_fields".to_string(),
+                                            inputs: BTreeMap::from([
+                                                ("physical".to_string(), "sol.physical".to_string()),
+                                                ("algebraic".to_string(), "sol.algebraic".to_string()),
+                                                ("displacement".to_string(), "sol.displacement".to_string()),
+                                            ]),
+                                            outputs: BTreeMap::from([(
+                                                "subcase_result".to_string(),
+                                                "sol.subcase_result".to_string(),
+                                            )]),
+                                            params: json!({}),
+                                        },
+                                    )
+                                    .depends_on("pass_recover"),
+                                ],
+                            },
+                        ),
+                        WorkflowNode::new(
+                            "commit",
+                            WorkflowNodeKind::OpInvocation {
+                                op_id: "control.commit_attempt".to_string(),
+                                inputs: BTreeMap::new(),
+                                outputs: BTreeMap::from([(
+                                    "result".to_string(),
+                                    SLOT_SOL101_RESULT.to_string(),
+                                )]),
+                                params: json!({ "sol_type": "sol_101" }),
+                            },
+                        )
+                        .depends_on("for_each_subcase"),
+                    ],
+                    metadata: BTreeMap::new(),
+                };
+                let executor = PortableExecutor::new();
+                let wf_rep = executor.execute_on_session_with_state(
+                    session,
+                    &auto_spec,
+                    StateBag::new(),
+                    None,
+                    Some(&cancel),
+                )?;
+                let res = wf_rep
+                    .state_bag
+                    .get::<Sol101ResultArtifact>(SLOT_SOL101_RESULT)
+                    .ok_or_else(|| mcp_error("SOLVE_FAILED", "Auto SOL 101 did not commit result"))?
+                    .0
+                    .clone();
+                let mut summary = summarize_sol101_result(&sid, session.current_snapshot_id(), &res);
+                if let Some(plan) = wf_rep.state_bag.get::<SolverPlanArtifact>("solver.plan") {
+                    if let Some(obj) = summary.as_object_mut() {
+                        obj.insert(
+                            "auto_solver_plan".to_string(),
+                            serde_json::to_value(&plan.0).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                summary
+            }
             SolutionType::Static101 => {
                 let overrides = build_sol101_override_configs(session, args, subcases.as_deref())?;
                 let res = session.solve_sol101_with_configs(
@@ -495,17 +653,17 @@ impl McpServer {
                     overrides.as_ref(),
                     Some(&cancel),
                 )?;
-                Ok(summarize_sol101_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol101_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::NormalModes103 => {
                 let cfg = build_sol103_config(args)?;
                 let res = session.solve_sol103(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol103_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol103_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::LinearBuckling105 => {
                 let cfg = build_sol105_config(args)?;
                 let res = session.solve_sol105(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol105_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol105_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::NonlinearStatic106 => {
                 let mut cfg = build_sol106_config(args)?;
@@ -520,29 +678,44 @@ impl McpServer {
                     config.subcase_id = Some(*id);
                 }
                 let res = session.solve_sol106(cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol106_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol106_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::DirectFreqResponse108 => {
                 let cfg = build_sol108_config(args)?;
                 let res = session.solve_sol108(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol108_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol108_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::ModalFreqResponse111 => {
                 let cfg = build_sol111_config(args)?;
                 let res = session.solve_sol111(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol111_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol111_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::DirectTransient109 => {
                 let cfg = build_sol109_config(args)?;
                 let res = session.solve_sol109(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol109_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol109_result(&sid, session.current_snapshot_id(), &res)
             }
             SolutionType::ModalTransient112 => {
                 let cfg = build_sol112_config(args)?;
                 let res = session.solve_sol112(subcases.as_deref(), cfg.as_ref(), Some(&cancel))?;
-                Ok(summarize_sol112_result(&sid, session.current_snapshot_id(), &res))
+                summarize_sol112_result(&sid, session.current_snapshot_id(), &res)
+            }
+        };
+
+        drop(_prof_guard);
+        if let Some(prof) = profiler {
+            if let Some(path) = &trace_path {
+                prof.write_chrome_trace(path)?;
+            }
+            let rep = prof.report();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "profile_report".to_string(),
+                    serde_json::to_value(&rep).unwrap_or(Value::Null),
+                );
             }
         }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------
@@ -2481,18 +2654,33 @@ fn solve_tool_definition() -> Value {
         "solver".to_string(),
         json!({
             "oneOf": [
-                { "type": "string", "enum": ["faer_llt", "faer_lu", "pcg", "minres", "gmres"] },
+                { "type": "string", "enum": ["auto", "faer_llt", "faer_lu", "pcg", "minres", "gmres"] },
                 { "type": "object" }
             ],
-            "description": "Linear solver choice (SOL 101: faer_llt/faer_lu/pcg/minres/gmres; SOL 106: faer_lu/faer_llt)."
+            "description": "Linear solver choice (SOL 101: auto/faer_llt/faer_lu/pcg/minres/gmres; SOL 106: faer_lu/faer_llt)."
         }),
     );
     props.insert(
         "precond".to_string(),
         json!({
             "type": "string",
-            "enum": ["identity", "jacobi", "ic0", "ilu0"],
+            "enum": ["identity", "jacobi", "ic0", "ilu0", "amg"],
             "description": "Preconditioner for iterative Krylov solvers (pcg/minres/gmres)."
+        }),
+    );
+    props.insert(
+        "profile".to_string(),
+        json!({
+            "type": "boolean",
+            "default": false,
+            "description": "Opt-in self-profiling for this solve call; returns profile_report with top hotspots and RSS."
+        }),
+    );
+    props.insert(
+        "trace_path".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional Chrome Trace / Perfetto JSON path written when profile=true."
         }),
     );
     props.insert(
