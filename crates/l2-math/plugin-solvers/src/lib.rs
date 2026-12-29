@@ -92,11 +92,13 @@ pub use ops::{
     MathSolverSelectOperator, MathSolverSolveOperator, MathTransferMapFieldOperator,
 };
 pub use optim::{
-    lbfgsb_optimizer_descriptor, mma_optimizer_descriptor, projected_gradient_norm, LbfgsbConfig,
-    LbfgsbOptimizer, MmaConfig, MmaOptimizer, MmaResult, MmaResultArtifact, MmaRunResult,
-    MmaStateArtifact, MmaStepInput, MmaStepInputArtifact, OptimIterRecord, OptimObjective,
-    OptimProblemArtifact, OptimResult, OptimResultArtifact, DOMAIN_OPTIM, OPTIM_LBFGSB_ID,
-    OPTIM_MMA_ID, OPTIM_SLOT,
+    lbfgsb_optimizer_descriptor, mma_optimizer_descriptor, nelder_mead_optimizer_descriptor,
+    powell_optimizer_descriptor, projected_gradient_norm, DerivativeFreeIterRecord,
+    DerivativeFreeResult, LbfgsbConfig, LbfgsbOptimizer, MmaConfig, MmaOptimizer, MmaResult,
+    MmaResultArtifact, MmaRunResult, MmaStateArtifact, MmaStepInput, MmaStepInputArtifact,
+    NelderMeadConfig, NelderMeadOptimizer, OptimIterRecord, OptimObjective, OptimProblemArtifact,
+    OptimResult, OptimResultArtifact, PowellConfig, PowellOptimizer, ScalarObjective, DOMAIN_OPTIM,
+    OPTIM_LBFGSB_ID, OPTIM_MMA_ID, OPTIM_NELDER_MEAD_ID, OPTIM_POWELL_ID, OPTIM_SLOT,
 };
 pub use selector::{
     auto_solve_csc, select_solver_for_matrix, select_solver_plan, solver_auto_descriptor,
@@ -105,8 +107,9 @@ pub use selector::{
     SOLVER_SELECT_ID,
 };
 pub use vulkan_gpu::{
-    probe_vulkan_gpus, vulkan_pcg_descriptor, VulkanDeviceInfo, VulkanGpuSolveReport,
-    VulkanPcgSolver, SOLVER_VULKAN_PCG_ID,
+    chebyshev_poly_coeffs, probe_vulkan_gpus, vulkan_pcg_descriptor, GpuPrecisionMode,
+    GpuPrecondKind, VulkanDeviceInfo, VulkanGpuSolveReport, VulkanPcgConfig, VulkanPcgSolver,
+    SOLVER_VULKAN_PCG_ID,
 };
 pub use spc::{
     elimination_mpc_descriptor, spc_elimination_descriptor, EliminationConstraintPass,
@@ -190,6 +193,8 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         solver_auto_descriptor(),
         lbfgsb_optimizer_descriptor(),
         mma_optimizer_descriptor(),
+        nelder_mead_optimizer_descriptor(),
+        powell_optimizer_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]
@@ -337,6 +342,9 @@ mod tests {
         assert_send_sync::<IncrementalNonlinearDriver>();
         assert_send_sync::<LbfgsbOptimizer>();
         assert_send_sync::<MmaOptimizer>();
+        assert_send_sync::<NelderMeadOptimizer>();
+        assert_send_sync::<PowellOptimizer>();
+        assert_send_sync::<VulkanPcgSolver>();
         assert_send_sync::<MathOptimLbfgsbOperator>();
         assert_send_sync::<MathOptimMmaOperator>();
 

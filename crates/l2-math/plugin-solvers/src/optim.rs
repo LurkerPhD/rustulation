@@ -5,6 +5,10 @@
 //! - **MMA** (`optim.mma`): Svanberg (1987) Method of Moving Asymptotes for nonlinear
 //!   inequality-constrained optimization with box bounds, moving asymptotes, move limits,
 //!   strictly convex separable subproblems, and dual L-BFGS-B + Newton polish.
+//! - **Nelder-Mead Simplex** (`optim.nelder_mead`): Adaptive simplex derivative-free
+//!   optimizer with box-bound projection for low-dimensional black-box calibration.
+//! - **Powell Conjugate Direction** (`optim.powell`): Modified Powell's direction-set
+//!   derivative-free optimizer with bounded Brent 1D line search.
 //!
 //! Strictly L2-pure: zero physics, constitutive, or mesh concepts, and compiles cleanly
 //! under `--no-default-features`.
@@ -32,6 +36,12 @@ pub const OPTIM_LBFGSB_ID: &str = "optim.lbfgsb";
 
 /// Canonical plugin & micro-operator ID for Svanberg's Method of Moving Asymptotes (MMA).
 pub const OPTIM_MMA_ID: &str = "optim.mma";
+
+/// Canonical plugin ID for derivative-free Nelder-Mead Simplex optimization.
+pub const OPTIM_NELDER_MEAD_ID: &str = "optim.nelder_mead";
+
+/// Canonical plugin ID for derivative-free Powell Conjugate Direction optimization.
+pub const OPTIM_POWELL_ID: &str = "optim.powell";
 
 fn optim_err(code: impl Into<String>, msg: impl Into<String>) -> DiagnosticError {
     DiagnosticError::new(ErrorDomain::new(DOMAIN_OPTIM).as_str(), code, msg)
@@ -99,6 +109,67 @@ pub fn mma_optimizer_descriptor() -> PluginDescriptor {
         "optim.mma_state".to_string(),
         "optim.mma_result".to_string(),
     ]);
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Session;
+    desc
+}
+
+/// Static `PluginDescriptor` for `optim.nelder_mead`.
+pub fn nelder_mead_optimizer_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        OPTIM_NELDER_MEAD_ID,
+        OPTIM_SLOT,
+        env!("CARGO_PKG_VERSION"),
+        "Derivative-free Nelder-Mead Simplex optimizer with Gao-Han adaptive coefficients and box-bound projection",
+    );
+    desc.protocol_version = KERNEL_PROTOCOL_VERSION;
+    desc.param_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "max_iters": { "type": "integer", "minimum": 1, "default": 2000 },
+            "max_evals": { "type": "integer", "minimum": 1, "default": 10000 },
+            "x_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-8 },
+            "f_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-10 },
+            "initial_step": { "type": "number", "exclusiveMinimum": 0.0, "default": 0.05 },
+            "adaptive": { "type": "boolean", "default": true }
+        },
+        "additionalProperties": false
+    });
+    desc.provides = vec![OPTIM_SLOT.to_string(), OPTIM_NELDER_MEAD_ID.to_string()];
+    desc.deterministic = true;
+    desc.read_slots = BTreeSet::from(["optim.problem".to_string()]);
+    desc.write_slots = BTreeSet::from(["optim.result".to_string()]);
+    desc.comm_side_effects = CommSideEffect::None;
+    desc.thread_safety = ThreadSafety::SendSync;
+    desc.lifecycle = PluginLifecycle::Session;
+    desc
+}
+
+/// Static `PluginDescriptor` for `optim.powell`.
+pub fn powell_optimizer_descriptor() -> PluginDescriptor {
+    let mut desc = PluginDescriptor::new(
+        OPTIM_POWELL_ID,
+        OPTIM_SLOT,
+        env!("CARGO_PKG_VERSION"),
+        "Derivative-free Powell Conjugate Direction optimizer with bounded Brent 1D line search",
+    );
+    desc.protocol_version = KERNEL_PROTOCOL_VERSION;
+    desc.param_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "max_iters": { "type": "integer", "minimum": 1, "default": 500 },
+            "max_evals": { "type": "integer", "minimum": 1, "default": 20000 },
+            "x_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-8 },
+            "f_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-10 },
+            "line_tol": { "type": "number", "exclusiveMinimum": 0.0, "default": 1e-9 }
+        },
+        "additionalProperties": false
+    });
+    desc.provides = vec![OPTIM_SLOT.to_string(), OPTIM_POWELL_ID.to_string()];
+    desc.deterministic = true;
+    desc.read_slots = BTreeSet::from(["optim.problem".to_string()]);
+    desc.write_slots = BTreeSet::from(["optim.result".to_string()]);
     desc.comm_side_effects = CommSideEffect::None;
     desc.thread_safety = ThreadSafety::SendSync;
     desc.lifecycle = PluginLifecycle::Session;
@@ -2291,6 +2362,1098 @@ fn compute_outer_kkt_norm(input: &MmaStepInput, lambda: &[f64]) -> f64 {
     kkt
 }
 
+/// Pure-L2 derivative-free scalar objective callback `x -> f(x)`.
+pub trait ScalarObjective: Send + Sync {
+    /// Evaluates the scalar objective value `f(x)` at `x`.
+    fn eval(&self, x: &[f64]) -> KernelResult<f64>;
+}
+
+/// Per-iteration telemetry snapshot emitted by derivative-free optimizers
+/// ([`NelderMeadOptimizer`] and [`PowellOptimizer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DerivativeFreeIterRecord {
+    /// Outer iteration / cycle index.
+    pub iter: usize,
+    /// Best objective value found at this iteration.
+    pub f_best: f64,
+    /// Simplex vertex diameter or outer step infinity norm.
+    pub x_spread: f64,
+    /// Objective value spread or cycle decrease.
+    pub f_spread: f64,
+}
+
+/// Result returned by [`NelderMeadOptimizer::minimize`] and [`PowellOptimizer::minimize`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DerivativeFreeResult {
+    /// Best feasible design vector `x*`.
+    pub x: Vec<f64>,
+    /// Final objective value `f(x*)`.
+    pub f_val: f64,
+    /// Completed outer iterations / cycles.
+    pub iterations: usize,
+    /// Total scalar objective evaluations performed.
+    pub func_evals: usize,
+    /// Whether convergence tolerances (`x_tol` and `f_tol`) were satisfied.
+    pub converged: bool,
+    /// Final simplex diameter or outer step infinity norm.
+    pub x_spread: f64,
+    /// Final objective spread or cycle decrease.
+    pub f_spread: f64,
+    /// Optional per-iteration convergence history.
+    pub history: Vec<DerivativeFreeIterRecord>,
+}
+
+fn validate_box_inputs(x0: &[f64], lower: &[f64], upper: &[f64]) -> KernelResult<Vec<f64>> {
+    let n = x0.len();
+    if n == 0 {
+        return Err(optim_err(
+            ErrorCode::INVALID_ARGUMENT,
+            "Optimizer requires dimension n >= 1",
+        ));
+    }
+    if lower.len() != n || upper.len() != n {
+        return Err(optim_err(
+            ErrorCode::INVALID_ARGUMENT,
+            format!(
+                "Box-bound dimension mismatch: x0={}, lower={}, upper={}",
+                n,
+                lower.len(),
+                upper.len()
+            ),
+        ));
+    }
+    let mut x_proj = Vec::with_capacity(n);
+    for i in 0..n {
+        if !x0[i].is_finite() || lower[i].is_nan() || upper[i].is_nan() {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Non-finite or NaN initial point/bound at index {i}"),
+            ));
+        }
+        if lower[i] > upper[i] {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!(
+                    "Lower bound exceeds upper bound at index {i}: {} > {}",
+                    lower[i], upper[i]
+                ),
+            ));
+        }
+        x_proj.push(x0[i].clamp(lower[i], upper[i]));
+    }
+    Ok(x_proj)
+}
+
+#[inline]
+fn project_box_inplace(x: &mut [f64], lower: &[f64], upper: &[f64]) {
+    for i in 0..x.len() {
+        x[i] = x[i].clamp(lower[i], upper[i]);
+    }
+}
+
+// ============================================================================
+// Nelder-Mead Simplex Optimizer (Box-Constrained, Gao-Han Adaptive)
+// ============================================================================
+
+/// Configuration for [`NelderMeadOptimizer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NelderMeadConfig {
+    /// Maximum simplex iterations. Default: `2000`.
+    pub max_iters: usize,
+    /// Maximum scalar objective evaluations. Default: `10_000`.
+    pub max_evals: usize,
+    /// Convergence tolerance on simplex vertex diameter `max_i ||v_i - v_0||_inf`. Default: `1e-8`.
+    pub x_tol: f64,
+    /// Convergence tolerance on simplex objective spread `|f_worst - f_best|`. Default: `1e-10`.
+    pub f_tol: f64,
+    /// Relative/absolute initial simplex edge length scale. Default: `0.05`.
+    pub initial_step: f64,
+    /// Reflection coefficient `alpha > 0`. Default: `1.0`.
+    pub alpha: f64,
+    /// Expansion coefficient `gamma > 1`. Default: `2.0`.
+    pub gamma: f64,
+    /// Contraction coefficient `0 < rho < 1`. Default: `0.5`.
+    pub rho: f64,
+    /// Shrink coefficient `0 < sigma < 1`. Default: `0.5`.
+    pub sigma: f64,
+    /// Enable Gao & Han (2012) dimension-adaptive coefficients for `n_free > 2`. Default: `true`.
+    pub adaptive: bool,
+    /// Whether to record per-iteration history. Default: `true`.
+    pub record_history: bool,
+}
+
+impl Default for NelderMeadConfig {
+    fn default() -> Self {
+        Self {
+            max_iters: 2000,
+            max_evals: 10_000,
+            x_tol: 1e-8,
+            f_tol: 1e-10,
+            initial_step: 0.05,
+            alpha: 1.0,
+            gamma: 2.0,
+            rho: 0.5,
+            sigma: 0.5,
+            adaptive: true,
+            record_history: true,
+        }
+    }
+}
+
+impl NelderMeadConfig {
+    /// Validates Nelder-Mead configuration invariants.
+    pub fn validate(&self) -> KernelResult<()> {
+        if self.max_iters == 0 || self.max_evals == 0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                "Nelder-Mead max_iters and max_evals must be >= 1",
+            ));
+        }
+        if !self.x_tol.is_finite() || self.x_tol <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead x_tol must be finite and > 0, got {}", self.x_tol),
+            ));
+        }
+        if !self.f_tol.is_finite() || self.f_tol <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead f_tol must be finite and > 0, got {}", self.f_tol),
+            ));
+        }
+        if !self.initial_step.is_finite() || self.initial_step <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!(
+                    "Nelder-Mead initial_step must be finite and > 0, got {}",
+                    self.initial_step
+                ),
+            ));
+        }
+        if !self.alpha.is_finite() || self.alpha <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead alpha must be > 0, got {}", self.alpha),
+            ));
+        }
+        if !self.gamma.is_finite() || self.gamma <= 1.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead gamma must be > 1, got {}", self.gamma),
+            ));
+        }
+        if !self.rho.is_finite() || !(0.0 < self.rho && self.rho < 1.0) {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead rho must be in (0, 1), got {}", self.rho),
+            ));
+        }
+        if !self.sigma.is_finite() || !(0.0 < self.sigma && self.sigma < 1.0) {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Nelder-Mead sigma must be in (0, 1), got {}", self.sigma),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Derivative-free Nelder-Mead Simplex optimizer (`optim.nelder_mead`) with box-bound projection.
+#[derive(Debug, Clone)]
+pub struct NelderMeadOptimizer {
+    config: NelderMeadConfig,
+}
+
+impl Default for NelderMeadOptimizer {
+    fn default() -> Self {
+        Self {
+            config: NelderMeadConfig::default(),
+        }
+    }
+}
+
+impl NelderMeadOptimizer {
+    /// Creates a validated [`NelderMeadOptimizer`].
+    pub fn new(config: NelderMeadConfig) -> KernelResult<Self> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &NelderMeadConfig {
+        &self.config
+    }
+
+    /// Minimizes an unconstrained scalar objective `eval_fn(x) -> f(x)`.
+    pub fn minimize_unconstrained<F>(
+        &self,
+        x0: &[f64],
+        eval_fn: F,
+    ) -> KernelResult<DerivativeFreeResult>
+    where
+        F: FnMut(&[f64]) -> KernelResult<f64>,
+    {
+        let lower = vec![f64::NEG_INFINITY; x0.len()];
+        let upper = vec![f64::INFINITY; x0.len()];
+        self.minimize(x0, &lower, &upper, eval_fn)
+    }
+
+    /// Minimizes a [`ScalarObjective`] subject to box bounds `lower <= x <= upper`.
+    pub fn minimize_objective(
+        &self,
+        x0: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        obj: &dyn ScalarObjective,
+    ) -> KernelResult<DerivativeFreeResult> {
+        self.minimize(x0, lower, upper, |x| obj.eval(x))
+    }
+
+    /// Minimizes `eval_fn(x) -> f(x)` subject to box bounds `lower <= x <= upper`.
+    pub fn minimize<F>(
+        &self,
+        x0: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        mut eval_fn: F,
+    ) -> KernelResult<DerivativeFreeResult>
+    where
+        F: FnMut(&[f64]) -> KernelResult<f64>,
+    {
+        let x_init = validate_box_inputs(x0, lower, upper)?;
+        let n = x_init.len();
+        let free: Vec<usize> = (0..n).filter(|&i| upper[i] - lower[i] > 1e-15).collect();
+        let nf = free.len();
+
+        let mut func_evals = 0usize;
+        let eval_checked = |x: &[f64],
+                            eval_fn: &mut F,
+                            func_evals: &mut usize|
+         -> KernelResult<f64> {
+            *func_evals += 1;
+            let val = eval_fn(x)?;
+            if !val.is_finite() {
+                return Err(optim_err(
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Nelder-Mead objective returned non-finite value {val}"),
+                ));
+            }
+            Ok(val)
+        };
+
+        let f0 = eval_checked(&x_init, &mut eval_fn, &mut func_evals)?;
+        if nf == 0 {
+            let mut history = Vec::new();
+            if self.config.record_history {
+                history.push(DerivativeFreeIterRecord {
+                    iter: 0,
+                    f_best: f0,
+                    x_spread: 0.0,
+                    f_spread: 0.0,
+                });
+            }
+            return Ok(DerivativeFreeResult {
+                x: x_init,
+                f_val: f0,
+                iterations: 0,
+                func_evals,
+                converged: true,
+                x_spread: 0.0,
+                f_spread: 0.0,
+                history,
+            });
+        }
+
+        // Build non-degenerate initial simplex of (nf + 1) feasible vertices.
+        let mut verts: Vec<Vec<f64>> = Vec::with_capacity(nf + 1);
+        let mut fvals: Vec<f64> = Vec::with_capacity(nf + 1);
+        verts.push(x_init.clone());
+        fvals.push(f0);
+
+        for &idx in &free {
+            let mut v = x_init.clone();
+            let base = if v[idx].abs() > 1e-3 {
+                self.config.initial_step * v[idx].abs()
+            } else {
+                self.config.initial_step
+            };
+            let span = upper[idx] - lower[idx];
+            let step = if span.is_finite() {
+                base.min(0.5 * span)
+            } else {
+                base
+            };
+            if v[idx] + step <= upper[idx] {
+                v[idx] += step;
+            } else if v[idx] - step >= lower[idx] {
+                v[idx] -= step;
+            } else {
+                let d_hi = (upper[idx] - v[idx]).abs();
+                let d_lo = (v[idx] - lower[idx]).abs();
+                v[idx] = if d_hi >= d_lo { upper[idx] } else { lower[idx] };
+            }
+            let fv = eval_checked(&v, &mut eval_fn, &mut func_evals)?;
+            verts.push(v);
+            fvals.push(fv);
+        }
+
+        // Gao & Han (2012) dimension-adaptive coefficients for nf > 2.
+        let (alpha, gamma, rho, sigma) = if self.config.adaptive && nf > 2 {
+            let dnf = nf as f64;
+            (1.0, 1.0 + 2.0 / dnf, 0.75 - 0.5 / dnf, 1.0 - 1.0 / dnf)
+        } else {
+            (
+                self.config.alpha,
+                self.config.gamma,
+                self.config.rho,
+                self.config.sigma,
+            )
+        };
+
+        let mut order: Vec<usize> = (0..=nf).collect();
+        let mut centroid = vec![0.0; n];
+        let mut trial = vec![0.0; n];
+        let mut trial2 = vec![0.0; n];
+        let mut history = Vec::new();
+        let mut converged = false;
+        let mut iterations = 0usize;
+        let mut x_spread = f64::INFINITY;
+        let mut f_spread = f64::INFINITY;
+
+        for iter in 0..=self.config.max_iters {
+            order.sort_by(|&a, &b| fvals[a].total_cmp(&fvals[b]));
+            let best = order[0];
+            let second_worst = order[nf - 1];
+            let worst = order[nf];
+
+            f_spread = (fvals[worst] - fvals[best]).abs();
+            x_spread = 0.0_f64;
+            for &vi in &order[1..] {
+                for &idx in &free {
+                    x_spread = x_spread.max((verts[vi][idx] - verts[best][idx]).abs());
+                }
+            }
+
+            if self.config.record_history {
+                history.push(DerivativeFreeIterRecord {
+                    iter,
+                    f_best: fvals[best],
+                    x_spread,
+                    f_spread,
+                });
+            }
+
+            if x_spread <= self.config.x_tol && f_spread <= self.config.f_tol {
+                converged = true;
+                iterations = iter;
+                break;
+            }
+            if iter == self.config.max_iters || func_evals >= self.config.max_evals {
+                iterations = iter;
+                break;
+            }
+
+            // Centroid of the nf best vertices
+            centroid.fill(0.0);
+            for &vi in &order[..nf] {
+                for i in 0..n {
+                    centroid[i] += verts[vi][i];
+                }
+            }
+            let inv_nf = 1.0 / (nf as f64);
+            for c in &mut centroid {
+                *c *= inv_nf;
+            }
+
+            // Reflection
+            for i in 0..n {
+                trial[i] = centroid[i] + alpha * (centroid[i] - verts[worst][i]);
+            }
+            project_box_inplace(&mut trial, lower, upper);
+            let f_r = eval_checked(&trial, &mut eval_fn, &mut func_evals)?;
+
+            if f_r < fvals[best] {
+                // Expansion
+                if func_evals < self.config.max_evals {
+                    for i in 0..n {
+                        trial2[i] = centroid[i] + gamma * (trial[i] - centroid[i]);
+                    }
+                    project_box_inplace(&mut trial2, lower, upper);
+                    let f_e = eval_checked(&trial2, &mut eval_fn, &mut func_evals)?;
+                    if f_e < f_r {
+                        verts[worst].copy_from_slice(&trial2);
+                        fvals[worst] = f_e;
+                    } else {
+                        verts[worst].copy_from_slice(&trial);
+                        fvals[worst] = f_r;
+                    }
+                } else {
+                    verts[worst].copy_from_slice(&trial);
+                    fvals[worst] = f_r;
+                }
+            } else if f_r < fvals[second_worst] {
+                verts[worst].copy_from_slice(&trial);
+                fvals[worst] = f_r;
+            } else {
+                // Outside or inside contraction
+                let mut do_shrink = true;
+                if func_evals < self.config.max_evals {
+                    if f_r < fvals[worst] {
+                        // Outside contraction
+                        for i in 0..n {
+                            trial2[i] = centroid[i] + rho * (trial[i] - centroid[i]);
+                        }
+                        project_box_inplace(&mut trial2, lower, upper);
+                        let f_c = eval_checked(&trial2, &mut eval_fn, &mut func_evals)?;
+                        if f_c <= f_r {
+                            verts[worst].copy_from_slice(&trial2);
+                            fvals[worst] = f_c;
+                            do_shrink = false;
+                        }
+                    } else {
+                        // Inside contraction
+                        for i in 0..n {
+                            trial2[i] = centroid[i] - rho * (centroid[i] - verts[worst][i]);
+                        }
+                        project_box_inplace(&mut trial2, lower, upper);
+                        let f_c = eval_checked(&trial2, &mut eval_fn, &mut func_evals)?;
+                        if f_c < fvals[worst] {
+                            verts[worst].copy_from_slice(&trial2);
+                            fvals[worst] = f_c;
+                            do_shrink = false;
+                        }
+                    }
+                }
+                if do_shrink {
+                    let best_coords = verts[best].clone();
+                    for &vi in &order[1..] {
+                        if func_evals >= self.config.max_evals {
+                            break;
+                        }
+                        for i in 0..n {
+                            verts[vi][i] = best_coords[i] + sigma * (verts[vi][i] - best_coords[i]);
+                        }
+                        project_box_inplace(&mut verts[vi], lower, upper);
+                        fvals[vi] = eval_checked(&verts[vi], &mut eval_fn, &mut func_evals)?;
+                    }
+                }
+            }
+            iterations = iter + 1;
+        }
+
+        order.sort_by(|&a, &b| fvals[a].total_cmp(&fvals[b]));
+        let best = order[0];
+        Ok(DerivativeFreeResult {
+            x: verts[best].clone(),
+            f_val: fvals[best],
+            iterations,
+            func_evals,
+            converged,
+            x_spread,
+            f_spread,
+            history,
+        })
+    }
+}
+
+// ============================================================================
+// Powell Conjugate Direction Optimizer (Box-Constrained + Bounded Brent 1D)
+// ============================================================================
+
+/// Configuration for [`PowellOptimizer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowellConfig {
+    /// Maximum outer direction-set cycles. Default: `500`.
+    pub max_iters: usize,
+    /// Maximum scalar objective evaluations. Default: `20_000`.
+    pub max_evals: usize,
+    /// Outer step infinity-norm convergence tolerance. Default: `1e-8`.
+    pub x_tol: f64,
+    /// Outer function-decrease convergence tolerance. Default: `1e-10`.
+    pub f_tol: f64,
+    /// 1D Brent line-search bracket tolerance. Default: `1e-9`.
+    pub line_tol: f64,
+    /// Maximum 1D Brent line-search iterations per direction. Default: `80`.
+    pub max_line_iters: usize,
+    /// Whether to record per-cycle history. Default: `true`.
+    pub record_history: bool,
+}
+
+impl Default for PowellConfig {
+    fn default() -> Self {
+        Self {
+            max_iters: 500,
+            max_evals: 20_000,
+            x_tol: 1e-8,
+            f_tol: 1e-10,
+            line_tol: 1e-9,
+            max_line_iters: 80,
+            record_history: true,
+        }
+    }
+}
+
+impl PowellConfig {
+    /// Validates Powell optimizer configuration invariants.
+    pub fn validate(&self) -> KernelResult<()> {
+        if self.max_iters == 0 || self.max_evals == 0 || self.max_line_iters == 0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                "Powell max_iters, max_evals, and max_line_iters must be >= 1",
+            ));
+        }
+        if !self.x_tol.is_finite() || self.x_tol <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Powell x_tol must be finite and > 0, got {}", self.x_tol),
+            ));
+        }
+        if !self.f_tol.is_finite() || self.f_tol <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Powell f_tol must be finite and > 0, got {}", self.f_tol),
+            ));
+        }
+        if !self.line_tol.is_finite() || self.line_tol <= 0.0 {
+            return Err(optim_err(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Powell line_tol must be finite and > 0, got {}", self.line_tol),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Computes the feasible 1D segment `[t_min, t_max]` such that `lower <= x + t * dir <= upper`.
+fn feasible_line_segment(x: &[f64], dir: &[f64], lower: &[f64], upper: &[f64]) -> (f64, f64) {
+    let mut t_min = f64::NEG_INFINITY;
+    let mut t_max = f64::INFINITY;
+    for i in 0..x.len() {
+        let di = dir[i];
+        if di > 1e-15 {
+            if lower[i].is_finite() {
+                t_min = t_min.max((lower[i] - x[i]) / di);
+            }
+            if upper[i].is_finite() {
+                t_max = t_max.min((upper[i] - x[i]) / di);
+            }
+        } else if di < -1e-15 {
+            if upper[i].is_finite() {
+                t_min = t_min.max((upper[i] - x[i]) / di);
+            }
+            if lower[i].is_finite() {
+                t_max = t_max.min((lower[i] - x[i]) / di);
+            }
+        }
+    }
+    if t_min > 0.0 {
+        t_min = 0.0;
+    }
+    if t_max < 0.0 {
+        t_max = 0.0;
+    }
+    (t_min, t_max)
+}
+
+/// Derivative-free Powell Conjugate Direction optimizer (`optim.powell`) with box-bound projection
+/// and bounded Brent 1D line search.
+#[derive(Debug, Clone)]
+pub struct PowellOptimizer {
+    config: PowellConfig,
+}
+
+impl Default for PowellOptimizer {
+    fn default() -> Self {
+        Self {
+            config: PowellConfig::default(),
+        }
+    }
+}
+
+impl PowellOptimizer {
+    /// Creates a validated [`PowellOptimizer`].
+    pub fn new(config: PowellConfig) -> KernelResult<Self> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &PowellConfig {
+        &self.config
+    }
+
+    /// Minimizes an unconstrained scalar objective `eval_fn(x) -> f(x)`.
+    pub fn minimize_unconstrained<F>(
+        &self,
+        x0: &[f64],
+        eval_fn: F,
+    ) -> KernelResult<DerivativeFreeResult>
+    where
+        F: FnMut(&[f64]) -> KernelResult<f64>,
+    {
+        let lower = vec![f64::NEG_INFINITY; x0.len()];
+        let upper = vec![f64::INFINITY; x0.len()];
+        self.minimize(x0, &lower, &upper, eval_fn)
+    }
+
+    /// Minimizes a [`ScalarObjective`] subject to box bounds `lower <= x <= upper`.
+    pub fn minimize_objective(
+        &self,
+        x0: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        obj: &dyn ScalarObjective,
+    ) -> KernelResult<DerivativeFreeResult> {
+        self.minimize(x0, lower, upper, |x| obj.eval(x))
+    }
+
+    /// Minimizes `eval_fn(x) -> f(x)` subject to box bounds `lower <= x <= upper`.
+    pub fn minimize<F>(
+        &self,
+        x0: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        mut eval_fn: F,
+    ) -> KernelResult<DerivativeFreeResult>
+    where
+        F: FnMut(&[f64]) -> KernelResult<f64>,
+    {
+        let mut x = validate_box_inputs(x0, lower, upper)?;
+        let n = x.len();
+        let free: Vec<usize> = (0..n).filter(|&i| upper[i] - lower[i] > 1e-15).collect();
+        let nf = free.len();
+
+        let mut func_evals = 0usize;
+        let eval_point = |pt: &[f64],
+                          eval_fn: &mut F,
+                          func_evals: &mut usize|
+         -> KernelResult<f64> {
+            *func_evals += 1;
+            let v = eval_fn(pt)?;
+            if !v.is_finite() {
+                return Err(optim_err(
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Powell objective returned non-finite value {v}"),
+                ));
+            }
+            Ok(v)
+        };
+
+        let mut f_cur = eval_point(&x, &mut eval_fn, &mut func_evals)?;
+        if nf == 0 {
+            let mut history = Vec::new();
+            if self.config.record_history {
+                history.push(DerivativeFreeIterRecord {
+                    iter: 0,
+                    f_best: f_cur,
+                    x_spread: 0.0,
+                    f_spread: 0.0,
+                });
+            }
+            return Ok(DerivativeFreeResult {
+                x,
+                f_val: f_cur,
+                iterations: 0,
+                func_evals,
+                converged: true,
+                x_spread: 0.0,
+                f_spread: 0.0,
+                history,
+            });
+        }
+
+        // Initialize canonical coordinate basis for free variables.
+        let mut dirs: Vec<Vec<f64>> = free
+            .iter()
+            .map(|&idx| {
+                let mut d = vec![0.0; n];
+                d[idx] = 1.0;
+                d
+            })
+            .collect();
+
+        let mut scratch = vec![0.0; n];
+        let mut history = Vec::new();
+        if self.config.record_history {
+            history.push(DerivativeFreeIterRecord {
+                iter: 0,
+                f_best: f_cur,
+                x_spread: f64::INFINITY,
+                f_spread: f64::INFINITY,
+            });
+        }
+
+        let mut converged = false;
+        let mut iterations = 0usize;
+        let mut last_step = f64::INFINITY;
+        let mut last_df = f64::INFINITY;
+
+        for iter in 1..=self.config.max_iters {
+            let x_start = x.clone();
+            let f_start = f_cur;
+            let mut i_big = 0usize;
+            let mut delta_max = 0.0_f64;
+
+            for i in 0..nf {
+                if func_evals >= self.config.max_evals {
+                    break;
+                }
+                let f_before = f_cur;
+                let (t_opt, f_opt) = self.line_search_1d(
+                    &x,
+                    f_cur,
+                    &dirs[i],
+                    lower,
+                    upper,
+                    &mut scratch,
+                    &mut eval_fn,
+                    &mut func_evals,
+                )?;
+                if f_opt < f_cur {
+                    for k in 0..n {
+                        x[k] = (x[k] + t_opt * dirs[i][k]).clamp(lower[k], upper[k]);
+                    }
+                    f_cur = f_opt;
+                }
+                let dec = f_before - f_cur;
+                if dec > delta_max {
+                    delta_max = dec;
+                    i_big = i;
+                }
+            }
+
+            let step_inf = (0..n)
+                .map(|k| (x[k] - x_start[k]).abs())
+                .fold(0.0_f64, f64::max);
+            let df = (f_start - f_cur).abs();
+            last_step = step_inf;
+            last_df = df;
+            iterations = iter;
+
+            if self.config.record_history {
+                history.push(DerivativeFreeIterRecord {
+                    iter,
+                    f_best: f_cur,
+                    x_spread: step_inf,
+                    f_spread: df,
+                });
+            }
+
+            let f_thresh = self.config.f_tol * (f_start.abs() + f_cur.abs()).max(1.0);
+            if df <= f_thresh && step_inf <= self.config.x_tol {
+                converged = true;
+                break;
+            }
+            if func_evals >= self.config.max_evals {
+                break;
+            }
+
+            // Conjugate direction extrapolation & Modified Powell replacement test
+            let mut d_ext = vec![0.0; n];
+            let mut d_norm_sq = 0.0;
+            for k in 0..n {
+                d_ext[k] = x[k] - x_start[k];
+                d_norm_sq += d_ext[k] * d_ext[k];
+            }
+            let d_norm = d_norm_sq.sqrt();
+            if d_norm > 1e-14 {
+                for k in 0..n {
+                    scratch[k] = (2.0 * x[k] - x_start[k]).clamp(lower[k], upper[k]);
+                }
+                let f_ext = eval_point(&scratch, &mut eval_fn, &mut func_evals)?;
+                if f_ext < f_start {
+                    let lhs = 2.0
+                        * (f_start - 2.0 * f_cur + f_ext)
+                        * (f_start - f_cur - delta_max).powi(2);
+                    let rhs = delta_max * (f_start - f_ext).powi(2);
+                    if lhs < rhs {
+                        let inv_dn = 1.0 / d_norm;
+                        for v in &mut d_ext {
+                            *v *= inv_dn;
+                        }
+                        let (t_opt, f_opt) = self.line_search_1d(
+                            &x,
+                            f_cur,
+                            &d_ext,
+                            lower,
+                            upper,
+                            &mut scratch,
+                            &mut eval_fn,
+                            &mut func_evals,
+                        )?;
+                        if f_opt < f_cur {
+                            for k in 0..n {
+                                x[k] = (x[k] + t_opt * d_ext[k]).clamp(lower[k], upper[k]);
+                            }
+                            f_cur = f_opt;
+                        }
+                        // Replace direction of greatest decrease with the new conjugate direction
+                        if i_big != nf - 1 {
+                            dirs[i_big] = dirs[nf - 1].clone();
+                        }
+                        dirs[nf - 1] = d_ext;
+                    } else if f_ext < f_cur {
+                        x.copy_from_slice(&scratch);
+                        f_cur = f_ext;
+                    }
+                }
+            }
+        }
+
+        Ok(DerivativeFreeResult {
+            x,
+            f_val: f_cur,
+            iterations,
+            func_evals,
+            converged,
+            x_spread: last_step,
+            f_spread: last_df,
+            history,
+        })
+    }
+
+    /// Bounded bracketing + Brent's parabolic/golden-section 1D minimization along `x + t * dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn line_search_1d<F>(
+        &self,
+        x: &[f64],
+        f0: f64,
+        dir: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        scratch: &mut [f64],
+        eval_fn: &mut F,
+        func_evals: &mut usize,
+    ) -> KernelResult<(f64, f64)>
+    where
+        F: FnMut(&[f64]) -> KernelResult<f64>,
+    {
+        let (t_min, t_max) = feasible_line_segment(x, dir, lower, upper);
+        if t_max - t_min <= 1e-15 {
+            return Ok((0.0, f0));
+        }
+
+        let n = x.len();
+        let mut eval_1d = |t: f64, scratch: &mut [f64], func_evals: &mut usize| -> KernelResult<f64> {
+            let tc = t.clamp(t_min, t_max);
+            for k in 0..n {
+                scratch[k] = (x[k] + tc * dir[k]).clamp(lower[k], upper[k]);
+            }
+            *func_evals += 1;
+            let val = eval_fn(scratch)?;
+            if !val.is_finite() {
+                return Err(optim_err(
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Powell 1D line search encountered non-finite value {val}"),
+                ));
+            }
+            Ok(val)
+        };
+
+        let mut best_t = 0.0_f64;
+        let mut best_f = f0;
+
+        let span = t_max - t_min;
+        let h = if span.is_finite() {
+            (0.05 * span).clamp(1e-6, 0.5)
+        } else {
+            0.25
+        };
+
+        let t_pos = (h).min(t_max);
+        let t_neg = (-h).max(t_min);
+
+        let f_pos = if t_pos > 1e-15 && *func_evals < self.config.max_evals {
+            let v = eval_1d(t_pos, scratch, func_evals)?;
+            if v < best_f {
+                best_f = v;
+                best_t = t_pos;
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let f_neg = if t_neg < -1e-15 && *func_evals < self.config.max_evals {
+            let v = eval_1d(t_neg, scratch, func_evals)?;
+            if v < best_f {
+                best_f = v;
+                best_t = t_neg;
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        // Determine bracket [a, b] containing the minimum along [t_min, t_max].
+        const GOLDEN_GROW: f64 = 1.618_033_988_749_895;
+        let (mut a, mut b) = if best_t > 0.0 {
+            // Expand forward
+            let mut left = 0.0_f64;
+            let mut mid = t_pos;
+            let mut f_mid = f_pos.unwrap();
+            let mut step = t_pos;
+            let mut right = t_pos;
+            for _ in 0..30 {
+                if *func_evals >= self.config.max_evals || mid >= t_max - 1e-15 {
+                    right = t_max;
+                    break;
+                }
+                step *= GOLDEN_GROW;
+                let next = (mid + step).min(t_max);
+                let f_next = eval_1d(next, scratch, func_evals)?;
+                if f_next < best_f {
+                    best_f = f_next;
+                    best_t = next;
+                }
+                if f_next >= f_mid {
+                    right = next;
+                    break;
+                }
+                left = mid;
+                mid = next;
+                f_mid = f_next;
+                right = next;
+            }
+            (left, right)
+        } else if best_t < 0.0 {
+            // Expand backward
+            let mut right = 0.0_f64;
+            let mut mid = t_neg;
+            let mut f_mid = f_neg.unwrap();
+            let mut step = -t_neg;
+            let mut left = t_neg;
+            for _ in 0..30 {
+                if *func_evals >= self.config.max_evals || mid <= t_min + 1e-15 {
+                    left = t_min;
+                    break;
+                }
+                step *= GOLDEN_GROW;
+                let next = (mid - step).max(t_min);
+                let f_next = eval_1d(next, scratch, func_evals)?;
+                if f_next < best_f {
+                    best_f = f_next;
+                    best_t = next;
+                }
+                if f_next >= f_mid {
+                    left = next;
+                    break;
+                }
+                right = mid;
+                mid = next;
+                f_mid = f_next;
+                left = next;
+            }
+            (left, right)
+        } else {
+            (t_neg, t_pos)
+        };
+
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if b - a <= 1e-15 {
+            return Ok((best_t, best_f));
+        }
+
+        // Brent's 1D derivative-free minimization on [a, b] seeded with (best_t, best_f).
+        const CGOLD: f64 = 0.381_966_011_250_105_1;
+        let tol = self.config.line_tol;
+        let mut x_b = best_t.clamp(a, b);
+        let mut w_b = x_b;
+        let mut v_b = x_b;
+        let mut fx = best_f;
+        let mut fw = fx;
+        let mut fv = fx;
+        let mut d_step = 0.0_f64;
+        let mut e_step = 0.0_f64;
+
+        for _ in 0..self.config.max_line_iters {
+            if *func_evals >= self.config.max_evals {
+                break;
+            }
+            let xm = 0.5 * (a + b);
+            let tol1 = tol * x_b.abs() + 1e-12;
+            let tol2 = 2.0 * tol1;
+            if (x_b - xm).abs() <= tol2 - 0.5 * (b - a) {
+                break;
+            }
+
+            let mut use_golden = true;
+            if e_step.abs() > tol1 {
+                // Fit parabola through (v_b, fv), (w_b, fw), (x_b, fx)
+                let r = (x_b - w_b) * (fx - fv);
+                let mut q = (x_b - v_b) * (fx - fw);
+                let mut p = (x_b - v_b) * q - (x_b - w_b) * r;
+                q = 2.0 * (q - r);
+                if q > 0.0 {
+                    p = -p;
+                }
+                q = q.abs();
+                let e_prev = e_step;
+                e_step = d_step;
+                if p.abs() < (0.5 * q * e_prev).abs()
+                    && p > q * (a - x_b)
+                    && p < q * (b - x_b)
+                {
+                    d_step = p / q;
+                    let u_cand = x_b + d_step;
+                    if (u_cand - a) < tol2 || (b - u_cand) < tol2 {
+                        d_step = if xm >= x_b { tol1 } else { -tol1 };
+                    }
+                    use_golden = false;
+                }
+            }
+            if use_golden {
+                e_step = if x_b >= xm { a - x_b } else { b - x_b };
+                d_step = CGOLD * e_step;
+            }
+
+            let u = if d_step.abs() >= tol1 {
+                x_b + d_step
+            } else if d_step > 0.0 {
+                x_b + tol1
+            } else {
+                x_b - tol1
+            };
+            let u = u.clamp(a, b);
+            let fu = eval_1d(u, scratch, func_evals)?;
+            if fu < best_f {
+                best_f = fu;
+                best_t = u;
+            }
+
+            if fu <= fx {
+                if u >= x_b {
+                    a = x_b;
+                } else {
+                    b = x_b;
+                }
+                v_b = w_b;
+                fv = fw;
+                w_b = x_b;
+                fw = fx;
+                x_b = u;
+                fx = fu;
+            } else {
+                if u < x_b {
+                    a = u;
+                } else {
+                    b = u;
+                }
+                if fu <= fw || w_b == x_b {
+                    v_b = w_b;
+                    fv = fw;
+                    w_b = u;
+                    fw = fu;
+                } else if fu <= fv || v_b == x_b || v_b == w_b {
+                    v_b = u;
+                    fv = fu;
+                }
+            }
+        }
+
+        Ok((best_t, best_f))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2423,5 +3586,74 @@ mod tests {
             "inactive lambda2 must be 0, got {}",
             run.lambda[2]
         );
+    }
+
+    #[test]
+    fn nelder_mead_solves_rosenbrock_and_box_constrained_quadratic() {
+        let nm = NelderMeadOptimizer::new(NelderMeadConfig {
+            max_iters: 2000,
+            max_evals: 10_000,
+            x_tol: 1e-9,
+            f_tol: 1e-12,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = nm
+            .minimize_unconstrained(&[-1.2, 1.0], |x| {
+                let a = 1.0 - x[0];
+                let b = x[1] - x[0] * x[0];
+                Ok(a * a + 100.0 * b * b)
+            })
+            .unwrap();
+        assert!(res.converged, "Nelder-Mead 2D Rosenbrock failed: {res:?}");
+        assert!(res.f_val < 1e-12, "f_val={}", res.f_val);
+        assert!((res.x[0] - 1.0).abs() < 1e-6);
+        assert!((res.x[1] - 1.0).abs() < 1e-6);
+
+        // Box-constrained quadratic: unconstrained min at (3, -2), box [0, 1] x [-1, 5] => (1, -1)
+        let bres = nm
+            .minimize(&[0.5, 0.5], &[0.0, -1.0], &[1.0, 5.0], |x| {
+                Ok(0.5 * (x[0] - 3.0).powi(2) + 0.5 * (x[1] + 2.0).powi(2))
+            })
+            .unwrap();
+        assert!(bres.converged, "Nelder-Mead box quadratic failed: {bres:?}");
+        assert!((bres.x[0] - 1.0).abs() < 1e-6);
+        assert!((bres.x[1] - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn powell_solves_rosenbrock_and_box_constrained_quadratic() {
+        let powell = PowellOptimizer::new(PowellConfig {
+            max_iters: 500,
+            max_evals: 20_000,
+            x_tol: 1e-8,
+            f_tol: 1e-12,
+            line_tol: 1e-10,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = powell
+            .minimize_unconstrained(&[-1.2, 1.0], |x| {
+                let a = 1.0 - x[0];
+                let b = x[1] - x[0] * x[0];
+                Ok(a * a + 100.0 * b * b)
+            })
+            .unwrap();
+        assert!(res.converged, "Powell 2D Rosenbrock failed: {res:?}");
+        assert!(res.f_val < 1e-12, "f_val={}", res.f_val);
+        assert!((res.x[0] - 1.0).abs() < 1e-6);
+        assert!((res.x[1] - 1.0).abs() < 1e-6);
+
+        // Box-constrained quadratic: unconstrained min at (3, -2), box [0, 1] x [-1, 5] => (1, -1)
+        let bres = powell
+            .minimize(&[0.5, 0.5], &[0.0, -1.0], &[1.0, 5.0], |x| {
+                Ok(0.5 * (x[0] - 3.0).powi(2) + 0.5 * (x[1] + 2.0).powi(2))
+            })
+            .unwrap();
+        assert!(bres.converged, "Powell box quadratic failed: {bres:?}");
+        assert!((bres.x[0] - 1.0).abs() < 1e-7);
+        assert!((bres.x[1] - (-1.0)).abs() < 1e-7);
     }
 }
