@@ -964,7 +964,7 @@ fn element_measure(
                 _ => len,
             }
         }
-        CellType::Tri3 => {
+        CellType::Tri3 | CellType::Tri6 => {
             let p0 = mesh.coord(nodes[0]);
             let p1 = mesh.coord(nodes[1]);
             let p2 = mesh.coord(nodes[2]);

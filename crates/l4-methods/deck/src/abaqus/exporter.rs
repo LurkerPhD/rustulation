@@ -229,37 +229,59 @@ impl DeckExporter for AbaqusExporter {
             report.record(ReportItem::exact("*MATERIAL", Some(mname), "Isotropic elastic material"));
         }
 
-        // --- 6. *SOLID SECTION ---
+        // --- 6. *SOLID SECTION / *SHELL SECTION ---
         for (&pid, pspec) in &case.properties {
             let Some(elset) = prop_elset_name.get(&pid) else {
                 continue;
             };
             let mname = &mat_names[&pspec.material_id];
-            writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
             match &pspec.section {
-                SectionSpec::Solid2DPlaneStress { thickness }
-                | SectionSpec::Solid2DPlaneStrainThick { thickness }
-                | SectionSpec::Shell { thickness, .. } => {
+                SectionSpec::Shell { thickness, .. } => {
+                    writeln!(out, "*SHELL SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
                     writeln!(out, "{thickness:.15e},").unwrap();
+                    report.record(ReportItem::exact(
+                        "*SHELL SECTION",
+                        Some(elset.clone()),
+                        "Shell section assignment",
+                    ));
                 }
                 SectionSpec::CompositeShell { plies, symmetric, .. } => {
                     let h: f64 = plies.iter().map(|p| p.thickness).sum::<f64>()
                         * if *symmetric { 2.0 } else { 1.0 };
+                    writeln!(out, "*SHELL SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
                     writeln!(out, "{h:.15e},").unwrap();
+                    report.record(ReportItem::exact(
+                        "*SHELL SECTION",
+                        Some(elset.clone()),
+                        "Composite shell section assignment",
+                    ));
                 }
-                SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid3D => {}
+                SectionSpec::Solid2DPlaneStress { thickness }
+                | SectionSpec::Solid2DPlaneStrainThick { thickness } => {
+                    writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
+                    writeln!(out, "{thickness:.15e},").unwrap();
+                    report.record(ReportItem::exact(
+                        "*SOLID SECTION",
+                        Some(elset.clone()),
+                        "Solid section assignment",
+                    ));
+                }
+                SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid3D => {
+                    writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
+                    report.record(ReportItem::exact(
+                        "*SOLID SECTION",
+                        Some(elset.clone()),
+                        "Solid section assignment",
+                    ));
+                }
                 SectionSpec::Rod { .. } | SectionSpec::Beam { .. } => {
+                    writeln!(out, "*SOLID SECTION, ELSET={elset}, MATERIAL={mname}").unwrap();
                     report.record(ReportItem::unsupported_physics(
                         "*BEAM SECTION",
                         "1D rod/beam sections are not exported in Tier 1 Abaqus exporter",
                     ));
                 }
             }
-            report.record(ReportItem::exact(
-                "*SOLID SECTION",
-                Some(elset.clone()),
-                "Solid section assignment",
-            ));
         }
 
         // --- 7. *EQUATION (collect unique InternalMpc rows at model level) ---
@@ -623,7 +645,15 @@ fn abaqus_elem_type(
         ) => ("CPE3", None),
         (CellType::Tri3, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS3", None),
         (CellType::Tri3, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
-            ("CPS3", Some("Shell Tri3 exported as plane stress CPS3"))
+            ("S3", None)
+        }
+        (
+            CellType::Tri6,
+            SectionSpec::Solid2DPlaneStrain | SectionSpec::Solid2DPlaneStrainThick { .. },
+        ) => ("CPE6", None),
+        (CellType::Tri6, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS6", None),
+        (CellType::Tri6, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
+            ("STRI65", None)
         }
         (
             CellType::Quad4,
@@ -631,7 +661,7 @@ fn abaqus_elem_type(
         ) => ("CPE4", None),
         (CellType::Quad4, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS4", None),
         (CellType::Quad4, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
-            ("CPS4", Some("Shell Quad4 exported as plane stress CPS4"))
+            ("S4", None)
         }
         (
             CellType::Quad8,
@@ -639,7 +669,7 @@ fn abaqus_elem_type(
         ) => ("CPE8", None),
         (CellType::Quad8, SectionSpec::Solid2DPlaneStress { .. }) => ("CPS8", None),
         (CellType::Quad8, SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. }) => {
-            ("CPS8", Some("Shell Quad8 exported as plane stress CPS8"))
+            ("S8R", None)
         }
         (CellType::Tet4, _) => ("C3D4", None),
         (CellType::Tet10, _) => ("C3D10", None),
@@ -660,6 +690,7 @@ fn abaqus_elem_type(
         (CellType::Wedge15, _) => ("C3D15", None),
         (CellType::Pyramid5, _) => ("C3D5", None),
         (CellType::Tri3, _) => ("CPS3", None),
+        (CellType::Tri6, _) => ("CPS6", None),
         (CellType::Quad4, _) => ("CPS4", None),
         (CellType::Quad8, _) => ("CPS8", None),
     }

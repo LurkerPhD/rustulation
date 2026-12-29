@@ -120,6 +120,9 @@ impl DeckExporter for NastranExporter {
                     if let Some(tid) = lc.temp_load_set_id {
                         writeln!(out, "  TEMPERATURE(LOAD) = {tid}").unwrap();
                     }
+                    if let Some(suport1_sid) = case.subcase_suport1_id(lc.id) {
+                        writeln!(out, "  SUPORT1 = {suport1_sid}").unwrap();
+                    }
                     report.record(ReportItem::exact(
                         "SUBCASE",
                         Some(format!("SUBCASE {}", lc.id)),
@@ -296,20 +299,29 @@ impl DeckExporter for NastranExporter {
         // --- 5. Elements (with VTK -> NASTRAN permutation) ---
         let mut elem_meta: HashMap<ElemId, (CellType, Vec<NodeId>)> = HashMap::new();
         for block in &case.mesh.blocks {
-            let is_rod = case
-                .properties
-                .get(&block.property_id)
-                .map(|p| p.section.is_rod())
-                .unwrap_or(false);
+            let prop_sec = case.properties.get(&block.property_id).map(|p| &p.section);
+            let is_rod = prop_sec.map(|s| s.is_rod()).unwrap_or(false);
+            let is_pbeam = matches!(
+                prop_sec,
+                Some(SectionSpec::Beam {
+                    neutral_axis_offset_a,
+                    neutral_axis_offset_b,
+                    ..
+                }) if neutral_axis_offset_a.iter().any(|&v| v != 0.0)
+                    || neutral_axis_offset_b.iter().any(|&v| v != 0.0)
+            );
             let card_name = match block.cell_type {
                 CellType::Line2 => {
                     if is_rod {
                         "CROD"
+                    } else if is_pbeam {
+                        "CBEAM"
                     } else {
                         "CBAR"
                     }
                 }
                 CellType::Tri3 => "CTRIA3",
+                CellType::Tri6 => "CTRIA6",
                 CellType::Quad4 => "CQUAD4",
                 CellType::Quad8 => "CQUAD8",
                 CellType::Tet4 | CellType::Tet10 => "CTETRA",
@@ -332,6 +344,42 @@ impl DeckExporter for NastranExporter {
                 fields.push(pid_ext.to_string());
                 for g in nas_ext {
                     fields.push(g.to_string());
+                }
+                if block.cell_type == CellType::Line2 && !is_rod {
+                    let aux = block
+                        .line2_aux
+                        .get(local_idx)
+                        .copied()
+                        .unwrap_or_default();
+                    let f = options.nastran_field_format;
+                    fields.push(fmt_f64(aux.v_orient[0], f));
+                    fields.push(fmt_f64(aux.v_orient[1], f));
+                    fields.push(fmt_f64(aux.v_orient[2], f));
+                    let has_aux_cont = aux.pa != 0
+                        || aux.pb != 0
+                        || aux.wa.iter().any(|&v| v != 0.0)
+                        || aux.wb.iter().any(|&v| v != 0.0);
+                    if has_aux_cont {
+                        let mask_str = |m: u8| -> String {
+                            if m == 0 {
+                                String::new()
+                            } else {
+                                (1..=6u8)
+                                    .filter(|&d| (m & (1 << (d - 1))) != 0)
+                                    .map(|d| (b'0' + d) as char)
+                                    .collect()
+                            }
+                        };
+                        fields.push("GGG".to_string()); // OFFT
+                        fields.push(mask_str(aux.pa));
+                        fields.push(mask_str(aux.pb));
+                        for v in aux.wa {
+                            fields.push(fmt_f64(v, f));
+                        }
+                        for v in aux.wb {
+                            fields.push(fmt_f64(v, f));
+                        }
+                    }
                 }
                 write_card(&mut out, card_name, &fields, options.nastran_field_format);
                 report.record(ReportItem::exact(
@@ -597,33 +645,143 @@ impl DeckExporter for NastranExporter {
                     iy,
                     iz,
                     j,
+                    i12,
+                    k1,
+                    k2,
                     nsm,
-                    ..
+                    neutral_axis_offset_a,
+                    neutral_axis_offset_b,
                 } => {
-                    write_card(
-                        &mut out,
-                        "PBAR",
-                        &[
+                    let has_na_offset = neutral_axis_offset_a.iter().any(|&v| v != 0.0)
+                        || neutral_axis_offset_b.iter().any(|&v| v != 0.0);
+                    if has_na_offset {
+                        let f = options.nastran_field_format;
+                        let fields = vec![
                             pid_ext.to_string(),
                             mid_ext.to_string(),
-                            fmt_f64(*area, options.nastran_field_format),
-                            fmt_f64(*iy, options.nastran_field_format),
-                            fmt_f64(*iz, options.nastran_field_format),
-                            fmt_f64(*j, options.nastran_field_format),
-                            fmt_f64(*nsm, options.nastran_field_format),
-                        ],
-                        options.nastran_field_format,
-                    );
-                    report.record(ReportItem::exact(
-                        "PBAR",
-                        Some(format!("Property({pid_ext})")),
-                        "1D bar/beam property",
-                    ));
+                            fmt_f64(*area, f),
+                            fmt_f64(*iy, f),
+                            fmt_f64(*iz, f),
+                            fmt_f64(*i12, f),
+                            fmt_f64(*j, f),
+                            fmt_f64(*nsm, f),
+                            // Line 2: End-A stress recovery (blank)
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            // Line 3: K1, K2, S1, S2, NSI(A), NSI(B), CW(A), CW(B)
+                            fmt_f64(k1.unwrap_or(0.0), f),
+                            fmt_f64(k2.unwrap_or(0.0), f),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            // Line 4: M1(A), M2(A), M1(B), M2(B), N1(A), N2(A), N1(B), N2(B)
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            fmt_f64(neutral_axis_offset_a[0], f),
+                            fmt_f64(neutral_axis_offset_a[1], f),
+                            fmt_f64(neutral_axis_offset_b[0], f),
+                            fmt_f64(neutral_axis_offset_b[1], f),
+                        ];
+                        write_card(&mut out, "PBEAM", &fields, f);
+                        report.record(ReportItem::exact(
+                            "PBEAM",
+                            Some(format!("Property({pid_ext})")),
+                            "1D beam property with neutral-axis offsets (N1/N2)",
+                        ));
+                    } else {
+                        write_card(
+                            &mut out,
+                            "PBAR",
+                            &[
+                                pid_ext.to_string(),
+                                mid_ext.to_string(),
+                                fmt_f64(*area, options.nastran_field_format),
+                                fmt_f64(*iy, options.nastran_field_format),
+                                fmt_f64(*iz, options.nastran_field_format),
+                                fmt_f64(*j, options.nastran_field_format),
+                                fmt_f64(*nsm, options.nastran_field_format),
+                            ],
+                            options.nastran_field_format,
+                        );
+                        report.record(ReportItem::exact(
+                            "PBAR",
+                            Some(format!("Property({pid_ext})")),
+                            "1D bar/beam property",
+                        ));
+                    }
                 }
             }
         }
 
         let fmt = options.nastran_field_format;
+        // --- 6b. Inertia Relief SUPORT & SUPORT1 cards ---
+        let global_suports = case.suport_dofs();
+        if !global_suports.is_empty() {
+            let mut by_node: BTreeMap<i64, Vec<char>> = BTreeMap::new();
+            for sd in &global_suports {
+                if let Some(c) = dof_to_nastran_digit(sd.dof) {
+                    by_node.entry(ext_node(sd.node)).or_default().push(c);
+                }
+            }
+            let pairs: Vec<(i64, String)> = by_node
+                .into_iter()
+                .map(|(gid, mut comps)| {
+                    comps.sort_unstable();
+                    comps.dedup();
+                    let s: String = comps.into_iter().collect();
+                    (gid, s)
+                })
+                .collect();
+            for chunk in pairs.chunks(4) {
+                let mut fields = Vec::with_capacity(chunk.len() * 2);
+                for (gid, comp_str) in chunk {
+                    fields.push(gid.to_string());
+                    fields.push(comp_str.clone());
+                }
+                write_card(&mut out, "SUPORT", &fields, fmt);
+            }
+            report.record(ReportItem::exact(
+                "SUPORT",
+                None,
+                "Inertia relief global reference support DOFs",
+            ));
+        }
+        for sid in case.suport1_sids() {
+            if let Some(s1) = case.suport1_set(sid) {
+                let mut by_node: BTreeMap<i64, Vec<char>> = BTreeMap::new();
+                for sd in &s1.dofs {
+                    if let Some(c) = dof_to_nastran_digit(sd.dof) {
+                        by_node.entry(ext_node(sd.node)).or_default().push(c);
+                    }
+                }
+                let mut fields = vec![sid.to_string()];
+                for (gid, mut comps) in by_node {
+                    comps.sort_unstable();
+                    comps.dedup();
+                    let s: String = comps.into_iter().collect();
+                    fields.push(gid.to_string());
+                    fields.push(s);
+                }
+                write_card(&mut out, "SUPORT1", &fields, fmt);
+                report.record(ReportItem::exact(
+                    "SUPORT1",
+                    Some(format!("SUPORT1({sid})")),
+                    "Inertia relief named reference support set",
+                ));
+            }
+        }
+
         for (&id, nl) in &case.nlparms {
             write_card(&mut out, "NLPARM", &[
                 id.to_string(), nl.ninc.to_string(), String::new(), "AUTO".into(),
@@ -998,7 +1156,7 @@ fn pload4_face_nodes<F: Fn(NodeId) -> i64>(
                 (Some(g1), Some(g2))
             }
         }
-        CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
+        CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8 => {
             let g1 = ext_node(vtk_nodes[face[0]]);
             let g2 = ext_node(vtk_nodes[face[1]]);
             (Some(g1), Some(g2))

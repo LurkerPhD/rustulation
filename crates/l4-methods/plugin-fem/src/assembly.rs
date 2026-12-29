@@ -83,8 +83,10 @@ use crate::shell::{
     quad8_shell_stiffness, quad8_shell_surface_traction, quad8_shell_thermal_loads,
     shell_element_theta_rad, tri3_shell_body_forces, tri3_shell_geometry,
     tri3_shell_recover_with_thermal, tri3_shell_stiffness, tri3_shell_surface_traction,
-    tri3_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
-    ShellElemThermal, Tri3ShellGeometry,
+    tri3_shell_thermal_loads, tri6_shell_body_forces, tri6_shell_geometry,
+    tri6_shell_recover_with_thermal, tri6_shell_stiffness, tri6_shell_surface_traction,
+    tri6_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    ShellElemThermal, Tri3ShellGeometry, Tri6ShellGeometry,
 };
 use crate::tet10::{
     tet10_element_body_forces, tet10_element_internal_forces, tet10_element_stiffness,
@@ -100,6 +102,11 @@ use crate::tet4::{
 use crate::tri3::{
     tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
     tri3_gauss_point, tri3_strain_at, Tri3GeometryAtPoint, TRI3_GAUSS_WEIGHT,
+};
+use crate::tri6::{
+    tri6_edge_traction_quadratic, tri6_edge_traction_uniform, tri6_element_body_forces,
+    tri6_element_internal_forces, tri6_element_stiffness, tri6_gauss_points, tri6_shape,
+    tri6_strain_at, Tri6GeometryAtPoint, TRI6_GAUSS_POINTS,
 };
 use crate::wedge15::{
     wedge15_element_body_forces, wedge15_element_internal_forces, wedge15_element_stiffness,
@@ -126,6 +133,7 @@ pub fn gauss_points_per_cell(cell_type: CellType) -> usize {
     match cell_type {
         CellType::Line2 => 1,
         CellType::Tri3 => 1,
+        CellType::Tri6 => 3,
         CellType::Quad4 => 4,
         CellType::Quad8 => 9,
         CellType::Tet4 => 1,
@@ -580,7 +588,7 @@ impl FemAssembler {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
                     }
                 }
-                CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => {
+                CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8 => {
                     for &nid in &block.connectivity {
                         builder.activate_node_dofs(nid, &[DofKind::Tx, DofKind::Ty]);
                     }
@@ -1960,6 +1968,20 @@ impl FemAssembler {
                     f_ext,
                     want_recovery,
                 ),
+                CellType::Tri6 => self.eval_shell_tri6_block(
+                    case,
+                    block_index,
+                    block,
+                    dof_layout,
+                    u,
+                    committed_block,
+                    builder,
+                    f_int,
+                    load_set,
+                    thermal_ctx,
+                    f_ext,
+                    want_recovery,
+                ),
                 CellType::Quad4 => self.eval_shell_quad4_block(
                     case,
                     block_index,
@@ -2003,6 +2025,21 @@ impl FemAssembler {
                 "CellType::Line2 requires SectionSpec::Rod or SectionSpec::Beam",
             )),
             CellType::Tri3 => self.eval_tri3_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u,
+                committed_block,
+                require_sym,
+                builder,
+                f_int,
+                load_set,
+                thermal_ctx,
+                f_ext,
+                want_recovery,
+            ),
+            CellType::Tri6 => self.eval_tri6_block(
                 case,
                 block_index,
                 block,
@@ -2153,6 +2190,151 @@ impl FemAssembler {
                 want_recovery,
             ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tri6_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        require_sym: bool,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (mode, thickness, mat_id) = resolve_2d_section(case, block.property_id, CellType::Tri6)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 3, external_elem_ids, model));
+        }
+
+        let map_elem = |e: usize| -> KernelResult<([usize; 12], [Tri6GeometryAtPoint; 3], [EngineeringStrain; 3])> {
+            let nodes = block.nodes_of(e);
+            let dofs = solid2d_elem_dofs::<6, 12>(dof_layout, nodes)?;
+            let coords = node_coords_2d::<6>(&case.mesh, nodes);
+            let gps = tri6_gauss_points(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let u_e = gather_dofs::<12>(u, &dofs);
+            let eps = [
+                tri6_strain_at(&gps[0], &u_e),
+                tri6_strain_at(&gps[1], &u_e),
+                tri6_strain_at(&gps[2], &u_e),
+            ];
+            Ok((dofs, gps, eps))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_elem).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        let mut gauss_coords = Vec::with_capacity(num_elems * 3);
+        let mut strains = Vec::with_capacity(num_elems * 3);
+        for (_, gps, eps) in &per_elem {
+            for gp in 0..3 {
+                gauss_coords.push([gps[gp].phys_xy[0], gps[gp].phys_xy[1], 0.0]);
+                strains.push(eps[gp]);
+            }
+        }
+
+        let need_tangent = builder.is_some();
+        let (stresses, tangents, trial_state) = eval_constitutive_block(
+            case,
+            mat_id,
+            model,
+            mode,
+            &gauss_coords,
+            &strains,
+            committed_block,
+            block_index,
+            block,
+            &external_elem_ids,
+            thermal_ctx,
+            need_tangent,
+        )?;
+
+        if let Some(b) = builder.as_deref_mut() {
+            let tangents_ref = tangents.as_ref().expect("tangents evaluated");
+            let build_ke = |e: usize| -> KernelResult<[[f64; 12]; 12]> {
+                let t3 = [
+                    tangents_ref[3 * e],
+                    tangents_ref[3 * e + 1],
+                    tangents_ref[3 * e + 2],
+                ];
+                tri6_element_stiffness(&per_elem[e].1, &t3, thickness, require_sym)
+            };
+            let kes = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect::<KernelResult<Vec<_>>>()?
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        if let Some(fi) = f_int.as_deref_mut() {
+            for e in 0..num_elems {
+                let s3 = [stresses[3 * e], stresses[3 * e + 1], stresses[3 * e + 2]];
+                let fe = tri6_element_internal_forces(&per_elem[e].1, &s3, thickness);
+                for a in 0..12 {
+                    fi[per_elem[e].0[a]] += fe[a];
+                }
+            }
+        }
+
+        if thermal_ctx.is_some() {
+            if let Some(fext) = f_ext.as_deref_mut() {
+                for e in 0..num_elems {
+                    let s3 = [stresses[3 * e], stresses[3 * e + 1], stresses[3 * e + 2]];
+                    let fe = tri6_element_internal_forces(&per_elem[e].1, &s3, thickness);
+                    for a in 0..12 {
+                        fext[per_elem[e].0[a]] -= fe[a];
+                    }
+                }
+            }
+        }
+
+        if let (Some(ls), Some(fext)) = (load_set, f_ext.as_deref_mut()) {
+            for bf in &ls.body_forces {
+                if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                    continue;
+                }
+                validate_body_force(bf.force_per_vol)?;
+                let b2 = [bf.force_per_vol[0], bf.force_per_vol[1]];
+                for (dofs, gps, _) in &per_elem {
+                    let fe = tri6_element_body_forces(gps, b2, thickness);
+                    for a in 0..12 {
+                        fext[dofs[a]] += fe[a];
+                    }
+                }
+            }
+        }
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 3,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5649,6 +5831,8 @@ impl FemAssembler {
             k1,
             k2,
             nsm,
+            neutral_axis_offset_a,
+            neutral_axis_offset_b,
         } = prop.section
         else {
             unreachable!()
@@ -5666,6 +5850,8 @@ impl FemAssembler {
             k1,
             k2,
             nsm,
+            neutral_axis_offset_a,
+            neutral_axis_offset_b,
         };
         let bf_area_scale = if area > 0.0 { area } else { 1.0 };
         let num_elems = block.num_elems();
@@ -6061,6 +6247,159 @@ impl FemAssembler {
                 property_id: block.property_id,
                 material_id: mat_id,
                 gauss_points_per_elem: 4,
+                elem_ids: block.elem_ids.clone(),
+                external_elem_ids,
+                gauss_coords,
+                strains,
+                stresses,
+            }),
+            trial_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shell_tri6_block(
+        &self,
+        case: &CaseIR,
+        block_index: usize,
+        block: &ElementBlock,
+        dof_layout: &DofLayout,
+        u: &[f64],
+        committed_block: Option<&BlockMaterialState>,
+        mut builder: Option<&mut SparseMatrixBuilder>,
+        mut f_int: Option<&mut [f64]>,
+        load_set: Option<&LoadSet>,
+        thermal_ctx: Option<&ThermalContext<'_>>,
+        mut f_ext: Option<&mut [f64]>,
+        want_recovery: bool,
+    ) -> KernelResult<BlockEvalOutput> {
+        let (base_mat, mat_id) = self.resolve_shell_constitutive(case, block.property_id)?;
+        let model = self.resolve_material(mat_id)?;
+        let num_elems = block.num_elems();
+        let external_elem_ids = collect_external_ids(case, block);
+        if num_elems == 0 {
+            return Ok(empty_block_output(block_index, block, mat_id, 3, external_elem_ids, model));
+        }
+
+        let map_geom = |e: usize| -> KernelResult<([usize; 36], Tri6ShellGeometry, ShellConstitutive)> {
+            let nodes = block.nodes_of(e);
+            let dofs = shell_elem_dofs::<6, 36>(dof_layout, nodes)?;
+            let coords = node_coords_3d::<6>(&case.mesh, nodes);
+            let geom = tri6_shell_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
+            let edge01 = [
+                geom.local_xy[1][0] - geom.local_xy[0][0],
+                geom.local_xy[1][1] - geom.local_xy[0][1],
+            ];
+            let theta = shell_element_theta_rad(
+                &geom.frame,
+                edge01,
+                block.shell_orient_of(e),
+                &case.mesh.frames,
+            )?;
+            let emat = base_mat.rotated(theta);
+            Ok((dofs, geom, emat))
+        };
+        let per_elem = if self.config.deterministic {
+            (0..num_elems).map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        } else {
+            (0..num_elems).into_par_iter().map(map_geom).collect::<KernelResult<Vec<_>>>()?
+        };
+
+        if let Some(b) = builder.as_deref_mut() {
+            let build_ke = |e: usize| tri6_shell_stiffness(&per_elem[e].1, &per_elem[e].2);
+            let kes: Vec<[[f64; 36]; 36]> = if self.config.deterministic {
+                (0..num_elems).map(build_ke).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(build_ke).collect()
+            };
+            for (e, ke) in kes.iter().enumerate() {
+                b.add_element_matrix(&per_elem[e].0, ke);
+            }
+        }
+
+        let mut gauss_coords = Vec::new();
+        let mut strains = Vec::new();
+        let mut stresses = Vec::new();
+        if f_int.is_some() || want_recovery {
+            let eval_rec = |e: usize| {
+                let u_e = gather_dofs::<36>(u, &per_elem[e].0);
+                let th = build_shell_elem_thermal::<6>(
+                    block.elem_ids[e],
+                    block.nodes_of(e),
+                    thermal_ctx,
+                );
+                tri6_shell_recover_with_thermal(&per_elem[e].1, &per_elem[e].2, &u_e, th.as_ref())
+            };
+            let recs: Vec<_> = if self.config.deterministic {
+                (0..num_elems).map(eval_rec).collect()
+            } else {
+                (0..num_elems).into_par_iter().map(eval_rec).collect()
+            };
+            if want_recovery {
+                gauss_coords.reserve(num_elems * 3);
+                strains.reserve(num_elems * 3);
+                stresses.reserve(num_elems * 3);
+            }
+            for (e, (fe, gp_c, eps3, sig3)) in recs.into_iter().enumerate() {
+                if let Some(fi) = f_int.as_deref_mut() {
+                    for a in 0..36 {
+                        fi[per_elem[e].0[a]] += fe[a];
+                    }
+                }
+                if want_recovery {
+                    gauss_coords.extend_from_slice(&gp_c);
+                    strains.extend_from_slice(&eps3);
+                    stresses.extend_from_slice(&sig3);
+                }
+            }
+        }
+
+        if let Some(fext) = f_ext.as_deref_mut() {
+            if thermal_ctx.is_some() {
+                for e in 0..num_elems {
+                    if let Some(th) = build_shell_elem_thermal::<6>(
+                        block.elem_ids[e],
+                        block.nodes_of(e),
+                        thermal_ctx,
+                    ) {
+                        let f_th = tri6_shell_thermal_loads(&per_elem[e].1, &per_elem[e].2, &th);
+                        for a in 0..36 {
+                            fext[per_elem[e].0[a]] += f_th[a];
+                        }
+                    }
+                }
+            }
+            if let Some(ls) = load_set {
+                for bf in &ls.body_forces {
+                    if bf.property_id.is_some() && bf.property_id != Some(block.property_id) {
+                        continue;
+                    }
+                    validate_body_force(bf.force_per_vol)?;
+                    for (dofs, geom, emat) in &per_elem {
+                        let fe = tri6_shell_body_forces(geom, emat, bf.force_per_vol);
+                        for a in 0..36 {
+                            fext[dofs[a]] += fe[a];
+                        }
+                    }
+                }
+            }
+        }
+
+        let trial_state = committed_block.map(|cb| BlockMaterialState {
+            block_index,
+            num_gp: num_elems * 3,
+            num_vars: cb.num_vars,
+            data: cb.data.clone(),
+        });
+
+        Ok(BlockEvalOutput {
+            is_symmetric: true,
+            recovery: want_recovery.then(|| BlockGaussRecovery {
+                block_index,
+                cell_type: block.cell_type,
+                property_id: block.property_id,
+                material_id: mat_id,
+                gauss_points_per_elem: 3,
                 elem_ids: block.elem_ids.clone(),
                 external_elem_ids,
                 gauss_coords,
@@ -6571,6 +6910,19 @@ fn compute_block_gp_delta_t(
             for e in 0..num_elems {
                 let ns = block.nodes_of(e);
                 out[e] = (node_dt(ns[0]) + node_dt(ns[1]) + node_dt(ns[2])) / 3.0;
+            }
+        }
+        CellType::Tri6 => {
+            for e in 0..num_elems {
+                let ns = block.nodes_of(e);
+                let mut dts = [0.0; 6];
+                for a in 0..6 {
+                    dts[a] = node_dt(ns[a]);
+                }
+                for (gp, &(r, s)) in TRI6_GAUSS_POINTS.iter().enumerate() {
+                    let sh = tri6_shape(r, s);
+                    out[3 * e + gp] = (0..6).map(|a| sh.n[a] * dts[a]).sum();
+                }
             }
         }
         CellType::Quad4 => {
@@ -7208,6 +7560,15 @@ impl FemAssembler {
                             f_ext[dofs[a]] += fe[a];
                         }
                     }
+                    CellType::Tri6 => {
+                        let dofs = shell_elem_dofs::<6, 36>(layout, nodes)?;
+                        let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                        let geom = tri6_shell_geometry(&coords, Some(tr.elem), ext_id)?;
+                        let fe = tri6_shell_surface_traction(&geom, &mat, &[tr.traction; 3]);
+                        for a in 0..36 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
                     CellType::Quad4 => {
                         let dofs = shell_elem_dofs::<4, 24>(layout, nodes)?;
                         let coords = node_coords_3d::<4>(&case.mesh, nodes);
@@ -7266,6 +7627,22 @@ impl FemAssembler {
                     let fe = quad4_edge_traction_uniform(
                         p0,
                         p1,
+                        [tr.traction[0], tr.traction[1]],
+                        thickness,
+                    )?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tri6 => {
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let coords = [
+                        [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                        [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                        [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                    ];
+                    let fe = tri6_edge_traction_uniform(
+                        coords,
                         [tr.traction[0], tr.traction[1]],
                         thickness,
                     )?;
@@ -7464,6 +7841,26 @@ impl FemAssembler {
                             f_ext[dofs[a]] += fe[a];
                         }
                     }
+                    CellType::Tri6 => {
+                        if vtr.corner_tractions.len() != 3 && vtr.corner_tractions.len() != 6 {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Tri6 shell expects 3 or 6 tractions, got {}",
+                                    vtr.corner_tractions.len()
+                                ),
+                            ));
+                        }
+                        let dofs = shell_elem_dofs::<6, 36>(layout, nodes)?;
+                        let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                        let geom = tri6_shell_geometry(&coords, Some(vtr.elem), ext_id)?;
+                        let fe =
+                            tri6_shell_surface_traction(&geom, &mat, &vtr.corner_tractions);
+                        for a in 0..36 {
+                            f_ext[dofs[a]] += fe[a];
+                        }
+                    }
                     CellType::Quad4 => {
                         if vtr.corner_tractions.len() != 4 {
                             return Err(domain_error(
@@ -7568,6 +7965,40 @@ impl FemAssembler {
                     let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
                     let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
                     let fe = quad4_edge_traction_linear(p0, p1, t0, t1, thickness)?;
+                    scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
+                }
+                CellType::Tri6 => {
+                    let (_, thickness, _) =
+                        resolve_2d_section(case, block.property_id, block.cell_type)?;
+                    let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];
+                    let coords = [
+                        [case.mesh.coords[f_nodes[0].0][0], case.mesh.coords[f_nodes[0].0][1]],
+                        [case.mesh.coords[f_nodes[1].0][0], case.mesh.coords[f_nodes[1].0][1]],
+                        [case.mesh.coords[f_nodes[2].0][0], case.mesh.coords[f_nodes[2].0][1]],
+                    ];
+                    let edge_t = match vtr.corner_tractions.len() {
+                        2 => {
+                            let t0 = [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]];
+                            let t1 = [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]];
+                            let tm = [0.5 * (t0[0] + t1[0]), 0.5 * (t0[1] + t1[1])];
+                            [t0, t1, tm]
+                        }
+                        3 => [
+                            [vtr.corner_tractions[0][0], vtr.corner_tractions[0][1]],
+                            [vtr.corner_tractions[1][0], vtr.corner_tractions[1][1]],
+                            [vtr.corner_tractions[2][0], vtr.corner_tractions[2][1]],
+                        ],
+                        other => {
+                            return Err(domain_error(
+                                DOMAIN_FEM,
+                                DomainErrorCode::InvalidTopology,
+                                format!(
+                                    "VaryingSurfaceTraction on Tri6 edge expects 2 or 3 tractions, got {other}"
+                                ),
+                            ));
+                        }
+                    };
+                    let fe = tri6_edge_traction_quadratic(coords, edge_t, thickness)?;
                     scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)?;
                 }
                 CellType::Quad8 => {
@@ -7942,6 +8373,8 @@ impl FemAssembler {
                 k1,
                 k2,
                 nsm,
+                neutral_axis_offset_a,
+                neutral_axis_offset_b,
             } = prop.section
             else {
                 return Err(domain_error(
@@ -7963,6 +8396,8 @@ impl FemAssembler {
                 k1,
                 k2,
                 nsm,
+                neutral_axis_offset_a,
+                neutral_axis_offset_b,
             };
             let nodes = block.nodes_of(local_idx);
             let dofs = shell_elem_dofs::<2, 12>(layout, nodes)?;
@@ -8535,6 +8970,18 @@ impl FemAssembler {
                     }
                     return Ok(());
                 }
+                CellType::Tri6 => {
+                    let dofs = shell_elem_dofs::<6, 36>(layout, nodes)?;
+                    let coords = node_coords_3d::<6>(&case.mesh, nodes);
+                    let geom = tri6_shell_geometry(&coords, Some(sp.elem), ext_id)?;
+                    let e3 = geom.frame.basis[2];
+                    let t = [sp.pressure * e3[0], sp.pressure * e3[1], sp.pressure * e3[2]];
+                    let fe = tri6_shell_surface_traction(&geom, &mat, &[t; 3]);
+                    for a in 0..36 {
+                        f_ext[dofs[a]] += fe[a];
+                    }
+                    return Ok(());
+                }
                 CellType::Quad4 => {
                     let dofs = shell_elem_dofs::<4, 24>(layout, nodes)?;
                     let coords = node_coords_3d::<4>(&case.mesh, nodes);
@@ -8607,7 +9054,7 @@ impl FemAssembler {
                 let fe = quad4_edge_traction_uniform(p0, p1, traction, thickness)?;
                 scatter_face_forces_2d(layout, &f_nodes, &fe, f_ext)
             }
-            CellType::Quad8 => {
+            CellType::Tri6 | CellType::Quad8 => {
                 let (_, thickness, _) =
                     resolve_2d_section(case, block.property_id, block.cell_type)?;
                 let f_nodes = [nodes[face[0]], nodes[face[1]], nodes[face[2]]];

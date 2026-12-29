@@ -70,6 +70,12 @@ pub const fn xdmf_topology_spec(cell_type: CellType) -> XdmfTopologySpec {
             nodes_per_element: 3,
             mixed_needs_node_count: false,
         },
+        CellType::Tri6 => XdmfTopologySpec {
+            topology_type: "Triangle_6",
+            mixed_id: 0x24,
+            nodes_per_element: 6,
+            mixed_needs_node_count: false,
+        },
         CellType::Quad4 => XdmfTopologySpec {
             topology_type: "Quadrilateral",
             mixed_id: 0x5,

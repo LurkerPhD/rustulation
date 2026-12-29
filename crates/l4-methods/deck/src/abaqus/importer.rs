@@ -10,7 +10,7 @@ use fem_ir::{
     GroupId, IndependentLoadCase, Line2ElementAux, LinearConstraintRow, LoadSet, LocalFrame,
     MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec,
     SectionSpec, SequentialStep, Solid3DFormulation, SolutionType, StepInheritance,
-    SurfaceTraction, ThermalLoadSet,
+    SurfaceTraction, ThermalLoadSet, TieConstraintSpec, TieMasterSurface,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
@@ -62,6 +62,7 @@ impl DeckImporter for AbaqusImporter {
 enum Abaqus2DMode {
     PlaneStress,
     PlaneStrain,
+    Shell,
     Solid3D,
     Beam1D,
     Rod1D,
@@ -216,6 +217,16 @@ struct RawContactPair {
 }
 
 #[derive(Debug, Clone)]
+struct RawTieSpec {
+    name: String,
+    slave_surface: String,
+    master_surface: String,
+    position_tolerance: Option<f64>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawStep {
     name: String,
     procedure: StepProcedure,
@@ -246,6 +257,7 @@ fn build_abaqus_case_ir(
     let mut raw_surface_display: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_interactions: BTreeMap<String, RawSurfaceInteraction> = BTreeMap::new();
     let mut raw_contact_pairs: Vec<RawContactPair> = Vec::new();
+    let mut raw_ties: Vec<RawTieSpec> = Vec::new();
     let mut raw_materials: BTreeMap<String, (String, String, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut raw_sections: Vec<RawSolidSection> = Vec::new();
     let mut raw_beam_sections: Vec<RawBeamSection> = Vec::new();
@@ -419,6 +431,101 @@ fn build_abaqus_case_ir(
                     )
                 };
                 report.record(item.with_source(block.file.clone(), Some(block.line)));
+            }
+            "*TIE" => {
+                let tie_name = block
+                    .param("NAME")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("TIE_{}", raw_ties.len() + 1));
+                let pos_tol = if let Some(tol_str) = block.param("POSITION TOLERANCE") {
+                    let norm = tol_str.trim().replace(['D', 'd'], "e");
+                    let v = norm.parse::<f64>().map_err(|_| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*TIE"),
+                            format!("invalid POSITION TOLERANCE=`{tol_str}`"),
+                        )
+                    })?;
+                    Some(v)
+                } else {
+                    None
+                };
+                let mut added = 0usize;
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                        raw_ties.push(RawTieSpec {
+                            name: if added == 0 {
+                                tie_name.clone()
+                            } else {
+                                format!("{tie_name}_{}", added + 1)
+                            },
+                            slave_surface: fields[0].to_string(),
+                            master_surface: fields[1].to_string(),
+                            position_tolerance: pos_tol,
+                            file: dl.file.clone(),
+                            line: dl.line,
+                        });
+                        added += 1;
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*TIE",
+                        Some(format!("{tie_name} ({added} pair(s))")),
+                        "Surface-to-surface kinematic *TIE constraint",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*SHELL SECTION" => {
+                let elset = block
+                    .param("ELSET")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*SHELL SECTION"),
+                            "*SHELL SECTION missing ELSET=<name>",
+                        )
+                    })?
+                    .to_string();
+                let material = block
+                    .param("MATERIAL")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*SHELL SECTION"),
+                            "*SHELL SECTION missing MATERIAL=<name>",
+                        )
+                    })?
+                    .to_string();
+                let mut thickness = 1.0_f64;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            thickness = parse_f64(f0, dl, "*SHELL SECTION")?;
+                        }
+                    }
+                }
+                raw_sections.push(RawSolidSection {
+                    elset: elset.clone(),
+                    material,
+                    thickness,
+                    file: block.file.clone(),
+                    line: block.line,
+                });
+                report.record(
+                    ReportItem::exact(
+                        "*SHELL SECTION",
+                        Some(elset),
+                        format!("Shell section assignment (thickness={thickness})"),
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
             }
             "*NSET" => {
                 let name = block
@@ -1989,6 +2096,7 @@ fn build_abaqus_case_ir(
                     }
                 }
             }
+            Abaqus2DMode::Shell => SectionSpec::shell_mindlin(sec.thickness, mid),
             Abaqus2DMode::Solid3D => SectionSpec::Solid3D,
             Abaqus2DMode::Rod1D => SectionSpec::rod(sec.thickness, 0.0, 0.0, 0.0),
             Abaqus2DMode::Beam1D => SectionSpec::Solid3D,
@@ -3049,13 +3157,104 @@ fn build_abaqus_case_ir(
         });
     }
 
+    // --- Resolve *TIE -> Vec<TieConstraintSpec> ---
+    let mut tie_specs: Vec<TieConstraintSpec> = Vec::with_capacity(raw_ties.len());
+    for rt in &raw_ties {
+        let s_key = rt.slave_surface.to_ascii_uppercase();
+        let mut slave_set: BTreeSet<NodeId> = BTreeSet::new();
+        let mut slave_faces: Vec<(ElemId, usize)> = Vec::new();
+        if let Some(entries) = raw_node_surfaces.get(&s_key) {
+            for entry in entries {
+                if let Ok(ext_nid) = entry.parse::<i64>() {
+                    if let Some(nid) = mesh.external_ids.internal_node_id(ext_nid) {
+                        slave_set.insert(nid);
+                    }
+                } else if let Some(ns) = resolved_nsets.get(&entry.to_ascii_uppercase()) {
+                    slave_set.extend(ns.iter().copied());
+                }
+            }
+        } else if let Some(face_pairs) = raw_surfaces.get(&s_key) {
+            for (target, face_idx) in face_pairs {
+                let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                    vec![ext_eid]
+                } else {
+                    resolved_elsets_ext
+                        .get(&target.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for ext_eid in target_eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        slave_faces.push((eid, *face_idx));
+                        for block in &mesh.blocks {
+                            if let Some(pos) = block.elem_ids.iter().position(|&id| id == eid) {
+                                let conn = block.nodes_of(pos);
+                                if let Some(local_face) = block.cell_type.canonical_faces().get(*face_idx) {
+                                    for &loc in *local_face {
+                                        slave_set.insert(conn[loc]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ns) = resolved_nsets.get(&s_key) {
+            slave_set.extend(ns.iter().copied());
+        } else {
+            return Err(DeckError::parse_error(
+                rt.file.as_deref(),
+                rt.line,
+                Some("*TIE"),
+                format!("*TIE `{}` references undefined slave surface/NSET `{}`", rt.name, rt.slave_surface),
+            ));
+        }
+
+        let m_key = rt.master_surface.to_ascii_uppercase();
+        let mut master_faces: Vec<(ElemId, usize)> = Vec::new();
+        if let Some(face_pairs) = raw_surfaces.get(&m_key) {
+            for (target, face_idx) in face_pairs {
+                let target_eids: Vec<i64> = if let Ok(ext_eid) = target.parse::<i64>() {
+                    vec![ext_eid]
+                } else {
+                    resolved_elsets_ext
+                        .get(&target.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for ext_eid in target_eids {
+                    if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                        master_faces.push((eid, *face_idx));
+                    }
+                }
+            }
+        } else {
+            return Err(DeckError::parse_error(
+                rt.file.as_deref(),
+                rt.line,
+                Some("*TIE"),
+                format!("*TIE `{}` references undefined master element *SURFACE `{}`", rt.name, rt.master_surface),
+            ));
+        }
+
+        tie_specs.push(TieConstraintSpec {
+            name: rt.name.clone(),
+            slave_nodes: slave_set.into_iter().collect(),
+            slave_faces,
+            master: TieMasterSurface::ElementFaces { faces: master_faces },
+            position_tolerance: rt.position_tolerance,
+            coupled_dofs: Vec::new(),
+        });
+    }
+
     let auto_spc = if properties.values().any(|p| p.section.is_1d()) {
         Some(true)
     } else {
         None
     };
 
-    let case = CaseIR {
+    let mut case = CaseIR {
         name: model_name,
         mesh: std::sync::Arc::new(mesh),
         materials,
@@ -3095,6 +3294,10 @@ fn build_abaqus_case_ir(
         contact_pairs,
     };
 
+    if !tie_specs.is_empty() {
+        case.set_tie_specs(&tie_specs);
+    }
+
     case.validate()?;
 
     if options.check_mesh_quality {
@@ -3127,6 +3330,12 @@ fn map_abaqus_element_type(ty: &str) -> Option<(CellType, Abaqus2DMode, Solid3DF
     match ty {
         "CPS3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
         "CPE3" => Some((CellType::Tri3, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
+        "CPS6" | "CPS6M" => Some((CellType::Tri6, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
+        "CPE6" | "CPE6M" => Some((CellType::Tri6, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
+        "S3" | "S3R" => Some((CellType::Tri3, Abaqus2DMode::Shell, Solid3DFormulation::Standard, true)),
+        "STRI65" | "S6" => Some((CellType::Tri6, Abaqus2DMode::Shell, Solid3DFormulation::Standard, true)),
+        "S4" | "S4R" => Some((CellType::Quad4, Abaqus2DMode::Shell, Solid3DFormulation::Standard, true)),
+        "S8" | "S8R" | "S8R5" => Some((CellType::Quad8, Abaqus2DMode::Shell, Solid3DFormulation::Standard, true)),
         "CPS4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, true)),
         "CPE4" => Some((CellType::Quad4, Abaqus2DMode::PlaneStrain, Solid3DFormulation::Standard, true)),
         "CPS4R" | "CPS4I" => Some((CellType::Quad4, Abaqus2DMode::PlaneStress, Solid3DFormulation::Standard, false)),

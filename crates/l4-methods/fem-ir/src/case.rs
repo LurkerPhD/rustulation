@@ -135,6 +135,8 @@ pub enum SectionSpec {
     /// - `i12` = `I12`: product of inertia (`∫ y z dA`, default `0.0`).
     /// - `k1`, `k2`: Timoshenko shear area factors `K1`, `K2` (`None` = Euler-Bernoulli rigid shear).
     /// - `nsm`: non-structural mass per unit length.
+    /// - `neutral_axis_offset_a`, `neutral_axis_offset_b`: neutral-axis offset `[N1, N2]` relative
+    ///   to shear center / reference axis in local `(e2, e3)` coordinates at ends A and B (`PBEAM`).
     Beam {
         area: f64,
         iy: f64,
@@ -149,6 +151,10 @@ pub enum SectionSpec {
         k2: Option<f64>,
         #[serde(default)]
         nsm: f64,
+        #[serde(default)]
+        neutral_axis_offset_a: [f64; 2],
+        #[serde(default)]
+        neutral_axis_offset_b: [f64; 2],
     },
 }
 
@@ -173,6 +179,37 @@ impl SectionSpec {
             k1,
             k2,
             nsm,
+            neutral_axis_offset_a: [0.0; 2],
+            neutral_axis_offset_b: [0.0; 2],
+        }
+    }
+
+    /// Convenience constructor for a 3D beam with neutral-axis / shear-center offsets
+    /// `[N1(A), N2(A)]` and `[N1(B), N2(B)]` in local `(e2, e3)` coordinates (`PBEAM`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn beam_with_offsets(
+        area: f64,
+        i1: f64,
+        i2: f64,
+        j: f64,
+        i12: f64,
+        k1: Option<f64>,
+        k2: Option<f64>,
+        nsm: f64,
+        neutral_axis_offset_a: [f64; 2],
+        neutral_axis_offset_b: [f64; 2],
+    ) -> Self {
+        Self::Beam {
+            area,
+            iy: i1,
+            iz: i2,
+            j,
+            i12,
+            k1,
+            k2,
+            nsm,
+            neutral_axis_offset_a,
+            neutral_axis_offset_b,
         }
     }
 
@@ -1749,8 +1786,22 @@ impl CaseIR {
                 k1,
                 k2,
                 nsm,
+                neutral_axis_offset_a,
+                neutral_axis_offset_b,
             } = prop.section
             {
+                if neutral_axis_offset_a.iter().any(|v| !v.is_finite())
+                    || neutral_axis_offset_b.iter().any(|v| !v.is_finite())
+                {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!(
+                            "Beam Property {:?} has non-finite neutral-axis offset",
+                            prop.id
+                        ),
+                    ));
+                }
                 if !area.is_finite() || area < 0.0 {
                     return Err(domain_error(
                         DOMAIN_VARIATIONAL,
@@ -2317,6 +2368,388 @@ impl CaseIR {
 
         Ok(())
     }
+
+    // ========================================================================
+    // Inertia Relief (`SUPORT` / `SUPORT1`) & Surface `*TIE` Accessors
+    // (Metadata-backed to preserve 100% struct-literal compatibility across crates.)
+    // ========================================================================
+
+    /// Returns global `SUPORT` reference DOFs (empty when none specified).
+    pub fn suport_dofs(&self) -> Vec<SuportDof> {
+        self.metadata
+            .get(META_SUPORT_DEFAULT)
+            .map(|s| decode_suport_dofs(s))
+            .unwrap_or_default()
+    }
+
+    /// Sets global `SUPORT` reference DOFs for inertia relief.
+    pub fn set_suport_dofs(&mut self, dofs: &[SuportDof]) {
+        if dofs.is_empty() {
+            self.metadata.remove(META_SUPORT_DEFAULT);
+        } else {
+            self.metadata
+                .insert(META_SUPORT_DEFAULT.to_string(), encode_suport_dofs(dofs));
+        }
+    }
+
+    /// Returns a named `SUPORT1` reference support set by SID, if defined.
+    pub fn suport1_set(&self, sid: u32) -> Option<SuportSet> {
+        let key = format!("{META_SUPORT1_PREFIX}{sid}");
+        self.metadata.get(&key).map(|s| SuportSet {
+            id: sid,
+            dofs: decode_suport_dofs(s),
+        })
+    }
+
+    /// Stores a named `SUPORT1` reference support set by SID.
+    pub fn set_suport1_set(&mut self, sid: u32, dofs: &[SuportDof]) {
+        let key = format!("{META_SUPORT1_PREFIX}{sid}");
+        if dofs.is_empty() {
+            self.metadata.remove(&key);
+        } else {
+            self.metadata.insert(key, encode_suport_dofs(dofs));
+        }
+    }
+
+    /// Returns all defined `SUPORT1` set IDs in ascending order.
+    pub fn suport1_sids(&self) -> Vec<u32> {
+        let mut sids: Vec<u32> = self
+            .metadata
+            .keys()
+            .filter_map(|k| k.strip_prefix(META_SUPORT1_PREFIX)?.parse::<u32>().ok())
+            .collect();
+        sids.sort_unstable();
+        sids
+    }
+
+    /// Returns the `SUPORT1` SID selected for `subcase_id`, if any.
+    pub fn subcase_suport1_id(&self, subcase_id: u32) -> Option<u32> {
+        let key = format!("{META_SUBCASE_SUPORT1_PREFIX}{subcase_id}");
+        self.metadata.get(&key)?.parse::<u32>().ok()
+    }
+
+    /// Binds a `SUPORT1` SID to `subcase_id` (from Case Control `SUPORT1 = sid`).
+    pub fn set_subcase_suport1_id(&mut self, subcase_id: u32, sid: u32) {
+        let key = format!("{META_SUBCASE_SUPORT1_PREFIX}{subcase_id}");
+        self.metadata.insert(key, sid.to_string());
+    }
+
+    /// Resolves effective inertia-relief `SUPORT` DOFs for `subcase_id`:
+    /// uses `SUPORT1` bound to `subcase_id` if present, combined with global `SUPORT` if any.
+    pub fn effective_suport_dofs(&self, subcase_id: u32) -> Vec<SuportDof> {
+        let mut out = self.suport_dofs();
+        if let Some(sid) = self.subcase_suport1_id(subcase_id) {
+            if let Some(s1) = self.suport1_set(sid) {
+                for d in s1.dofs {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when this case defines any `SUPORT` or `SUPORT1` inertia-relief DOFs.
+    pub fn has_inertia_relief(&self) -> bool {
+        self.metadata.contains_key(META_SUPORT_DEFAULT)
+            || self
+                .metadata
+                .keys()
+                .any(|k| k.starts_with(META_SUPORT1_PREFIX))
+    }
+
+    /// Returns all surface-to-surface `*TIE` constraint specifications recorded on this case.
+    pub fn tie_specs(&self) -> Vec<TieConstraintSpec> {
+        let mut indexed: Vec<(usize, TieConstraintSpec)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let idx = k.strip_prefix(META_TIE_PREFIX)?.parse::<usize>().ok()?;
+                let spec = decode_tie_spec(v)?;
+                Some((idx, spec))
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Appends a surface-to-surface `*TIE` constraint specification to this case.
+    pub fn add_tie_spec(&mut self, spec: &TieConstraintSpec) {
+        let next_idx = self
+            .metadata
+            .keys()
+            .filter_map(|k| k.strip_prefix(META_TIE_PREFIX)?.parse::<usize>().ok())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        let key = format!("{META_TIE_PREFIX}{next_idx}");
+        self.metadata.insert(key, encode_tie_spec(spec));
+    }
+
+    /// Replaces all `*TIE` constraint specifications on this case.
+    pub fn set_tie_specs(&mut self, specs: &[TieConstraintSpec]) {
+        let old_keys: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|k| k.starts_with(META_TIE_PREFIX))
+            .cloned()
+            .collect();
+        for k in old_keys {
+            self.metadata.remove(&k);
+        }
+        for (idx, spec) in specs.iter().enumerate() {
+            self.metadata
+                .insert(format!("{META_TIE_PREFIX}{idx}"), encode_tie_spec(spec));
+        }
+    }
+}
+
+const META_SUPORT_DEFAULT: &str = "fem_ir.suport.default";
+const META_SUPORT1_PREFIX: &str = "fem_ir.suport1.";
+const META_SUBCASE_SUPORT1_PREFIX: &str = "fem_ir.subcase_suport1.";
+const META_TIE_PREFIX: &str = "fem_ir.tie.";
+
+/// Single statically-determinate reference DOF entry from NASTRAN `SUPORT` / `SUPORT1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SuportDof {
+    pub node: NodeId,
+    pub dof: DofKind,
+}
+
+/// Named inertia-relief reference support set (`SUPORT` global = ID 0, or `SUPORT1` SID).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuportSet {
+    pub id: u32,
+    pub dofs: Vec<SuportDof>,
+}
+
+/// Master surface specification for surface-to-surface `*TIE` kinematic constraints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TieMasterSurface {
+    /// 2D master edges (2-node linear or 3-node quadratic).
+    Edges2D { edges: Vec<Vec<NodeId>> },
+    /// 3D master faces (Tri3, Quad4, Tri6, or Quad8 node lists).
+    Faces3D { faces: Vec<Vec<NodeId>> },
+    /// Element faces resolved from `MeshIR` canonical outward faces `(ElemId, face_idx)`.
+    ElementFaces { faces: Vec<(ElemId, usize)> },
+}
+
+/// Surface-to-surface `*TIE` kinematic coupling specification (Abaqus/CalculiX `*TIE`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TieConstraintSpec {
+    pub name: String,
+    /// Slave nodes whose displacements are constrained onto the master surface.
+    pub slave_nodes: Vec<NodeId>,
+    /// Optional slave element faces (`(ElemId, canonical_face_index)`) for exact
+    /// surface-to-surface dual-mortar integration across non-nested dissimilar meshes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slave_faces: Vec<(ElemId, usize)>,
+    /// Master surface geometry (element faces, 2D edges, or explicit 3D facets).
+    pub master: TieMasterSurface,
+    /// Optional maximum closest-point projection distance (`None` = automatic tolerance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_tolerance: Option<f64>,
+    /// Nodal DOFs coupled across the tie interface (empty = auto from active mesh dimension).
+    #[serde(default)]
+    pub coupled_dofs: Vec<DofKind>,
+}
+
+fn dof_to_code(dof: DofKind) -> u8 {
+    match dof {
+        DofKind::Tx => 1,
+        DofKind::Ty => 2,
+        DofKind::Tz => 3,
+        DofKind::Rx => 4,
+        DofKind::Ry => 5,
+        DofKind::Rz => 6,
+        DofKind::LagrangeMultiplier => 7,
+        DofKind::Internal(_) => 8,
+    }
+}
+
+fn code_to_dof(code: u8) -> Option<DofKind> {
+    match code {
+        1 => Some(DofKind::Tx),
+        2 => Some(DofKind::Ty),
+        3 => Some(DofKind::Tz),
+        4 => Some(DofKind::Rx),
+        5 => Some(DofKind::Ry),
+        6 => Some(DofKind::Rz),
+        _ => None,
+    }
+}
+
+fn encode_suport_dofs(dofs: &[SuportDof]) -> String {
+    dofs.iter()
+        .map(|d| format!("{}:{}", d.node.0, dof_to_code(d.dof)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_suport_dofs(s: &str) -> Vec<SuportDof> {
+    let mut out = Vec::new();
+    for tok in s.split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((n_str, d_str)) = tok.split_once(':') {
+            if let (Ok(nid), Ok(code)) = (n_str.parse::<usize>(), d_str.parse::<u8>()) {
+                if let Some(dof) = code_to_dof(code) {
+                    out.push(SuportDof {
+                        node: NodeId(nid),
+                        dof,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn encode_tie_spec(spec: &TieConstraintSpec) -> String {
+    let name_esc = spec.name.replace('|', "_").replace('\n', " ");
+    let tol_s = spec
+        .position_tolerance
+        .map(|t| format!("{t:.17e}"))
+        .unwrap_or_default();
+    let dofs_s = spec
+        .coupled_dofs
+        .iter()
+        .map(|&d| dof_to_code(d).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let slaves_s = spec
+        .slave_nodes
+        .iter()
+        .map(|n| n.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let (kind_tag, master_s) = match &spec.master {
+        TieMasterSurface::Edges2D { edges } => (
+            "E2",
+            edges
+                .iter()
+                .map(|e| {
+                    e.iter()
+                        .map(|n| n.0.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        TieMasterSurface::Faces3D { faces } => (
+            "F3",
+            faces
+                .iter()
+                .map(|f| {
+                    f.iter()
+                        .map(|n| n.0.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        TieMasterSurface::ElementFaces { faces } => (
+            "EF",
+            faces
+                .iter()
+                .map(|&(eid, fidx)| format!("{}:{}", eid.0, fidx))
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+    };
+    let slave_faces_s = spec
+        .slave_faces
+        .iter()
+        .map(|&(eid, fidx)| format!("{}:{}", eid.0, fidx))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{name_esc}|{tol_s}|{dofs_s}|{slaves_s}|{kind_tag}|{master_s}|{slave_faces_s}")
+}
+
+fn decode_tie_spec(s: &str) -> Option<TieConstraintSpec> {
+    let parts: Vec<&str> = s.splitn(7, '|').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let name = parts[0].to_string();
+    let position_tolerance = if parts[1].is_empty() {
+        None
+    } else {
+        parts[1].parse::<f64>().ok()
+    };
+    let coupled_dofs: Vec<DofKind> = parts[2]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| code_to_dof(t.parse::<u8>().ok()?))
+        .collect();
+    let slave_nodes: Vec<NodeId> = parts[3]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<usize>().ok().map(NodeId))
+        .collect();
+    let master = match parts[4] {
+        "E2" => {
+            let edges = parts[5]
+                .split(';')
+                .filter(|t| !t.is_empty())
+                .map(|seg| {
+                    seg.split(',')
+                        .filter_map(|n| n.parse::<usize>().ok().map(NodeId))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            TieMasterSurface::Edges2D { edges }
+        }
+        "F3" => {
+            let faces = parts[5]
+                .split(';')
+                .filter(|t| !t.is_empty())
+                .map(|seg| {
+                    seg.split(',')
+                        .filter_map(|n| n.parse::<usize>().ok().map(NodeId))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            TieMasterSurface::Faces3D { faces }
+        }
+        "EF" => {
+            let faces = parts[5]
+                .split(';')
+                .filter(|t| !t.is_empty())
+                .filter_map(|seg| {
+                    let (e, f) = seg.split_once(':')?;
+                    Some((ElemId(e.parse::<usize>().ok()?), f.parse::<usize>().ok()?))
+                })
+                .collect();
+            TieMasterSurface::ElementFaces { faces }
+        }
+        _ => return None,
+    };
+    let slave_faces = if parts.len() >= 7 {
+        parts[6]
+            .split(';')
+            .filter(|t| !t.is_empty())
+            .filter_map(|seg| {
+                let (e, f) = seg.split_once(':')?;
+                Some((ElemId(e.parse::<usize>().ok()?), f.parse::<usize>().ok()?))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(TieConstraintSpec {
+        name,
+        slave_nodes,
+        slave_faces,
+        master,
+        position_tolerance,
+        coupled_dofs,
+    })
 }
 
 #[cfg(test)]

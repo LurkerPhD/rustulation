@@ -15,8 +15,14 @@
 //! - Transverse shear: `γ = [w,x + θ_y, w,y - θ_x]^T`.
 //! - Relative drilling rotation: `ω_drill = θ_z - 0.5 * (v_0,x - u_0,y)`.
 
+mod curved;
 mod mitc8;
 pub(crate) use mitc8::Mitc8;
+pub use curved::{
+    tri6_shell_body_forces, tri6_shell_geometry, tri6_shell_recover,
+    tri6_shell_recover_with_thermal, tri6_shell_stiffness, tri6_shell_surface_traction,
+    tri6_shell_thermal_loads, Tri6ShellGeometry,
+};
 
 use std::collections::BTreeMap;
 
@@ -438,13 +444,16 @@ pub struct Quad4ShellGeometry {
     pub external_elem_id: Option<i64>,
 }
 
-/// Geometry of a `Quad8` shell element in its local orthonormal mean-plane frame.
+/// Geometry of a `Quad8` shell element (3D curved surface with nodal directors + mean-plane frame).
 #[derive(Debug, Clone, Copy)]
 pub struct Quad8ShellGeometry {
-    formulation: fem_ir::Quad8Formulation,
+    pub(crate) formulation: fem_ir::Quad8Formulation,
     pub frame: ShellFrame,
+    pub coords_3d: [[f64; 3]; 8],
+    /// Unit nodal directors `n_a` computed from exact curved surface tangents at each node.
+    pub directors: [[f64; 3]; 8],
     pub local_xy: [[f64; 2]; 8],
-    /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for rigid-link projection.
+    /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for planar MITC8 check.
     pub local_z: [f64; 8],
     pub area: f64,
     pub elem_id: Option<ElemId>,
@@ -652,25 +661,38 @@ pub fn quad8_shell_geometry(
         local_z[a] = p[2];
     }
 
+    let directors = curved::compute_quad8_directors(coords, e3);
+
     let mut area = 0.0;
     for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
         let s = quad8_shape(xi, eta);
-        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &local_xy);
-        if !det_j.is_finite() || det_j <= DEGENERATE_SHELL_TOL {
+        let mut g_xi = [0.0; 3];
+        let mut g_eta = [0.0; 3];
+        for a in 0..8 {
+            for k in 0..3 {
+                g_xi[k] += s.dn_dxi[a] * coords[a][k];
+                g_eta[k] += s.dn_deta[a] * coords[a][k];
+            }
+        }
+        let n_gp = cross3(g_xi, g_eta);
+        let da = norm3(n_gp);
+        if !da.is_finite() || da <= DEGENERATE_SHELL_TOL || dot3(n_gp, e3) <= 0.0 {
             return Err(shell_geom_error(
                 format!(
-                    "Negative or degenerate local Jacobian ({det_j:.3e}) at Quad8 shell Gauss point {gp}"
+                    "Negative or degenerate curved Quad8 shell Jacobian ({da:.3e}) at Gauss point {gp}"
                 ),
                 elem_id,
                 external_elem_id,
             ));
         }
-        area += det_j * QUAD8_GAUSS_WEIGHTS[gp];
+        area += da * QUAD8_GAUSS_WEIGHTS[gp];
     }
 
     Ok(Quad8ShellGeometry {
         formulation: Default::default(),
         frame,
+        coords_3d: *coords,
+        directors,
         local_xy,
         local_z,
         area,
@@ -2094,12 +2116,18 @@ pub fn tri3_shell_surface_traction(
 // Quad8 Mindlin-Reissner Shell (48 × 48 global stiffness, recovery, loads)
 // ============================================================================
 
-/// Computes the symmetric 48×48 global stiffness matrix for a 3D `Quad8` Mindlin-Reissner shell
-/// (3×3 Gauss membrane/bending/drilling + 2×2 reduced Gauss transverse shear).
+/// Computes the symmetric 48×48 global stiffness matrix for a 3D `Quad8` Mindlin-Reissner shell:
+/// - `Quad8Formulation::ReducedShear` (default): 3D degenerated curved continuum Mindlin-Reissner
+///   shell with nodal directors, 2×2 reduced integration (shear & membrane locking free) + tiny
+///   3×3 rank stabilization + curved relative drilling stabilization.
+/// - `Quad8Formulation::Mitc8`: planar MITC8 mixed-interpolated shell.
 pub fn quad8_shell_stiffness(
     geom: &Quad8ShellGeometry,
     mat: &ShellConstitutive,
 ) -> [[f64; 48]; 48] {
+    if geom.formulation != fem_ir::Quad8Formulation::Mitc8 {
+        return curved::curved_quad8_shell_stiffness(geom, mat);
+    }
     let mitc = Mitc8::new(geom);
     let mut k_loc = [[0.0; 48]; 48];
     let ds = mat.effective_mindlin_ds(geom.area);
@@ -2217,6 +2245,9 @@ pub fn quad8_shell_thermal_loads(
     mat: &ShellConstitutive,
     thermal: &ShellElemThermal<8>,
 ) -> [f64; 48] {
+    if geom.formulation != fem_ir::Quad8Formulation::Mitc8 {
+        return curved::curved_quad8_shell_thermal_loads(geom, mat, thermal);
+    }
     if !mat.has_thermal_expansion() {
         return [0.0; 48];
     }
@@ -2285,6 +2316,9 @@ pub fn quad8_shell_recover_with_thermal(
     u_glob: &[f64; 48],
     thermal: Option<&ShellElemThermal<8>>,
 ) -> ([f64; 48], [[f64; 3]; 9], [EngineeringStrain; 9], [Stress; 9]) {
+    if geom.formulation != fem_ir::Quad8Formulation::Mitc8 {
+        return curved::curved_quad8_shell_recover_with_thermal(geom, mat, u_glob, thermal);
+    }
     let ke = quad8_shell_stiffness(geom, mat);
     let mut f_int = matvec_sym(&ke, u_glob);
     if let Some(th) = thermal {
@@ -2358,6 +2392,9 @@ pub fn quad8_shell_body_forces(
     mat: &ShellConstitutive,
     body_force_per_vol: [f64; 3],
 ) -> [f64; 48] {
+    if geom.formulation != fem_ir::Quad8Formulation::Mitc8 {
+        return curved::curved_quad8_shell_body_forces(geom, mat, body_force_per_vol);
+    }
     let b_loc = geom.frame.global_to_local_vec(body_force_per_vol);
     let t_surf = [
         b_loc[0] * mat.thickness,
@@ -2425,9 +2462,15 @@ pub fn quad8_shell_surface_traction(
             f_glob[6 * a] += w * t_gp[0];
             f_glob[6 * a + 1] += w * t_gp[1];
             f_glob[6 * a + 2] += w * t_gp[2];
+            if mat.z_offset != 0.0 && geom.formulation != fem_ir::Quad8Formulation::Mitc8 {
+                let m = cross3(geom.directors[a], scale3(t_gp, w * mat.z_offset));
+                f_glob[6 * a + 3] += m[0];
+                f_glob[6 * a + 4] += m[1];
+                f_glob[6 * a + 5] += m[2];
+            }
         }
     }
-    if mat.z_offset != 0.0 {
+    if mat.z_offset != 0.0 && geom.formulation == fem_ir::Quad8Formulation::Mitc8 {
         let mut f_loc = transform_vec_global_to_local::<8, 48>(&geom.frame, &f_glob);
         let dz = [mat.z_offset; 8];
         apply_rigid_link_force::<8, 48>(&mut f_loc, &dz);

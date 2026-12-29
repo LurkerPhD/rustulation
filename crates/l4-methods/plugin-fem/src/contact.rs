@@ -544,7 +544,7 @@ fn resolve_master_surface(case: &CaseIR, spec: &ContactPairSpec) -> KernelResult
                     CellType::Tri3 | CellType::Quad4 => {
                         segs_2d.push([conn[local_face[0]], conn[local_face[1]]]);
                     }
-                    CellType::Quad8 => {
+                    CellType::Tri6 | CellType::Quad8 => {
                         // Canonical quadratic edges are [corner, corner, midpoint].
                         // Retain the midpoint as a force-bearing master DOF and
                         // preserve the orientation of both linear subsegments.

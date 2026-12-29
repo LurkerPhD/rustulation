@@ -33,6 +33,7 @@ pub struct GroupId(pub u32);
 pub enum CellType {
     Line2,
     Tri3,
+    Tri6,
     Quad4,
     Quad8,
     Tet4,
@@ -46,6 +47,14 @@ pub enum CellType {
 
 const LINE2_COORDS: [[f64; 3]; 2] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
 const TRI3_COORDS: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+const TRI6_COORDS: [[f64; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.5, 0.0, 0.0],
+    [0.5, 0.5, 0.0],
+    [0.0, 0.5, 0.0],
+];
 const QUAD4_COORDS: [[f64; 3]; 4] = [
     [-1.0, -1.0, 0.0],
     [1.0, -1.0, 0.0],
@@ -150,6 +159,7 @@ const PYRAMID5_COORDS: [[f64; 3]; 5] = [
 
 const LINE2_FACES: [&[usize]; 0] = [];
 const TRI3_FACES: [&[usize]; 3] = [&[0, 1], &[1, 2], &[2, 0]];
+const TRI6_FACES: [&[usize]; 3] = [&[0, 1, 3], &[1, 2, 4], &[2, 0, 5]];
 const QUAD4_FACES: [&[usize]; 4] = [&[0, 1], &[1, 2], &[2, 3], &[3, 0]];
 const QUAD8_FACES: [&[usize]; 4] = [&[0, 1, 4], &[1, 2, 5], &[2, 3, 6], &[3, 0, 7]];
 const TET4_FACES: [&[usize]; 4] = [&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
@@ -202,6 +212,7 @@ impl CellType {
         match self {
             Self::Line2 => 2,
             Self::Tri3 => 3,
+            Self::Tri6 => 6,
             Self::Quad4 => 4,
             Self::Quad8 => 8,
             Self::Tet4 => 4,
@@ -217,7 +228,7 @@ impl CellType {
     pub fn dimension(&self) -> usize {
         match self {
             Self::Line2 => 1,
-            Self::Tri3 | Self::Quad4 | Self::Quad8 => 2,
+            Self::Tri3 | Self::Tri6 | Self::Quad4 | Self::Quad8 => 2,
             Self::Tet4
             | Self::Tet10
             | Self::Hex8
@@ -233,6 +244,7 @@ impl CellType {
         match self {
             Self::Line2 => 3,
             Self::Tri3 => 5,
+            Self::Tri6 => 22,
             Self::Quad4 => 9,
             Self::Quad8 => 23,
             Self::Tet4 => 10,
@@ -250,6 +262,7 @@ impl CellType {
         match self {
             Self::Line2 => &LINE2_COORDS,
             Self::Tri3 => &TRI3_COORDS,
+            Self::Tri6 => &TRI6_COORDS,
             Self::Quad4 => &QUAD4_COORDS,
             Self::Quad8 => &QUAD8_COORDS,
             Self::Tet4 => &TET4_COORDS,
@@ -267,6 +280,7 @@ impl CellType {
         match self {
             Self::Line2 => &LINE2_FACES,
             Self::Tri3 => &TRI3_FACES,
+            Self::Tri6 => &TRI6_FACES,
             Self::Quad4 => &QUAD4_FACES,
             Self::Quad8 => &QUAD8_FACES,
             Self::Tet4 => &TET4_FACES,
@@ -1003,7 +1017,9 @@ impl MeshIR {
                 let p = |k: usize| self.coords[conn[k].0];
                 let m = match block.cell_type {
                     CellType::Line2 => norm3(sub3(p(1), p(0))),
-                    CellType::Tri3 => 0.5 * norm3(cross3(sub3(p(1), p(0)), sub3(p(2), p(0)))),
+                    CellType::Tri3 | CellType::Tri6 => {
+                        0.5 * norm3(cross3(sub3(p(1), p(0)), sub3(p(2), p(0))))
+                    }
                     CellType::Quad4 | CellType::Quad8 => {
                         let a1 = 0.5 * norm3(cross3(sub3(p(1), p(0)), sub3(p(2), p(0))));
                         let a2 = 0.5 * norm3(cross3(sub3(p(2), p(0)), sub3(p(3), p(0))));

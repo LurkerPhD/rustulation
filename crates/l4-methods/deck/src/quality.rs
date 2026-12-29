@@ -140,6 +140,39 @@ fn element_jacobian_bounds_impl(
             );
             (j, j)
         }
+        CellType::Tri6 => {
+            let mut pts = [[0.0; 3]; 6];
+            for i in 0..6 {
+                pts[i] = coords[nodes[i].0];
+            }
+            let gps = [(1.0 / 6.0, 1.0 / 6.0), (2.0 / 3.0, 1.0 / 6.0), (1.0 / 6.0, 2.0 / 3.0)];
+            let mut min_j = f64::INFINITY;
+            let mut max_j = f64::NEG_INFINITY;
+            for &(r, s) in &gps {
+                let l0 = 1.0 - r - s;
+                let dr = [1.0 - 4.0 * l0, 4.0 * r - 1.0, 0.0, 4.0 * (l0 - r), 4.0 * s, -4.0 * s];
+                let ds = [1.0 - 4.0 * l0, 0.0, 4.0 * s - 1.0, -4.0 * r, 4.0 * r, 4.0 * (l0 - s)];
+                let mut gr = [0.0; 3];
+                let mut gs = [0.0; 3];
+                for a in 0..6 {
+                    for k in 0..3 {
+                        gr[k] += dr[a] * pts[a][k];
+                        gs[k] += ds[a] * pts[a][k];
+                    }
+                }
+                let j = if is_shell {
+                    let cx = gr[1] * gs[2] - gr[2] * gs[1];
+                    let cy = gr[2] * gs[0] - gr[0] * gs[2];
+                    let cz = gr[0] * gs[1] - gr[1] * gs[0];
+                    (cx * cx + cy * cy + cz * cz).sqrt()
+                } else {
+                    gr[0] * gs[1] - gr[1] * gs[0]
+                };
+                min_j = min_j.min(j);
+                max_j = max_j.max(j);
+            }
+            (min_j, max_j)
+        }
         CellType::Quad4 => {
             let pts = [
                 coords[nodes[0].0],

@@ -33,9 +33,9 @@ use fem_ir::{
 
 use crate::assembly::{FemAssembler, SparseMatrixBuilder};
 use crate::beam::{
-    beam_geometry, beam_local_stiffness, beam_pin_condensation_operator, beam_recover_with_thermal,
-    beam_transform_matrix, rod_geometry, BeamGeometry, BeamMaterial, BeamProperties, RodGeometry,
-    RodProperties,
+    beam_effective_transform_matrix, beam_geometry, beam_local_stiffness,
+    beam_pin_condensation_operator, beam_recover_with_thermal, rod_geometry, BeamGeometry,
+    BeamMaterial, BeamProperties, RodGeometry, RodProperties,
 };
 use crate::hex20::{hex20_gauss_points, hex20_gauss_rule};
 use crate::hex8::{hex8_gauss_points, HEX8_GAUSS_WEIGHTS};
@@ -47,12 +47,14 @@ use crate::shell::{
     apply_rigid_link_disp, apply_rigid_link_stiffness, jacobian_2d,
     mitc4_plus_membrane, quad4_qm6_gauss_strain_additions, quad4_shell_geometry, quad4_sri_shear_row,
     quad8_shell_geometry, shell_element_theta_rad, transform_stiffness_local_to_global,
-    transform_vec_global_to_local, tri3_shell_geometry, Quad4ShellGeometry, Quad8ShellGeometry,
-    Mitc8, ShellConstitutive, ShellElemThermal, Tri3ShellGeometry,
+    transform_vec_global_to_local, tri3_shell_geometry, tri6_shell_geometry, Quad4ShellGeometry,
+    Quad8ShellGeometry, Mitc8, ShellConstitutive, ShellElemThermal, Tri3ShellGeometry,
+    Tri6ShellGeometry,
 };
 use crate::tet10::{tet10_gauss_points, TET10_GAUSS_WEIGHTS};
 use crate::tet4::{tet4_gauss_point, TET4_GAUSS_WEIGHT};
 use crate::tri3::{tri3_gauss_point, TRI3_GAUSS_WEIGHT};
+use crate::tri6::{tri6_gauss_points, tri6_shape, TRI6_GAUSS_POINTS, TRI6_GAUSS_WEIGHTS};
 use crate::wedge15::{wedge15_gauss_points, wedge15_gauss_rule};
 use crate::wedge6::{wedge6_gauss_points, WEDGE6_GAUSS_WEIGHTS};
 
@@ -141,7 +143,7 @@ pub fn beam_global_geom_stiffness(
     } else {
         kg_loc
     };
-    let t = beam_transform_matrix(geom);
+    let t = beam_effective_transform_matrix(geom, props);
     congruence_12x12(&t, &kg_cond)
 }
 
@@ -457,6 +459,63 @@ fn quad8_shell_geom_stiffness(
 
     apply_rigid_link_stiffness::<8, 48>(&mut kg_loc, &dz);
     transform_stiffness_local_to_global::<8, 48>(&geom.frame, &kg_loc)
+}
+
+/// Computes the 36×36 global geometric stiffness for a `Tri6` shell element.
+fn tri6_shell_geom_stiffness(
+    geom: &Tri6ShellGeometry,
+    mat: &ShellConstitutive,
+    u_glob: &[f64; 36],
+    thermal: Option<&ShellElemThermal<6>>,
+) -> [[f64; 36]; 36] {
+    let mut u_loc = transform_vec_global_to_local::<6, 36>(&geom.frame, u_glob);
+    let mut dz = [0.0; 6];
+    for a in 0..6 {
+        dz[a] = mat.z_offset - geom.local_z[a];
+    }
+    apply_rigid_link_disp::<6, 36>(&mut u_loc, &dz);
+
+    let mut kg_loc = [[0.0; 36]; 36];
+    for (gp, &(r, s)) in TRI6_GAUSS_POINTS.iter().enumerate() {
+        let sh = tri6_shape(r, s);
+        let (det_j, j_inv) = jacobian_2d(&sh.dn_dr, &sh.dn_ds, &geom.local_xy);
+        let w = det_j * TRI6_GAUSS_WEIGHTS[gp];
+        let mut dn_dx = [0.0; 6];
+        let mut dn_dy = [0.0; 6];
+        for a in 0..6 {
+            dn_dx[a] = j_inv[0][0] * sh.dn_dr[a] + j_inv[0][1] * sh.dn_ds[a];
+            dn_dy[a] = j_inv[1][0] * sh.dn_dr[a] + j_inv[1][1] * sh.dn_ds[a];
+        }
+        let mut eps_m = [0.0; 3];
+        let mut kappa = [0.0; 3];
+        for a in 0..6 {
+            let dax = dn_dx[a];
+            let day = dn_dy[a];
+            let c = 6 * a;
+            eps_m[0] += dax * u_loc[c];
+            eps_m[1] += day * u_loc[c + 1];
+            eps_m[2] += day * u_loc[c] + dax * u_loc[c + 1];
+            kappa[0] += dax * u_loc[c + 4];
+            kappa[1] -= day * u_loc[c + 3];
+            kappa[2] += day * u_loc[c + 4] - dax * u_loc[c + 3];
+        }
+        let pt_thermal = thermal.and_then(|th| th.element_thermal());
+        let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        for a in 0..6 {
+            let dax = dn_dx[a];
+            let day = dn_dy[a];
+            for b in 0..6 {
+                let dbx = dn_dx[b];
+                let dby = dn_dy[b];
+                let g_ab = w * (dax * (nxx * dbx + nxy * dby) + day * (nxy * dbx + nyy * dby));
+                for comp in 0..3 {
+                    kg_loc[6 * a + comp][6 * b + comp] += g_ab;
+                }
+            }
+        }
+    }
+    apply_rigid_link_stiffness::<6, 36>(&mut kg_loc, &dz);
+    transform_stiffness_local_to_global::<6, 36>(&geom.frame, &kg_loc)
 }
 
 /// Accumulates 2D solid geometric stiffness `G_ab = (∇N_a)^T σ (∇N_b) * t * w * det_j`
@@ -781,6 +840,8 @@ pub fn assemble_geometric_stiffness_matrix(
                     k1,
                     k2,
                     nsm,
+                    neutral_axis_offset_a,
+                    neutral_axis_offset_b,
                 },
             ) => {
                 let mat = assembler.resolve_1d_material_pub(case, prop.material_id)?;
@@ -796,6 +857,8 @@ pub fn assemble_geometric_stiffness_matrix(
                     k1: *k1,
                     k2: *k2,
                     nsm: *nsm,
+                    neutral_axis_offset_a: *neutral_axis_offset_a,
+                    neutral_axis_offset_b: *neutral_axis_offset_b,
                 };
                 for e in 0..num_elems {
                     let nodes = block.nodes_of(e);
@@ -855,6 +918,41 @@ pub fn assemble_geometric_stiffness_matrix(
                         temp_init_set_id,
                     );
                     let kg = tri3_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
+                    builder.add_element_matrix(&dofs, &kg);
+                }
+            }
+            (
+                CellType::Tri6,
+                SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. },
+            ) => {
+                let (base_mat, _) = assembler.resolve_shell_constitutive_pub(case, block.property_id)?;
+                for e in 0..num_elems {
+                    let nodes = block.nodes_of(e);
+                    let dofs_vec = collect_dofs(layout, nodes, &ALL_6_DOFS)?;
+                    let dofs: [usize; 36] = dofs_vec.try_into().expect("36 DOFs");
+                    let c = coords_3d::<6>(case, nodes);
+                    let geom = tri6_shell_geometry(
+                        &c,
+                        Some(block.elem_ids[e]),
+                        case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
+                    )?;
+                    let edge01 = [
+                        geom.local_xy[1][0] - geom.local_xy[0][0],
+                        geom.local_xy[1][1] - geom.local_xy[0][1],
+                    ];
+                    let orient = block.shell_orient_of(e);
+                    let th_rad =
+                        shell_element_theta_rad(&geom.frame, edge01, orient, &case.mesh.frames)?;
+                    let elem_mat = base_mat.rotated(th_rad);
+                    let u_e = gather(u_static, &dofs);
+                    let th = resolve_elem_shell_thermal::<6>(
+                        case,
+                        nodes,
+                        block.elem_ids[e],
+                        temp_load_set_id,
+                        temp_init_set_id,
+                    );
+                    let kg = tri6_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
@@ -960,6 +1058,37 @@ pub fn assemble_geometric_stiffness_matrix(
                         t * g.det_j * TRI3_GAUSS_WEIGHT,
                     );
                     scatter_kronecker::<3, 2>(&mut builder, &dofs, &g_node);
+                }
+            }
+            (
+                CellType::Tri6,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
+            ) => {
+                let rec = &recovered_blocks.as_ref().expect("solids recovered")[block_index];
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
+                for e in 0..num_elems {
+                    let nodes = block.nodes_of(e);
+                    let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
+                    let c = coords_2d::<6>(case, nodes);
+                    let gps = tri6_gauss_points(
+                        &c,
+                        Some(block.elem_ids[e]),
+                        case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
+                    )?;
+                    let (_, stresses) = rec.element_slice(e);
+                    let mut g_node = [[0.0; 6]; 6];
+                    for (gp, g) in gps.iter().enumerate() {
+                        accum_solid_2d_gp(
+                            &mut g_node,
+                            &g.dn_dx,
+                            &g.dn_dy,
+                            stresses[gp],
+                            t * g.det_j * TRI6_GAUSS_WEIGHTS[gp],
+                        );
+                    }
+                    scatter_kronecker::<6, 2>(&mut builder, &dofs, &g_node);
                 }
             }
             (

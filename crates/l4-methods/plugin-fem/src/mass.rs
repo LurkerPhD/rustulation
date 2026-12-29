@@ -20,8 +20,9 @@ use fem_ir::{
 
 use crate::assembly::SparseMatrixBuilder;
 use crate::beam::{
-    beam_geometry, beam_local_stiffness, beam_pin_condensation_operator, beam_transform_matrix,
-    rod_geometry, BeamGeometry, BeamMaterial, BeamProperties, RodGeometry, RodProperties,
+    beam_effective_transform_matrix, beam_geometry, beam_local_stiffness,
+    beam_pin_condensation_operator, rod_geometry, BeamGeometry, BeamMaterial, BeamProperties,
+    RodGeometry, RodProperties,
 };
 use crate::discrete::spring_end_projection;
 use crate::hex20::{hex20_gauss_points, hex20_gauss_rule};
@@ -34,12 +35,16 @@ use crate::quad8::{
 };
 use crate::shell::{
     apply_rigid_link_stiffness, jacobian_2d, quad4_shell_geometry, quad8_shell_geometry,
-    transform_stiffness_local_to_global, tri3_shell_geometry, Quad4ShellGeometry,
-    Quad8ShellGeometry, Tri3ShellGeometry,
+    transform_stiffness_local_to_global, tri3_shell_geometry, tri6_shell_geometry,
+    Quad4ShellGeometry, Quad8ShellGeometry, Tri3ShellGeometry, Tri6ShellGeometry,
 };
 use crate::tet10::tet10_geometry_at;
 use crate::tet4::tet4_gauss_point;
 use crate::tri3::tri3_gauss_point;
+use crate::tri6::{
+    tri6_gauss_points, tri6_shape, TRI6_GAUSS_6PT_POINTS, TRI6_GAUSS_6PT_WEIGHTS,
+    TRI6_GAUSS_WEIGHTS,
+};
 use crate::wedge15::{wedge15_gauss_points, wedge15_gauss_rule};
 use crate::wedge6::{wedge6_gauss_points, WEDGE6_GAUSS_WEIGHTS};
 
@@ -396,7 +401,7 @@ pub fn beam_global_mass(
     } else {
         m_loc
     };
-    let t = beam_transform_matrix(geom);
+    let t = beam_effective_transform_matrix(geom, props);
     congruence_12x12(&t, &m_eff)
 }
 
@@ -604,7 +609,8 @@ fn quad4_shell_mass(
     }
 }
 
-/// Computes the 48×48 global mass matrix for a `Quad8` shell element.
+/// Computes the 48×48 global mass matrix for a curved `Quad8` shell element using exact curved
+/// surface area integration `dA = ||g_xi × g_eta|| dξ dη`.
 fn quad8_shell_mass(
     geom: &Quad8ShellGeometry,
     m_a: f64,
@@ -612,16 +618,26 @@ fn quad8_shell_mass(
     z_offset: f64,
     coupled: bool,
 ) -> [[f64; 48]; 48] {
-    let mut m_loc = [[0.0; 48]; 48];
+    let mut m_glob = [[0.0; 48]; 48];
     if m_a == 0.0 && i_rot == 0.0 {
-        return m_loc;
+        return m_glob;
     }
     let mut n_mat = [[0.0; 8]; 8];
     let mut area_tot = 0.0;
     for (gp, &(xi, eta)) in QUAD8_GAUSS_POINTS.iter().enumerate() {
         let s = quad8_shape(xi, eta);
-        let (det_j, _) = jacobian_2d(&s.dn_dxi, &s.dn_deta, &geom.local_xy);
-        let w = det_j * QUAD8_GAUSS_WEIGHTS[gp];
+        let mut g_xi = [0.0; 3];
+        let mut g_eta = [0.0; 3];
+        for a in 0..8 {
+            for k in 0..3 {
+                g_xi[k] += s.dn_dxi[a] * geom.coords_3d[a][k];
+                g_eta[k] += s.dn_deta[a] * geom.coords_3d[a][k];
+            }
+        }
+        let cx = g_xi[1] * g_eta[2] - g_xi[2] * g_eta[1];
+        let cy = g_xi[2] * g_eta[0] - g_xi[0] * g_eta[2];
+        let cz = g_xi[0] * g_eta[1] - g_xi[1] * g_eta[0];
+        let w = (cx * cx + cy * cy + cz * cz).sqrt() * QUAD8_GAUSS_WEIGHTS[gp];
         area_tot += w;
         for a in 0..8 {
             for b in 0..8 {
@@ -635,18 +651,29 @@ fn quad8_shell_mass(
                 let vt = m_a * n_mat[a][b];
                 let vr = i_rot * n_mat[a][b];
                 for c in 0..3 {
-                    m_loc[6 * a + c][6 * b + c] = vt;
+                    m_glob[6 * a + c][6 * b + c] = vt;
                 }
-                m_loc[6 * a + 3][6 * b + 3] = vr;
-                m_loc[6 * a + 4][6 * b + 4] = vr;
+                // Rotational inertia orthogonal to nodal director: I_rot (I_3 - n_a n_b^T)
+                // (for planar shells reduces identically to diagonal [vr, vr, 0] in local frame).
+                let na = geom.directors[a];
+                let nb = geom.directors[b];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let proj = (if i == j { 1.0 } else { 0.0 }) - na[i] * nb[j];
+                        m_glob[6 * a + 3 + i][6 * b + 3 + j] = vr * proj;
+                    }
+                }
             }
         }
-        let mut dz = [0.0; 8];
-        for a in 0..8 {
-            dz[a] = z_offset - geom.local_z[a];
+        // Symmetrize
+        for i in 0..48 {
+            for j in (i + 1)..48 {
+                let avg = 0.5 * (m_glob[i][j] + m_glob[j][i]);
+                m_glob[i][j] = avg;
+                m_glob[j][i] = avg;
+            }
         }
-        apply_rigid_link_stiffness::<8, 48>(&mut m_loc, &dz);
-        transform_stiffness_local_to_global::<8, 48>(&geom.frame, &m_loc)
+        m_glob
     } else {
         let mut diag = [0.0; 8];
         for a in 0..8 {
@@ -655,14 +682,96 @@ fn quad8_shell_mass(
         let m_nodes = hrz_lump(m_a * area_tot, &diag);
         for a in 0..8 {
             for c in 0..3 {
-                m_loc[6 * a + c][6 * a + c] = m_nodes[a];
+                m_glob[6 * a + c][6 * a + c] = m_nodes[a];
             }
         }
         if z_offset != 0.0 {
-            apply_rigid_link_stiffness::<8, 48>(&mut m_loc, &[z_offset; 8]);
-            transform_stiffness_local_to_global::<8, 48>(&geom.frame, &m_loc)
+            apply_rigid_link_stiffness::<8, 48>(&mut m_glob, &[z_offset; 8]);
+            transform_stiffness_local_to_global::<8, 48>(&geom.frame, &m_glob)
         } else {
-            m_loc
+            m_glob
+        }
+    }
+}
+
+/// Computes the 36×36 global mass matrix for a curved `Tri6` shell element using exact 6-point
+/// degree-4 Dunavant triangle quadrature on the curved 3D mid-surface.
+fn tri6_shell_mass(
+    geom: &Tri6ShellGeometry,
+    m_a: f64,
+    i_rot: f64,
+    z_offset: f64,
+    coupled: bool,
+) -> [[f64; 36]; 36] {
+    let mut m_glob = [[0.0; 36]; 36];
+    if m_a == 0.0 && i_rot == 0.0 {
+        return m_glob;
+    }
+    let mut n_mat = [[0.0; 6]; 6];
+    let mut area_tot = 0.0;
+    for (gp, &(r, s)) in TRI6_GAUSS_6PT_POINTS.iter().enumerate() {
+        let sh = tri6_shape(r, s);
+        let mut g_r = [0.0; 3];
+        let mut g_s = [0.0; 3];
+        for a in 0..6 {
+            for k in 0..3 {
+                g_r[k] += sh.dn_dr[a] * geom.coords_3d[a][k];
+                g_s[k] += sh.dn_ds[a] * geom.coords_3d[a][k];
+            }
+        }
+        let cx = g_r[1] * g_s[2] - g_r[2] * g_s[1];
+        let cy = g_r[2] * g_s[0] - g_r[0] * g_s[2];
+        let cz = g_r[0] * g_s[1] - g_r[1] * g_s[0];
+        let w = (cx * cx + cy * cy + cz * cz).sqrt() * TRI6_GAUSS_6PT_WEIGHTS[gp];
+        area_tot += w;
+        for a in 0..6 {
+            for b in 0..6 {
+                n_mat[a][b] += sh.n[a] * sh.n[b] * w;
+            }
+        }
+    }
+    if coupled {
+        for a in 0..6 {
+            for b in 0..6 {
+                let vt = m_a * n_mat[a][b];
+                let vr = i_rot * n_mat[a][b];
+                for c in 0..3 {
+                    m_glob[6 * a + c][6 * b + c] = vt;
+                }
+                let na = geom.directors[a];
+                let nb = geom.directors[b];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let proj = (if i == j { 1.0 } else { 0.0 }) - na[i] * nb[j];
+                        m_glob[6 * a + 3 + i][6 * b + 3 + j] = vr * proj;
+                    }
+                }
+            }
+        }
+        for i in 0..36 {
+            for j in (i + 1)..36 {
+                let avg = 0.5 * (m_glob[i][j] + m_glob[j][i]);
+                m_glob[i][j] = avg;
+                m_glob[j][i] = avg;
+            }
+        }
+        m_glob
+    } else {
+        let mut diag = [0.0; 6];
+        for a in 0..6 {
+            diag[a] = n_mat[a][a];
+        }
+        let m_nodes = hrz_lump(m_a * area_tot, &diag);
+        for a in 0..6 {
+            for c in 0..3 {
+                m_glob[6 * a + c][6 * a + c] = m_nodes[a];
+            }
+        }
+        if z_offset != 0.0 {
+            apply_rigid_link_stiffness::<6, 36>(&mut m_glob, &[z_offset; 6]);
+            transform_stiffness_local_to_global::<6, 36>(&geom.frame, &m_glob)
+        } else {
+            m_glob
         }
     }
 }
@@ -817,6 +926,48 @@ pub fn assemble_mass_matrix(
                     } else {
                         let m_diag = [m_tot / 3.0; 3];
                         scatter_lumped_trans::<3, 2>(&mut builder, &dofs, &m_diag);
+                    }
+                }
+            }
+            (
+                CellType::Tri6,
+                SectionSpec::Solid2DPlaneStress { .. }
+                | SectionSpec::Solid2DPlaneStrain
+                | SectionSpec::Solid2DPlaneStrainThick { .. },
+            ) => {
+                if rho_phys == 0.0 {
+                    continue;
+                }
+                let t = prop.section.solid2d_thickness().unwrap_or(1.0);
+                for e in 0..num_elems {
+                    let nodes = block.nodes_of(e);
+                    let dofs = collect_dofs(layout, nodes, &[DofKind::Tx, DofKind::Ty])?;
+                    let c = coords_2d::<6>(case, nodes);
+                    let gps = tri6_gauss_points(
+                        &c,
+                        Some(block.elem_ids[e]),
+                        case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
+                    )?;
+                    let mut m_node = [[0.0; 6]; 6];
+                    let mut vol = 0.0;
+                    for (gp, g) in gps.iter().enumerate() {
+                        let w = t * g.det_j * TRI6_GAUSS_WEIGHTS[gp];
+                        vol += w;
+                        for a in 0..6 {
+                            for b in 0..6 {
+                                m_node[a][b] += rho_phys * g.shape.n[a] * g.shape.n[b] * w;
+                            }
+                        }
+                    }
+                    if coupled {
+                        scatter_iso_mass::<6, 2>(&mut builder, &dofs, &m_node, true);
+                    } else {
+                        let mut diag = [0.0; 6];
+                        for a in 0..6 {
+                            diag[a] = m_node[a][a];
+                        }
+                        let m_diag = hrz_lump(rho_phys * vol, &diag);
+                        scatter_lumped_trans::<6, 2>(&mut builder, &dofs, &m_diag);
                     }
                 }
             }
@@ -1186,6 +1337,28 @@ pub fn assemble_mass_matrix(
                 }
             }
             (
+                CellType::Tri6,
+                SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. },
+            ) => {
+                let (m_a, i_rot, z_offset) = resolve_shell_mass_props(case, prop);
+                if m_a == 0.0 && i_rot == 0.0 {
+                    continue;
+                }
+                for e in 0..num_elems {
+                    let nodes = block.nodes_of(e);
+                    let dofs_vec = collect_dofs(layout, nodes, &ALL_6_DOFS)?;
+                    let dofs: [usize; 36] = dofs_vec.try_into().expect("36 DOFs");
+                    let c = coords_3d::<6>(case, nodes);
+                    let geom = tri6_shell_geometry(
+                        &c,
+                        Some(block.elem_ids[e]),
+                        case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
+                    )?;
+                    let me = tri6_shell_mass(&geom, m_a, i_rot, z_offset, coupled);
+                    builder.add_element_matrix(&dofs, &me);
+                }
+            }
+            (
                 CellType::Quad4,
                 SectionSpec::Shell { .. } | SectionSpec::CompositeShell { .. },
             ) => {
@@ -1285,6 +1458,8 @@ pub fn assemble_mass_matrix(
                     k1,
                     k2,
                     nsm,
+                    neutral_axis_offset_a,
+                    neutral_axis_offset_b,
                 },
             ) => {
                 let props = BeamProperties {
@@ -1296,6 +1471,8 @@ pub fn assemble_mass_matrix(
                     k1: *k1,
                     k2: *k2,
                     nsm: *nsm,
+                    neutral_axis_offset_a: *neutral_axis_offset_a,
+                    neutral_axis_offset_b: *neutral_axis_offset_b,
                 };
                 if rho_phys * props.area + case.wtmass * props.nsm == 0.0
                     && (!coupled || rho_phys * (props.i1 + props.i2 + props.j) == 0.0)

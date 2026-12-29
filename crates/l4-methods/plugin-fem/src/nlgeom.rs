@@ -28,6 +28,7 @@ use crate::quad8::{quad8_gauss_points, QUAD8_GAUSS_WEIGHTS};
 use crate::tet10::{tet10_gauss_points, TET10_GAUSS_WEIGHTS};
 use crate::tet4::{tet4_gauss_point, TET4_GAUSS_WEIGHT};
 use crate::tri3::{tri3_gauss_point, TRI3_GAUSS_WEIGHT};
+use crate::tri6::{tri6_gauss_points, TRI6_GAUSS_WEIGHTS};
 
 /// Output of Total Lagrangian finite-strain assembly across all solid element blocks.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,12 +122,43 @@ pub fn assemble_total_lagrangian_into(
                 format!("Missing PropertyId {:?} in NLGEOM assembly", block.property_id),
             )
         })?;
+
+        // Total Lagrangian 3D finite-strain truss/rod (`CellType::Line2` + `SectionSpec::Rod`)
+        if let fem_ir::SectionSpec::Rod { area, .. } = prop.section {
+            if block.cell_type == CellType::Line2 {
+                let mat_spec = case.materials.get(&prop.material_id).ok_or_else(|| {
+                    domain_error(
+                        DOMAIN_FEM,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Missing MaterialId {:?} for NLGEOM Rod block", prop.material_id),
+                    )
+                })?;
+                let e_mod = mat_spec.params.get("E").copied().unwrap_or(0.0);
+                let (rec, pk2, fs) = eval_tl_rod_block(
+                    case,
+                    block_index,
+                    block,
+                    prop.material_id,
+                    area,
+                    e_mod,
+                    dof_layout,
+                    u_trial,
+                    builder,
+                    f_int,
+                )?;
+                blocks.push(rec);
+                pk2_all.push(pk2);
+                f_all.push(fs);
+                continue;
+            }
+        }
+
         let mode = prop.section.analysis_mode().ok_or_else(|| {
             domain_error(
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "Section {:?} on block {block_index} is unsupported under NLGEOM (Total Lagrangian supports 2D/3D solids only)",
+                    "Section {:?} on block {block_index} is unsupported under NLGEOM (Total Lagrangian supports 2D/3D solids and 1D Rod trusses)",
                     prop.section
                 ),
             )
@@ -144,33 +176,7 @@ pub fn assemble_total_lagrangian_into(
         let thickness_2d = prop.section.solid2d_thickness().unwrap_or(1.0);
 
         let (rec, pk2, fs) = match block.cell_type {
-            CellType::Tri3 => eval_tl_2d_block(
-                case,
-                block_index,
-                block,
-                prop.material_id,
-                mode,
-                thickness_2d,
-                dof_layout,
-                u_trial,
-                model.as_ref(),
-                builder,
-                f_int,
-            )?,
-            CellType::Quad4 => eval_tl_2d_block(
-                case,
-                block_index,
-                block,
-                prop.material_id,
-                mode,
-                thickness_2d,
-                dof_layout,
-                u_trial,
-                model.as_ref(),
-                builder,
-                f_int,
-            )?,
-            CellType::Quad8 => eval_tl_2d_block(
+            CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8 => eval_tl_2d_block(
                 case,
                 block_index,
                 block,
@@ -202,7 +208,7 @@ pub fn assemble_total_lagrangian_into(
                     DOMAIN_FEM,
                     DomainErrorCode::UnsupportedElement,
                     format!(
-                        "CellType {:?} is unsupported under NLGEOM Total Lagrangian (supported: Tri3, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
+                        "CellType {:?} is unsupported under NLGEOM Total Lagrangian (supported: Line2 Rod, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
                         other
                     ),
                 ));
@@ -250,6 +256,7 @@ fn eval_tl_2d_block(
     let n_elem = block.num_elems();
     let n_gp_per_elem = match block.cell_type {
         CellType::Tri3 => 1,
+        CellType::Tri6 => 3,
         CellType::Quad4 => 4,
         CellType::Quad8 => 9,
         _ => unreachable!(),
@@ -307,6 +314,23 @@ fn eval_tl_2d_block(
                     dn_dx: g.dn_dx.to_vec(),
                     dn_dy: g.dn_dy.to_vec(),
                 }]
+            }
+            CellType::Tri6 => {
+                let mut xy = [[0.0; 2]; 6];
+                for a in 0..6 {
+                    let c = case.mesh.coords[conn[a].0];
+                    xy[a] = [c[0], c[1]];
+                }
+                let gs = tri6_gauss_points(&xy, Some(elem_id), ext_id)?;
+                gs.iter()
+                    .zip(TRI6_GAUSS_WEIGHTS.iter())
+                    .map(|(g, &w)| Gp2D {
+                        coords: [g.phys_xy[0], g.phys_xy[1], 0.0],
+                        dv0: g.det_j * w * thickness,
+                        dn_dx: g.dn_dx.to_vec(),
+                        dn_dy: g.dn_dy.to_vec(),
+                    })
+                    .collect()
             }
             CellType::Quad4 => {
                 let mut xy = [[0.0; 2]; 4];
@@ -801,6 +825,128 @@ fn eval_tl_3d_block(
     Ok((rec, pk2_batch, f_batch))
 }
 
+/// Total Lagrangian finite-strain 3D truss/rod block (`CellType::Line2` + `SectionSpec::Rod`).
+///
+/// Exact Green-Lagrange axial strain `E = (L^2 - L_0^2) / (2 L_0^2)`, Saint Venant-Kirchhoff
+/// 2nd Piola-Kirchhoff stress `S = E_mod * E`, internal force `f_B = -f_A = (A S / L_0) x`,
+/// and exact consistent tangent `K_BB = K_AA = -K_AB = (E_mod A / L_0^3) x x^T + (A S / L_0) I_3`.
+#[allow(clippy::too_many_arguments)]
+fn eval_tl_rod_block(
+    case: &CaseIR,
+    block_index: usize,
+    block: &ElementBlock,
+    material_id: MaterialId,
+    area: f64,
+    e_mod: f64,
+    dof_layout: &DofLayout,
+    u_trial: &[f64],
+    builder: &mut SparseMatrixBuilder,
+    f_int: &mut [f64],
+) -> KernelResult<(BlockGaussRecovery, Vec<Stress>, Vec<DeformationGradient>)> {
+    let n_elem = block.num_elems();
+    let mut gauss_coords = Vec::with_capacity(n_elem);
+    let mut strains = Vec::with_capacity(n_elem);
+    let mut cauchy_stresses = Vec::with_capacity(n_elem);
+    let mut pk2_batch = Vec::with_capacity(n_elem);
+    let mut f_batch = Vec::with_capacity(n_elem);
+    let mut external_elem_ids = Vec::with_capacity(n_elem);
+
+    for e in 0..n_elem {
+        let conn = block.nodes_of(e);
+        let eid = block.elem_ids[e];
+        external_elem_ids.push(case.mesh.external_ids.external_elem_id(eid));
+
+        let x0_a = case.mesh.coords[conn[0].0];
+        let x0_b = case.mesh.coords[conn[1].0];
+        let dx0 = [x0_b[0] - x0_a[0], x0_b[1] - x0_a[1], x0_b[2] - x0_a[2]];
+        let l0_sq = dx0[0] * dx0[0] + dx0[1] * dx0[1] + dx0[2] * dx0[2];
+        let l0 = l0_sq.sqrt();
+        if !l0.is_finite() || l0 <= 1e-15 {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::NegativeJacobian,
+                format!("Degenerate NLGEOM Line2 rod element {:?}", eid),
+            ));
+        }
+
+        let mut dofs = [0usize; 6];
+        let mut ua = [0.0; 3];
+        let mut ub = [0.0; 3];
+        for (c, &dk) in [DofKind::Tx, DofKind::Ty, DofKind::Tz].iter().enumerate() {
+            let da = dof_layout.node_dof(conn[0], dk).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing {:?} DOF for {:?} in NLGEOM rod", dk, conn[0]),
+                )
+            })?;
+            let db = dof_layout.node_dof(conn[1], dk).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing {:?} DOF for {:?} in NLGEOM rod", dk, conn[1]),
+                )
+            })?;
+            dofs[c] = da;
+            dofs[3 + c] = db;
+            ua[c] = u_trial[da];
+            ub[c] = u_trial[db];
+        }
+
+        let x = [
+            dx0[0] + (ub[0] - ua[0]),
+            dx0[1] + (ub[1] - ua[1]),
+            dx0[2] + (ub[2] - ua[2]),
+        ];
+        let l_sq = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+        let l = l_sq.sqrt();
+        let e_gl = (l_sq - l0_sq) / (2.0 * l0_sq);
+        let s_pk2 = e_mod * e_gl;
+        let coeff_f = area * s_pk2 / l0;
+        let coeff_km = e_mod * area / (l0 * l0 * l0);
+
+        for i in 0..3 {
+            let fi = coeff_f * x[i];
+            f_int[dofs[i]] -= fi;
+            f_int[dofs[3 + i]] += fi;
+            for j in 0..3 {
+                let k_ij = coeff_km * x[i] * x[j] + if i == j { coeff_f } else { 0.0 };
+                builder.add_entry(dofs[i], dofs[j], k_ij);
+                builder.add_entry(dofs[i], dofs[3 + j], -k_ij);
+                builder.add_entry(dofs[3 + i], dofs[j], -k_ij);
+                builder.add_entry(dofs[3 + i], dofs[3 + j], k_ij);
+            }
+        }
+
+        let stretch = l / l0;
+        gauss_coords.push([
+            0.5 * (x0_a[0] + x0_b[0]),
+            0.5 * (x0_a[1] + x0_b[1]),
+            0.5 * (x0_a[2] + x0_b[2]),
+        ]);
+        strains.push(EngineeringStrain([e_gl, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        pk2_batch.push(Stress([s_pk2, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        cauchy_stresses.push(Stress([s_pk2 * stretch * stretch, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        f_batch.push(DeformationGradient([
+            stretch, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        ]));
+    }
+
+    let rec = BlockGaussRecovery {
+        block_index,
+        cell_type: block.cell_type,
+        property_id: block.property_id,
+        material_id,
+        gauss_points_per_elem: 1,
+        elem_ids: block.elem_ids.clone(),
+        external_elem_ids,
+        gauss_coords,
+        strains,
+        stresses: cauchy_stresses,
+    };
+    Ok((rec, pk2_batch, f_batch))
+}
+
 /// Helper to register default finite-strain models on a `BTreeMap` if callers already know the model.
 pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
     for (block_index, block) in case.mesh.blocks.iter().enumerate() {
@@ -811,12 +957,15 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
                 format!("Missing PropertyId {:?} on block {block_index}", block.property_id),
             )
         })?;
+        if matches!(prop.section, fem_ir::SectionSpec::Rod { .. }) && block.cell_type == CellType::Line2 {
+            continue;
+        }
         if prop.section.analysis_mode().is_none() {
             return Err(domain_error(
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "NLGEOM does not support section {:?} (only 2D/3D solid sections are supported)",
+                    "NLGEOM does not support section {:?} (only 2D/3D solid sections and 1D Rod trusses are supported)",
                     prop.section
                 ),
             ));
@@ -824,6 +973,7 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
         if !matches!(
             block.cell_type,
             CellType::Tri3
+                | CellType::Tri6
                 | CellType::Quad4
                 | CellType::Quad8
                 | CellType::Tet4
@@ -835,7 +985,7 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "NLGEOM does not support CellType {:?} (supported: Tri3, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
+                    "NLGEOM does not support CellType {:?} (supported: Line2 Rod, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
                     block.cell_type
                 ),
             ));

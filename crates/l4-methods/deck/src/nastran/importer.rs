@@ -17,7 +17,8 @@ use fem_ir::{
     LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NlparmSpec, NodalLoad, NodeId,
     PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Quad4Formulation, Rload1, Rload2,
     RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
-    ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SurfaceTraction,
+    ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SuportDof,
+    SurfaceTraction,
     TabDmp1, TableD1, TableInterpMode, ThermalLoadSet, Tload1, Tload2, TstepSpec,
     VaryingSurfaceTraction,
 };
@@ -510,6 +511,7 @@ struct ParsedSubcase {
     loadset: Option<i64>,
     tstep: Option<i64>,
     nlparm: Option<i64>,
+    suport1: Option<i64>,
 }
 
 fn build_case_ir(
@@ -704,6 +706,8 @@ fn build_case_ir(
     let mut tload2s: Vec<Tload2> = Vec::new();
     let mut nlparms: BTreeMap<u32, NlparmSpec> = BTreeMap::new();
     let mut raw_mats1s: BTreeMap<i64, RawMats1> = BTreeMap::new();
+    let mut raw_suports: Vec<(i64, Vec<DofKind>)> = Vec::new();
+    let mut raw_suport1s: BTreeMap<i64, Vec<(i64, Vec<DofKind>)>> = BTreeMap::new();
 
     for card in &parsed.bulk_cards {
         match card.name.as_str() {
@@ -818,9 +822,8 @@ fn build_case_ir(
                     }
                 }
             }
-            "CTRIA3" | "CTRIA3K" | "CTRIAR" | "CQUAD4" | "CQUAD4K" | "CQUADR" | "CQUAD8"
-            | "CTETRA" | "CHEXA"
-            | "CPENTA" | "CPYRAM" | "CPYRA" => {
+            "CTRIA3" | "CTRIA3K" | "CTRIAR" | "CTRIA6" | "CQUAD4" | "CQUAD4K" | "CQUADR"
+            | "CQUAD8" | "CTETRA" | "CHEXA" | "CPENTA" | "CPYRAM" | "CPYRA" => {
                 match parse_element(card)? {
                     ElementParseOutcome::Supported { elem, item } => {
                         report.record(item.with_source(card.file.clone(), Some(card.line)));
@@ -1384,6 +1387,31 @@ fn build_case_ir(
                 report.record(
                     ReportItem::exact("SPCADD", Some(format!("SPCADD({sid})")), "Combined SPC set")
                         .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "SUPORT" => {
+                let pairs = parse_suport_pairs(card, 0)?;
+                raw_suports.extend(pairs);
+                report.record(
+                    ReportItem::exact(
+                        "SUPORT",
+                        None,
+                        "Inertia relief global statically-determinate reference support DOFs",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "SUPORT1" => {
+                let sid = req_i64(card, 0, "SID")?;
+                let pairs = parse_suport_pairs(card, 1)?;
+                raw_suport1s.entry(sid).or_default().extend(pairs);
+                report.record(
+                    ReportItem::exact(
+                        "SUPORT1",
+                        Some(format!("SUPORT1({sid})")),
+                        "Inertia relief named reference support set",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
                 );
             }
             "MPC" => {
@@ -2522,41 +2550,6 @@ fn build_case_ir(
         let perm = nastran_to_vtk_perm(el.cell_type);
         let vtk_nodes = apply_permutation(&raw_node_ids, perm);
 
-        // Fail-Closed on curved 3D CQUAD8 shells (out-of-plane node deviation > 0.1% of span):
-        // flat-plane Mindlin projection is only exact for planar CQUAD8 plates, whereas curved
-        // 3D CQUAD8 shells require a 3D degenerated continuum / MITC8 curved-director formulation.
-        if el.cell_type == CellType::Quad8 && properties[&pid].section.is_shell() {
-            let p0 = coords[vtk_nodes[0].0];
-            let p1 = coords[vtk_nodes[1].0];
-            let p2 = coords[vtk_nodes[2].0];
-            let p3 = coords[vtk_nodes[3].0];
-            let xc = [
-                0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
-                0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
-                0.25 * (p0[2] + p1[2] + p2[2] + p3[2]),
-            ];
-            let e3 = compute_shell_element_normal(CellType::Quad8, &vtk_nodes, &coords);
-            let mut max_z = 0.0_f64;
-            let mut max_span = 0.0_f64;
-            for &nid in &vtk_nodes {
-                let d = sub3(coords[nid.0], xc);
-                max_z = max_z.max(dot3(d, e3).abs());
-                max_span = max_span.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
-            }
-            if max_span > 1e-15 && max_z / max_span > 1e-3 {
-                report.record(
-                    ReportItem::unsupported_physics(
-                        "CQUAD8",
-                        format!(
-                            "Curved 3D CQUAD8 shell EID {} (out-of-plane deviation {:.3e} / span {:.3e}) requires curved MITC8/continuum shell (Fail-Closed)",
-                            el.eid, max_z, max_span
-                        ),
-                    )
-                    .with_source(el.file.clone(), Some(el.line)),
-                );
-            }
-        }
-
         let elem_id = ElemId(external_ids.elem_int_to_ext.len());
         external_ids.elem_int_to_ext.push(el.eid);
         external_ids.elem_ext_to_int.insert(el.eid, elem_id);
@@ -3605,7 +3598,7 @@ fn build_case_ir(
 
         if is_shell_surface {
             let n_corners = match *cell_type {
-                CellType::Tri3 => 3usize,
+                CellType::Tri3 | CellType::Tri6 => 3usize,
                 CellType::Quad4 | CellType::Quad8 => 4usize,
                 _ => unreachable!(),
             };
@@ -3680,7 +3673,7 @@ fn build_case_ir(
         let face = cell_type.canonical_faces()[face_idx];
         let n_corners = match *cell_type {
             CellType::Line2 => 2,
-            CellType::Tri3 | CellType::Quad4 | CellType::Quad8 => 2,
+            CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8 => 2,
             CellType::Tet4 | CellType::Tet10 => 3,
             CellType::Hex8 | CellType::Hex20 => 4,
             CellType::Wedge6 | CellType::Wedge15 | CellType::Pyramid5 => {
@@ -4304,12 +4297,14 @@ fn build_case_ir(
             loadset: default_loadset,
             tstep: default_tstep,
             nlparm: default_nlparm,
+            suport1: None,
         }]
     } else {
         subcases
     };
 
     let mut independent_cases = Vec::with_capacity(effective_subcases.len());
+    let mut subcase_suport1s: Vec<(u32, u32)> = Vec::new();
     for sc in effective_subcases {
         let load_set_id = match sc.load {
             Some(lid) => {
@@ -4583,6 +4578,11 @@ fn build_case_ir(
             None => None,
         };
 
+        if let Some(s1_raw) = sc.suport1 {
+            if let Ok(sid) = u32::try_from(s1_raw) {
+                subcase_suport1s.push((sc.id, sid));
+            }
+        }
         let name = sc
             .label
             .unwrap_or_else(|| format!("SUBCASE_{}", sc.id));
@@ -4657,7 +4657,7 @@ fn build_case_ir(
         .is_some_and(|v| v > 0);
     let nlgeom = lgdisp_enabled && sol_type == SolutionType::NonlinearStatic106;
 
-    let case = CaseIR {
+    let mut case = CaseIR {
         name: model_name,
         mesh: std::sync::Arc::new(mesh),
         materials,
@@ -4696,6 +4696,39 @@ fn build_case_ir(
         nlgeom,
         contact_pairs: Vec::new(),
     };
+
+    // Resolve SUPORT / SUPORT1 reference DOFs into CaseIR inertia-relief tables.
+    if !raw_suports.is_empty() {
+        let mut resolved = Vec::new();
+        for (gid, dofs) in &raw_suports {
+            let nid = case.mesh.external_ids.internal_node_id(*gid).ok_or_else(|| {
+                DeckError::InvalidModel(format!("SUPORT references undefined GRID {gid}"))
+            })?;
+            for &dof in dofs {
+                resolved.push(SuportDof { node: nid, dof });
+            }
+        }
+        case.set_suport_dofs(&resolved);
+    }
+    for (sid_raw, entries) in &raw_suport1s {
+        if let Ok(sid) = u32::try_from(*sid_raw) {
+            let mut resolved = Vec::new();
+            for (gid, dofs) in entries {
+                let nid = case.mesh.external_ids.internal_node_id(*gid).ok_or_else(|| {
+                    DeckError::InvalidModel(format!(
+                        "SUPORT1({sid}) references undefined GRID {gid}"
+                    ))
+                })?;
+                for &dof in dofs {
+                    resolved.push(SuportDof { node: nid, dof });
+                }
+            }
+            case.set_suport1_set(sid, &resolved);
+        }
+    }
+    for (sc_id, sid) in subcase_suport1s {
+        case.set_subcase_suport1_id(sc_id, sid);
+    }
 
     case.validate()?;
 
@@ -4745,6 +4778,7 @@ fn parse_case_control(
     let mut global_loadset: Option<i64> = None;
     let mut global_tstep: Option<i64> = None;
     let mut global_nlparm: Option<i64> = None;
+    let mut global_suport1: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -4790,6 +4824,7 @@ fn parse_case_control(
                 loadset: global_loadset,
                 tstep: global_tstep,
                 nlparm: global_nlparm,
+                suport1: global_suport1,
             });
             in_subcase = true;
             report.record(
@@ -4890,6 +4925,24 @@ fn parse_case_control(
                 report.record(
                     ReportItem::exact("MPC=", Some(format!("MPC({val})")), "Case Control MPC selection")
                         .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if key_base == "SUPORT1" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.suport1 = Some(val);
+                    }
+                } else {
+                    global_suport1 = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "SUPORT1=",
+                        Some(format!("SUPORT1({val})")),
+                        "Case Control inertia-relief SUPORT1 selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
         } else if key_base == "LOAD" {
@@ -5177,7 +5230,8 @@ fn parse_case_control(
             || global_sdamping.is_some()
             || global_loadset.is_some()
             || global_tstep.is_some()
-            || global_nlparm.is_some())
+            || global_nlparm.is_some()
+            || global_suport1.is_some())
     {
         subcases.push(ParsedSubcase {
             id: 1,
@@ -5195,6 +5249,7 @@ fn parse_case_control(
             loadset: global_loadset,
             tstep: global_tstep,
             nlparm: global_nlparm,
+            suport1: global_suport1,
         });
     }
 
@@ -5545,6 +5600,19 @@ fn classify_param_card(
                 );
             }
         }
+        return;
+    }
+
+    if param_name == "INREL" {
+        metadata.insert("nastran.param.INREL".to_string(), param_val.trim().to_string());
+        report.record(
+            ReportItem::exact(
+                card_tag,
+                Some(format!("InertiaRelief(INREL={})", param_val.trim())),
+                format!("Inertia relief control parameter PARAM,INREL,{param_val}"),
+            )
+            .with_source(card.file.clone(), Some(card.line)),
+        );
         return;
     }
 
@@ -6043,6 +6111,8 @@ fn parse_pbar(card: &RawBulkCard) -> Result<(i64, i64, SectionSpec), DeckError> 
             k1,
             k2,
             nsm,
+            neutral_axis_offset_a: [0.0; 2],
+            neutral_axis_offset_b: [0.0; 2],
         },
     ))
 }
@@ -6086,6 +6156,8 @@ fn parse_pbarl(
                 k1: p.k1,
                 k2: p.k2,
                 nsm,
+                neutral_axis_offset_a: [0.0; 2],
+                neutral_axis_offset_b: [0.0; 2],
             },
             shape,
         ))),
@@ -6207,7 +6279,11 @@ fn parse_pbeam(
         idx += 1;
     }
 
-    // Parse optional M1/M2/N1/N2 line
+    // Parse optional M1/M2/N1/N2 line:
+    // M1(A), M2(A), M1(B), M2(B): non-structural mass CG offsets (Fail-Closed if non-zero)
+    // N1(A), N2(A), N1(B), N2(B): neutral-axis offsets relative to shear center (supported!)
+    let mut neutral_axis_offset_a = [0.0; 2];
+    let mut neutral_axis_offset_b = [0.0; 2];
     if idx < lines.len() {
         let mrow = lines[idx];
         for (col, label) in [
@@ -6215,18 +6291,18 @@ fn parse_pbeam(
             (1, "M2(A)"),
             (2, "M1(B)"),
             (3, "M2(B)"),
-            (4, "N1(A)"),
-            (5, "N2(A)"),
-            (6, "N1(B)"),
-            (7, "N2(B)"),
         ] {
             let val = field_f64(mrow, col)?.unwrap_or(0.0);
             if val.abs() > 1e-12 {
                 return Ok(Err(format!(
-                    "PBEAM (PID={pid}) specifies non-zero CG/neutral-axis offset {label}={val} (Fail-Closed)"
+                    "PBEAM (PID={pid}) specifies non-zero non-structural mass CG offset {label}={val} (Fail-Closed)"
                 )));
             }
         }
+        neutral_axis_offset_a[0] = field_f64(mrow, 4)?.unwrap_or(0.0);
+        neutral_axis_offset_a[1] = field_f64(mrow, 5)?.unwrap_or(0.0);
+        neutral_axis_offset_b[0] = field_f64(mrow, 6)?.unwrap_or(neutral_axis_offset_a[0]);
+        neutral_axis_offset_b[1] = field_f64(mrow, 7)?.unwrap_or(neutral_axis_offset_a[1]);
     }
 
     Ok(Ok((
@@ -6241,6 +6317,8 @@ fn parse_pbeam(
             k1,
             k2,
             nsm,
+            neutral_axis_offset_a,
+            neutral_axis_offset_b,
         },
     )))
 }
@@ -6317,6 +6395,8 @@ fn parse_pbeaml(
                 k1: p.k1,
                 k2: p.k2,
                 nsm,
+                neutral_axis_offset_a: [0.0; 2],
+                neutral_axis_offset_b: [0.0; 2],
             },
             shape,
         ))),
@@ -6398,6 +6478,7 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
     let has_drilling_dof = matches!(card.name.as_str(), "CTRIAR" | "CQUADR");
     let (corner_count, max_nodes) = match card.name.as_str() {
         "CTRIA3" | "CTRIA3K" | "CTRIAR" => (3usize, 3usize),
+        "CTRIA6" => (3, 6),
         "CQUAD4" | "CQUAD4K" | "CQUADR" => (4, 4),
         "CQUAD8" => (4, 8),
         "CTETRA" => (4, 10),
@@ -6466,12 +6547,14 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
 
     let shell_orient = match card.name.as_str() {
         "CTRIA3" | "CTRIA3K" | "CTRIAR" => parse_shell_orient_field(card, 5)?,
+        "CTRIA6" => parse_shell_orient_field(card, 8)?,
         "CQUAD4" | "CQUAD4K" | "CQUADR" => parse_shell_orient_field(card, 6)?,
         "CQUAD8" => parse_shell_orient_field(card, 14)?,
         _ => RawShellOrient::default(),
     };
     let z_offset = match card.name.as_str() {
         "CTRIA3" | "CTRIA3K" | "CTRIAR" => opt_f64(card, 6)?.unwrap_or(0.0),
+        "CTRIA6" => opt_f64(card, 9)?.unwrap_or(0.0),
         "CQUAD4" | "CQUAD4K" | "CQUADR" => opt_f64(card, 7)?.unwrap_or(0.0),
         "CQUAD8" => opt_f64(card, 15)?.unwrap_or(0.0),
         _ => 0.0,
@@ -6502,6 +6585,22 @@ fn parse_element(card: &RawBulkCard) -> Result<ElementParseOutcome, DeckError> {
                 "CTRIAR",
                 Some("Tri3(drilling)".to_string()),
                 format!("Element {eid} -> Tri3 shell with active Hughes-Brezzi drilling DOF"),
+            ),
+        ),
+        ("CTRIA6", 3) => (
+            CellType::Tri3,
+            ReportItem::equivalent(
+                "CTRIA6",
+                Some("Tri3".to_string()),
+                format!("3-node CTRIA6 (EID {eid}, all midside nodes omitted) mapped to Tri3"),
+            ),
+        ),
+        ("CTRIA6", 6) => (
+            CellType::Tri6,
+            ReportItem::exact(
+                "CTRIA6",
+                Some("Tri6".to_string()),
+                format!("Element {eid} -> Tri6"),
             ),
         ),
         ("CQUAD4", 4) => (
@@ -6858,6 +6957,39 @@ fn parse_int_list_with_thru(
     Ok((singles, ranges))
 }
 
+fn parse_suport_pairs(
+    card: &RawBulkCard,
+    start_field: usize,
+) -> Result<Vec<(i64, Vec<DofKind>)>, DeckError> {
+    let tail = card.fields.get(start_field..).unwrap_or(&[]);
+    let non_empty: Vec<&str> = tail
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() % 2 != 0 {
+        return Err(DeckError::parse_error(
+            card.file.as_deref(),
+            card.line,
+            Some(&card.name),
+            format!(
+                "{} expects (GRID_ID, COMP) pairs, got {} non-empty tokens",
+                card.name,
+                non_empty.len()
+            ),
+        ));
+    }
+    let mut pairs = Vec::with_capacity(non_empty.len() / 2);
+    for chunk in non_empty.chunks_exact(2) {
+        let gid = parse_nastran_i64(chunk[0]).map_err(|e| {
+            DeckError::parse_error(card.file.as_deref(), card.line, Some(&card.name), e)
+        })?;
+        let dofs = parse_nastran_dofs(chunk[1], card)?;
+        pairs.push((gid, dofs));
+    }
+    Ok(pairs)
+}
+
 fn parse_spc1(card: &RawBulkCard) -> Result<RawSpc1Range, DeckError> {
     let sid = req_i64(card, 0, "SID")?;
     let comp_str = card.fields.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -7035,7 +7167,7 @@ fn compute_shell_element_normal(
     coords: &[[f64; 3]],
 ) -> [f64; 3] {
     match cell_type {
-        CellType::Tri3 => {
+        CellType::Tri3 | CellType::Tri6 => {
             let p0 = coords[vtk_nodes[0].0];
             let p1 = coords[vtk_nodes[1].0];
             let p2 = coords[vtk_nodes[2].0];
@@ -7996,7 +8128,7 @@ fn resolve_pload4_face(
                 format!("PLOAD4 {} could not match CPYRAM face for EID {}", pl.sid, pl.eid),
             ))
         }
-        (CellType::Tri3 | CellType::Quad4 | CellType::Quad8, Some(n1), Some(n2)) => {
+        (CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8, Some(n1), Some(n2)) => {
             for (f_idx, edge) in faces.iter().enumerate() {
                 let edge_nodes: Vec<NodeId> = edge.iter().map(|&i| vtk_nodes[i]).collect();
                 if edge_nodes.contains(&n1) && edge_nodes.contains(&n2) {

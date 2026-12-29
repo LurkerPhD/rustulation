@@ -60,6 +60,21 @@ pub struct BeamProperties {
     pub k2: Option<f64>,
     /// Non-structural mass per unit length.
     pub nsm: f64,
+    /// Neutral-axis / shear-center offset `[N1(A), N2(A)]` in local `(e2, e3)` coordinates at End A.
+    pub neutral_axis_offset_a: [f64; 2],
+    /// Neutral-axis / shear-center offset `[N1(B), N2(B)]` in local `(e2, e3)` coordinates at End B.
+    pub neutral_axis_offset_b: [f64; 2],
+}
+
+impl BeamProperties {
+    /// Returns `true` if either end has a non-zero neutral-axis offset (`N1/N2 != 0`).
+    #[inline]
+    pub fn has_neutral_axis_offset(&self) -> bool {
+        self.neutral_axis_offset_a[0] != 0.0
+            || self.neutral_axis_offset_a[1] != 0.0
+            || self.neutral_axis_offset_b[0] != 0.0
+            || self.neutral_axis_offset_b[1] != 0.0
+    }
 }
 
 /// Geometry of a 2-node 3D rod element.
@@ -834,7 +849,65 @@ pub fn beam_transform_matrix(geom: &BeamGeometry) -> [[f64; 12]; 12] {
     m
 }
 
-/// Computes the exact 12×12 global stiffness matrix `K_glob = M^T K_cond M` for a 3D beam element.
+/// Builds the exact 12×12 local rigid-arm neutral-axis / shear-center offset transformation
+/// matrix `T_off` mapping local shear-center/reference-axis DOFs `q_sc` to local neutral-axis
+/// DOFs `q_na = T_off * q_sc`:
+///
+/// At each end `k ∈ {A, B}` with neutral-axis offset `r_k = [0, N1(k), N2(k)]` in local `(e1, e2, e3)`:
+/// `u_na = u_sc + θ × r_k`:
+/// - `u1_na = u1_sc + N2 * θ2 - N1 * θ3`
+/// - `v2_na = v2_sc - N2 * θ1`
+/// - `v3_na = v3_sc + N1 * θ1`
+/// - `θ_na  = θ_sc`
+pub fn beam_offset_transform_matrix(offset_a: [f64; 2], offset_b: [f64; 2]) -> [[f64; 12]; 12] {
+    let mut t = [[0.0; 12]; 12];
+    for i in 0..12 {
+        t[i][i] = 1.0;
+    }
+    let [n1a, n2a] = offset_a;
+    t[0][4] = n2a;
+    t[0][5] = -n1a;
+    t[1][3] = -n2a;
+    t[2][3] = n1a;
+
+    let [n1b, n2b] = offset_b;
+    t[6][10] = n2b;
+    t[6][11] = -n1b;
+    t[7][9] = -n2b;
+    t[8][9] = n1b;
+    t
+}
+
+/// Builds the combined 12×12 transformation `M_eff = T_off * M` mapping global grid DOFs
+/// `[u_A, θ_A, u_B, θ_B]` to local neutral-axis DOFs (incorporating both global end offsets
+/// `wa`/`wb` and `PBEAM` local neutral-axis offsets `N1`/`N2`).
+pub fn beam_effective_transform_matrix(
+    geom: &BeamGeometry,
+    props: BeamProperties,
+) -> [[f64; 12]; 12] {
+    let m = beam_transform_matrix(geom);
+    if !props.has_neutral_axis_offset() {
+        return m;
+    }
+    let t_off = beam_offset_transform_matrix(
+        props.neutral_axis_offset_a,
+        props.neutral_axis_offset_b,
+    );
+    let mut out = [[0.0; 12]; 12];
+    for i in 0..12 {
+        for j in 0..12 {
+            let mut s = 0.0;
+            for k in 0..12 {
+                s += t_off[i][k] * m[k][j];
+            }
+            out[i][j] = s;
+        }
+    }
+    out
+}
+
+/// Computes the exact 12×12 global stiffness matrix `K_glob = M^T (T_off^T K_cond T_off) M`
+/// for a 3D beam element (supporting non-zero `PBEAM` `N1`/`N2` neutral-axis offsets).
 pub fn beam_global_stiffness(
     geom: &BeamGeometry,
     mat: BeamMaterial,
@@ -842,9 +915,9 @@ pub fn beam_global_stiffness(
 ) -> [[f64; 12]; 12] {
     let k_loc = beam_local_stiffness(geom.length, mat, props);
     let (k_cond, _) = beam_condense_pins(&k_loc, None, geom.pa, geom.pb);
-    let m = beam_transform_matrix(geom);
+    let m = beam_effective_transform_matrix(geom, props);
 
-    // tmp = K_cond * M
+    // tmp = K_cond * M_eff
     let mut tmp = [[0.0; 12]; 12];
     for i in 0..12 {
         for j in 0..12 {
@@ -856,7 +929,7 @@ pub fn beam_global_stiffness(
         }
     }
 
-    // K_glob = M^T * tmp
+    // K_glob = M_eff^T * tmp
     let mut k_glob = [[0.0; 12]; 12];
     for i in 0..12 {
         for j in i..12 {
@@ -871,8 +944,8 @@ pub fn beam_global_stiffness(
     k_glob
 }
 
-/// Transforms a local offset-end load vector `f_loc` (after applying pin condensation!)
-/// into the 12-DOF global grid force/moment vector `f_glob = M^T f_cond`.
+/// Transforms a local neutral-axis load vector `f_loc` (after applying pin condensation!)
+/// into the 12-DOF global grid force/moment vector `f_glob = M_eff^T f_cond`.
 fn beam_local_load_to_global(
     geom: &BeamGeometry,
     mat: BeamMaterial,
@@ -886,7 +959,7 @@ fn beam_local_load_to_global(
     } else {
         *f_loc
     };
-    let m = beam_transform_matrix(geom);
+    let m = beam_effective_transform_matrix(geom, props);
     let mut f_glob = [0.0; 12];
     for i in 0..12 {
         let mut s = 0.0;
@@ -1145,7 +1218,7 @@ pub fn beam_pload1_global(
 pub fn beam_body_forces_global(
     geom: &BeamGeometry,
     _mat: BeamMaterial,
-    _props: BeamProperties,
+    props: BeamProperties,
     f_line_global: [f64; 3],
 ) -> [f64; 12] {
     let half_l = 0.5 * geom.length;
@@ -1154,12 +1227,56 @@ pub fn beam_body_forces_global(
         half_l * f_line_global[1],
         half_l * f_line_global[2],
     ];
-    let m_a = cross3(geom.wa, f_end);
-    let m_b = cross3(geom.wb, f_end);
+    let [n1a, n2a] = props.neutral_axis_offset_a;
+    let [n1b, n2b] = props.neutral_axis_offset_b;
+    let ra = [
+        geom.wa[0] + n1a * geom.e2[0] + n2a * geom.e3[0],
+        geom.wa[1] + n1a * geom.e2[1] + n2a * geom.e3[1],
+        geom.wa[2] + n1a * geom.e2[2] + n2a * geom.e3[2],
+    ];
+    let rb = [
+        geom.wb[0] + n1b * geom.e2[0] + n2b * geom.e3[0],
+        geom.wb[1] + n1b * geom.e2[1] + n2b * geom.e3[1],
+        geom.wb[2] + n1b * geom.e2[2] + n2b * geom.e3[2],
+    ];
+    let m_a = cross3(ra, f_end);
+    let m_b = cross3(rb, f_end);
     [
         f_end[0], f_end[1], f_end[2], m_a[0], m_a[1], m_a[2], f_end[0], f_end[1], f_end[2],
         m_b[0], m_b[1], m_b[2],
     ]
+}
+
+/// Recovers local neutral-axis end forces and moments
+/// `[N_A, V2_A, V3_A, T_A, M2_A, M3_A, N_B, V2_B, V3_B, T_B, M2_B, M3_B]`
+/// from global grid displacements `u_e`, accounting for `PBEAM` neutral-axis offsets `N1`/`N2`
+/// and pin condensation (`PA`/`PB`).
+pub fn beam_neutral_axis_end_forces(
+    geom: &BeamGeometry,
+    mat: BeamMaterial,
+    props: BeamProperties,
+    u_e: &[f64; 12],
+) -> [f64; 12] {
+    let k_loc = beam_local_stiffness(geom.length, mat, props);
+    let (k_cond, _) = beam_condense_pins(&k_loc, None, geom.pa, geom.pb);
+    let m = beam_effective_transform_matrix(geom, props);
+    let mut u_na = [0.0; 12];
+    for i in 0..12 {
+        let mut s = 0.0;
+        for j in 0..12 {
+            s += m[i][j] * u_e[j];
+        }
+        u_na[i] = s;
+    }
+    let mut f_na = [0.0; 12];
+    for i in 0..12 {
+        let mut s = 0.0;
+        for j in 0..12 {
+            s += k_cond[i][j] * u_na[j];
+        }
+        f_na[i] = s;
+    }
+    f_na
 }
 
 /// Recovers variationally exact global internal forces `f_int = K_glob u_e`, midpoint axial strain,
@@ -1180,8 +1297,8 @@ pub fn beam_recover(
         f_int[i] = s;
     }
 
-    // Map global grid DOFs to local offset-end DOFs u_loc = M * u_e
-    let m = beam_transform_matrix(geom);
+    // Map global grid DOFs to local neutral-axis DOFs u_na = M_eff * u_e
+    let m = beam_effective_transform_matrix(geom, props);
     let mut u_loc = [0.0; 12];
     for i in 0..12 {
         let mut s = 0.0;
@@ -1405,6 +1522,8 @@ mod tests {
             k1: Some(0.85),
             k2: Some(0.72),
             nsm: 0.0,
+            neutral_axis_offset_a: [0.0; 2],
+            neutral_axis_offset_b: [0.0; 2],
         };
         let ke = beam_global_stiffness(&geom, mat, props);
         let ke_norm: f64 = ke.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
@@ -1469,6 +1588,8 @@ mod tests {
             k1: Some(5.0 / 6.0),
             k2: Some(5.0 / 6.0),
             nsm: 0.0,
+            neutral_axis_offset_a: [0.0; 2],
+            neutral_axis_offset_b: [0.0; 2],
         };
 
         // Trapezoidal global FY load from xi=0.2 (p1=10) to xi=0.8 (p2=40)

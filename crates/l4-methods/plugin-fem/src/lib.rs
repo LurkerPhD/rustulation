@@ -1,5 +1,6 @@
 //! Finite Element Method numerical plugin crate (`method.fem`, `fem.assemble_linear`).
 
+pub mod arc_length;
 pub mod assembly;
 pub mod beam;
 pub mod constraints;
@@ -9,6 +10,7 @@ pub mod element_kernel;
 pub mod geom_stiff;
 pub mod hex20;
 pub mod hex8;
+pub mod inertia_relief;
 pub mod mass;
 pub mod nlgeom;
 pub mod pyramid5;
@@ -18,9 +20,16 @@ pub mod shell;
 pub mod smoothing;
 pub mod tet10;
 pub mod tet4;
+pub mod tie;
 pub mod tri3;
+pub mod tri6;
 pub mod wedge15;
 pub mod wedge6;
+
+pub use arc_length::{
+    ArcLengthConfig, ArcLengthResult, ArcLengthSolver, ArcLengthStep,
+    NonlinearEquilibriumEvaluator, TotalLagrangianEvaluator,
+};
 
 pub use assembly::{
     gauss_points_per_cell, BlockGaussRecovery, BlockMaterialState, ExtraNeumannLoads,
@@ -28,14 +37,20 @@ pub use assembly::{
     NonlinearAssemblyResult, SparseMatrixBuilder, SurfacePressure,
 };
 pub use beam::{
-    beam_body_forces_global, beam_condense_pins, beam_geometry, beam_global_stiffness,
-    beam_local_stiffness, beam_pin_condensation_operator, beam_pload1_global, beam_recover,
-    beam_recover_with_thermal, beam_thermal_loads_global, beam_transform_matrix,
+    beam_body_forces_global, beam_condense_pins, beam_effective_transform_matrix, beam_geometry,
+    beam_global_stiffness, beam_local_stiffness, beam_neutral_axis_end_forces,
+    beam_offset_transform_matrix, beam_pin_condensation_operator, beam_pload1_global,
+    beam_recover, beam_recover_with_thermal, beam_thermal_loads_global, beam_transform_matrix,
     rod_body_forces_12, rod_body_forces_6, rod_geometry, rod_recover_12,
     rod_recover_12_with_thermal, rod_recover_6, rod_recover_6_with_thermal, rod_stiffness_12x12,
     rod_stiffness_6x6, rod_thermal_loads_12, rod_thermal_loads_6, BeamGeometry, BeamMaterial,
     BeamProperties, RodGeometry, RodProperties,
 };
+pub use inertia_relief::{
+    build_geometric_rigid_body_modes, solve_inertia_relief, InertiaReliefConfig,
+    InertiaReliefResult,
+};
+pub use tie::{TieBuildOutput, TieConstraintBuilder, TiedSlaveProjection};
 pub use geom_stiff::{
     assemble_geometric_stiffness_matrix, beam_global_geom_stiffness, beam_local_geom_stiffness,
     rod_geom_stiffness_12x12, rod_geom_stiffness_6x6,
@@ -115,8 +130,10 @@ pub use shell::{
     quad8_shell_surface_traction, quad8_shell_thermal_loads, shell_element_theta_rad,
     tri3_shell_body_forces, tri3_shell_geometry, tri3_shell_recover,
     tri3_shell_recover_with_thermal, tri3_shell_stiffness, tri3_shell_surface_traction,
-    tri3_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
-    ShellElemThermal, ShellFrame, Tri3ShellGeometry,
+    tri3_shell_thermal_loads, tri6_shell_body_forces, tri6_shell_geometry, tri6_shell_recover,
+    tri6_shell_recover_with_thermal, tri6_shell_stiffness, tri6_shell_surface_traction,
+    tri6_shell_thermal_loads, Quad4ShellGeometry, Quad8ShellGeometry, ShellConstitutive,
+    ShellElemThermal, ShellFrame, Tri3ShellGeometry, Tri6ShellGeometry,
 };
 pub use smoothing::{
     fem_smooth_average_descriptor, fem_smooth_spr_descriptor, smooth_nodal_stresses,
@@ -139,6 +156,12 @@ pub use tri3::{
     tri3_element_body_forces, tri3_element_internal_forces, tri3_element_stiffness,
     tri3_gauss_point, tri3_geometry_at, tri3_shape, tri3_strain_at, Tri3GeometryAtPoint, Tri3Shape,
     TRI3_GAUSS_POINT, TRI3_GAUSS_WEIGHT,
+};
+pub use tri6::{
+    tri6_edge_traction_quadratic, tri6_edge_traction_uniform, tri6_element_body_forces,
+    tri6_element_internal_forces, tri6_element_stiffness, tri6_gauss_points, tri6_geometry_at,
+    tri6_shape, tri6_strain_at, Tri6GeometryAtPoint, Tri6Shape, TRI6_GAUSS_6PT_POINTS,
+    TRI6_GAUSS_6PT_WEIGHTS, TRI6_GAUSS_POINTS, TRI6_GAUSS_WEIGHTS,
 };
 
 use std::collections::BTreeSet;

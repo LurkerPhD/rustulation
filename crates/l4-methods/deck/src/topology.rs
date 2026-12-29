@@ -52,9 +52,9 @@ pub fn nastran_to_vtk_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
         CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
+        CellType::Tri6 | CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Pyramid5 => &IDENTITY_5,
-        CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,
         CellType::Tet10 => &IDENTITY_10,
         CellType::Wedge15 => &NASTRAN_TO_VTK_WEDGE15,
@@ -67,9 +67,9 @@ pub fn vtk_to_nastran_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
         CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
+        CellType::Tri6 | CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Pyramid5 => &IDENTITY_5,
-        CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,
         CellType::Tet10 => &IDENTITY_10,
         CellType::Wedge15 => &VTK_TO_NASTRAN_WEDGE15,
@@ -84,9 +84,9 @@ pub fn abaqus_to_vtk_perm(cell_type: CellType) -> &'static [usize] {
     match cell_type {
         CellType::Line2 => &IDENTITY_2,
         CellType::Tri3 => &IDENTITY_3,
+        CellType::Tri6 | CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad4 | CellType::Tet4 => &IDENTITY_4,
         CellType::Pyramid5 => &IDENTITY_5,
-        CellType::Wedge6 => &IDENTITY_6,
         CellType::Quad8 | CellType::Hex8 => &IDENTITY_8,
         CellType::Tet10 => &IDENTITY_10,
         CellType::Wedge15 => &IDENTITY_15,

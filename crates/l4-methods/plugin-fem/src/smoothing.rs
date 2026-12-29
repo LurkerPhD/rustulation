@@ -279,7 +279,8 @@ fn extrapolate_element_stresses(
             }
             out
         }
-        CellType::Quad8
+        CellType::Tri6
+        | CellType::Quad8
         | CellType::Tet10
         | CellType::Hex20
         | CellType::Wedge6
@@ -289,7 +290,7 @@ fn extrapolate_element_stresses(
             let dim = cell_type.dimension();
             let try_quad = matches!(
                 cell_type,
-                CellType::Quad8 | CellType::Tet10 | CellType::Hex20 | CellType::Wedge15
+                CellType::Tri6 | CellType::Quad8 | CellType::Tet10 | CellType::Hex20 | CellType::Wedge15
             );
             let samples: Vec<([f64; 3], Stress)> = gp_coords
                 .iter()
