@@ -169,4 +169,117 @@ impl OperatorRegistry {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn WorkflowOperator>)> {
         self.operators.iter().map(|(k, v)| (k.as_str(), v))
     }
+
+    /// Executes a single registered operator by `op_id` in standalone (hostless) mode over
+    /// `state_bag`, wrapping execution in an opt-in `kernel::profiler` span.
+    pub fn execute_standalone(
+        &self,
+        op_id: &str,
+        state_bag: &mut StateBag,
+        inputs: &BTreeMap<String, String>,
+        params: &Value,
+        outputs: &BTreeMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> KernelResult<Value> {
+        cancel.check()?;
+        let op = self.get(op_id).ok_or_else(|| {
+            DiagnosticError::new(
+                ErrorDomain::new(DOMAIN_OPERATOR).as_str(),
+                ErrorCode::PLUGIN_NOT_FOUND,
+                format!("Operator '{op_id}' is not registered in OperatorRegistry"),
+            )
+        })?;
+        if op.requires_session() {
+            return Err(DiagnosticError::new(
+                ErrorDomain::new(DOMAIN_OPERATOR).as_str(),
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Operator '{op_id}' requires a host session and cannot run standalone"),
+            ));
+        }
+        let _prof = crate::profiler::ProfileScope::enter("operator", op_id);
+        let mut ctx = OperatorContext::standalone(state_bag, inputs, params, outputs, cancel);
+        op.execute(&mut ctx)
+    }
+}
+
+/// Declarative step inside a domain-agnostic L1 [`MicroPipeline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineStep {
+    pub id: String,
+    pub op_id: String,
+    pub inputs: BTreeMap<String, String>,
+    pub params: Value,
+    pub outputs: BTreeMap<String, String>,
+}
+
+impl PipelineStep {
+    pub fn new(id: impl Into<String>, op_id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            op_id: op_id.into(),
+            inputs: BTreeMap::new(),
+            params: Value::Object(serde_json::Map::new()),
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_inputs(mut self, inputs: BTreeMap<String, String>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    pub fn with_params(mut self, params: Value) -> Self {
+        self.params = params;
+        self
+    }
+
+    pub fn with_outputs(mut self, outputs: BTreeMap<String, String>) -> Self {
+        self.outputs = outputs;
+        self
+    }
+}
+
+/// Pure-L1 domain-agnostic micro-operator pipeline executor.
+///
+/// Runs arbitrary sequences of L2 math operators (`solver.*`, `precond.setup`,
+/// `transfer.map_field`) and L4 method operators (`fvm.*`, `mpm.*`, `fdm.*`, ...)
+/// over [`StateBag`] with ZERO dependency on `control`, `fem-ir`, or `plugin-fem`.
+pub struct MicroPipeline {
+    pub name: String,
+    pub steps: Vec<PipelineStep>,
+}
+
+impl MicroPipeline {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, step: PipelineStep) -> &mut Self {
+        self.steps.push(step);
+        self
+    }
+
+    pub fn execute(
+        &self,
+        registry: &OperatorRegistry,
+        state_bag: &mut StateBag,
+        cancel: &CancellationToken,
+    ) -> KernelResult<BTreeMap<String, Value>> {
+        let mut results = BTreeMap::new();
+        for step in &self.steps {
+            let val = registry.execute_standalone(
+                &step.op_id,
+                state_bag,
+                &step.inputs,
+                &step.params,
+                &step.outputs,
+                cancel,
+            )?;
+            results.insert(step.id.clone(), val);
+        }
+        Ok(results)
+    }
 }

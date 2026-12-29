@@ -41,6 +41,27 @@ impl StateArtifact for PointCloudFieldArtifact {
     }
 }
 
+/// Generic mapped `FieldBuffer` artifact stored in `StateBag` by `transfer.map_field`.
+#[derive(Debug, Clone)]
+pub struct FieldBufferArtifact {
+    pub field: FieldBuffer,
+    pub transfer_report: Option<TransferReport>,
+}
+
+impl StateArtifact for FieldBufferArtifact {
+    fn type_tag(&self) -> &'static str {
+        "transfer.field_buffer"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.field.len() * 8 + 128
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Interpolation kernel used by [`FieldTransferPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]

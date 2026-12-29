@@ -11,6 +11,7 @@ use std::sync::Arc;
 use kernel::data_plane::{CscMatrix, CsrMatrix, DeviceKind, MatrixStorage, SparsityPattern};
 use kernel::pass::{NumericVersion, PatternVersion, VersionChain};
 use kernel::plugin::{PluginDescriptor, SystemProperties};
+use kernel::state_bag::StateArtifact;
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use serde::{Deserialize, Serialize};
 
@@ -557,4 +558,143 @@ pub fn compute_penalty_multipliers(
         .zip(g.iter())
         .map(|(v, &gi)| alpha * (v - gi))
         .collect())
+}
+
+// ============================================================================
+// Domain-Agnostic Algebraic `StateArtifact`s for L1 `StateBag`
+// ============================================================================
+
+/// Physics-agnostic reduced algebraic system `(A, b)` stored in `StateBag` so ANY numerical
+/// method (FEM, FVM, FDM, MPM, Python) can invoke L2 `solver.*` micro-operators zero-copy.
+#[derive(Debug, Clone)]
+pub struct ReducedSystemArtifact(pub ReducedSystem);
+
+impl StateArtifact for ReducedSystemArtifact {
+    fn type_tag(&self) -> &'static str {
+        "algebra.reduced_system"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.0.matrix.nnz() * 16 + self.0.rhs.len() * 8
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reduced-space linear solution stored in `StateBag` by `solver.solve` / `solver.iterative` /
+/// `solver.auto` / `solver.linear`.
+#[derive(Debug, Clone)]
+pub struct LinearSolutionArtifact {
+    pub subcase_id: u32,
+    pub u_red: Vec<f64>,
+    pub backward_error: f64,
+    pub symbolic_reused: bool,
+    pub factorization_reused: bool,
+    pub versions: VersionChain,
+    pub preload_cache_hit: Option<u32>,
+}
+
+impl StateArtifact for LinearSolutionArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.linear_solution"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.u_red.len() * 8
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reusable direct-solver symbolic analysis handle stored in `StateBag` by `solver.analyze`
+/// and consumed zero-copy via `Arc` by `solver.factorize`.
+#[derive(Clone)]
+pub struct SymbolicFactorArtifact {
+    pub solver_id: String,
+    pub pattern_version: PatternVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub solver: Arc<dyn LinearSolver>,
+    pub symbolic: Arc<dyn SymbolicFactor>,
+    pub reused: bool,
+}
+
+impl StateArtifact for SymbolicFactorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.symbolic"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 8 + 256
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reusable direct-solver numeric factorization handle stored in `StateBag` by `solver.factorize`
+/// and consumed zero-copy via `Arc` by `solver.solve` across multiple RHS vectors / steps.
+#[derive(Clone)]
+pub struct NumericFactorArtifact {
+    pub solver_id: String,
+    pub pattern_version: PatternVersion,
+    pub numeric_version: NumericVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub reduced_matrix: CscMatrix,
+    pub factor: Arc<dyn NumericFactor>,
+    pub symbolic_reused: bool,
+    pub reused: bool,
+}
+
+impl StateArtifact for NumericFactorArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.numeric"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 24 + 256
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reusable orthogonal preconditioner handle stored in `StateBag` by `precond.setup` and consumed
+/// zero-copy via `Arc` by `solver.iterative` across multiple RHS solves / steps.
+#[derive(Clone)]
+pub struct PreconditionerArtifact {
+    pub precond_id: String,
+    pub pattern_version: PatternVersion,
+    pub numeric_version: NumericVersion,
+    pub constraint_sig: u64,
+    pub dim: usize,
+    pub nnz: usize,
+    pub storage: MatrixStorage,
+    pub precond: Arc<dyn Preconditioner>,
+    pub reused: bool,
+}
+
+impl StateArtifact for PreconditionerArtifact {
+    fn type_tag(&self) -> &'static str {
+        "solver.precond"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.nnz * 16 + 256
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }

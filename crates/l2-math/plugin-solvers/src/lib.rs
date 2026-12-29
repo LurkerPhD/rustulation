@@ -25,6 +25,7 @@ mod dynlib;
 pub mod mkl_pardiso;
 pub mod nonlinear;
 pub mod ooc;
+pub mod ops;
 #[cfg(feature = "mpi")]
 pub mod mpi_comm;
 #[cfg(feature = "backend-mumps")]
@@ -82,6 +83,12 @@ pub use passes::{
     VerifyMatrixConfig, VerifyMatrixPass, CONSTRAINT_LAGRANGE_ID, CONSTRAINT_PENALTY_ID,
     PASS_AUTO_SPC_ID, PASS_EQUILIBRATION_SCALING_ID, PASS_EXPAND_SYMMETRY_ID,
     PASS_LOCAL_FRAME_ROTATION_ID, PASS_REORDERING_ID, PASS_VERIFY_MATRIX_ID, SYSTEM_PASS_SLOT,
+};
+pub use ops::{
+    register_math_operators, MathPrecondSetupOperator, MathSolverAnalyzeOperator,
+    MathSolverAutoOperator, MathSolverFactorizeOperator, MathSolverIterativeOperator,
+    MathSolverPlanArtifact, MathSolverSelectOperator, MathSolverSolveOperator,
+    MathTransferMapFieldOperator,
 };
 pub use selector::{
     auto_solve_csc, select_solver_for_matrix, select_solver_plan, solver_auto_descriptor,
