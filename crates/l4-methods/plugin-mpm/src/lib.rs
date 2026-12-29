@@ -1,11 +1,14 @@
-//! Explicit APIC Material Point Method (MPM) vertical physical closure plugin (`plugin-mpm`).
+//! Explicit MLS-MPM (Hu et al. 2018) / APIC Material Point Method vertical physical closure
+//! plugin (`plugin-mpm`) targeting Anura3D / Taichi MLS-MPM standards.
 //!
 //! Reuses L1 `kernel` (`FieldBuffer`, `LocationTag`, `StateArtifact`, `StateBag`,
 //! `DomainAdapter`, `WorkflowOperator`), L2 `kits::time` (`TimeStepper` / `run_step_chunk`),
-//! and L3 `continuum` + `plugin-materials` (`Elastic` & `DruckerPrager`)
-//! with ZERO direct or transitive dependency on `plugin-fem`, `control`, or `deck`.
+//! and L3 `continuum` + `plugin-materials` (`Elastic`, `NeoHookean`, `DruckerPrager`, `J2Plastic`)
+//! with ZERO direct or transitive dependency on `fem-ir`, `plugin-fem`, `plugin-fvm`,
+//! `plugin-io`, `control`, or `deck`.
 
 pub mod apic;
+pub mod constitutive;
 pub mod grid;
 pub mod particles;
 pub mod stepper;
@@ -24,8 +27,18 @@ pub(crate) fn mpm_error(code: impl Into<String>, message: impl Into<String>) -> 
     DiagnosticError::new(DOMAIN_MPM, code, message)
 }
 
-pub use apic::{apic_step, bspline_quadratic_1d, ApicStepScratch, ApicStepStats, BSpline1D};
-pub use grid::{BackgroundGrid, WallBoundary, WallConditions};
+pub use apic::{
+    apic_step, bspline_quadratic_1d, mls_mpm_step, mpm_step_with_scheme, ApicStepScratch,
+    ApicStepStats, BSpline1D, TransferScheme,
+};
+pub use constitutive::{
+    svd_2x2, DruckerPragerCone, FiniteDruckerPragerParams, FinitePlasticPointResult, Svd2x2,
+    FINITE_PLASTIC_NUM_STATE_VARS,
+};
+pub use grid::{
+    project_boundary_velocity, suggest_dt, BackgroundGrid, RigidObstacle, WallBoundary,
+    WallConditions,
+};
 pub use particles::ParticleCloud;
 pub use stepper::{
     register_mpm_operators, MpmChunkResultArtifact, MpmDomainAdapter, MpmMaterial,

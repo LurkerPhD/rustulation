@@ -4,16 +4,20 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 
-use kernel::state_bag::StateArtifact;
+use continuum::{AnalysisMode, EngineeringStrain, Stress};
 use kernel::data_plane::{FieldBuffer, LocationTag};
+use kernel::state_bag::StateArtifact;
 use kernel::telemetry::{ErrorCode, KernelResult};
-use continuum::{EngineeringStrain, Stress};
 use plugin_materials::DRUCKER_PRAGER_NUM_STATE_VARS;
 use serde::{Deserialize, Serialize};
 
+use crate::constitutive::{
+    hencky_total_strain_energy, neo_hookean_total_strain_energy, FINITE_PLASTIC_NUM_STATE_VARS,
+};
 use crate::mpm_error;
+use crate::stepper::MpmMaterial;
 
-/// SoA Lagrangian material point cloud for 2D APIC-MPM.
+/// SoA Lagrangian material point cloud for 2D MLS-MPM / APIC-MPM.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticleCloud {
     pub x: Vec<f64>,
@@ -24,9 +28,9 @@ pub struct ParticleCloud {
     pub vol0: Vec<f64>,
     pub stress: Vec<Stress>,
     pub strain: Vec<EngineeringStrain>,
-    /// 2x2 deformation gradient `F` per particle in row-major order `[F00, F01, F10, F11]`.
+    /// 2x2 elastic deformation gradient `F^e` per particle in row-major order `[F00, F01, F10, F11]`.
     pub f_def: Vec<[f64; 4]>,
-    /// 2x2 APIC affine velocity matrix `C` per particle in row-major order `[C00, C01, C10, C11]`.
+    /// 2x2 APIC / MLS-MPM affine velocity matrix `C` per particle in row-major order `[C00, C01, C10, C11]`.
     pub c_apic: Vec<[f64; 4]>,
     /// SoA constitutive history buffer (`num_state_vars * num_particles`), empty for stateless models.
     pub mat_state: Vec<f64>,
@@ -213,6 +217,29 @@ impl ParticleCloud {
         Ok(())
     }
 
+    /// Total particle mass `sum_p m_p`.
+    pub fn total_mass(&self) -> f64 {
+        self.mass.iter().sum()
+    }
+
+    /// Axis-aligned bounding box `[x_min, x_max, y_min, y_max]`, or `None` if empty.
+    pub fn bounding_box(&self) -> Option<[f64; 4]> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for i in 0..self.len() {
+            xmin = xmin.min(self.x[i]);
+            xmax = xmax.max(self.x[i]);
+            ymin = ymin.min(self.y[i]);
+            ymax = ymax.max(self.y[i]);
+        }
+        Some([xmin, xmax, ymin, ymax])
+    }
+
     /// Total translational kinetic energy `0.5 * sum_p m_p * ||v_p||^2`.
     pub fn kinetic_energy(&self) -> f64 {
         let mut ke = 0.0;
@@ -222,10 +249,10 @@ impl ParticleCloud {
         ke
     }
 
-    /// Total elastic strain energy `0.5 * sum_p V_p0 * (sigma_p : eps_e_p)`.
+    /// Total small-strain elastic strain energy `0.5 * sum_p V_p0 * (sigma_p : eps_e_p)`.
     ///
-    /// For elastoplastic models storing 19-variable Drucker-Prager SoA state, uses elastic strain
-    /// `eps_total - eps_plastic`; for stateless elastic models uses total `strain`.
+    /// For exact finite-strain hyperelastic / Hencky elastoplastic energy, use
+    /// [`ParticleCloud::elastic_strain_energy_for`].
     pub fn elastic_strain_energy(&self) -> f64 {
         let n = self.len();
         let has_dp_state = n > 0 && self.mat_state.len() == DRUCKER_PRAGER_NUM_STATE_VARS * n;
@@ -250,6 +277,33 @@ impl ParticleCloud {
             se += 0.5 * self.vol0[i] * dot;
         }
         se
+    }
+
+    /// Exact elastic strain energy matching the active constitutive model:
+    /// - `NeoHookean`: exact compressible Neo-Hookean $\sum_p V_{p0} \Psi(\mathbf{F}_p)$
+    /// - `FiniteDruckerPrager` / `FiniteJ2Plastic`: exact Hencky $\sum_p V_{p0} (\mu \|\boldsymbol{\varepsilon}^e\|^2 + \frac{\lambda}{2}(\operatorname{tr}\boldsymbol{\varepsilon}^e)^2)$
+    /// - `Elastic` / `DruckerPrager`: linear $\frac{1}{2} \sum_p V_{p0} (\boldsymbol{\sigma}_p : \boldsymbol{\varepsilon}^e_p)$.
+    pub fn elastic_strain_energy_for(&self, material: &MpmMaterial, mode: AnalysisMode) -> f64 {
+        match material {
+            MpmMaterial::Elastic(_) | MpmMaterial::DruckerPrager(_) => self.elastic_strain_energy(),
+            MpmMaterial::NeoHookean(nh) => {
+                neo_hookean_total_strain_energy(nh, mode, &self.f_def, &self.vol0)
+            }
+            MpmMaterial::FiniteDruckerPrager(p) => hencky_total_strain_energy(
+                p.model.shear_modulus(),
+                p.model.lame_lambda(),
+                &self.f_def,
+                &self.vol0,
+                &self.mat_state,
+            ),
+            MpmMaterial::FiniteJ2Plastic(j2) => hencky_total_strain_energy(
+                j2.shear_modulus(),
+                j2.lame_lambda(),
+                &self.f_def,
+                &self.vol0,
+                &self.mat_state,
+            ),
+        }
     }
 
     /// Gravitational potential energy `sum_p -m_p * (g · x_p)`.
@@ -303,13 +357,10 @@ impl ParticleCloud {
 
     /// Maximum Von Mises equivalent stress `max_p q(sigma_p)`.
     pub fn max_von_mises_stress(&self) -> f64 {
-        self.stress
-            .iter()
-            .map(Stress::q)
-            .fold(0.0_f64, f64::max)
+        self.stress.iter().map(Stress::q).fold(0.0_f64, f64::max)
     }
 
-    /// Returns the equivalent plastic strain slice `kappa` when Drucker-Prager 19-var SoA state is active.
+    /// Returns the equivalent plastic strain slice `kappa` when small-strain 19-var Drucker-Prager state is active.
     pub fn drucker_prager_kappa(&self) -> Option<&[f64]> {
         let n = self.len();
         if n > 0 && self.mat_state.len() == DRUCKER_PRAGER_NUM_STATE_VARS * n {
@@ -317,6 +368,44 @@ impl ParticleCloud {
         } else {
             None
         }
+    }
+
+    /// Returns the equivalent plastic strain slice `kappa` for either small-strain 19-var
+    /// `DruckerPrager` or finite-strain 4-var `FiniteDruckerPrager` / `FiniteJ2Plastic`.
+    pub fn plastic_kappa(&self) -> Option<&[f64]> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        if self.mat_state.len() == DRUCKER_PRAGER_NUM_STATE_VARS * n {
+            Some(&self.mat_state[18 * n..19 * n])
+        } else if self.mat_state.len() == FINITE_PLASTIC_NUM_STATE_VARS * n {
+            Some(&self.mat_state[n..2 * n])
+        } else {
+            None
+        }
+    }
+
+    /// Returns cumulative plastic dissipation density per particle when finite-strain plasticity is active.
+    pub fn plastic_dissipation_density(&self) -> Option<&[f64]> {
+        let n = self.len();
+        if n > 0 && self.mat_state.len() == FINITE_PLASTIC_NUM_STATE_VARS * n {
+            Some(&self.mat_state[2 * n..3 * n])
+        } else {
+            None
+        }
+    }
+
+    /// Total integrated plastic dissipation `sum_p V_p0 * D_p` for finite-strain plasticity models.
+    pub fn total_plastic_dissipation(&self) -> f64 {
+        let Some(diss) = self.plastic_dissipation_density() else {
+            return 0.0;
+        };
+        let mut total = 0.0;
+        for i in 0..self.len() {
+            total += self.vol0[i] * diss[i];
+        }
+        total
     }
 
     /// Exports particle fields as self-describing `LocationTag("Particle")` `FieldBuffer`s.
@@ -363,7 +452,13 @@ impl ParticleCloud {
         );
         out.insert(
             "volume".to_string(),
-            FieldBuffer::new_f64("volume", vec![n], loc.clone(), Some("m^2".to_string()), vol_curr)?,
+            FieldBuffer::new_f64(
+                "volume",
+                vec![n],
+                loc.clone(),
+                Some("m^2".to_string()),
+                vol_curr,
+            )?,
         );
         out.insert(
             "stress".to_string(),
@@ -380,10 +475,22 @@ impl ParticleCloud {
             FieldBuffer::new_f64("strain", vec![n, 6], loc.clone(), None, strain_flat)?,
         );
 
-        if let Some(kappa) = self.drucker_prager_kappa() {
+        if let Some(kappa) = self.plastic_kappa() {
             out.insert(
                 "kappa".to_string(),
-                FieldBuffer::new_f64("kappa", vec![n], loc, None, kappa.to_vec())?,
+                FieldBuffer::new_f64("kappa", vec![n], loc.clone(), None, kappa.to_vec())?,
+            );
+        }
+        if let Some(diss) = self.plastic_dissipation_density() {
+            out.insert(
+                "plastic_dissipation".to_string(),
+                FieldBuffer::new_f64(
+                    "plastic_dissipation",
+                    vec![n],
+                    loc,
+                    Some("J/m^2".to_string()),
+                    diss.to_vec(),
+                )?,
             );
         }
 
