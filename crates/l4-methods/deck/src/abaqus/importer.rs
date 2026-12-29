@@ -2154,16 +2154,17 @@ fn build_abaqus_case_ir(
     let effective_nlgeom = has_nlgeom || has_hyperelastic_material;
     if has_nlgeom {
         let unsupported_elem = raw_elems.iter().find(|e| {
-            !matches!(
-                e.cell_type,
-                CellType::Tri3
-                    | CellType::Quad4
-                    | CellType::Quad8
-                    | CellType::Tet4
-                    | CellType::Tet10
-                    | CellType::Hex8
-                    | CellType::Hex20
-            )
+            matches!(e.mode, Abaqus2DMode::Shell | Abaqus2DMode::Beam1D)
+                || !matches!(
+                    e.cell_type,
+                    CellType::Tri3
+                        | CellType::Quad4
+                        | CellType::Quad8
+                        | CellType::Tet4
+                        | CellType::Tet10
+                        | CellType::Hex8
+                        | CellType::Hex20
+                )
         });
         let unsupported_mat = raw_materials.values().find(|(_, pid, _)| {
             pid != ELASTIC_PLUGIN_ID
