@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::discretize::{
-    assemble_scalar_transport, compute_flux_balance, green_gauss_gradient, BoundaryCondition,
-    ConvectionScheme, FluxBalanceReport, ScalarTransportSpec,
+    assemble_scalar_transport_with_state, compute_flux_balance, compute_gradient,
+    BoundaryCondition, ConvectionScheme, FluxBalanceReport, GradientScheme, ScalarTransportSpec,
 };
 use crate::mesh::FvMesh;
 use crate::fvm_error;
@@ -245,7 +245,28 @@ pub fn solve_scalar_transport(
     solver_choice: &FvmLinearSolverChoice,
     non_orth_correctors: usize,
 ) -> KernelResult<FvmSolveResult> {
+    solve_scalar_transport_with_gradient(
+        mesh,
+        spec,
+        solver_choice,
+        non_orth_correctors,
+        GradientScheme::GreenGauss,
+    )
+}
+
+/// Discretizes and solves the cell-centered FVM scalar convection-diffusion equation using the
+/// requested [`GradientScheme`] (`GreenGauss` or `LeastSquares`), automatically converging outer
+/// deferred-correction passes for `LinearUpwind` / TVD schemes (`Minmod`, `VanLeer`, `Superbee`)
+/// and non-orthogonal diffusion correction.
+pub fn solve_scalar_transport_with_gradient(
+    mesh: &FvMesh,
+    spec: &ScalarTransportSpec,
+    solver_choice: &FvmLinearSolverChoice,
+    non_orth_correctors: usize,
+    grad_scheme: GradientScheme,
+) -> KernelResult<FvmSolveResult> {
     let n_cells = mesh.num_cells();
+    let mut prev_phi: Option<Vec<f64>> = None;
     let mut prev_grad: Option<Vec<[f64; 3]>> = None;
     let mut phi = vec![0.0; n_cells];
     let (id, settings) = solver_choice.resolve()?;
@@ -256,19 +277,37 @@ pub fn solve_scalar_transport(
     let mut last_iters: Option<usize> = None;
     let mut last_res_norm = 0.0;
 
-    for _pass in 0..=non_orth_correctors {
-        let sys = assemble_scalar_transport(mesh, spec, prev_grad.as_deref())?;
+    let deferred = spec.scheme.requires_deferred_correction();
+    let max_passes = if deferred {
+        non_orth_correctors.max(40)
+    } else {
+        non_orth_correctors
+    };
+
+    // Cached direct factorization across outer deferred-correction / non-orthogonal passes
+    // because the implicit matrix A is invariant across RHS updates.
+    let mut cached_numeric: Option<Box<dyn kits::algebra::NumericFactor>> = None;
+
+    for pass in 0..=max_passes {
+        let sys = assemble_scalar_transport_with_state(
+            mesh,
+            spec,
+            prev_phi.as_deref(),
+            prev_grad.as_deref(),
+        )?;
         let versions = VersionChain::new();
 
-        let properties = transport_properties(mesh, spec, &sys.matrix);
-        registry.validate_solver_compatibility(&properties, id, pc_id)?;
-        if matches!(pc, PrecondChoice::Ic0 | PrecondChoice::Amg)
-            && properties.expected_definiteness != ExpectedDefiniteness::PositiveDefinite
-        {
-            return Err(fvm_error(
-                ErrorCode::CAPABILITY_MISMATCH,
-                format!("{} requires SPD diffusion", pc.plugin_id()),
-            ));
+        if pass == 0 {
+            let properties = transport_properties(mesh, spec, &sys.matrix);
+            registry.validate_solver_compatibility(&properties, id, pc_id)?;
+            if matches!(pc, PrecondChoice::Ic0 | PrecondChoice::Amg)
+                && properties.expected_definiteness != ExpectedDefiniteness::PositiveDefinite
+            {
+                return Err(fvm_error(
+                    ErrorCode::CAPABILITY_MISMATCH,
+                    format!("{} requires SPD diffusion", pc.plugin_id()),
+                ));
+            }
         }
         let mut options = SolverOptions::new(true, 1);
         let outcome = if let Some(cfg) = &settings {
@@ -282,10 +321,16 @@ pub fn solve_scalar_transport(
             last_iters = Some(stats.iterations);
             Some((cfg.tol, stats))
         } else {
-            let solver = solvers().direct(id, options)?;
-            let symbolic = solver.analyze(&sys.matrix.pattern(), versions.pattern)?;
-            let numeric = solver.factorize(symbolic.as_ref(), &sys.matrix, versions.numeric)?;
-            numeric.solve(&sys.rhs, &mut phi)?;
+            if cached_numeric.is_none() {
+                let solver = solvers().direct(id, options)?;
+                let symbolic = solver.analyze(&sys.matrix.pattern(), versions.pattern)?;
+                cached_numeric =
+                    Some(solver.factorize(symbolic.as_ref(), &sys.matrix, versions.numeric)?);
+            }
+            cached_numeric
+                .as_ref()
+                .expect("cached direct factor")
+                .solve(&sys.rhs, &mut phi)?;
             None
         };
         let error = kits::algebra::linear_backward_error(&sys.matrix, &phi, &sys.rhs)?;
@@ -310,8 +355,30 @@ pub fn solve_scalar_transport(
             stats.require_convergence(tol)?;
         }
 
-        let grad = green_gauss_gradient(mesh, &phi, &spec.boundaries, &spec.boundary_face_values);
+        let converged_outer = if let Some(old) = &prev_phi {
+            let max_diff = phi
+                .iter()
+                .zip(old.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let scale = phi.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            deferred && pass >= non_orth_correctors && max_diff < 1e-11 * scale
+        } else {
+            false
+        };
+
+        let grad = compute_gradient(
+            mesh,
+            &phi,
+            &spec.boundaries,
+            &spec.boundary_face_values,
+            grad_scheme,
+        );
+        prev_phi = Some(phi.clone());
         prev_grad = Some(grad);
+        if converged_outer {
+            break;
+        }
     }
 
     let final_grad = prev_grad.unwrap_or_else(|| vec![[0.0; 3]; n_cells]);
@@ -876,7 +943,11 @@ impl WorkflowOperator for FvmSolveScalarTransportOperator {
     }
 }
 
-/// Registers built-in FVM workflow operators (`fvm.solve_scalar_transport`) into an `OperatorRegistry`.
+/// Registers built-in FVM workflow operators (`fvm.solve_scalar_transport`,
+/// `fvm.solve_navier_stokes`) into an `OperatorRegistry`.
 pub fn register_fvm_operators(registry: &mut OperatorRegistry) -> KernelResult<()> {
-    registry.register(Arc::new(FvmSolveScalarTransportOperator::new()))
+    registry.register(Arc::new(FvmSolveScalarTransportOperator::new()))?;
+    registry.register(Arc::new(
+        crate::navier_stokes::FvmSolveNavierStokesOperator::new(),
+    ))
 }

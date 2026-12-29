@@ -7,6 +7,8 @@
 
 pub mod discretize;
 pub mod mesh;
+pub mod navier_stokes;
+pub mod openfoam_case;
 pub mod solver;
 
 use kernel::telemetry::DiagnosticError;
@@ -24,12 +26,27 @@ pub(crate) fn fvm_error(code: impl Into<String>, message: impl Into<String>) -> 
 }
 
 pub use discretize::{
-    assemble_scalar_transport, compute_flux_balance, green_gauss_gradient, AssembledFvSystem,
-    BoundaryCondition, ConvectionScheme, FluxBalanceReport, ScalarTransportSpec, TransientTerm,
+    assemble_scalar_transport, assemble_scalar_transport_with_state, compute_flux_balance,
+    compute_gradient, green_gauss_gradient, least_squares_gradient, over_relaxed_decomposition,
+    AssembledFvSystem, BoundaryCondition, ConvectionScheme, FluxBalanceReport, GradientScheme,
+    ScalarTransportSpec, TransientTerm, TvdLimiter,
 };
 pub use mesh::{BoundaryPatch, CsrGraph, FvMesh};
+pub use navier_stokes::{
+    solve_navier_stokes, solve_piso, solve_simple, FvmNavierStokesCaseArtifact,
+    FvmNavierStokesResultArtifact, FvmSolveNavierStokesOperator, IterationResidual,
+    NavierStokesResult, NavierStokesSpec, PressureBc, PressureVelocityAlgorithm, VelocityBc,
+    OP_FVM_SOLVE_NAVIER_STOKES, SLOT_FVM_NS_CASE, SLOT_FVM_NS_RESULT,
+};
+pub use openfoam_case::{
+    parse_control_dict, parse_foam_dict, parse_fv_schemes, parse_fv_solution,
+    parse_openfoam_p_field, parse_openfoam_u_field, parse_transport_properties, ControlDict,
+    FoamEntry, FvLinearSolverEntry, FvSchemes, FvSolution, OpenFoamCase, OpenFoamInternalField,
+    OpenFoamScalarField, OpenFoamVectorField, TransportProperties,
+};
 pub use solver::{
-    register_fvm_operators, solve_scalar_transport, FvmCaseArtifact, FvmDomainAdapter,
-    FvmLinearSolverChoice, FvmResultArtifact, FvmSolveResult, FvmSolveScalarTransportOperator,
-    OP_FVM_SOLVE_SCALAR_TRANSPORT, SLOT_FVM_CASE, SLOT_FVM_RESULT,
+    register_fvm_operators, solve_scalar_transport, solve_scalar_transport_with_gradient,
+    FvmCaseArtifact, FvmDomainAdapter, FvmLinearSolverChoice, FvmResultArtifact, FvmSolveResult,
+    FvmSolveScalarTransportOperator, OP_FVM_SOLVE_SCALAR_TRANSPORT, SLOT_FVM_CASE,
+    SLOT_FVM_RESULT,
 };

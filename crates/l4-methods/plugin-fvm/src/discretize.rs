@@ -3,9 +3,10 @@
 //!
 //! Features:
 //! - Orthogonal + over-relaxed non-orthogonal diffusion flux (`Γ |S_f|² / (S_f · d_PN)`)
-//! - First-order Upwind and second-order Central Differencing convection schemes
+//! - First-order Upwind, second-order Central, Linear Upwind (SOU), and TVD limiters
+//!   (`Minmod`, `VanLeer`, `Superbee`) via deferred correction
 //! - Dirichlet (`FixedValue`), Neumann (`FixedGradient` / `ZeroGradient`), and 2D `Empty` patches
-//! - Green-Gauss cell-centered gradient reconstruction `∇φ_c = (1 / V_c) Σ_f φ_f S_f`
+//! - Green-Gauss and weighted Least-Squares cell-centered gradient reconstruction
 //! - Exact discrete boundary flux conservation audit
 
 use std::collections::BTreeMap;
@@ -17,6 +18,44 @@ use serde::{Deserialize, Serialize};
 use crate::fvm_error;
 use crate::mesh::{vec3_add, vec3_dot, vec3_norm, vec3_scale, vec3_sub, FvMesh};
 
+/// TVD flux limiter function `ψ(r)` operating on the consecutive gradient ratio `r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TvdLimiter {
+    /// Minmod limiter: `ψ(r) = max(0, min(1, r))` (most diffusive TVD limiter, strictly monotone).
+    Minmod,
+    /// Van Leer limiter: `ψ(r) = (r + |r|) / (1 + |r|)` (smooth, symmetric second-order TVD).
+    VanLeer,
+    /// Superbee limiter: `ψ(r) = max(0, min(2r, 1), min(r, 2))` (most compressive TVD limiter).
+    Superbee,
+}
+
+impl TvdLimiter {
+    /// Evaluates the Sweby TVD limiter function `ψ(r)` for gradient ratio `r`.
+    #[inline]
+    pub fn evaluate(self, r: f64) -> f64 {
+        if !r.is_finite() || r <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            Self::Minmod => r.min(1.0),
+            Self::VanLeer => (2.0 * r) / (1.0 + r),
+            Self::Superbee => (2.0 * r).min(1.0).max(r.min(2.0)),
+        }
+    }
+}
+
+/// Cell-centered gradient reconstruction scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientScheme {
+    /// Green-Gauss divergence theorem: `∇φ_c = (1 / V_c) Σ_f φ_f S_f`.
+    #[default]
+    GreenGauss,
+    /// Distance-weighted Least-Squares fit exact for linear fields on skewed/polyhedral meshes.
+    LeastSquares,
+}
+
 /// Face convection interpolation scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +64,47 @@ pub enum ConvectionScheme {
     Upwind,
     /// Second-order linear/central differencing (`O(h^2)` accuracy on smooth solutions).
     Central,
+    /// Second-order linear upwind (`φ_f = φ_C + ∇φ_C · (x_f - x_C)` via deferred correction).
+    LinearUpwind,
+    /// TVD Minmod limited high-resolution scheme (deferred correction).
+    Minmod,
+    /// TVD Van Leer limited high-resolution scheme (deferred correction).
+    VanLeer,
+    /// TVD Superbee limited high-resolution scheme (deferred correction).
+    Superbee,
+}
+
+impl ConvectionScheme {
+    /// Constructs a TVD convection scheme from a [`TvdLimiter`].
+    #[inline]
+    pub fn from_limiter(limiter: TvdLimiter) -> Self {
+        match limiter {
+            TvdLimiter::Minmod => Self::Minmod,
+            TvdLimiter::VanLeer => Self::VanLeer,
+            TvdLimiter::Superbee => Self::Superbee,
+        }
+    }
+
+    /// Returns the associated [`TvdLimiter`] if this is a TVD scheme.
+    #[inline]
+    pub fn tvd_limiter(self) -> Option<TvdLimiter> {
+        match self {
+            Self::Minmod => Some(TvdLimiter::Minmod),
+            Self::VanLeer => Some(TvdLimiter::VanLeer),
+            Self::Superbee => Some(TvdLimiter::Superbee),
+            Self::Upwind | Self::Central | Self::LinearUpwind => None,
+        }
+    }
+
+    /// Returns true if this scheme requires outer deferred-correction iterations using `prev_phi`
+    /// and cell gradients `prev_grad`.
+    #[inline]
+    pub fn requires_deferred_correction(self) -> bool {
+        matches!(
+            self,
+            Self::LinearUpwind | Self::Minmod | Self::VanLeer | Self::Superbee
+        )
+    }
 }
 
 /// Boundary condition applied on a named FVM boundary patch.
@@ -178,7 +258,7 @@ pub struct FluxBalanceReport {
 
 /// Computes geometric interpolation weight `g_f = |x_N - x_f| / |x_N - x_P|` (`φ_f = g_f φ_P + (1 - g_f) φ_N`).
 #[inline]
-fn internal_face_weight(mesh: &FvMesh, f: usize) -> f64 {
+pub(crate) fn internal_face_weight(mesh: &FvMesh, f: usize) -> f64 {
     let xp = mesh.cell_centers[mesh.owner[f]];
     let xn = mesh.cell_centers[mesh.neighbour[f]];
     let xf = mesh.face_centers[f];
@@ -193,7 +273,7 @@ fn internal_face_weight(mesh: &FvMesh, f: usize) -> f64 {
 /// Over-relaxed orthogonal/non-orthogonal decomposition of face area vector `S_f = E_f + T_f`
 /// along displacement vector `d`. Returns `(orthogonal_coeff = |S_f|² / (S_f · d), T_f)`.
 #[inline]
-fn over_relaxed_decomposition(sf: [f64; 3], d: [f64; 3]) -> KernelResult<(f64, [f64; 3])> {
+pub fn over_relaxed_decomposition(sf: [f64; 3], d: [f64; 3]) -> KernelResult<(f64, [f64; 3])> {
     let s_dot_d = vec3_dot(sf, d);
     if !s_dot_d.is_finite() || s_dot_d <= 1e-30 {
         return Err(fvm_error(
@@ -208,6 +288,48 @@ fn over_relaxed_decomposition(sf: [f64; 3], d: [f64; 3]) -> KernelResult<(f64, [
     Ok((coeff, tf))
 }
 
+/// Computes the high-order deferred face value increment `Δφ_f = φ_f^{HO} - φ_up` for
+/// `LinearUpwind` or TVD schemes (`Minmod`, `VanLeer`, `Superbee`) on an internal face `f`
+/// using the Darwish-Moukalled unstructured consecutive gradient ratio:
+/// `r = (2 ∇φ_C · d_CD) / (φ_D - φ_C) - 1`.
+#[inline]
+pub(crate) fn high_order_convection_delta(
+    mesh: &FvMesh,
+    f: usize,
+    flux: f64,
+    scheme: ConvectionScheme,
+    prev_phi: &[f64],
+    prev_grad: &[[f64; 3]],
+) -> f64 {
+    let p = mesh.owner[f];
+    let n = mesh.neighbour[f];
+    let (up, dn) = if flux >= 0.0 { (p, n) } else { (n, p) };
+
+    match scheme {
+        ConvectionScheme::LinearUpwind => {
+            let r_cf = vec3_sub(mesh.face_centers[f], mesh.cell_centers[up]);
+            vec3_dot(prev_grad[up], r_cf)
+        }
+        ConvectionScheme::Minmod | ConvectionScheme::VanLeer | ConvectionScheme::Superbee => {
+            let limiter = scheme.tvd_limiter().expect("TVD scheme has limiter");
+            let phi_c = prev_phi[up];
+            let phi_d = prev_phi[dn];
+            let dphi_cd = phi_d - phi_c;
+            if dphi_cd.abs() <= 1e-15 {
+                return 0.0;
+            }
+            let d_cd = vec3_sub(mesh.cell_centers[dn], mesh.cell_centers[up]);
+            let r = (2.0 * vec3_dot(prev_grad[up], d_cd) / dphi_cd) - 1.0;
+            let psi = limiter.evaluate(r);
+            let gf = internal_face_weight(mesh, f);
+            // Distance weight toward downwind cell: |x_f - x_C| / |x_D - x_C|
+            let w_d = if flux >= 0.0 { 1.0 - gf } else { gf };
+            psi * w_d * dphi_cd
+        }
+        ConvectionScheme::Upwind | ConvectionScheme::Central => 0.0,
+    }
+}
+
 /// Assembles the cell-centered Finite Volume linear system `A * phi = rhs` into a validated
 /// `kernel::data_plane::CscMatrix` (`MatrixStorage::General`).
 ///
@@ -216,6 +338,18 @@ fn over_relaxed_decomposition(sf: [f64; 3], d: [f64; 3]) -> KernelResult<(f64, [
 pub fn assemble_scalar_transport(
     mesh: &FvMesh,
     spec: &ScalarTransportSpec,
+    prev_grad: Option<&[[f64; 3]]>,
+) -> KernelResult<AssembledFvSystem> {
+    assemble_scalar_transport_with_state(mesh, spec, None, prev_grad)
+}
+
+/// Extended assembly accepting both `prev_phi` and `prev_grad` for deferred-correction
+/// high-resolution convection (`LinearUpwind`, `Minmod`, `VanLeer`, `Superbee`) and
+/// non-orthogonal diffusion correction.
+pub fn assemble_scalar_transport_with_state(
+    mesh: &FvMesh,
+    spec: &ScalarTransportSpec,
+    prev_phi: Option<&[f64]>,
     prev_grad: Option<&[[f64; 3]]>,
 ) -> KernelResult<AssembledFvSystem> {
     spec.validate(mesh)?;
@@ -291,6 +425,35 @@ pub fn assemble_scalar_transport(
                     triplets.push((n, p, -w_p));
                     triplets.push((n, n, -w_n));
                 }
+                ConvectionScheme::LinearUpwind
+                | ConvectionScheme::Minmod
+                | ConvectionScheme::VanLeer
+                | ConvectionScheme::Superbee => {
+                    // Implicit first-order upwind (preserves M-matrix diagonal dominance)
+                    if flux >= 0.0 {
+                        triplets.push((p, p, flux));
+                        triplets.push((n, p, -flux));
+                    } else {
+                        triplets.push((p, n, flux));
+                        triplets.push((n, n, -flux));
+                    }
+                    // Explicit deferred high-order / TVD flux correction
+                    if let (Some(phi_prev), Some(grads)) = (prev_phi, prev_grad) {
+                        let delta = high_order_convection_delta(
+                            mesh,
+                            f,
+                            flux,
+                            spec.scheme,
+                            phi_prev,
+                            grads,
+                        );
+                        if delta != 0.0 {
+                            let q_dc = flux * delta;
+                            rhs[p] -= q_dc;
+                            rhs[n] += q_dc;
+                        }
+                    }
+                }
             }
         }
     }
@@ -330,12 +493,16 @@ pub fn assemble_scalar_transport(
                         }
                     }
 
-                    // Convection: Upwind uses cell value φ_P on outflow (flux > 0) to guarantee
-                    // an M-matrix (discrete maximum principle) at arbitrarily high Peclét numbers,
-                    // and boundary value φ_b on inflow (flux < 0). Central always uses φ_b.
+                    // Convection: Upwind & TVD/LinearUpwind use cell value φ_P on outflow
+                    // (flux > 0) to guarantee an M-matrix (discrete maximum principle) at
+                    // arbitrarily high Peclét numbers, and boundary value φ_b on inflow (flux < 0).
+                    // Central always uses φ_b.
                     if flux != 0.0 {
                         match spec.scheme {
-                            ConvectionScheme::Upwind if flux > 0.0 => {
+                            ConvectionScheme::Central => {
+                                rhs[p] -= flux * phi_b;
+                            }
+                            _ if flux > 0.0 => {
                                 triplets.push((p, p, flux));
                             }
                             _ => {
@@ -428,6 +595,146 @@ pub fn green_gauss_gradient(
     grad
 }
 
+/// Solves a 3×3 symmetric positive semi-definite normal equation `G g = b`, automatically
+/// handling 1D, 2D (e.g. extruded meshes with zero z-extent), and 3D stencils.
+#[inline]
+pub(crate) fn solve_sym_3x3(g: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
+    let trace = g[0][0] + g[1][1] + g[2][2];
+    if trace <= 1e-30 {
+        return [0.0; 3];
+    }
+    let eps = 1e-12 * trace;
+    let active: Vec<usize> = (0..3).filter(|&i| g[i][i] > eps).collect();
+    let mut x = [0.0; 3];
+    match active.len() {
+        0 => {}
+        1 => {
+            let i = active[0];
+            x[i] = b[i] / g[i][i];
+        }
+        2 => {
+            let i = active[0];
+            let j = active[1];
+            let a00 = g[i][i];
+            let a01 = g[i][j];
+            let a11 = g[j][j];
+            let det = a00 * a11 - a01 * a01;
+            if det.abs() > 1e-24 * trace * trace {
+                x[i] = (a11 * b[i] - a01 * b[j]) / det;
+                x[j] = (a00 * b[j] - a01 * b[i]) / det;
+            }
+        }
+        3 => {
+            let det = g[0][0] * (g[1][1] * g[2][2] - g[1][2] * g[2][1])
+                - g[0][1] * (g[1][0] * g[2][2] - g[1][2] * g[2][0])
+                + g[0][2] * (g[1][0] * g[2][1] - g[1][1] * g[2][0]);
+            if det.abs() > 1e-24 * trace * trace * trace {
+                let c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
+                let c01 = -(g[1][0] * g[2][2] - g[1][2] * g[2][0]);
+                let c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
+                let c11 = g[0][0] * g[2][2] - g[0][2] * g[2][0];
+                let c12 = -(g[0][0] * g[2][1] - g[0][1] * g[2][0]);
+                let c22 = g[0][0] * g[1][1] - g[0][1] * g[1][0];
+                x[0] = (c00 * b[0] + c01 * b[1] + c02 * b[2]) / det;
+                x[1] = (c01 * b[0] + c11 * b[1] + c12 * b[2]) / det;
+                x[2] = (c02 * b[0] + c12 * b[1] + c22 * b[2]) / det;
+            }
+        }
+        _ => unreachable!(),
+    }
+    x
+}
+
+/// Inverse-distance-squared weighted Least-Squares cell-centered gradient reconstruction.
+///
+/// Exact for arbitrary linear fields even on skewed, stretched, or non-orthogonal polyhedral meshes.
+pub fn least_squares_gradient(
+    mesh: &FvMesh,
+    phi: &[f64],
+    boundaries: &BTreeMap<String, BoundaryCondition>,
+    boundary_face_values: &BTreeMap<usize, f64>,
+) -> Vec<[f64; 3]> {
+    let n_cells = mesh.num_cells();
+    let n_internal = mesh.num_internal_faces();
+    let mut g_mat = vec![[[0.0_f64; 3]; 3]; n_cells];
+    let mut rhs = vec![[0.0_f64; 3]; n_cells];
+
+    let mut accumulate = |c: usize, d: [f64; 3], dphi: f64| {
+        let d2 = vec3_dot(d, d);
+        if d2 <= 1e-30 {
+            return;
+        }
+        let w = 1.0 / d2;
+        for i in 0..3 {
+            rhs[c][i] += w * d[i] * dphi;
+            for j in 0..3 {
+                g_mat[c][i][j] += w * d[i] * d[j];
+            }
+        }
+    };
+
+    for f in 0..n_internal {
+        let p = mesh.owner[f];
+        let n = mesh.neighbour[f];
+        let d_pn = vec3_sub(mesh.cell_centers[n], mesh.cell_centers[p]);
+        let dphi = phi[n] - phi[p];
+        accumulate(p, d_pn, dphi);
+        accumulate(n, vec3_scale(d_pn, -1.0), -dphi);
+    }
+
+    for patch in mesh.boundary_patches.values() {
+        let bc = boundaries.get(&patch.name).copied().unwrap_or_else(|| {
+            if patch.is_empty_patch() {
+                BoundaryCondition::Empty
+            } else {
+                BoundaryCondition::ZeroGradient
+            }
+        });
+        if matches!(bc, BoundaryCondition::Empty) {
+            continue;
+        }
+        for f in patch.face_range() {
+            let p = mesh.owner[f];
+            let d_b = vec3_sub(mesh.face_centers[f], mesh.cell_centers[p]);
+            let dphi = match bc {
+                BoundaryCondition::Empty => continue,
+                BoundaryCondition::FixedValue { value } => {
+                    let phi_b = boundary_face_values.get(&f).copied().unwrap_or(value);
+                    phi_b - phi[p]
+                }
+                BoundaryCondition::FixedGradient { gradient } => {
+                    let n_hat = vec3_scale(mesh.face_areas[f], 1.0 / mesh.face_area_mags[f]);
+                    gradient * vec3_dot(d_b, n_hat)
+                }
+                BoundaryCondition::ZeroGradient => 0.0,
+            };
+            accumulate(p, d_b, dphi);
+        }
+    }
+
+    (0..n_cells)
+        .map(|c| solve_sym_3x3(g_mat[c], rhs[c]))
+        .collect()
+}
+
+/// Reconstructs cell-centered gradients using the requested [`GradientScheme`].
+pub fn compute_gradient(
+    mesh: &FvMesh,
+    phi: &[f64],
+    boundaries: &BTreeMap<String, BoundaryCondition>,
+    boundary_face_values: &BTreeMap<usize, f64>,
+    scheme: GradientScheme,
+) -> Vec<[f64; 3]> {
+    match scheme {
+        GradientScheme::GreenGauss => {
+            green_gauss_gradient(mesh, phi, boundaries, boundary_face_values)
+        }
+        GradientScheme::LeastSquares => {
+            least_squares_gradient(mesh, phi, boundaries, boundary_face_values)
+        }
+    }
+}
+
 /// Computes the exact discrete net boundary flux and compares it to the total integrated source
 /// (including transient accumulation if active) to verify strict FVM conservation.
 pub fn compute_flux_balance(
@@ -474,7 +781,8 @@ pub fn compute_flux_balance(
                         0.0
                     };
                     let q_conv = match spec.scheme {
-                        ConvectionScheme::Upwind if flux > 0.0 => flux * phi[p],
+                        ConvectionScheme::Central => flux * phi_b,
+                        _ if flux > 0.0 => flux * phi[p],
                         _ => flux * phi_b,
                     };
                     q_conv + q_diff_orth + q_diff_nonorth

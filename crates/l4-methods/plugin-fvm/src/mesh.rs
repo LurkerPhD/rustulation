@@ -520,6 +520,281 @@ impl FvMesh {
         Self::from_topology(points, faces, owner, neighbour, boundary_patches)
     }
 
+    /// Generates an OpenFOAM-compatible structured 2D sheared/non-orthogonal mesh on
+    /// `[0, lx] × [0, ly] × [0, thickness]` by shifting vertex x-coordinates by `shear * y`.
+    pub fn structured_2d_skewed(
+        lx: f64,
+        ly: f64,
+        nx: usize,
+        ny: usize,
+        thickness: f64,
+        shear: f64,
+    ) -> KernelResult<Self> {
+        if !shear.is_finite() {
+            return Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Invalid shear parameter: {shear}"),
+            ));
+        }
+        let base = Self::structured_2d(lx, ly, nx, ny, thickness)?;
+        let skewed_points: Vec<[f64; 3]> = base
+            .points
+            .into_iter()
+            .map(|[x, y, z]| [x + shear * y, y, z])
+            .collect();
+        Self::from_topology(
+            skewed_points,
+            base.faces,
+            base.owner,
+            base.neighbour,
+            base.boundary_patches,
+        )
+    }
+
+    /// Generates a structured 3D Cartesian hexahedral mesh on `[0, lx] × [0, ly] × [0, lz]`
+    /// with `nx × ny × nz` cells.
+    ///
+    /// Cell indexing is `c = (iz * ny + iy) * nx + ix`.
+    /// Boundary patches created: `"left"`, `"right"`, `"bottom"`, `"top"`, `"back"`, `"front"`.
+    pub fn structured_3d(
+        lx: f64,
+        ly: f64,
+        lz: f64,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> KernelResult<Self> {
+        if !lx.is_finite()
+            || lx <= 0.0
+            || !ly.is_finite()
+            || ly <= 0.0
+            || !lz.is_finite()
+            || lz <= 0.0
+            || nx == 0
+            || ny == 0
+            || nz == 0
+        {
+            return Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Invalid structured_3d parameters: lx={lx}, ly={ly}, lz={lz}, nx={nx}, ny={ny}, nz={nz}"),
+            ));
+        }
+
+        let dx = lx / (nx as f64);
+        let dy = ly / (ny as f64);
+        let dz = lz / (nz as f64);
+        let npx = nx + 1;
+        let npy = ny + 1;
+        let npz = nz + 1;
+
+        let mut points = Vec::with_capacity(npx * npy * npz);
+        for iz in 0..npz {
+            let z = (iz as f64) * dz;
+            for iy in 0..npy {
+                let y = (iy as f64) * dy;
+                for ix in 0..npx {
+                    let x = (ix as f64) * dx;
+                    points.push([x, y, z]);
+                }
+            }
+        }
+
+        let pt = |ix: usize, iy: usize, iz: usize| -> usize { (iz * npy + iy) * npx + ix };
+        let cell = |ix: usize, iy: usize, iz: usize| -> usize { (iz * ny + iy) * nx + ix };
+
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        let mut owner: Vec<usize> = Vec::new();
+        let mut neighbour: Vec<usize> = Vec::new();
+
+        // Internal x-faces (+x normal)
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..(nx.saturating_sub(1)) {
+                    faces.push(vec![
+                        pt(ix + 1, iy, iz),
+                        pt(ix + 1, iy + 1, iz),
+                        pt(ix + 1, iy + 1, iz + 1),
+                        pt(ix + 1, iy, iz + 1),
+                    ]);
+                    owner.push(cell(ix, iy, iz));
+                    neighbour.push(cell(ix + 1, iy, iz));
+                }
+            }
+        }
+        // Internal y-faces (+y normal)
+        for iz in 0..nz {
+            for iy in 0..(ny.saturating_sub(1)) {
+                for ix in 0..nx {
+                    faces.push(vec![
+                        pt(ix, iy + 1, iz),
+                        pt(ix, iy + 1, iz + 1),
+                        pt(ix + 1, iy + 1, iz + 1),
+                        pt(ix + 1, iy + 1, iz),
+                    ]);
+                    owner.push(cell(ix, iy, iz));
+                    neighbour.push(cell(ix, iy + 1, iz));
+                }
+            }
+        }
+        // Internal z-faces (+z normal)
+        for iz in 0..(nz.saturating_sub(1)) {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    faces.push(vec![
+                        pt(ix, iy, iz + 1),
+                        pt(ix + 1, iy, iz + 1),
+                        pt(ix + 1, iy + 1, iz + 1),
+                        pt(ix, iy + 1, iz + 1),
+                    ]);
+                    owner.push(cell(ix, iy, iz));
+                    neighbour.push(cell(ix, iy, iz + 1));
+                }
+            }
+        }
+
+        let mut boundary_patches = BTreeMap::new();
+
+        // "left" (x = 0)
+        let left_start = faces.len();
+        for iz in 0..nz {
+            for iy in 0..ny {
+                faces.push(vec![
+                    pt(0, iy, iz),
+                    pt(0, iy, iz + 1),
+                    pt(0, iy + 1, iz + 1),
+                    pt(0, iy + 1, iz),
+                ]);
+                owner.push(cell(0, iy, iz));
+            }
+        }
+        boundary_patches.insert(
+            "left".to_string(),
+            BoundaryPatch {
+                name: "left".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: left_start,
+                num_faces: ny * nz,
+            },
+        );
+
+        // "right" (x = lx)
+        let right_start = faces.len();
+        for iz in 0..nz {
+            for iy in 0..ny {
+                faces.push(vec![
+                    pt(nx, iy, iz),
+                    pt(nx, iy + 1, iz),
+                    pt(nx, iy + 1, iz + 1),
+                    pt(nx, iy, iz + 1),
+                ]);
+                owner.push(cell(nx - 1, iy, iz));
+            }
+        }
+        boundary_patches.insert(
+            "right".to_string(),
+            BoundaryPatch {
+                name: "right".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: right_start,
+                num_faces: ny * nz,
+            },
+        );
+
+        // "bottom" (y = 0)
+        let bottom_start = faces.len();
+        for iz in 0..nz {
+            for ix in 0..nx {
+                faces.push(vec![
+                    pt(ix, 0, iz),
+                    pt(ix + 1, 0, iz),
+                    pt(ix + 1, 0, iz + 1),
+                    pt(ix, 0, iz + 1),
+                ]);
+                owner.push(cell(ix, 0, iz));
+            }
+        }
+        boundary_patches.insert(
+            "bottom".to_string(),
+            BoundaryPatch {
+                name: "bottom".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: bottom_start,
+                num_faces: nx * nz,
+            },
+        );
+
+        // "top" (y = ly)
+        let top_start = faces.len();
+        for iz in 0..nz {
+            for ix in 0..nx {
+                faces.push(vec![
+                    pt(ix, ny, iz),
+                    pt(ix, ny, iz + 1),
+                    pt(ix + 1, ny, iz + 1),
+                    pt(ix + 1, ny, iz),
+                ]);
+                owner.push(cell(ix, ny - 1, iz));
+            }
+        }
+        boundary_patches.insert(
+            "top".to_string(),
+            BoundaryPatch {
+                name: "top".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: top_start,
+                num_faces: nx * nz,
+            },
+        );
+
+        // "back" (z = 0)
+        let back_start = faces.len();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                faces.push(vec![
+                    pt(ix, iy, 0),
+                    pt(ix, iy + 1, 0),
+                    pt(ix + 1, iy + 1, 0),
+                    pt(ix + 1, iy, 0),
+                ]);
+                owner.push(cell(ix, iy, 0));
+            }
+        }
+        boundary_patches.insert(
+            "back".to_string(),
+            BoundaryPatch {
+                name: "back".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: back_start,
+                num_faces: nx * ny,
+            },
+        );
+
+        // "front" (z = lz)
+        let front_start = faces.len();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                faces.push(vec![
+                    pt(ix, iy, nz),
+                    pt(ix + 1, iy, nz),
+                    pt(ix + 1, iy + 1, nz),
+                    pt(ix, iy + 1, nz),
+                ]);
+                owner.push(cell(ix, iy, nz - 1));
+            }
+        }
+        boundary_patches.insert(
+            "front".to_string(),
+            BoundaryPatch {
+                name: "front".to_string(),
+                patch_type: "patch".to_string(),
+                start_face: front_start,
+                num_faces: nx * ny,
+            },
+        );
+
+        Self::from_topology(points, faces, owner, neighbour, boundary_patches)
+    }
+
     /// Reads an OpenFOAM ASCII `polyMesh` directory containing `points`, `faces`, `owner`,
     /// `neighbour`, and `boundary`.
     pub fn from_openfoam_polymesh(dir: &Path) -> KernelResult<Self> {
@@ -542,6 +817,7 @@ impl FvMesh {
         Self::from_topology(points, faces, owner, neighbour, boundary_patches)
     }
 
+    /// Generates an OpenFOAM-compatible structured 2D sheared/non-orthogonal mesh on
     /// Writes this mesh as a standard OpenFOAM ASCII `polyMesh` directory (`points`, `faces`,
     /// `owner`, `neighbour`, `boundary`).
     pub fn write_openfoam_polymesh(&self, dir: &Path) -> KernelResult<()> {
@@ -662,7 +938,7 @@ fn write_text(path: &Path, content: &str) -> KernelResult<()> {
 // ============================================================================
 
 /// Strips C/C++ style comments (`/* ... */`, `// ...`) and the `FoamFile { ... }` dictionary.
-fn strip_openfoam_comments_and_header(raw: &str) -> String {
+pub(crate) fn strip_openfoam_comments_and_header(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut no_comments = String::with_capacity(len);
