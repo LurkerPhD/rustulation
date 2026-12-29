@@ -6,7 +6,7 @@ use kernel::comm::PartitionedIndexMap;
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
-use crate::variational::mesh::{ElemId, NodeId};
+use crate::mesh::{ElemId, NodeId};
 
 /// Constraint equation identifier used as a heterogeneous DOF owner for Lagrange multipliers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     ConstraintId, ConstraintRowKind, ConstraintSet, ConstraintTerm, DofKind, DofLayout,
     LinearConstraintRow, MeshIR, NodeId,
 };
@@ -1107,7 +1107,7 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kits::variational::{FrameId, FrameKind, LocalFrame};
+    use fem_ir::{FrameId, FrameKind, LocalFrame};
     use std::collections::BTreeMap;
 
     #[test]

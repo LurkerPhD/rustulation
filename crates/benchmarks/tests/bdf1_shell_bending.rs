@@ -17,7 +17,7 @@ use control::solver_runner::{run_sol101, SolverCache, SubcaseSolveConfig};
 use deck::{DeckImporter, ImportOptions, NastranImporter};
 use kernel::pass::VersionChain;
 use kernel::session::CancellationToken;
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, DofKind, ElemId,
     ElementBlock, ExternalIdMap, FrameId, IndependentLoadCase, LoadSet, LocalFrame, MaterialId,
     MaterialSpec, MeshIR, NodalLoad, NodeId, PropertyId, PropertySpec, SectionSpec,
@@ -132,7 +132,7 @@ fn isotropic_shell_constitutive(
         alpha_b: [0.0; 3],
         tref_m: 0.0,
         tref_b: 0.0,
-        quad4_formulation: kits::variational::Quad4Formulation::Default,
+        quad4_formulation: fem_ir::Quad4Formulation::Default,
     }
 }
 
@@ -480,7 +480,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -809,7 +809,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -1089,7 +1089,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -1240,7 +1240,7 @@ fn planar_mitc8_has_six_rigid_modes_on_skewed_curved_edges() {
         [1., 0.05, 0.], [1.95, 1.05, 0.], [0.85, 1.8, 0.], [-0.08, 0.8, 0.],
     ];
     let geom = quad8_shell_geometry(&coords, None, None).unwrap()
-        .with_formulation(kits::variational::Quad8Formulation::Mitc8).unwrap();
+        .with_formulation(fem_ir::Quad8Formulation::Mitc8).unwrap();
     let mat = isotropic_shell_constitutive(210e3, 0.3, 0.1, true, 100., 0.05);
     assert_exact_6_rbms("MITC8-ZOFFS", &coords, &quad8_shell_stiffness(&geom, &mat));
 }

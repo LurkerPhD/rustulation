@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use kernel::telemetry::KernelResult;
 
-use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use crate::variational::mesh::{
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+use crate::mesh::{
     CellType, ElemId, ElementBlock, ExternalIdMap, FrameId, GroupId, LocalFrame, MeshIR, NodeId,
     PhysicalGroup, PropertyId,
 };

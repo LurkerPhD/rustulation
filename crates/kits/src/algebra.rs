@@ -5,11 +5,16 @@
 //! Krylov `IterativeLinearSolver` decoupled from FEM/variational concepts so FEM, FVM, FDM,
 //! and implicit MPM methods can share one solver substrate.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use kernel::data_plane::{CscMatrix, CsrMatrix, DeviceKind, MatrixStorage, SparsityPattern};
-use kernel::pass::{NumericVersion, PatternVersion};
-use kernel::plugin::PluginDescriptor;
+use kernel::pass::{NumericVersion, PatternVersion, VersionChain};
+use kernel::plugin::{PluginDescriptor, SystemProperties};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_ALGEBRA};
 
 pub use kernel::plugin::{PrecondCapability, SolverCapability};
 
@@ -334,4 +339,222 @@ pub fn linear_backward_error(a: &CscMatrix, x: &[f64], b: &[f64]) -> KernelResul
         ));
     }
     Ok(err)
+}
+
+// ============================================================================
+// Domain-Agnostic Algebraic SystemPass / RecoveryStack Protocol
+// ============================================================================
+
+/// Transformed solve-space linear system passed through `SystemPass` stages and linear solvers.
+#[derive(Debug, Clone)]
+pub struct ReducedSystem {
+    pub versions: VersionChain,
+    pub subcase_id: u32,
+    pub matrix: CscMatrix,
+    pub rhs: Vec<f64>,
+    pub properties: SystemProperties,
+    pub active_dof_count: usize,
+}
+
+/// Solution vector carried backward through `RecoveryStack` from solve space to original space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemSolution {
+    pub versions: VersionChain,
+    pub subcase_id: u32,
+    pub u: Vec<f64>,
+    pub lambda_support: Option<Vec<f64>>,
+    pub lambda_mpc: Option<Vec<f64>>,
+}
+
+/// Structured inverse-transform data carried inside an `UndoToken`.
+#[derive(Clone)]
+pub enum UndoPayload {
+    /// Prescribed DOF elimination (`K_ff u_f = f_f - K_fc g`).
+    DofElimination {
+        full_dim: usize,
+        free_to_full: Vec<usize>,
+        prescribed: Vec<(usize, f64)>,
+    },
+    /// Lagrange multiplier augmentation splitting primal DOFs and multipliers.
+    LagrangeAugmentation {
+        primal_dim: usize,
+        support_range: Option<(usize, usize)>,
+        mpc_range: Option<(usize, usize)>,
+    },
+    /// Diagonal row/column equilibration scaling (`D_r A D_c y = D_r b`, `u = D_c y`).
+    Scaling {
+        row_scale: Vec<f64>,
+        col_scale: Vec<f64>,
+    },
+    /// Symmetric or unsymmetric DOF permutation.
+    Permutation {
+        perm_to_orig: Vec<usize>,
+    },
+    /// Orthogonal local coordinate frame rotation blocks `(dof_indices, row_major_R)`.
+    LocalRotation {
+        blocks: Vec<(Vec<usize>, Vec<f64>)>,
+    },
+    /// Extension point for custom passes without modifying `kits`.
+    Custom(Arc<dyn Any + Send + Sync>),
+}
+
+/// Version- and subcase-stamped undo token produced by `SystemPass::forward`.
+#[derive(Clone)]
+pub struct UndoToken {
+    pub pass_id: String,
+    pub before_versions: VersionChain,
+    pub after_versions: VersionChain,
+    pub subcase_id: u32,
+    pub payload: UndoPayload,
+}
+
+/// Bidirectional algebraic system transformation pass (LLVM-style forward + recovery).
+pub trait SystemPass: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn forward(&self, sys: ReducedSystem) -> KernelResult<(ReducedSystem, UndoToken)>;
+
+    fn backward(&self, sol: SystemSolution, token: &UndoToken) -> KernelResult<SystemSolution>;
+}
+
+/// Strictly LIFO recovery stack that unwinds `SystemPass` transforms while forbidding
+/// cross-version or cross-subcase token misuse.
+#[derive(Default)]
+pub struct RecoveryStack {
+    frames: Vec<(Arc<dyn SystemPass>, UndoToken)>,
+}
+
+impl RecoveryStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, pass: Arc<dyn SystemPass>, token: UndoToken) {
+        self.frames.push((pass, token));
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Recovers full original-space solution and available multipliers in strict reverse order.
+    pub fn recover(&self, mut sol: SystemSolution) -> KernelResult<SystemSolution> {
+        for (pass, token) in self.frames.iter().rev() {
+            if sol.subcase_id != token.subcase_id {
+                return Err(domain_error(
+                    DOMAIN_ALGEBRA,
+                    DomainErrorCode::UndoTokenMismatch,
+                    format!(
+                        "UndoToken for pass '{}' belongs to subcase {}, cannot recover subcase {}",
+                        token.pass_id, token.subcase_id, sol.subcase_id
+                    ),
+                ));
+            }
+            if sol.versions.topology != token.after_versions.topology
+                || sol.versions.dof_layout != token.after_versions.dof_layout
+                || sol.versions.pattern != token.after_versions.pattern
+                || sol.versions.numeric != token.after_versions.numeric
+                || sol.versions.rhs != token.after_versions.rhs
+            {
+                return Err(domain_error(
+                    DOMAIN_ALGEBRA,
+                    DomainErrorCode::UndoTokenMismatch,
+                    format!(
+                        "UndoToken for pass '{}' version mismatch (expected numeric {:?}/rhs {:?}, got {:?}/{:?})",
+                        token.pass_id,
+                        token.after_versions.numeric.id,
+                        token.after_versions.rhs.id,
+                        sol.versions.numeric.id,
+                        sol.versions.rhs.id
+                    ),
+                ));
+            }
+            sol = pass.backward(sol, token)?;
+            sol.versions = token.before_versions;
+        }
+        Ok(sol)
+    }
+}
+
+/// Computes support reactions `R_s = (f_int - f_ext) - q_m` where `q_m = -C_m^T lambda_m`.
+///
+/// Follows the exact §4.3 convention `f_int - f_ext + C^T lambda = 0`.
+pub fn compute_support_reactions(
+    f_int: &[f64],
+    f_ext: &[f64],
+    c_m: Option<&CscMatrix>,
+    lambda_m: Option<&[f64]>,
+) -> KernelResult<Vec<f64>> {
+    if f_int.len() != f_ext.len() {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::InvalidTopology,
+            format!(
+                "f_int length {} != f_ext length {}",
+                f_int.len(),
+                f_ext.len()
+            ),
+        ));
+    }
+    if f_int.iter().any(|v| !v.is_finite()) || f_ext.iter().any(|v| !v.is_finite()) {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::NonFiniteValue,
+            "Non-finite value in f_int or f_ext during reaction recovery",
+        ));
+    }
+
+    let n = f_int.len();
+    let mut r_s: Vec<f64> = f_int
+        .iter()
+        .zip(f_ext.iter())
+        .map(|(fi, fe)| fi - fe)
+        .collect();
+
+    match (c_m, lambda_m) {
+        (Some(cm), Some(lm)) => {
+            let mut cm_t_lm = vec![0.0; n];
+            cm.spmv_transpose(lm, &mut cm_t_lm)?;
+            for i in 0..n {
+                r_s[i] += cm_t_lm[i];
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(domain_error(
+                DOMAIN_ALGEBRA,
+                DomainErrorCode::AmbiguousReactionDistribution,
+                "Both C_m and lambda_m must be provided together to separate internal MPC forces",
+            ));
+        }
+    }
+
+    Ok(r_s)
+}
+
+/// Computes penalty method Lagrange multipliers `lambda = alpha * (C u - g)`.
+pub fn compute_penalty_multipliers(
+    c: &CscMatrix,
+    u: &[f64],
+    g: &[f64],
+    alpha: f64,
+) -> KernelResult<Vec<f64>> {
+    if g.len() != c.nrows() {
+        return Err(domain_error(
+            DOMAIN_ALGEBRA,
+            DomainErrorCode::InvalidTopology,
+            format!("Constraint RHS length {} != C.nrows() {}", g.len(), c.nrows()),
+        ));
+    }
+    let mut cu = vec![0.0; c.nrows()];
+    c.spmv(u, &mut cu)?;
+    Ok(cu
+        .into_iter()
+        .zip(g.iter())
+        .map(|(v, &gi)| alpha * (v - gi))
+        .collect())
 }

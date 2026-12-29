@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use kits::variational::{
+use fem_ir::{
     ConstraintId, ConstraintRowKind, ConstraintTerm, DofKind, LinearConstraintRow, MeshIR, NodeId,
 };
 

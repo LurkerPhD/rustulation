@@ -13,7 +13,7 @@ pub mod topology;
 
 use std::path::Path;
 
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 
 pub use abaqus::{AbaqusExporter, AbaqusImporter};
 pub use error::{error_code, DeckError, DOMAIN_DECK};

@@ -7,7 +7,7 @@ use kernel::pass::{VersionChain, VersionLayer};
 use kernel::plugin::PluginRegistry;
 use kernel::session::SnapshotId;
 use kernel::telemetry::KernelResult;
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind, ConstraintSet, ConstraintTerm,
     DofKind, LinearConstraintRow, MaterialId, NodalLoad, NodeId, PropertyId,
 };
@@ -961,7 +961,7 @@ fn constrained_dof_signature(cset: &ConstraintSet) -> BTreeSet<(usize, DofKind)>
     set
 }
 
-fn load_set_magnitude_summary(lset: &kits::variational::LoadSet) -> Value {
+fn load_set_magnitude_summary(lset: &fem_ir::LoadSet) -> Value {
     let nodal_sum: f64 = lset.nodal_loads.iter().map(|n| n.value.abs()).sum();
     let traction_sum: f64 = lset
         .tractions
@@ -995,7 +995,7 @@ fn load_set_magnitude_summary(lset: &kits::variational::LoadSet) -> Value {
     })
 }
 
-fn count_elements_touching_nodes(mesh: &kits::variational::MeshIR, nodes: &[NodeId]) -> usize {
+fn count_elements_touching_nodes(mesh: &fem_ir::MeshIR, nodes: &[NodeId]) -> usize {
     let node_set: BTreeSet<NodeId> = nodes.iter().copied().collect();
     let mut count = 0usize;
     for block in &mesh.blocks {
@@ -1009,7 +1009,7 @@ fn count_elements_touching_nodes(mesh: &kits::variational::MeshIR, nodes: &[Node
 }
 
 fn count_entities_using_material(
-    mesh: &kits::variational::MeshIR,
+    mesh: &fem_ir::MeshIR,
     case: &CaseIR,
     mid: MaterialId,
 ) -> (usize, usize) {

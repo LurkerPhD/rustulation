@@ -12,6 +12,7 @@ path = "src/main.rs"
 control = { workspace = true }
 kernel = { workspace = true }
 kits = { workspace = true }
+fem-ir = { workspace = true }
 deck = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

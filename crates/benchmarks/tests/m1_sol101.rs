@@ -17,8 +17,8 @@ use kernel::plugin::{
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::DomainErrorCode;
-use kits::variational::builtin::{generate_distorted_quad4_patch_2x2, generate_quad4_grid};
-use kits::variational::{
+use fem_ir::builtin::{generate_distorted_quad4_patch_2x2, generate_quad4_grid};
+use fem_ir::{
     compute_equilibrium_metrics, compute_support_reactions, linear_backward_error,
     AnalysisSequence, BodyForce, CaseIR, ConstraintId, ConstraintSet, DofKind, DofLayout, ElemId,
     IndependentLoadCase, LoadSet, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
@@ -92,9 +92,8 @@ fn run_sol101_closed_loop(
             .constraint_sets
             .get(&1)
             .expect("ConstraintSet 1 present");
-        Arc::new(SpcEliminationPass::from_constraint_set(
-            cset,
-            &physical.dof_layout,
+        Arc::new(SpcEliminationPass::try_new(
+            fem_ir::extract_spc_prescribed(cset, &physical.dof_layout)?,
         )?)
     } else {
         let (c_s, g_s) = physical
@@ -380,7 +379,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),

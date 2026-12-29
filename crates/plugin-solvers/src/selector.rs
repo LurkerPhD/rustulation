@@ -1137,7 +1137,7 @@ pub fn auto_solve_csc(
                     let sym = solver.analyze(&target_mat.pattern(), versions.pattern)?;
                     let fac = solver.factorize(sym.as_ref(), target_mat, versions.numeric)?;
                     fac.solve(rhs, &mut trial_u)?;
-                    let berr = kits::variational::linear_backward_error(target_mat, &trial_u, rhs)?;
+                    let berr = kits::algebra::linear_backward_error(target_mat, &trial_u, rhs)?;
                     kits::algebra::verify_linear_backward_error(berr)?;
                     Ok((None, berr))
                 })
@@ -1163,7 +1163,7 @@ pub fn auto_solve_csc(
                         *max_iters,
                     )?;
                     stats.require_convergence(*tol)?;
-                    let berr = kits::variational::linear_backward_error(target_mat, &trial_u, rhs)?;
+                    let berr = kits::algebra::linear_backward_error(target_mat, &trial_u, rhs)?;
                     let berr_limit = (1e3 * (*tol)).max(1e-3);
                     if !berr.is_finite() || berr > berr_limit {
                         return Err(DiagnosticError::new(

@@ -2,7 +2,7 @@
 //! stiffness, internal force, body force, and triangular face traction/pressure integration.
 //!
 //! Node and outward face ordering follows canonical VTK `Tet4` order matching
-//! `kits::variational::mesh::CellType::Tet4`:
+//! `fem_ir::mesh::CellType::Tet4`:
 //! - Node 0: `(0, 0, 0)`
 //! - Node 1: `(1, 0, 0)`
 //! - Node 2: `(0, 1, 0)`
@@ -15,7 +15,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 /// 1-point Gauss quadrature natural coordinates `(xi, eta, zeta)` for `Tet4`.
 pub const TET4_GAUSS_POINT: [f64; 3] = [0.25, 0.25, 0.25];

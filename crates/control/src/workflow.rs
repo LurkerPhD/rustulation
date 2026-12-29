@@ -12,7 +12,7 @@ use kernel::dag::{DagGraph, DagNodeId, DagNodeSpec};
 use kernel::data_plane::DeviceKind;
 use kernel::session::{Budget, CancellationToken, SnapshotId};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintSet, DofKind, ElemId, IndependentLoadCase,
     LoadSet, MaterialId, MaterialSpec, NodeId, PropertyId, PropertySpec, ResultSink, SectionSpec,
     SolutionType, SurfaceTraction,
@@ -1584,7 +1584,7 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
             units_tag,
         } => {
             let mut mesh =
-                kits::variational::builtin::generate_quad4_grid(*length, *length, *nx, *ny, PropertyId(1))?;
+                fem_ir::builtin::generate_quad4_grid(*length, *length, *nx, *ny, PropertyId(1))?;
             mesh.units_tag = units_tag.clone();
 
             let mut cset = ConstraintSet::new(1, "left_support");
@@ -1669,7 +1669,7 @@ pub fn build_builtin_case(spec: &BuiltinModelSpec) -> KernelResult<CaseIR> {
                 scalar_masses: Vec::new(),
                 scalar_points: Vec::new(),
                 wtmass: 1.0,
-                sol_type: kits::variational::SolutionType::Static101,
+                sol_type: fem_ir::SolutionType::Static101,
                 eigen_methods: BTreeMap::new(),
                 coupled_mass: false,
                 frequency_tables: BTreeMap::new(),

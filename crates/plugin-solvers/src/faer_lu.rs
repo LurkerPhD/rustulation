@@ -35,7 +35,7 @@ use kernel::plugin::{
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult, Suggestion};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
-use kits::variational::system::linear_backward_error;
+use kits::algebra::linear_backward_error;
 use serde::{Deserialize, Serialize};
 
 use crate::faer_llt::{SupernodalMode, LINEAR_SOLVER_SLOT};

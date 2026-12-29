@@ -2,7 +2,7 @@
 //! Bedrosian/Duffy C^0-conforming rational shape functions in `(u, v, zeta) ∈ [-1,1]^2 × [0,1]`,
 //! 8-point Gauss-Legendre quadrature, stiffness, and internal/body force integration.
 //!
-//! Canonical VTK `Pyramid5` node ordering (`kits::variational::mesh::CellType::Pyramid5`):
+//! Canonical VTK `Pyramid5` node ordering (`fem_ir::mesh::CellType::Pyramid5`):
 //! - Quad base (`zeta = 0`): `0:(-1,-1,0), 1:(+1,-1,0), 2:(+1,+1,0), 3:(-1,+1,0)`
 //! - Apex (`zeta = 1`):      `4:(0,0,1)`
 //! - Outward faces:
@@ -12,7 +12,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::tet4::{invert_3x3_jacobian, is_tangent_6x6_symmetric};
 

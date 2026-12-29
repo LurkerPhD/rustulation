@@ -26,7 +26,7 @@ use kits::continuum::{
     EngineeringStrain, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     ElemId, FrameId, LocalFrame, Quad4Formulation, ShellMaterialOrientation, ShellThermalLoad,
 };
 
@@ -441,7 +441,7 @@ pub struct Quad4ShellGeometry {
 /// Geometry of a `Quad8` shell element in its local orthonormal mean-plane frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Quad8ShellGeometry {
-    formulation: kits::variational::Quad8Formulation,
+    formulation: fem_ir::Quad8Formulation,
     pub frame: ShellFrame,
     pub local_xy: [[f64; 2]; 8],
     /// Out-of-plane warping offsets `z_loc_a = (x_a - x_c) · e3` for rigid-link projection.

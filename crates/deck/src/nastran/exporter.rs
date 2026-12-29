@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintRowKind, DofKind, ElemId, FrameId, FrameKind,
     MaterialId, NodeId, PropertyId, Quad4Formulation, SectionSpec, Solid3DFormulation, SolutionType,
 };
@@ -1009,7 +1009,7 @@ fn pload4_face_nodes<F: Fn(NodeId) -> i64>(
 fn write_mpc_card<F: Fn(NodeId) -> i64>(
     out: &mut String,
     sid: u32,
-    terms: &[kits::variational::ConstraintTerm],
+    terms: &[fem_ir::ConstraintTerm],
     ext_node: &F,
     fmt: NastranFieldFormat,
 ) {

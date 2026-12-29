@@ -169,10 +169,18 @@ fn mcp_dependency_firewall_is_razor_thin() {
     let toml_text = fs::read_to_string(manifest_dir.join("Cargo.toml"))
         .expect("read crates/mcp/Cargo.toml");
     let deps = parse_dependencies_section(&toml_text);
-    let allowed: BTreeSet<String> = ["control", "kernel", "kits", "deck", "serde", "serde_json"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let allowed: BTreeSet<String> = [
+        "control",
+        "kernel",
+        "kits",
+        "fem-ir",
+        "deck",
+        "serde",
+        "serde_json",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
 
     assert_eq!(
         deps, allowed,

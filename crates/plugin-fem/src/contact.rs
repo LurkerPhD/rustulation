@@ -10,7 +10,7 @@
 
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     CaseIR, CellType, ContactFormulation, ContactPairSpec, ContactSurfaceSpec, DofKind, DofLayout,
     ElemId, NodeId,
 };

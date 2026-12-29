@@ -9,16 +9,22 @@
 //! - Support reaction force: `R_s = r - q_m = r + C_m^T lambda_m` (extracted on support DOFs).
 //! - Penalty multiplier: `lambda = alpha * (C u - g)`.
 
-use std::any::Any;
-use std::sync::Arc;
+use std::collections::HashMap;
 
-use kernel::data_plane::CscMatrix;
+use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::plugin::SystemProperties;
-use kernel::telemetry::KernelResult;
+use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 
-use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use crate::variational::dof::DofLayout;
+pub use kits::algebra::{
+    compute_penalty_multipliers, compute_support_reactions, linear_backward_error, RecoveryStack,
+    ReducedSystem, SystemPass, SystemSolution, UndoPayload, UndoToken,
+};
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+
+use crate::case::{ConstraintRowKind, ConstraintSet};
+use crate::dof::{ConstraintId, DofKind, DofLayout, DofLayoutBuilder, DofOwner};
+use crate::mesh::MeshIR;
 
 /// Untransformed physical-space algebraic system retained for exact reaction recovery.
 #[derive(Debug, Clone)]
@@ -51,219 +57,274 @@ impl PhysicalSystem {
     }
 }
 
-/// Transformed solve-space system passed through `SystemPass` stages and linear solvers.
-#[derive(Debug, Clone)]
-pub struct ReducedSystem {
-    pub versions: VersionChain,
-    pub subcase_id: u32,
-    pub matrix: CscMatrix,
-    pub rhs: Vec<f64>,
-    pub properties: SystemProperties,
-    pub active_dof_count: usize,
-}
+/// Tolerance used when deduplicating identical single-term SPC rows on the same DOF.
+const DUPLICATE_PRESCRIBED_TOL: f64 = 1e-12;
 
-/// Solution vector carried backward through `RecoveryStack` from solve space to physical space.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SystemSolution {
-    pub versions: VersionChain,
-    pub subcase_id: u32,
-    pub u: Vec<f64>,
-    pub lambda_support: Option<Vec<f64>>,
-    pub lambda_mpc: Option<Vec<f64>>,
-}
-
-/// Structured inverse-transform data carried inside an `UndoToken`.
-#[derive(Clone)]
-pub enum UndoPayload {
-    /// Prescribed DOF elimination (`K_ff u_f = f_f - K_fc g`).
-    DofElimination {
-        full_dim: usize,
-        free_to_full: Vec<usize>,
-        prescribed: Vec<(usize, f64)>,
-    },
-    /// Lagrange multiplier augmentation splitting primal DOFs and multipliers.
-    LagrangeAugmentation {
-        primal_dim: usize,
-        support_range: Option<(usize, usize)>,
-        mpc_range: Option<(usize, usize)>,
-    },
-    /// Diagonal row/column equilibration scaling (`D_r A D_c y = D_r b`, `u = D_c y`).
-    Scaling {
-        row_scale: Vec<f64>,
-        col_scale: Vec<f64>,
-    },
-    /// Symmetric or unsymmetric DOF permutation.
-    Permutation {
-        perm_to_orig: Vec<usize>,
-    },
-    /// Orthogonal local coordinate frame rotation blocks `(dof_indices, row_major_R)`.
-    LocalRotation {
-        blocks: Vec<(Vec<usize>, Vec<f64>)>,
-    },
-    /// Extension point for custom passes without modifying `kits`.
-    Custom(Arc<dyn Any + Send + Sync>),
-}
-
-/// Version- and subcase-stamped undo token produced by `SystemPass::forward`.
-#[derive(Clone)]
-pub struct UndoToken {
-    pub pass_id: String,
-    pub before_versions: VersionChain,
-    pub after_versions: VersionChain,
-    pub subcase_id: u32,
-    pub payload: UndoPayload,
-}
-
-/// Bidirectional algebraic system transformation pass (LLVM-style forward + recovery).
-pub trait SystemPass: Send + Sync {
-    fn id(&self) -> &str;
-
-    fn forward(&self, sys: ReducedSystem) -> KernelResult<(ReducedSystem, UndoToken)>;
-
-    fn backward(&self, sol: SystemSolution, token: &UndoToken) -> KernelResult<SystemSolution>;
-}
-
-/// Strictly LIFO recovery stack that unwinds `SystemPass` transforms while forbidding
-/// cross-version or cross-subcase token misuse.
-#[derive(Default)]
-pub struct RecoveryStack {
-    frames: Vec<(Arc<dyn SystemPass>, UndoToken)>,
-}
-
-impl RecoveryStack {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, pass: Arc<dyn SystemPass>, token: UndoToken) {
-        self.frames.push((pass, token));
-    }
-
-    pub fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    /// Recovers full physical-space displacements and available multipliers in strict reverse order.
-    pub fn recover(&self, mut sol: SystemSolution) -> KernelResult<SystemSolution> {
-        for (pass, token) in self.frames.iter().rev() {
-            if sol.subcase_id != token.subcase_id {
-                return Err(domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::UndoTokenMismatch,
-                    format!(
-                        "UndoToken for pass '{}' belongs to subcase {}, cannot recover subcase {}",
-                        token.pass_id, token.subcase_id, sol.subcase_id
-                    ),
-                ));
-            }
-            if sol.versions.topology != token.after_versions.topology
-                || sol.versions.dof_layout != token.after_versions.dof_layout
-                || sol.versions.pattern != token.after_versions.pattern
-                || sol.versions.numeric != token.after_versions.numeric
-                || sol.versions.rhs != token.after_versions.rhs
-            {
-                return Err(domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::UndoTokenMismatch,
-                    format!(
-                        "UndoToken for pass '{}' version mismatch (expected numeric {:?}/rhs {:?}, got {:?}/{:?})",
-                        token.pass_id,
-                        token.after_versions.numeric.id,
-                        token.after_versions.rhs.id,
-                        sol.versions.numeric.id,
-                        sol.versions.rhs.id
-                    ),
-                ));
-            }
-            sol = pass.backward(sol, token)?;
-            sol.versions = token.before_versions;
-        }
-        Ok(sol)
-    }
-}
-
-/// Computes support reactions `R_s = (f_int - f_ext) - q_m` where `q_m = -C_m^T lambda_m`.
+/// Extracts `(dof_idx, prescribed_value)` pairs from a single-term Support [`ConstraintSet`]
+/// and [`DofLayout`] for feeding into L2 `plugin_solvers::SpcEliminationPass::try_new`.
 ///
-/// Follows the exact §4.3 convention `f_int - f_ext + C^T lambda = 0`.
-pub fn compute_support_reactions(
-    f_int: &[f64],
-    f_ext: &[f64],
-    c_m: Option<&CscMatrix>,
-    lambda_m: Option<&[f64]>,
-) -> KernelResult<Vec<f64>> {
-    if f_int.len() != f_ext.len() {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::InvalidTopology,
-            format!(
-                "f_int length {} != f_ext length {}",
-                f_int.len(),
-                f_ext.len()
-            ),
-        ));
-    }
-    if f_int.iter().any(|v| !v.is_finite()) || f_ext.iter().any(|v| !v.is_finite()) {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::NonFiniteValue,
-            "Non-finite value in f_int or f_ext during reaction recovery",
-        ));
-    }
-
-    let n = f_int.len();
-    let mut r_s: Vec<f64> = f_int
-        .iter()
-        .zip(f_ext.iter())
-        .map(|(fi, fe)| fi - fe)
-        .collect();
-
-    match (c_m, lambda_m) {
-        (Some(cm), Some(lm)) => {
-            let mut cm_t_lm = vec![0.0; n];
-            cm.spmv_transpose(lm, &mut cm_t_lm)?;
-            // q_m = -C_m^T lambda_m => R_s = r - q_m = r + C_m^T lambda_m
-            for i in 0..n {
-                r_s[i] += cm_t_lm[i];
-            }
+/// Rejects multi-term or `InternalMpc` rows with `CAPABILITY_MISMATCH`.
+pub fn extract_spc_prescribed(
+    cset: &ConstraintSet,
+    layout: &DofLayout,
+) -> KernelResult<Vec<(usize, f64)>> {
+    let mut prescribed = Vec::with_capacity(cset.rows.len());
+    for row in &cset.rows {
+        if row.kind != ConstraintRowKind::Support || row.terms.len() != 1 {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!(
+                    "constraint.elimination supports single-term Support rows only; row {:?} has kind {:?} with {} term(s)",
+                    row.id,
+                    row.kind,
+                    row.terms.len()
+                ),
+            )
+            .with_context_u64("constraint_id", u64::from(row.id.0))
+            .with_context_usize("term_count", row.terms.len()));
         }
-        (None, None) => {}
-        _ => {
+        let term = row.terms[0];
+        if !term.coeff.is_finite() || !row.rhs.is_finite() {
             return Err(domain_error(
                 DOMAIN_VARIATIONAL,
-                DomainErrorCode::AmbiguousReactionDistribution,
-                "Both C_m and lambda_m must be provided together to separate internal MPC forces",
-            ));
+                DomainErrorCode::NonFiniteValue,
+                format!("Non-finite coefficient or RHS in SPC row {:?}", row.id),
+            )
+            .with_context_u64("constraint_id", u64::from(row.id.0)));
         }
+        if term.coeff == 0.0 {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::SingularConstraint,
+                format!("Zero coefficient in SPC row {:?}", row.id),
+            )
+            .with_context_u64("constraint_id", u64::from(row.id.0)));
+        }
+        let dof_idx = match layout.node_dof(term.node, term.dof) {
+            Some(idx) => idx,
+            None if row.rhs == 0.0 => continue,
+            None => {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "SPC row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                        row.id, term.node, term.dof, row.rhs
+                    ),
+                )
+                .with_context_u64("constraint_id", u64::from(row.id.0)));
+            }
+        };
+        let g = row.rhs / term.coeff;
+        if !g.is_finite() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                format!("Prescribed value overflow in SPC row {:?}", row.id),
+            )
+            .with_context_u64("constraint_id", u64::from(row.id.0)));
+        }
+        prescribed.push((dof_idx, g));
     }
-
-    Ok(r_s)
+    Ok(prescribed)
 }
 
-/// Computes penalty method Lagrange multipliers `lambda = alpha * (C u - g)`.
-pub fn compute_penalty_multipliers(
-    c: &CscMatrix,
-    u: &[f64],
-    g: &[f64],
-    alpha: f64,
-) -> KernelResult<Vec<f64>> {
-    if g.len() != c.nrows() {
-        return Err(domain_error(
-            DOMAIN_VARIATIONAL,
-            DomainErrorCode::InvalidTopology,
-            format!("Constraint RHS length {} != C.nrows() {}", g.len(), c.nrows()),
-        ));
+/// Extracts algebraic support `(C_s, g_s)` and internal MPC `(C_m, g_m)` matrices from a
+/// FEM [`ConstraintSet`] and [`DofLayout`] for feeding into L2 constraint passes
+/// (`EliminationConstraintPass`, `PenaltyConstraintPass`, `LagrangeConstraintPass`).
+pub fn extract_constraint_matrices(
+    cset: &ConstraintSet,
+    layout: &DofLayout,
+) -> KernelResult<(Option<(CscMatrix, Vec<f64>)>, Option<(CscMatrix, Vec<f64>)>)> {
+    let n = layout.num_dofs();
+    let mut s_triplets = Vec::new();
+    let mut g_s = Vec::new();
+    let mut m_triplets = Vec::new();
+    let mut g_m = Vec::new();
+    let mut seen_single_spc: HashMap<usize, f64> = HashMap::new();
+
+    for row in &cset.rows {
+        if !row.rhs.is_finite() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::NonFiniteValue,
+                format!("Non-finite RHS in constraint row {:?}", row.id),
+            ));
+        }
+        if row.terms.is_empty() {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::SingularConstraint,
+                format!("Empty constraint row {:?}", row.id),
+            ));
+        }
+        if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
+            let term = row.terms[0];
+            if !term.coeff.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite coefficient in constraint row {:?}", row.id),
+                ));
+            }
+            if term.coeff == 0.0 {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::SingularConstraint,
+                    format!("Zero coefficient in constraint row {:?}", row.id),
+                ));
+            }
+            match layout.node_dof(term.node, term.dof) {
+                Some(dof_idx) => {
+                    let g_val = row.rhs / term.coeff;
+                    if !g_val.is_finite() {
+                        return Err(domain_error(
+                            DOMAIN_VARIATIONAL,
+                            DomainErrorCode::NonFiniteValue,
+                            format!("Prescribed value overflow in constraint row {:?}", row.id),
+                        ));
+                    }
+                    if let Some(&prev_val) = seen_single_spc.get(&dof_idx) {
+                        let scale = 1.0 + prev_val.abs().max(g_val.abs());
+                        if (prev_val - g_val).abs() > DUPLICATE_PRESCRIBED_TOL * scale {
+                            return Err(domain_error(
+                                DOMAIN_VARIATIONAL,
+                                DomainErrorCode::SingularConstraint,
+                                format!(
+                                    "Conflicting prescribed displacements on DOF {}: {} vs {}",
+                                    dof_idx, prev_val, g_val
+                                ),
+                            )
+                            .with_context_usize("dof", dof_idx)
+                            .with_context_f64("value_a", prev_val)
+                            .with_context_f64("value_b", g_val));
+                        }
+                        continue;
+                    }
+                    seen_single_spc.insert(dof_idx, g_val);
+                    let r_idx = g_s.len();
+                    s_triplets.push((r_idx, dof_idx, term.coeff));
+                    g_s.push(row.rhs);
+                }
+                None if row.rhs == 0.0 => continue,
+                None => {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Constraint row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
+                            row.id, term.node, term.dof, row.rhs
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
+        let (triplets, g_vec) = match row.kind {
+            ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
+            ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),
+        };
+        let r_idx = g_vec.len();
+        for term in &row.terms {
+            if !term.coeff.is_finite() {
+                return Err(domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::NonFiniteValue,
+                    format!("Non-finite coefficient in constraint row {:?}", row.id),
+                ));
+            }
+            let dof_idx = layout.node_dof(term.node, term.dof).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    format!(
+                        "Constraint row {:?} references inactive DOF ({:?}, {:?})",
+                        row.id, term.node, term.dof
+                    ),
+                )
+            })?;
+            triplets.push((r_idx, dof_idx, term.coeff));
+        }
+        g_vec.push(row.rhs);
     }
-    let mut cu = vec![0.0; c.nrows()];
-    c.spmv(u, &mut cu)?;
-    Ok(cu
-        .into_iter()
-        .zip(g.iter())
-        .map(|(v, &gi)| alpha * (v - gi))
-        .collect())
+
+    let support = if g_s.is_empty() {
+        None
+    } else {
+        Some((
+            CscMatrix::from_triplets(g_s.len(), n, MatrixStorage::General, &s_triplets)?,
+            g_s,
+        ))
+    };
+    let mpc = if g_m.is_empty() {
+        None
+    } else {
+        Some((
+            CscMatrix::from_triplets(g_m.len(), n, MatrixStorage::General, &m_triplets)?,
+            g_m,
+        ))
+    };
+    Ok((support, mpc))
+}
+
+/// Extracts orthogonal `(dof_indices, row_major_R)` rotation blocks from `mesh.node_frames` (`CD`
+/// frames) and [`DofLayout`] for feeding into L2 `plugin_solvers::LocalFrameRotationPass::try_new`.
+pub fn extract_local_frame_blocks(
+    mesh: &MeshIR,
+    layout: &DofLayout,
+) -> KernelResult<Vec<(Vec<usize>, Vec<f64>)>> {
+    let mut blocks = Vec::new();
+    for (&nid, &fid) in &mesh.node_frames {
+        let frame = mesh.frames.get(&fid).ok_or_else(|| {
+            domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing LocalFrame {:?} for {:?}", fid, nid),
+            )
+        })?;
+        let basis = frame.basis_at(mesh.coord(nid));
+        let r3 = vec![
+            basis[0][0], basis[1][0], basis[2][0],
+            basis[0][1], basis[1][1], basis[2][1],
+            basis[0][2], basis[1][2], basis[2][2],
+        ];
+
+        let tx = layout.node_dof(nid, DofKind::Tx);
+        let ty = layout.node_dof(nid, DofKind::Ty);
+        let tz = layout.node_dof(nid, DofKind::Tz);
+        match (tx, ty, tz) {
+            (Some(dx), Some(dy), Some(dz)) => {
+                blocks.push((vec![dx, dy, dz], r3.clone()));
+            }
+            (Some(dx), Some(dy), None) => {
+                let r2 = vec![basis[0][0], basis[1][0], basis[0][1], basis[1][1]];
+                blocks.push((vec![dx, dy], r2));
+            }
+            _ => {}
+        }
+
+        let rx = layout.node_dof(nid, DofKind::Rx);
+        let ry = layout.node_dof(nid, DofKind::Ry);
+        let rz = layout.node_dof(nid, DofKind::Rz);
+        if let (Some(drx), Some(dry), Some(drz)) = (rx, ry, rz) {
+            blocks.push((vec![drx, dry, drz], r3));
+        }
+    }
+    Ok(blocks)
+}
+
+/// Builds an augmented heterogeneous [`DofLayout`] adding `DofOwner::Constraint(cid)` multiplier
+/// DOFs alongside existing primal DOFs (§4.2).
+pub fn augment_lagrange_dof_layout(base: &DofLayout, constraint_ids: &[ConstraintId]) -> DofLayout {
+    let mut builder = DofLayoutBuilder::new();
+    for key in base.keys() {
+        builder.activate(key.owner, key.kind);
+    }
+    for &cid in constraint_ids {
+        builder.activate(DofOwner::Constraint(cid), DofKind::LagrangeMultiplier);
+    }
+    builder.build_serial()
 }
 
 /// Result of §7.2 global static equilibrium check (`e_F`, `e_M`).
@@ -360,11 +421,10 @@ pub fn compute_equilibrium_metrics(
     })
 }
 
-pub use crate::algebra::linear_backward_error;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use kernel::data_plane::MatrixStorage;
 
     struct DummyScalePass {

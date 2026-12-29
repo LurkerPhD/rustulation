@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 use serde::{Deserialize, Serialize};
 
 use crate::error::DeckError;

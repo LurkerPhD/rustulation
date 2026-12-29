@@ -23,7 +23,7 @@
 use control::ControlSession;
 use deck::{import_deck_str, DeckFormat, ImportOptions};
 use kits::continuum::Stress;
-use kits::variational::Quad4Formulation;
+use fem_ir::Quad4Formulation;
 use plugin_fem::shell::{
     quad4_shell_geometry, quad4_shell_recover_with_thermal, quad4_shell_stiffness,
     quad4_shell_thermal_loads, tri3_shell_geometry, tri3_shell_stiffness, ShellConstitutive,

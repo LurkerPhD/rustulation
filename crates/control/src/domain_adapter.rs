@@ -18,7 +18,7 @@ pub use kernel::domain::{
 };
 use kernel::pass::{VersionChain, VersionLayer};
 use kernel::telemetry::KernelResult;
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 use serde_json::{json, Value};
 
 use crate::error::{control_error, control_error_code};

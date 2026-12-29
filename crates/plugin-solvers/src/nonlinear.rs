@@ -31,9 +31,8 @@ use kernel::session::{Budget, CancellationToken};
 use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult,
 };
-use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use kits::algebra::{LinearSolver, NumericFactor, SymbolicFactor};
-use kits::variational::system::PhysicalSystem;
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_ALGEBRA as DOMAIN_VARIATIONAL};
 use serde::{Deserialize, Serialize};
 
 /// Canonical plugin slot for nonlinear solvers.
@@ -104,9 +103,7 @@ pub struct TrialEvaluation<T> {
     pub f_ext: Vec<f64>,
     /// Out-of-balance residual `r = f_ext(load_factor) - f_int(u_trial)` in active solve space.
     pub residual: Vec<f64>,
-    /// Optional physical-space system snapshot retained untouched for reaction recovery.
-    pub physical_system: Option<PhysicalSystem>,
-    /// Opaque trial handle (e.g. trial Gauss-point material state) committed atomically ONLY on convergence.
+    /// Opaque trial handle (e.g. trial material/state snapshot) committed atomically ONLY on convergence.
     pub trial: T,
 }
 
@@ -446,7 +443,6 @@ pub enum StepOutcome<T> {
     Converged {
         u_converged: Vec<f64>,
         trial: T,
-        physical_system: Option<PhysicalSystem>,
         stats: StepStats,
     },
     NotConverged {
@@ -548,12 +544,12 @@ impl<T> IterationState<T> {
     }
 
     /// Consumes the converged trial handle after `IterationOutcome::Converged`.
-    pub fn take_converged_trial(&mut self) -> Option<(Vec<f64>, T, Option<PhysicalSystem>)> {
+    pub fn take_converged_trial(&mut self) -> Option<(Vec<f64>, T)> {
         if !self.converged {
             return None;
         }
         let eval = self.latest_eval.take()?;
-        Some((self.u_current.clone(), eval.trial, eval.physical_system))
+        Some((self.u_current.clone(), eval.trial))
     }
 
     pub fn stats(&self) -> StepStats {
@@ -1158,7 +1154,7 @@ pub fn step_increment<E: NonlinearEvaluator>(
         )? {
             IterationOutcome::Converged { .. } => {
                 let stats = state.stats();
-                let (u_converged, trial, physical_system) =
+                let (u_converged, trial) =
                     state.take_converged_trial().ok_or_else(|| {
                         DiagnosticError::new(
                             ErrorDomain::PLUGIN,
@@ -1169,7 +1165,6 @@ pub fn step_increment<E: NonlinearEvaluator>(
                 return Ok(StepOutcome::Converged {
                     u_converged,
                     trial,
-                    physical_system,
                     stats,
                 });
             }
@@ -1830,7 +1825,7 @@ impl IncrementalNonlinearDriver {
                     ) {
                         Ok(IterationOutcome::Converged { .. }) => {
                             let stats = iter_state.stats();
-                            let Some((u_conv, trial, physical_system)) =
+                            let Some((u_conv, trial)) =
                                 iter_state.take_converged_trial()
                             else {
                                 abort_with_failure!(DiagnosticError::new(
@@ -1842,7 +1837,6 @@ impl IncrementalNonlinearDriver {
                             break StepOutcome::Converged {
                                 u_converged: u_conv,
                                 trial,
-                                physical_system,
                                 stats,
                             };
                         }
@@ -2416,7 +2410,6 @@ mod tests {
                 f_int,
                 f_ext,
                 residual,
-                physical_system: None,
                 trial: u.to_vec(),
             })
         }
@@ -2549,7 +2542,6 @@ mod tests {
                 f_int,
                 f_ext,
                 residual,
-                physical_system: None,
                 trial: x,
             })
         }
@@ -2698,7 +2690,6 @@ mod tests {
                 f_int,
                 f_ext,
                 residual,
-                physical_system: None,
                 trial: (eps_p, kappa),
             })
         }
@@ -2868,7 +2859,6 @@ mod tests {
                     f_int: vec![-r],
                     f_ext: vec![0.0],
                     residual: vec![r],
-                    physical_system: None,
                     trial: (),
                 })
             }
@@ -2930,7 +2920,7 @@ mod tests {
             assert!(steps_taken <= 20);
         }
         assert!(steps_taken >= 2);
-        let (u_conv, trial, _) = state.take_converged_trial().unwrap();
+        let (u_conv, trial) = state.take_converged_trial().unwrap();
         let next_committed = eval.commit_trial(&committed, &u_conv, 1.0, trial).unwrap();
         assert_eq!(next_committed, u_conv);
     }

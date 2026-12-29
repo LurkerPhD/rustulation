@@ -2,7 +2,7 @@
 use control::FemNonlinearEvaluator;
 use deck::{import_deck_str, DeckFormat, ImportOptions};
 use kernel::data_plane::MatrixStorage;
-use kits::variational::{DofKind, NodeId};
+use fem_ir::{DofKind, NodeId};
 use plugin_fem::FemAssembler;
 use plugin_solvers::NonlinearEvaluator;
 

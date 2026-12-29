@@ -4,7 +4,7 @@
 
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     BushingElement, DofKind, DofLayout, MeshIR, NodeId, PointMassElement, RotationalBodyForce,
     ScalarMassElement, ScalarSpringElement,
 };

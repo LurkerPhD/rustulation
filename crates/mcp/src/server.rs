@@ -22,7 +22,7 @@ use control::{
 use deck::{import_deck_path, DeckFormat, ImportOptions, ImportReport};
 use kernel::session::{Budget, CancellationToken, SnapshotId};
 use kernel::telemetry::{DiagnosticError, KernelResult, Suggestion};
-use kits::variational::{AnalysisSequence, EquilibriumMetrics, SolutionType};
+use fem_ir::{AnalysisSequence, EquilibriumMetrics, SolutionType};
 use serde_json::{json, Map, Value};
 
 /// MCP protocol version advertised during `initialize`.

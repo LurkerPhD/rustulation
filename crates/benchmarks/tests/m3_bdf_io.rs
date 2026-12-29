@@ -29,8 +29,8 @@ use kernel::plugin::PluginRegistry;
 use kernel::telemetry::{Event, EventKind, EventSink};
 use kits::continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_GLOBAL, LOC_NODE};
-use kits::variational::solver::{ResultKey, ResultSink};
-use kits::variational::{
+use fem_ir::solver::{ResultKey, ResultSink};
+use fem_ir::{
     compute_equilibrium_metrics, compute_support_reactions, linear_backward_error,
     AnalysisSequence, CaseIR, DofKind, DofLayout, FrameId, MeshIR, NodeId, PhysicalSystem,
     RecoveryStack, SystemPass, SystemSolution,
@@ -1452,7 +1452,7 @@ fn bug_s3_s1_rotated_cd_enforced_spc_loaded_node_and_rbe2_equilibrium() {
         ConstraintMethod, ControlSession, LinearSolverChoice, SubcaseSolveConfig,
     };
     use deck::import_deck_str;
-    use kits::variational::{
+    use fem_ir::{
         CellType, ConstraintId, ConstraintSet, ElemId, ElementBlock, ExternalIdMap, FrameKind,
         IndependentLoadCase, LoadSet, LocalFrame, MaterialId, MaterialSpec, NodalLoad, PropertyId,
         PropertySpec, SectionSpec,
@@ -1790,7 +1790,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),

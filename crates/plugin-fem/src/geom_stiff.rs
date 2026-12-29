@@ -27,7 +27,7 @@ use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::telemetry::KernelResult;
 use kits::continuum::Stress;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     CaseIR, CellType, DofKind, DofLayout, NodeId, SectionSpec,
 };
 
@@ -581,7 +581,7 @@ fn gather<const N: usize>(u: &[f64], dofs: &[usize; N]) -> [f64; N] {
 fn resolve_elem_shell_thermal<const N: usize>(
     case: &CaseIR,
     nodes: &[NodeId],
-    elem_id: kits::variational::ElemId,
+    elem_id: fem_ir::ElemId,
     temp_load_set_id: Option<u32>,
     temp_init_set_id: Option<u32>,
 ) -> Option<ShellElemThermal<N>> {

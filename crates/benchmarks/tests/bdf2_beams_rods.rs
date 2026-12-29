@@ -21,9 +21,9 @@ use control::ControlSession;
 use deck::{DeckError, DeckImporter, ImportOptions, NastranImporter};
 use kernel::pass::VersionChain;
 use kernel::session::CancellationToken;
-use kits::variational::{DofKind, NodeId};
+use fem_ir::{DofKind, NodeId};
 
-fn solve_bdf(bdf: &str) -> (control::solver_runner::SubcaseResult, kits::variational::CaseIR) {
+fn solve_bdf(bdf: &str) -> (control::solver_runner::SubcaseResult, fem_ir::CaseIR) {
     let (case, report) = NastranImporter
         .import_str(bdf, &ImportOptions::default())
         .expect("BDF import must succeed");

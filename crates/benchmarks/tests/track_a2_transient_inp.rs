@@ -27,7 +27,7 @@ use kits::continuum::{
     AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, ConstitutiveModel,
     EngineeringStrain, Stress,
 };
-use kits::variational::{DofKind, NodeId, SolutionType};
+use fem_ir::{DofKind, NodeId, SolutionType};
 use plugin_materials::{J2Plastic, J2PointState, J2_PLASTIC_PLUGIN_ID};
 
 fn central_fd_tangent_j2(
@@ -490,7 +490,7 @@ fn track_a2_abaqus_inp_i1_i2_i3_i4_fixes_and_keyword_unlocks() {
     assert!(case_i1.nlgeom, "I1: bare *STEP, NLGEOM must set case.nlgeom = true");
     assert_eq!(
         case_i1.sol_type,
-        kits::variational::SolutionType::NonlinearStatic106,
+        fem_ir::SolutionType::NonlinearStatic106,
         "I1: bare *STEP, NLGEOM must route to SOL 106, never Static101"
     );
 

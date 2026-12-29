@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintRowKind, ConstraintSet,
     ConstraintTerm, ContactFormulation, ContactPairSpec, ContactSurfaceSpec, DofKind,
     EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind,

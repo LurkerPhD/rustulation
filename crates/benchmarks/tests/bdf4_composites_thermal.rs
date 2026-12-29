@@ -17,13 +17,13 @@ use std::path::Path;
 
 use control::ControlSession;
 use deck::{DeckImporter, ImportOptions, NastranImporter};
-use kits::variational::{DofKind, NodeId};
+use fem_ir::{DofKind, NodeId};
 
 fn solve_bdf_checked(
     bdf: &str,
 ) -> (
     control::solver_runner::Sol101RunResult,
-    kits::variational::CaseIR,
+    fem_ir::CaseIR,
 ) {
     let (case, report) = NastranImporter
         .import_str(bdf, &ImportOptions::default())
@@ -48,7 +48,7 @@ fn solve_bdf_path(
     path: &Path,
 ) -> (
     control::solver_runner::Sol101RunResult,
-    kits::variational::CaseIR,
+    fem_ir::CaseIR,
 ) {
     let (case, report) = NastranImporter
         .import_path(path, &ImportOptions::default())

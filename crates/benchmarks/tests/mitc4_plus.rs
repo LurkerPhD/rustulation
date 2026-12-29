@@ -1,5 +1,5 @@
 //! Independent kinematic and energy checks for explicitly requested MITC4+.
-use kits::variational::Quad4Formulation;
+use fem_ir::Quad4Formulation;
 use plugin_fem::shell::{
     quad4_shell_geometry, quad4_shell_recover, quad4_shell_stiffness, quad4_shell_thermal_loads,
     ShellConstitutive, ShellElemThermal,
@@ -189,7 +189,7 @@ ENDDATA
 
 #[test]
 fn mitc8_membrane_curvature_and_transverse_shear_energy() {
-    use kits::variational::Quad8Formulation;
+    use fem_ir::Quad8Formulation;
     use plugin_fem::shell::{quad8_shell_geometry, quad8_shell_recover, quad8_shell_thermal_loads};
     let mut coords = [
         [-1., -1., 0.],
@@ -247,7 +247,7 @@ fn mitc8_membrane_curvature_and_transverse_shear_energy() {
 #[test]
 fn mitc8_explicit_selection_survives_json_and_reaches_session_assembly() {
     use deck::{export_deck_string, import_deck_str, DeckFormat, ExportOptions, ImportOptions};
-    use kits::variational::Quad8Formulation;
+    use fem_ir::Quad8Formulation;
     let input = "SOL 101
 CEND
 SPC = 1

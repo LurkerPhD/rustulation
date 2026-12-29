@@ -39,7 +39,7 @@ use kits::continuum::{
     EngineeringStrain, MaterialStateLayout, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode};
-use kits::variational::MaterialSpec;
+use kits::continuum::MaterialSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

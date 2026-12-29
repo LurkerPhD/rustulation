@@ -2,7 +2,7 @@
 use control::{run_sol106_incremental, Sol106Config};
 use deck::{import_deck_str, DeckFormat, ImportOptions};
 use kernel::session::CancellationToken;
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 
 const PLATE: &str = "*NODE,NSET=ALL
 1,0,0
@@ -136,7 +136,7 @@ TOP,BOTTOM
 
 #[test]
 fn quadratic_master_edge_transfers_contact_load_to_its_midpoint() {
-    use kits::variational::{DofKind, DofLayoutBuilder, NodeId};
+    use fem_ir::{DofKind, DofLayoutBuilder, NodeId};
     use plugin_fem::{assemble_contact_contributions, ContactState};
 
     let deck = "*NODE

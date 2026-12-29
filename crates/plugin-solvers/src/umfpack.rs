@@ -547,7 +547,7 @@ impl LinearSolver for UmfpackSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kits::variational::system::linear_backward_error;
+    use kits::algebra::linear_backward_error;
 
     fn pv(id: u64) -> PatternVersion {
         PatternVersion {

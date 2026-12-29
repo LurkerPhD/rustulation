@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 control = { path = "../control" }
 kernel = { path = "../kernel" }
 kits = { path = "../kits" }
+fem-ir = { path = "../fem-ir" }
 deck = { path = "../deck" }
 plugin-fem = { path = "../plugin-fem" }
 plugin-fvm = { path = "../plugin-fvm" }

@@ -8,7 +8,7 @@ use kernel::pass::VersionChain;
 use kernel::session::{SnapshotId, ThreadBudgetPlan};
 use kernel::telemetry::{DiagnosticError, KernelResult};
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_NODE};
-use kits::variational::PropertyId;
+use fem_ir::PropertyId;
 use plugin_io::{MemoryProbeSink, LOC_NODE_SMOOTHED};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

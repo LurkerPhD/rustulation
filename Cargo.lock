@@ -94,6 +94,7 @@ version = "0.1.0"
 dependencies = [
  "control",
  "deck",
+ "fem-ir",
  "kernel",
  "kits",
  "plugin-fem",
@@ -294,6 +295,7 @@ name = "control"
 version = "0.1.0"
 dependencies = [
  "deck",
+ "fem-ir",
  "kernel",
  "kits",
  "plugin-fem",
@@ -509,6 +511,7 @@ dependencies = [
 name = "deck"
 version = "0.1.0"
 dependencies = [
+ "fem-ir",
  "kernel",
  "kits",
  "serde",
@@ -770,6 +773,16 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fem-ir"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "kits",
+ "serde",
+ "thiserror 2.0.24",
+]
 
 [[package]]
 name = "filedescriptor"
@@ -1387,6 +1400,7 @@ version = "0.1.0"
 dependencies = [
  "control",
  "deck",
+ "fem-ir",
  "kernel",
  "kits",
  "serde",
@@ -1919,6 +1933,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plugin-fem"
 version = "0.1.0"
 dependencies = [
+ "fem-ir",
  "kernel",
  "kits",
  "rayon",
@@ -1943,6 +1958,7 @@ name = "plugin-io"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "fem-ir",
  "flate2",
  "kernel",
  "kits",

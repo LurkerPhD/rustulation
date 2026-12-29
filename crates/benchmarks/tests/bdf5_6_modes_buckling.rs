@@ -7,7 +7,7 @@ use std::path::Path;
 
 use control::{ControlSession, Sol103Config, Sol105Config};
 use deck::{import_deck_path, DeckFormat, DeckImporter, ImportOptions, NastranImporter};
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, DofKind, EigenMethodSpec,
     EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, IndependentLoadCase, Line2ElementAux,
     LoadSet, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PointMassElement, PropertyId,
@@ -662,9 +662,9 @@ fn sol103_and_sol105_case_ir_direct_builder_works() {
                 property_id: PropertyId(1),
                 elem_ids: vec![ElemId(0)],
                 connectivity: vec![NodeId(0), NodeId(1)],
-                solid3d_formulation: kits::variational::Solid3DFormulation::default(),
-                quad4_formulation: kits::variational::Quad4Formulation::default(),
-                quad8_formulation: kits::variational::Quad8Formulation::default(),
+                solid3d_formulation: fem_ir::Solid3DFormulation::default(),
+                quad4_formulation: fem_ir::Quad4Formulation::default(),
+                quad8_formulation: fem_ir::Quad8Formulation::default(),
                 shell_mat_orient: Vec::new(),
                 material_frame_id: None,
                 line2_aux: vec![Line2ElementAux::default()],

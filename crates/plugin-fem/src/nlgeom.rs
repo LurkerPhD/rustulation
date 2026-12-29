@@ -18,7 +18,7 @@ use kits::continuum::{
     AnalysisMode, DeformationGradient, EngineeringStrain, FiniteStrainConstitutiveModel, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{CaseIR, CellType, DofKind, DofLayout, ElementBlock, MaterialId, NodeId};
+use fem_ir::{CaseIR, CellType, DofKind, DofLayout, ElementBlock, MaterialId, NodeId};
 
 use crate::assembly::{BlockGaussRecovery, SparseMatrixBuilder};
 use crate::hex20::{hex20_gauss_points, hex20_gauss_rule};

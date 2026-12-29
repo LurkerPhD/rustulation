@@ -205,16 +205,10 @@ mod tests {
         SystemProperties,
     };
     use kernel::telemetry::{ErrorCode, MemoryEventSink};
+    use kits::algebra::{
+        compute_support_reactions, RecoveryStack, ReducedSystem, SystemPass, SystemSolution,
+    };
     use kits::diagnostics::DomainErrorCode;
-    use kits::variational::case::{
-        ConstraintRowKind, ConstraintSet, ConstraintTerm, LinearConstraintRow,
-    };
-    use kits::variational::dof::{ConstraintId, DofKind, DofLayoutBuilder, DofOwner};
-    use kits::variational::mesh::NodeId;
-    use kits::variational::system::{
-        compute_support_reactions, PhysicalSystem, RecoveryStack, ReducedSystem, SystemPass,
-        SystemSolution,
-    };
 
     use super::*;
 
@@ -250,23 +244,15 @@ mod tests {
         CscMatrix::from_triplets(3, 3, storage, &triplets).unwrap()
     }
 
-    fn make_two_spring_physical_system(
+    fn make_two_spring_reduced_system(
         storage: MatrixStorage,
         f_ext: Vec<f64>,
-    ) -> PhysicalSystem {
-        let mut b = DofLayoutBuilder::new();
-        b.activate_node_dofs(NodeId(0), &[DofKind::Tx]);
-        b.activate_node_dofs(NodeId(1), &[DofKind::Tx]);
-        b.activate_node_dofs(NodeId(2), &[DofKind::Tx]);
-        let dof_layout = b.build_serial();
-        PhysicalSystem {
+    ) -> ReducedSystem {
+        ReducedSystem {
             versions: VersionChain::new(),
             subcase_id: 1,
-            dof_layout,
-            stiffness: two_spring_stiffness(storage),
-            f_ext,
-            constraints_support: None,
-            constraints_mpc: None,
+            matrix: two_spring_stiffness(storage),
+            rhs: f_ext,
             properties: SystemProperties {
                 symmetry: Symmetry::Symmetric,
                 expected_definiteness: ExpectedDefiniteness::PositiveDefinite,
@@ -276,6 +262,7 @@ mod tests {
                 dim: Some((3, 3)),
                 ..Default::default()
             },
+            active_dof_count: 3,
         }
     }
 
@@ -364,15 +351,15 @@ mod tests {
             MatrixStorage::SymmetricUpper,
             MatrixStorage::General,
         ] {
-            let phys = make_two_spring_physical_system(storage, vec![0.0, 0.0, 20.0]);
-            let orig_k = phys.stiffness.clone();
-            let orig_f = phys.f_ext.clone();
+            let phys = make_two_spring_reduced_system(storage, vec![0.0, 0.0, 20.0]);
+            let orig_k = phys.matrix.clone();
+            let orig_f = phys.rhs.clone();
 
             let pass = Arc::new(SpcEliminationPass::try_new(vec![(0, 0.0)]).unwrap());
-            let (reduced, token) = pass.forward(phys.into_initial_reduced()).unwrap();
+            let (reduced, token) = pass.forward(phys.clone()).unwrap();
 
-            assert_eq!(phys.stiffness, orig_k);
-            assert_eq!(phys.f_ext, orig_f);
+            assert_eq!(phys.matrix, orig_k);
+            assert_eq!(phys.rhs, orig_f);
             assert_eq!(reduced.active_dof_count, 2);
             assert_eq!(reduced.matrix.storage(), storage);
 
@@ -392,8 +379,8 @@ mod tests {
             assert_eq!(recovered.u, vec![0.0, 2.0, 3.0]);
 
             let mut f_int = vec![0.0; 3];
-            phys.stiffness.spmv(&recovered.u, &mut f_int).unwrap();
-            let r = compute_support_reactions(&f_int, &phys.f_ext, None, None).unwrap();
+            phys.matrix.spmv(&recovered.u, &mut f_int).unwrap();
+            let r = compute_support_reactions(&f_int, &phys.rhs, None, None).unwrap();
             assert!((r[0] - (-20.0)).abs() < 1e-13);
             assert!(r[1].abs() < 1e-13);
             assert!(r[2].abs() < 1e-13);
@@ -412,9 +399,9 @@ mod tests {
             MatrixStorage::SymmetricUpper,
             MatrixStorage::General,
         ] {
-            let phys = make_two_spring_physical_system(storage, vec![0.0, f1, 0.0]);
+            let phys = make_two_spring_reduced_system(storage, vec![0.0, f1, 0.0]);
             let pass = Arc::new(SpcEliminationPass::try_new(vec![(2, g2), (0, g0)]).unwrap());
-            let (reduced, token) = pass.forward(phys.into_initial_reduced()).unwrap();
+            let (reduced, token) = pass.forward(phys.clone()).unwrap();
 
             let u_free = vec![reduced.rhs[0] / reduced.matrix.values()[0]];
             assert!((u_free[0] - u1_exact).abs() < 1e-14);
@@ -436,8 +423,8 @@ mod tests {
             assert!((recovered.u[2] - g2).abs() < 1e-15);
 
             let mut k_u = vec![0.0; 3];
-            phys.stiffness.spmv(&recovered.u, &mut k_u).unwrap();
-            let r = compute_support_reactions(&k_u, &phys.f_ext, None, None).unwrap();
+            phys.matrix.spmv(&recovered.u, &mut k_u).unwrap();
+            let r = compute_support_reactions(&k_u, &phys.rhs, None, None).unwrap();
             assert!((r[0] - (-65.0 / 3.0)).abs() < 1e-12);
             assert!(r[1].abs() < 1e-12);
             assert!((r[2] - (50.0 / 3.0)).abs() < 1e-12);
@@ -446,9 +433,9 @@ mod tests {
 
     #[test]
     fn spc_elimination_rejects_version_subcase_and_token_mismatches() {
-        let phys = make_two_spring_physical_system(MatrixStorage::SymmetricLower, vec![0.0, 1.0, 2.0]);
+        let phys = make_two_spring_reduced_system(MatrixStorage::SymmetricLower, vec![0.0, 1.0, 2.0]);
         let pass = Arc::new(SpcEliminationPass::try_new(vec![(0, 0.25)]).unwrap());
-        let (reduced, token) = pass.forward(phys.into_initial_reduced()).unwrap();
+        let (reduced, token) = pass.forward(phys.clone()).unwrap();
 
         let valid_sol = SystemSolution {
             versions: reduced.versions,
@@ -506,44 +493,6 @@ mod tests {
                 .code
                 .as_str(),
             DomainErrorCode::SingularConstraint.as_str()
-        );
-
-        let mut b = DofLayoutBuilder::new();
-        b.activate_node_dofs(NodeId(0), &[DofKind::Tx]);
-        b.activate_node_dofs(NodeId(1), &[DofKind::Tx]);
-        let layout = b.build_serial();
-
-        let mut cset = ConstraintSet::new(1, "spc");
-        cset.rows.push(LinearConstraintRow {
-            id: ConstraintId(1),
-            kind: ConstraintRowKind::Support,
-            terms: vec![ConstraintTerm {
-                node: NodeId(0),
-                dof: DofKind::Tx,
-                coeff: 2.0,
-            }],
-            rhs: 6.0,
-            label: None,
-        });
-        let pass = SpcEliminationPass::from_constraint_set(&cset, &layout).unwrap();
-        assert_eq!(pass.prescribed(), &[(0, 3.0)]);
-
-        cset.rows.push(LinearConstraintRow {
-            id: ConstraintId(2),
-            kind: ConstraintRowKind::InternalMpc,
-            terms: vec![
-                ConstraintTerm { node: NodeId(0), dof: DofKind::Tx, coeff: 1.0 },
-                ConstraintTerm { node: NodeId(1), dof: DofKind::Tx, coeff: -1.0 },
-            ],
-            rhs: 0.0,
-            label: None,
-        });
-        assert_eq!(
-            SpcEliminationPass::from_constraint_set(&cset, &layout)
-                .unwrap_err()
-                .code
-                .as_str(),
-            ErrorCode::CAPABILITY_MISMATCH
         );
     }
 
@@ -771,17 +720,6 @@ mod tests {
         assert!(rxn_l[1].abs() < 1e-12);
         assert!(rxn_l[2].abs() < 1e-12);
         assert!(rxn_l[3].abs() < 1e-12);
-
-        // Augment DofLayout activates DofOwner::Constraint multipliers.
-        let mut lb = DofLayoutBuilder::new();
-        lb.activate_node_dofs(NodeId(0), &[DofKind::Tx]);
-        let aug_layout = LagrangeConstraintPass::augment_dof_layout(
-            &lb.build_serial(),
-            &[ConstraintId(10), ConstraintId(11)],
-        );
-        assert!(aug_layout
-            .local_index(DofOwner::Constraint(ConstraintId(10)), DofKind::LagrangeMultiplier)
-            .is_some());
 
         // Duplicate / linearly dependent MPC rows MUST be rejected by BOTH Lagrange and Elimination!
         let c_dup = CscMatrix::from_triplets(
@@ -1130,7 +1068,7 @@ mod tests {
 
     #[cfg(feature = "backend-faer")]
     mod faer_tests {
-        use kits::variational::solver::{LinearSolver, Preconditioner};
+        use kits::algebra::{LinearSolver, Preconditioner};
 
         use super::*;
 
@@ -1520,7 +1458,6 @@ mod tests {
                         f_int,
                         f_ext,
                         residual,
-                        physical_system: None,
                         trial: u.to_vec(),
                     })
                 }
@@ -1593,7 +1530,7 @@ mod tests {
 
     #[cfg(all(feature = "backend-faer", feature = "backend-krylov"))]
     mod krylov_tests {
-        use kits::variational::solver::{IdentityPreconditioner, IterativeLinearSolver};
+        use kits::algebra::{IdentityPreconditioner, IterativeLinearSolver};
 
         use super::*;
 

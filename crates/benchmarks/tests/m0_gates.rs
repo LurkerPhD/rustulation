@@ -10,8 +10,8 @@ use kernel::plugin::PluginRegistry;
 use kernel::session::compute_thread_budget;
 use kits::continuum::Stress;
 use kits::diagnostics::LocationKind;
-use kits::variational::builtin::generate_quad4_grid;
-use kits::variational::{
+use fem_ir::builtin::generate_quad4_grid;
+use fem_ir::{
     compute_equilibrium_metrics, compute_penalty_multipliers, linear_backward_error,
     AnalysisSequence, CaseIR, ConstraintId, ConstraintSet, DofKind, IdentityPreconditioner,
     IndependentLoadCase, LinearOperator, LoadSet, MaterialId, MaterialSpec, NodalLoad, NodeId,
@@ -121,6 +121,7 @@ fn m0_workspace_layer_firewall() {
     let workspace_crates: BTreeSet<&str> = [
         "kernel",
         "kits",
+        "fem-ir",
         "deck",
         "plugin-fem",
         "plugin-materials",
@@ -136,21 +137,23 @@ fn m0_workspace_layer_firewall() {
     .into_iter()
     .collect();
 
-    // Exact unidirectional layer dependency whitelist per workspace crate.
+    // Exact unidirectional 5-layer dependency whitelist per workspace crate.
     let allowed_ws_deps: &[(&str, &[&str])] = &[
         ("kernel", &[]),
         ("kits", &["kernel"]),
-        ("deck", &["kernel", "kits"]),
-        ("plugin-fem", &["kernel", "kits"]),
-        ("plugin-materials", &["kernel", "kits"]),
         ("plugin-solvers", &["kernel", "kits"]),
-        ("plugin-io", &["kernel", "kits"]),
+        ("plugin-materials", &["kernel", "kits"]),
+        ("fem-ir", &["kernel", "kits"]),
+        ("deck", &["kernel", "kits", "fem-ir"]),
+        ("plugin-fem", &["kernel", "kits", "fem-ir"]),
+        ("plugin-io", &["kernel", "kits", "fem-ir"]),
         ("plugin-tui", &["kernel"]),
         (
             "control",
             &[
                 "kernel",
                 "kits",
+                "fem-ir",
                 "deck",
                 "plugin-fem",
                 "plugin-materials",
@@ -160,7 +163,7 @@ fn m0_workspace_layer_firewall() {
         ),
         ("plugin-fvm", &["kernel", "kits", "plugin-solvers"]),
         ("plugin-mpm", &["kernel", "kits", "plugin-materials"]),
-        ("mcp", &["kernel", "kits", "deck", "control"]),
+        ("mcp", &["kernel", "kits", "fem-ir", "deck", "control"]),
     ];
 
     for (crate_name, allowed) in allowed_ws_deps {
@@ -215,6 +218,30 @@ fn m0_workspace_layer_firewall() {
             assert!(
                 !text.contains(forbidden_sym),
                 "Forbidden plugin symbol `{forbidden_sym}` leaked into {}",
+                path.display()
+            );
+        }
+    }
+
+    // L2 math (`kits`, `plugin-solvers`), L3 physics (`plugin-materials`), and non-FEM L4 plugins
+    // (`plugin-fvm`, `plugin-mpm`) must NEVER import `fem_ir`.
+    for non_fem_crate in [
+        "kits",
+        "plugin-solvers",
+        "plugin-materials",
+        "plugin-fvm",
+        "plugin-mpm",
+    ] {
+        let src_dir = workspace_root.join(format!("crates/{non_fem_crate}/src"));
+        for entry in fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains("fem_ir::") && !text.contains("use fem_ir"),
+                "Non-FEM crate `{non_fem_crate}` must not import `fem_ir` in {}",
                 path.display()
             );
         }
@@ -337,7 +364,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),

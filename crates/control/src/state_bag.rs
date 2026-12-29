@@ -5,7 +5,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 pub use kernel::state_bag::{StateArtifact, StateBag};
-use kits::variational::MeshIR;
+use fem_ir::MeshIR;
 
 /// Standard `StateBag` slot storing the structurally shared FEM mesh (`Arc<MeshIR>`).
 pub const SLOT_MODEL_MESH: &str = "model.mesh";

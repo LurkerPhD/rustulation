@@ -7,7 +7,7 @@ use deck::{
     export_deck_path, export_deck_string, import_deck_path, import_deck_str, DeckFormat,
     ExportOptions, ExportReport, ImportOptions, ImportReport, LossyDowngradeConfirmation,
 };
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 use pyo3::prelude::*;
 
 use crate::errors::{deck_to_pyerr, py_to_deserialize, serialize_to_py};

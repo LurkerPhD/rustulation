@@ -8,7 +8,7 @@ use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::solver::LinearSolver;
+use fem_ir::solver::LinearSolver;
 use plugin_solvers::nonlinear::{
     AnchorRetentionPolicy, CutbackConfig, IncrementalNonlinearDriver, LineSearchConfig,
     NewtonConfig, NewtonMethod, NonlinearEvaluator, TrialEvaluation,
@@ -260,7 +260,6 @@ impl NonlinearEvaluator for PlasticBarEvaluator {
             f_int,
             f_ext,
             residual,
-            physical_system: None,
             trial: (eps_p, kappa),
         })
     }

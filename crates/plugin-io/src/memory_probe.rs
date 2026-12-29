@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use kernel::data_plane::{DType, DeviceKind, FieldBuffer, LocationTag};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_NODE};
-use kits::variational::mesh::{ElemId, ExternalIdMap, NodeId};
-use kits::variational::solver::{ResultKey, ResultSink};
+use fem_ir::mesh::{ElemId, ExternalIdMap, NodeId};
+use fem_ir::solver::{ResultKey, ResultSink};
 use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_field_err;

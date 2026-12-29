@@ -1,7 +1,7 @@
 //! Wave 8 (`P1` v1.2 Architecture Evolution) acceptance suite:
 //! 1. Structural sharing `CaseIR.mesh: Arc<MeshIR>` across 20 material mutations + deduplicated
 //!    `MemoryUsageReport` (`unique_mesh_arcs == 1`) + CoW `mesh_mut()` + byte-identical JSON schema.
-//! 2. `kits::algebra` domain-agnostic algebraic solver protocols usable WITHOUT importing `kits::variational`.
+//! 2. `kits::algebra` domain-agnostic algebraic solver protocols usable WITHOUT importing `fem_ir`.
 //! 3. Generic `StateArtifact` + `StateBag` on `SnapshotNode` (mock FDM/FVM `StructuredGridArtifact`)
 //!    with pointer-deduplicated memory accounting and snapshot rollback.
 //! 4. Open `WorkflowNodeKind::OpInvocation` + dynamic `OperatorRegistry` validated by
@@ -64,7 +64,7 @@ fn p1_1_structural_sharing_20_material_mutations_single_mesh_arc_and_cow() {
     let json_val = serde_json::to_value(&base_case).expect("serialize CaseIR");
     assert!(json_val["mesh"]["coords"].is_array());
     assert_eq!(json_val["mesh"]["coords"].as_array().unwrap().len(), 81);
-    let roundtrip: kits::variational::CaseIR =
+    let roundtrip: fem_ir::CaseIR =
         serde_json::from_value(json_val).expect("deserialize CaseIR");
     assert_eq!(roundtrip, base_case);
 
@@ -158,7 +158,7 @@ fn p1_1_structural_sharing_20_material_mutations_single_mesh_arc_and_cow() {
 fn p1_2_kits_algebra_decoupled_from_variational() {
     // Exercise LinearOperator, Preconditioner, IdentityPreconditioner, LinearSolver,
     // SymbolicFactor, NumericFactor, IterativeLinearSolver, and SolverCapabilities
-    // strictly via `kits::algebra` (no `kits::variational` import needed!).
+    // strictly via `kits::algebra` (no `fem_ir` import needed!).
     let mat = CscMatrix::from_triplets(
         2,
         2,

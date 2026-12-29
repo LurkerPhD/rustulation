@@ -16,12 +16,12 @@ use kernel::session::{Budget, CancellationToken};
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::continuum::ConstitutiveModel;
 use kits::diagnostics::{domain_error, DomainErrorCode};
-use kits::variational::builtin::{generate_hex8_grid, generate_quad4_grid};
-use kits::variational::system::{
+use fem_ir::builtin::{generate_hex8_grid, generate_quad4_grid};
+use fem_ir::system::{
     compute_equilibrium_metrics, compute_support_reactions, PhysicalSystem, RecoveryStack,
     SystemPass, SystemSolution,
 };
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintSet, DofKind, ElemId, IndependentLoadCase,
     LoadSet, MaterialId, MaterialSpec, MeshIR, NodeId, PropertyId, PropertySpec, SectionSpec,
     SurfaceTraction,
@@ -224,7 +224,6 @@ impl NonlinearEvaluator for FemLoadControlledEvaluator {
             f_int: f_int_free,
             f_ext: f_ext_free,
             residual,
-            physical_system: Some(phys_snap),
             trial: FemTrialHandle {
                 material: asm_res.trial_state,
                 u_full,
@@ -370,7 +369,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -787,7 +786,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -973,7 +972,7 @@ statsub_id: None,
             scalar_masses: Vec::new(),
             scalar_points: Vec::new(),
             wtmass: 1.0,
-            sol_type: kits::variational::SolutionType::Static101,
+            sol_type: fem_ir::SolutionType::Static101,
             eigen_methods: BTreeMap::new(),
             coupled_mass: false,
         frequency_tables: BTreeMap::new(),

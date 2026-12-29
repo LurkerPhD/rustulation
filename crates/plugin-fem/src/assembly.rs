@@ -19,7 +19,7 @@ use kits::continuum::{
     Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     compute_support_reactions, AnalysisSequence, CaseIR, CellType, CompositePly, ConstraintSet,
     DofKind, DofLayout, DofLayoutBuilder, ElemId, ElementBlock, FrameId, LoadSet, LocalFrame,
     MaterialId, MeshIR, NodeId, PhysicalSystem, PropertyId, Quad4Formulation, SectionSpec,
@@ -7675,7 +7675,7 @@ impl FemAssembler {
         &self,
         case: &CaseIR,
         layout: &DofLayout,
-        rot_loads: &[kits::variational::RotationalBodyForce],
+        rot_loads: &[fem_ir::RotationalBodyForce],
         f_ext: &mut [f64],
     ) -> KernelResult<()> {
         const SIX_DOFS: [DofKind; 6] = [
@@ -7942,7 +7942,7 @@ impl FemAssembler {
         layout: &DofLayout,
         rho_phys: f64,
         thickness: f64,
-        rf: &kits::variational::RotationalBodyForce,
+        rf: &fem_ir::RotationalBodyForce,
         f_ext: &mut [f64],
     ) -> KernelResult<()> {
         for e in 0..block.num_elems() {
@@ -8001,7 +8001,7 @@ impl FemAssembler {
         block: &ElementBlock,
         layout: &DofLayout,
         rho_phys: f64,
-        rf: &kits::variational::RotationalBodyForce,
+        rf: &fem_ir::RotationalBodyForce,
         f_ext: &mut [f64],
     ) -> KernelResult<()> {
         let hex20_rule = hex20_gauss_rule();

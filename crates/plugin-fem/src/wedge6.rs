@@ -2,7 +2,7 @@
 //! 6-point Gauss quadrature (3-pt triangle × 2-pt Gauss-Legendre), stiffness,
 //! internal/body forces, and centrifugal/Euler `RFORCE` integration.
 //!
-//! Canonical VTK `Wedge6` node ordering (`kits::variational::mesh::CellType::Wedge6`):
+//! Canonical VTK `Wedge6` node ordering (`fem_ir::mesh::CellType::Wedge6`):
 //! - Bottom triangle (`zeta = -1`): `0:(0,0,-1), 1:(1,0,-1), 2:(0,1,-1)`
 //! - Top triangle (`zeta = +1`):    `3:(0,0,+1), 4:(1,0,+1), 5:(0,1,+1)`
 //! - Outward faces:
@@ -13,7 +13,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::hex8::{solve_dense_linear_system, solve_dense_multi};
 use crate::tet4::{invert_3x3_jacobian, is_tangent_6x6_symmetric};

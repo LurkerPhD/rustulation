@@ -20,7 +20,7 @@ use kernel::telemetry::{
 };
 use kits::continuum::Stress;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
-use kits::variational::{
+use fem_ir::{
     compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
     ConstraintRowKind, ConstraintSet, DofKind, DofLayout, EigenMethodSpec, EigenNormSpec,
     EquilibriumMetrics, ExternalIdMap, IndependentLoadCase, MaterialId, NodeId, PropertyId,
@@ -896,9 +896,8 @@ fn solve_single_subcase(
 
             let base_token = entry.base_spc_token.as_ref().expect("fast path has base token");
             let current_spc = match cset {
-                Some(cs) => Arc::new(SpcEliminationPass::from_constraint_set(
-                    cs,
-                    &phys_sub.dof_layout,
+                Some(cs) => Arc::new(SpcEliminationPass::try_new(
+                    fem_ir::extract_spc_prescribed(cs, &phys_sub.dof_layout)?,
                 )?),
                 None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
             };
@@ -918,7 +917,7 @@ fn solve_single_subcase(
 
             let mut u_free = vec![0.0; rhs_f.len()];
             entry.factor.solve(&rhs_f, &mut u_free)?;
-            let berr = kits::variational::linear_backward_error(
+            let berr = fem_ir::linear_backward_error(
                 &entry.reduced_matrix,
                 &u_free,
                 &rhs_f,
@@ -966,7 +965,9 @@ fn solve_single_subcase(
             // 1. Optional local coordinate frame rotation pass (rotates active Tx/Ty/Tz and Rx/Ry/Rz
             //    blocks into nodal CD frames: K_loc = T^T K_glob T, f_loc = T^T f_glob).
             let rot_pass = if cfg.enable_local_rotation && !case.mesh.node_frames.is_empty() {
-                let pass = LocalFrameRotationPass::from_mesh(&case.mesh, &physical.dof_layout)?;
+                let pass = LocalFrameRotationPass::try_new(
+                    fem_ir::extract_local_frame_blocks(&case.mesh, &physical.dof_layout)?,
+                )?;
                 if !pass.is_empty() {
                     let rot_arc = Arc::new(pass);
                     let (next, tok) = rot_arc.forward(reduced)?;
@@ -988,9 +989,8 @@ fn solve_single_subcase(
                 ConstraintMethod::Elimination => {
                     if is_pure_spc {
                         let pass = match cset {
-                            Some(cs) => Arc::new(SpcEliminationPass::from_constraint_set(
-                                cs,
-                                &physical.dof_layout,
+                            Some(cs) => Arc::new(SpcEliminationPass::try_new(
+                                fem_ir::extract_spc_prescribed(cs, &physical.dof_layout)?,
                             )?),
                             None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
                         };
@@ -1597,7 +1597,7 @@ pub fn verify_subcase_physics(
 }
 
 pub(crate) fn solve_reduced_system(
-    reduced: &kits::variational::ReducedSystem,
+    reduced: &fem_ir::ReducedSystem,
     case_versions: VersionChain,
     cfg: &SubcaseSolveConfig,
     sym_key: &SymbolicCacheKey,
@@ -1673,7 +1673,7 @@ pub(crate) fn solve_reduced_system(
     };
     let error = {
         let _ps = kernel::profiler::ProfileScope::enter("verify", "linear_backward_error");
-        kits::variational::linear_backward_error(&reduced.matrix, u_out, &reduced.rhs)?
+        fem_ir::linear_backward_error(&reduced.matrix, u_out, &reduced.rhs)?
     };
     kits::algebra::verify_linear_backward_error(error)?;
     Ok(match factor {
@@ -1981,7 +1981,7 @@ pub(crate) fn build_reduced_nodal_blocks(
     layout: &DofLayout,
     reduced_to_full: &[usize],
 ) -> Vec<Vec<usize>> {
-    use kits::variational::DofOwner;
+    use fem_ir::DofOwner;
     let mut node_trans: BTreeMap<NodeId, Vec<(u8, usize)>> = BTreeMap::new();
     let mut node_rot: BTreeMap<NodeId, Vec<(u8, usize)>> = BTreeMap::new();
     for (red_idx, &full_idx) in reduced_to_full.iter().enumerate() {
@@ -2289,7 +2289,7 @@ impl FreqResponsePoint {
     pub fn dof_complex(
         &self,
         layout: &DofLayout,
-        node: kits::variational::NodeId,
+        node: fem_ir::NodeId,
         dof: DofKind,
     ) -> Option<(f64, f64)> {
         let idx = layout.node_dof(node, dof)?;
@@ -2300,7 +2300,7 @@ impl FreqResponsePoint {
     pub fn dof_amp_phase_deg(
         &self,
         layout: &DofLayout,
-        node: kits::variational::NodeId,
+        node: fem_ir::NodeId,
         dof: DofKind,
     ) -> Option<(f64, f64)> {
         let (re, im) = self.dof_complex(layout, node, dof)?;
@@ -2477,7 +2477,7 @@ impl TransientStepPoint {
     pub fn dof_displacement(
         &self,
         layout: &DofLayout,
-        node: kits::variational::NodeId,
+        node: fem_ir::NodeId,
         dof: DofKind,
     ) -> Option<f64> {
         let idx = layout.node_dof(node, dof)?;
@@ -2511,7 +2511,7 @@ impl TransientSubcaseResult {
 
     pub fn dof_history(
         &self,
-        node: kits::variational::NodeId,
+        node: fem_ir::NodeId,
         dof: DofKind,
     ) -> Option<Vec<f64>> {
         let idx = self.dof_layout.node_dof(node, dof)?;
@@ -2564,7 +2564,7 @@ pub(crate) fn build_complex_nodal_fields(
     let mut max_node: Option<i64> = None;
 
     for i in 0..n_nodes {
-        let nid = kits::variational::NodeId(i);
+        let nid = fem_ir::NodeId(i);
         let mut sq = 0.0_f64;
         for (c, &dk) in dofs.iter().enumerate() {
             let (vr, vi) = layout
@@ -2653,20 +2653,22 @@ pub(crate) fn build_fem_assembler(
 #[allow(clippy::too_many_arguments)]
 fn reduce_eigen_pair(
     case: &CaseIR,
-    physical: &kits::variational::PhysicalSystem,
+    physical: &fem_ir::PhysicalSystem,
     cset: Option<&ConstraintSet>,
     secondary: &CscMatrix,
     enable_local_rotation: bool,
     enable_auto_spc: bool,
     auto_spc_tol: f64,
-) -> KernelResult<(kits::variational::ReducedSystem, CscMatrix, RecoveryStack)> {
+) -> KernelResult<(fem_ir::ReducedSystem, CscMatrix, RecoveryStack)> {
     let mut reduced_k = physical.into_initial_reduced();
     let mut reduced_b = secondary.clone();
     let mut stack = RecoveryStack::new();
 
     // 1. Local CD coordinate frame rotation (K' = T^T K T, B' = T^T B T)
     if enable_local_rotation && !case.mesh.node_frames.is_empty() {
-        let rot = LocalFrameRotationPass::from_mesh(&case.mesh, &physical.dof_layout)?;
+        let rot = LocalFrameRotationPass::try_new(
+            fem_ir::extract_local_frame_blocks(&case.mesh, &physical.dof_layout)?,
+        )?;
         if !rot.is_empty() {
             let rot_arc = Arc::new(rot);
             let (next_k, tok) = rot_arc.forward(reduced_k)?;
@@ -2691,7 +2693,9 @@ fn reduce_eigen_pair(
     if is_pure_spc {
         let prescribed_zero: Vec<(usize, f64)> = match cset {
             Some(cs) => {
-                let raw_spc = SpcEliminationPass::from_constraint_set(cs, &physical.dof_layout)?;
+                let raw_spc = SpcEliminationPass::try_new(
+                    fem_ir::extract_spc_prescribed(cs, &physical.dof_layout)?,
+                )?;
                 raw_spc.prescribed().iter().map(|&(d, _)| (d, 0.0)).collect()
             }
             None => Vec::new(),

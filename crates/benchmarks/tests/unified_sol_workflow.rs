@@ -18,7 +18,7 @@ use control::{
     SOL_101_WORKFLOW_JSON, SOL_103_WORKFLOW_JSON, SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON,
 };
 use deck::{import_deck_path, import_deck_str, DeckFormat, ImportOptions};
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, IndependentLoadCase, LoadSet, NodalLoad, NodeId, SolutionType,
 };
 
@@ -307,7 +307,7 @@ fn w10_for_each_subcase_reuses_solver_cache_factorization_across_multi_subcases(
         };
         lset.nodal_loads.push(NodalLoad {
             node: NodeId(3),
-            dof: kits::variational::DofKind::Tx,
+            dof: fem_ir::DofKind::Tx,
             value: 5.0 * scale,
         });
         case.load_sets.insert(sc_id, lset);

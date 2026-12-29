@@ -44,7 +44,7 @@ use kits::time::{
     run_step_chunk, ChunkConfig, ExplicitCentralDiffStepper, StopCondition, StopReason,
     TimeStepper,
 };
-use kits::variational::{RecoveryStack, SystemPass};
+use fem_ir::{RecoveryStack, SystemPass};
 use plugin_fem::{FemAssembler, FemAssemblyConfig};
 use plugin_materials::{CAbiConstitutiveAdapter, Elastic};
 use plugin_solvers::{FaerLltConfig, FaerLltSolver, SpcEliminationPass};
@@ -757,7 +757,7 @@ unsafe extern "C" fn c_abi_nan_plugin(args_ptr: *const ConstitutiveBatchAbiArgs)
 }
 
 fn solve_sol101_with_model(
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     model: Arc<dyn ConstitutiveModel>,
 ) -> Vec<f64> {
     let mut assembler = FemAssembler::new(FemAssemblyConfig {
@@ -774,7 +774,10 @@ fn solve_sol101_with_model(
         .expect("assemble physical system");
     let cset = case.constraint_sets.get(&1).expect("constraint set 1");
     let spc_pass = Arc::new(
-        SpcEliminationPass::from_constraint_set(cset, &physical.dof_layout).expect("spc pass"),
+        SpcEliminationPass::try_new(
+            fem_ir::extract_spc_prescribed(cset, &physical.dof_layout).expect("extract spc"),
+        )
+        .expect("spc pass"),
     );
 
     let (reduced, undo_tok) = spc_pass
@@ -794,7 +797,7 @@ fn solve_sol101_with_model(
     let mut u_red = vec![0.0; reduced.rhs.len()];
     num.solve(&reduced.rhs, &mut u_red).expect("solve");
 
-    let sol = kits::variational::SystemSolution {
+    let sol = fem_ir::SystemSolution {
         u: u_red,
         lambda_support: None,
         lambda_mpc: None,

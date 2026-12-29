@@ -718,7 +718,7 @@ mod tests {
     use super::*;
     use kernel::data_plane::CscMatrix;
     use kernel::pass::{NumericVersion, PatternVersion};
-    use kits::variational::system::linear_backward_error;
+    use kits::algebra::linear_backward_error;
 
     fn tridiag_general(n: usize, diag: f64, off: f64) -> CscMatrix {
         let mut triplets = Vec::with_capacity(3 * n);

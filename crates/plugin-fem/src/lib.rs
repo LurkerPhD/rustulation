@@ -277,10 +277,10 @@ mod tests {
         MaterialStateLayout, Stress,
     };
     use kits::diagnostics::DomainErrorCode;
-    use kits::variational::builtin::{
+    use fem_ir::builtin::{
         generate_distorted_quad4_patch_2x2, generate_hex8_grid, generate_quad4_grid,
     };
-    use kits::variational::{
+    use fem_ir::{
         AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintSet, ConstraintTerm,
         DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, IndependentLoadCase, LoadSet,
         LocalFrame, MaterialId, MaterialSpec, MeshIR, NodeId, PropertyId, PropertySpec,
@@ -681,7 +681,7 @@ statsub_id: None,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -1287,7 +1287,7 @@ statsub_id: None,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -1477,7 +1477,7 @@ statsub_id: None,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -1692,7 +1692,7 @@ statsub_id: None,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -2091,7 +2091,7 @@ coupled_mass: false,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -2210,7 +2210,7 @@ coupled_mass: false,
             scalar_points: Vec::new(),
             wtmass: 1.0,
             thermal_load_sets: BTreeMap::new(),
-sol_type: kits::variational::SolutionType::Static101,
+sol_type: fem_ir::SolutionType::Static101,
 eigen_methods: BTreeMap::new(),
 coupled_mass: false,
             frequency_tables: BTreeMap::new(),
@@ -2505,7 +2505,7 @@ coupled_mass: false,
 
     #[test]
     fn assemble_constraint_matrices_prunes_zero_inactive_spcs_and_rejects_nonzero() {
-        let mut lb = kits::variational::DofLayoutBuilder::new();
+        let mut lb = fem_ir::DofLayoutBuilder::new();
         lb.activate_node_dofs(NodeId(0), &[DofKind::Tx, DofKind::Ty, DofKind::Tz]);
         let layout = lb.build_serial();
 
@@ -2531,7 +2531,7 @@ coupled_mass: false,
 
     #[test]
     fn hex8_bubble_and_eas21_condensed_stiffness_recovery_and_rbm_nullspace() {
-        use kits::variational::Solid3DFormulation;
+        use fem_ir::Solid3DFormulation;
 
         let coords: [[f64; 3]; 8] = [
             [0.0, 0.0, 0.0],

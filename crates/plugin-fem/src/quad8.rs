@@ -2,7 +2,7 @@
 //! stiffness, internal/body forces, and curved quadratic boundary edge traction/pressure integration.
 //!
 //! Node and outward edge ordering follows canonical VTK `Quad8` order matching
-//! `kits::variational::mesh::CellType::Quad8`:
+//! `fem_ir::mesh::CellType::Quad8`:
 //! - Corners:   `0:(-1,-1), 1:(+1,-1), 2:(+1,+1), 3:(-1,+1)`
 //! - Mid-sides: `4:(0,-1), 5:(+1,0), 6:(0,+1), 7:(-1,0)`
 //! - Faces:     `[0,1,4], [1,2,5], [2,3,6], [3,0,7]` (`[corner0, corner1, midside]`)
@@ -10,7 +10,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::quad4::extract_in_plane_tangent_3x3;
 

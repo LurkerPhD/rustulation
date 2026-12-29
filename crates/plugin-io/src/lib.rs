@@ -338,9 +338,9 @@ mod tests {
     use kernel::session::{RetentionPolicy, SnapshotId};
     use kernel::telemetry::{DiagnosticError, Event, EventKind, EventSink};
     use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_GLOBAL, LOC_NODE};
-    use kits::variational::builtin::generate_quad4_grid;
-    use kits::variational::mesh::{CellType, ElemId, ElementBlock, ExternalIdMap, MeshIR, NodeId, PropertyId};
-    use kits::variational::solver::{ResultKey, ResultSink};
+    use fem_ir::builtin::generate_quad4_grid;
+    use fem_ir::mesh::{CellType, ElemId, ElementBlock, ExternalIdMap, MeshIR, NodeId, PropertyId};
+    use fem_ir::solver::{ResultKey, ResultSink};
     use quick_xml::events::Event as XmlEvent;
     use quick_xml::{Reader, XmlVersion};
 

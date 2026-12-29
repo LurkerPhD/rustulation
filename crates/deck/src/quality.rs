@@ -1,8 +1,8 @@
 //! Isoparametric positive-Jacobian mesh quality checker for all 7 supported `CellType`s.
 //!
-//! Operates directly on `kits::variational::MeshIR` with zero dependency on `plugin-fem`.
+//! Operates directly on `fem_ir::MeshIR` with zero dependency on `plugin-fem`.
 
-use kits::variational::{CaseIR, CellType, MeshIR, NodeId};
+use fem_ir::{CaseIR, CellType, MeshIR, NodeId};
 
 use crate::report::MeshQualitySummary;
 
@@ -657,9 +657,9 @@ fn pyramid5_jacobian(pts: &[[f64; 3]; 5], u: f64, v: f64, zeta: f64) -> f64 {
 /// for Tri6. Neither approximation is a surface-to-surface mortar method.
 pub(crate) fn contact_reference_areas(
     p: &[[f64; 3]],
-    section: &kits::variational::SectionSpec,
+    section: &fem_ir::SectionSpec,
 ) -> Option<Vec<f64>> {
-    use kits::variational::SectionSpec;
+    use fem_ir::SectionSpec;
     let g = (0.6_f64).sqrt();
     let points = [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)];
     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];

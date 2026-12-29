@@ -1,11 +1,11 @@
-//! Canonical VTK/CGNS node permutation tables between NASTRAN, Abaqus, and `kits::variational::CellType`.
+//! Canonical VTK/CGNS node permutation tables between NASTRAN, Abaqus, and `fem_ir::CellType`.
 //!
-//! Reference ordering is defined by `kits::variational::mesh::CellType::reference_node_coords()`:
+//! Reference ordering is defined by `fem_ir::mesh::CellType::reference_node_coords()`:
 //! - `Hex20` VTK: corners `[0..8]`, bottom midsides `[8..12]`, TOP midsides `[12..16]`, VERTICAL midsides `[16..20]`.
 //! - `CHEXA` (20-node NASTRAN): corners `[0..8]`, bottom midsides `[8..12]`, VERTICAL midsides `[12..16]`, TOP midsides `[16..20]`.
 //! - `C3D20` (20-node Abaqus): corners `[0..8]`, bottom midsides `[8..12]`, TOP midsides `[12..16]`, VERTICAL midsides `[16..20]`.
 
-use kits::variational::{CellType, NodeId};
+use fem_ir::{CellType, NodeId};
 
 const IDENTITY_2: [usize; 2] = [0, 1];
 const IDENTITY_3: [usize; 3] = [0, 1, 2];

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, CompositePly, ConstraintId,
     ConstraintRowKind, ConstraintSet, ConstraintTerm, DareaLoad, DloadCombo, DofKind,
     DynamicLoadType, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId,

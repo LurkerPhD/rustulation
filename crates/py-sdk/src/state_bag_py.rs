@@ -17,7 +17,7 @@ use kernel::plugin::{
     ExpectedDefiniteness, NeedsPivoting, PrecondRequirement, Symmetry, SystemProperties,
 };
 use kernel::session::CancellationToken;
-use kits::variational::ReducedSystem;
+use fem_ir::ReducedSystem;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 

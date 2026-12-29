@@ -22,13 +22,10 @@ use kernel::plugin::{
 use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult, Suggestion,
 };
-use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use kits::variational::case::{ConstraintRowKind, ConstraintSet};
-use kits::variational::dof::{ConstraintId, DofKind, DofLayout, DofLayoutBuilder, DofOwner};
-use kits::variational::mesh::MeshIR;
-use kits::variational::system::{
+use kits::algebra::{
     compute_penalty_multipliers, ReducedSystem, SystemPass, SystemSolution, UndoPayload, UndoToken,
 };
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_ALGEBRA as DOMAIN_VARIATIONAL};
 use serde::{Deserialize, Serialize};
 
 use crate::spc::CONSTRAINT_PASS_SLOT;
@@ -403,107 +400,6 @@ fn symmetric_eigen_small(a_in: &[[f64; 3]; 3], m: usize) -> ([f64; 3], [[f64; 3]
     (eigs, v)
 }
 
-fn build_constraint_blocks_from_set(
-    cset: &ConstraintSet,
-    layout: &DofLayout,
-) -> KernelResult<(Option<(CscMatrix, Vec<f64>)>, Option<(CscMatrix, Vec<f64>)>)> {
-    let n = layout.num_dofs();
-    let mut s_triplets = Vec::new();
-    let mut g_s = Vec::new();
-    let mut m_triplets = Vec::new();
-    let mut g_m = Vec::new();
-
-    for row in &cset.rows {
-        if !row.rhs.is_finite() {
-            return Err(domain_error(
-                DOMAIN_VARIATIONAL,
-                DomainErrorCode::NonFiniteValue,
-                format!("Non-finite RHS in constraint row {:?}", row.id),
-            ));
-        }
-        if row.terms.is_empty() {
-            return Err(domain_error(
-                DOMAIN_VARIATIONAL,
-                DomainErrorCode::SingularConstraint,
-                format!("Empty constraint row {:?}", row.id),
-            ));
-        }
-        if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
-            let term = row.terms[0];
-            if !term.coeff.is_finite() {
-                return Err(domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::NonFiniteValue,
-                    format!("Non-finite coefficient in constraint row {:?}", row.id),
-                ));
-            }
-            match layout.node_dof(term.node, term.dof) {
-                Some(dof_idx) => {
-                    let r_idx = g_s.len();
-                    s_triplets.push((r_idx, dof_idx, term.coeff));
-                    g_s.push(row.rhs);
-                }
-                None if row.rhs == 0.0 => continue,
-                None => {
-                    return Err(domain_error(
-                        DOMAIN_VARIATIONAL,
-                        DomainErrorCode::InvalidTopology,
-                        format!(
-                            "Constraint row {:?} references inactive DOF ({:?}, {:?}) with non-zero RHS {}",
-                            row.id, term.node, term.dof, row.rhs
-                        ),
-                    ));
-                }
-            }
-            continue;
-        }
-        let (triplets, g_vec) = match row.kind {
-            ConstraintRowKind::Support => (&mut s_triplets, &mut g_s),
-            ConstraintRowKind::InternalMpc => (&mut m_triplets, &mut g_m),
-        };
-        let r_idx = g_vec.len();
-        for term in &row.terms {
-            if !term.coeff.is_finite() {
-                return Err(domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::NonFiniteValue,
-                    format!("Non-finite coefficient in constraint row {:?}", row.id),
-                ));
-            }
-            let dof_idx = layout.node_dof(term.node, term.dof).ok_or_else(|| {
-                domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::InvalidTopology,
-                    format!(
-                        "Constraint row {:?} references inactive DOF ({:?}, {:?})",
-                        row.id, term.node, term.dof
-                    ),
-                )
-            })?;
-            triplets.push((r_idx, dof_idx, term.coeff));
-        }
-        g_vec.push(row.rhs);
-    }
-
-    let support = if g_s.is_empty() {
-        None
-    } else {
-        Some((
-            CscMatrix::from_triplets(g_s.len(), n, MatrixStorage::General, &s_triplets)?,
-            g_s,
-        ))
-    };
-    let mpc = if g_m.is_empty() {
-        None
-    } else {
-        Some((
-            CscMatrix::from_triplets(g_m.len(), n, MatrixStorage::General, &m_triplets)?,
-            g_m,
-        ))
-    };
-    Ok((support, mpc))
-}
-
 // ============================================================================
 // 1. ExpandSymmetryPass (`pass.expand_symmetry`)
 // ============================================================================
@@ -723,53 +619,6 @@ impl LocalFrameRotationPass {
                 r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1], r[2][2],
             ];
             blocks.push((dofs.to_vec(), flat));
-        }
-        Self::try_new(blocks)
-    }
-
-    /// Builds a `LocalFrameRotationPass` directly from `mesh.node_frames` (`CD` frames) and
-    /// `layout`, rotating BOTH active translational `(Tx, Ty, Tz)` (or 2D `(Tx, Ty)`) and
-    /// active rotational `(Rx, Ry, Rz)` DOF triplets with the node's `Q_cd` column-basis matrix.
-    pub fn from_mesh(mesh: &MeshIR, layout: &DofLayout) -> KernelResult<Self> {
-        let mut blocks = Vec::new();
-        for (&nid, &fid) in &mesh.node_frames {
-            let frame = mesh.frames.get(&fid).ok_or_else(|| {
-                domain_error(
-                    DOMAIN_VARIATIONAL,
-                    DomainErrorCode::InvalidTopology,
-                    format!("Missing LocalFrame {:?} for {:?}", fid, nid),
-                )
-            })?;
-            let basis = frame.basis_at(mesh.coord(nid));
-            let r3 = vec![
-                basis[0][0], basis[1][0], basis[2][0],
-                basis[0][1], basis[1][1], basis[2][1],
-                basis[0][2], basis[1][2], basis[2][2],
-            ];
-
-            let tx = layout.node_dof(nid, DofKind::Tx);
-            let ty = layout.node_dof(nid, DofKind::Ty);
-            let tz = layout.node_dof(nid, DofKind::Tz);
-            match (tx, ty, tz) {
-                (Some(dx), Some(dy), Some(dz)) => {
-                    blocks.push((vec![dx, dy, dz], r3.clone()));
-                }
-                (Some(dx), Some(dy), None) => {
-                    let r2 = vec![
-                        basis[0][0], basis[1][0],
-                        basis[0][1], basis[1][1],
-                    ];
-                    blocks.push((vec![dx, dy], r2));
-                }
-                _ => {}
-            }
-
-            let rx = layout.node_dof(nid, DofKind::Rx);
-            let ry = layout.node_dof(nid, DofKind::Ry);
-            let rz = layout.node_dof(nid, DofKind::Rz);
-            if let (Some(drx), Some(dry), Some(drz)) = (rx, ry, rz) {
-                blocks.push((vec![drx, dry, drz], r3));
-            }
         }
         Self::try_new(blocks)
     }
@@ -1675,16 +1524,6 @@ impl PenaltyConstraintPass {
         })
     }
 
-    pub fn from_constraint_set(
-        alpha: f64,
-        cond_warn_threshold: f64,
-        cset: &ConstraintSet,
-        layout: &DofLayout,
-    ) -> KernelResult<Self> {
-        let (support, mpc) = build_constraint_blocks_from_set(cset, layout)?;
-        Self::with_threshold(alpha, cond_warn_threshold, support, mpc)
-    }
-
     pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.event_sink = Some(sink);
         self
@@ -2001,27 +1840,6 @@ impl LagrangeConstraintPass {
             mpc,
             dependence_tol,
         })
-    }
-
-    pub fn from_constraint_set(cset: &ConstraintSet, layout: &DofLayout) -> KernelResult<Self> {
-        let (support, mpc) = build_constraint_blocks_from_set(cset, layout)?;
-        Self::try_new(support, mpc)
-    }
-
-    /// Builds an augmented heterogeneous `DofLayout` adding `DofOwner::Constraint(cid)` multiplier
-    /// DOFs alongside existing primal DOFs (§4.2).
-    pub fn augment_dof_layout(
-        base: &DofLayout,
-        constraint_ids: &[ConstraintId],
-    ) -> DofLayout {
-        let mut builder = DofLayoutBuilder::new();
-        for key in base.keys() {
-            builder.activate(key.owner, key.kind);
-        }
-        for &cid in constraint_ids {
-            builder.activate(DofOwner::Constraint(cid), DofKind::LagrangeMultiplier);
-        }
-        builder.build_serial()
     }
 
     pub fn descriptor(&self) -> PluginDescriptor {
@@ -2915,71 +2733,37 @@ impl SystemPass for VerifyMatrixPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kits::variational::mesh::{FrameId, FrameKind, LocalFrame, NodeId};
-    use std::collections::BTreeMap;
 
     #[test]
-    fn local_frame_rotation_from_mesh_rotates_trans_and_rot_dofs_and_round_trips() {
+    fn local_frame_rotation_3d_rotates_trans_and_rot_dofs_and_round_trips() {
         let s = std::f64::consts::FRAC_1_SQRT_2;
-        let frame = LocalFrame {
-            id: FrameId(1),
-            kind: FrameKind::Rectangular,
-            origin: [0.0; 3],
-            // 45 deg rotation in XZ plane: e1 = (s, 0, -s), e2 = (0, 1, 0), e3 = (s, 0, s)
-            axes: [[s, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, s]],
-        };
-        let mesh = MeshIR {
-            coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 1.0]],
-            frames: BTreeMap::from([(FrameId(1), frame)]),
-            node_frames: BTreeMap::from([(NodeId(1), FrameId(1))]),
-            ..Default::default()
-        };
-
-        let mut b = DofLayoutBuilder::new();
-        for kind in [DofKind::Tx, DofKind::Ty, DofKind::Tz] {
-            b.activate(DofOwner::Node(NodeId(0)), kind);
-        }
-        for kind in [
-            DofKind::Tx,
-            DofKind::Ty,
-            DofKind::Tz,
-            DofKind::Rx,
-            DofKind::Ry,
-            DofKind::Rz,
-        ] {
-            b.activate(DofOwner::Node(NodeId(1)), kind);
-        }
-        let layout = b.build_serial();
-
-        let pass = LocalFrameRotationPass::from_mesh(&mesh, &layout).unwrap();
+        // 45 deg rotation in XZ plane: e1 = (s, 0, -s), e2 = (0, 1, 0), e3 = (s, 0, s)
+        let q = [
+            [s, 0.0, s],
+            [0.0, 1.0, 0.0],
+            [-s, 0.0, s],
+        ];
+        // DOFs 0..3 unrotated; DOFs 3..6 and 6..9 rotated by Q.
+        let pass = LocalFrameRotationPass::from_3d_frames(&[
+            ([3, 4, 5], q),
+            ([6, 7, 8], q),
+        ])
+        .unwrap();
         assert!(!pass.is_empty());
 
-        // Pure local-z reaction force and local-x moment at node 1.
-        let mut r_loc = vec![0.0; layout.num_dofs()];
-        r_loc[layout.node_dof(NodeId(0), DofKind::Tx).unwrap()] = -10.0;
-        r_loc[layout.node_dof(NodeId(1), DofKind::Tz).unwrap()] = 10.0;
-        r_loc[layout.node_dof(NodeId(1), DofKind::Rx).unwrap()] = 4.0;
+        let mut r_loc = vec![0.0; 9];
+        r_loc[0] = -10.0;
+        r_loc[5] = 10.0;
+        r_loc[6] = 4.0;
 
         let r_glob = pass.local_to_global(&r_loc).unwrap();
-        // Node 0 unchanged (CD=0).
-        assert!((r_glob[layout.node_dof(NodeId(0), DofKind::Tx).unwrap()] + 10.0).abs() < 1e-15);
-        // Node 1 force: 10 * e3 = (10*s, 0, 10*s).
-        assert!(
-            (r_glob[layout.node_dof(NodeId(1), DofKind::Tx).unwrap()] - 10.0 * s).abs() < 1e-14
-        );
-        assert!(r_glob[layout.node_dof(NodeId(1), DofKind::Ty).unwrap()].abs() < 1e-15);
-        assert!(
-            (r_glob[layout.node_dof(NodeId(1), DofKind::Tz).unwrap()] - 10.0 * s).abs() < 1e-14
-        );
-        // Node 1 moment: 4 * e1 = (4*s, 0, -4*s).
-        assert!(
-            (r_glob[layout.node_dof(NodeId(1), DofKind::Rx).unwrap()] - 4.0 * s).abs() < 1e-14
-        );
-        assert!(
-            (r_glob[layout.node_dof(NodeId(1), DofKind::Rz).unwrap()] + 4.0 * s).abs() < 1e-14
-        );
+        assert!((r_glob[0] + 10.0).abs() < 1e-15);
+        assert!((r_glob[3] - 10.0 * s).abs() < 1e-14);
+        assert!(r_glob[4].abs() < 1e-15);
+        assert!((r_glob[5] - 10.0 * s).abs() < 1e-14);
+        assert!((r_glob[6] - 4.0 * s).abs() < 1e-14);
+        assert!((r_glob[8] + 4.0 * s).abs() < 1e-14);
 
-        // Round-trip global -> local restores exact r_loc.
         let r_back = pass.global_to_local(&r_glob).unwrap();
         for (a, b) in r_loc.iter().zip(r_back.iter()) {
             assert!((a - b).abs() < 1e-14);

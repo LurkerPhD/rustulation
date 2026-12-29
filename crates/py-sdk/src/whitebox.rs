@@ -14,8 +14,8 @@ use kits::continuum::{
     EngineeringStrain, MaterialStateLayout, Stress,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
-use kits::variational::solver::{IdentityPreconditioner, Preconditioner};
-use kits::variational::{
+use fem_ir::solver::{IdentityPreconditioner, Preconditioner};
+use fem_ir::{
     compute_equilibrium_metrics, compute_support_reactions, linear_backward_error,
     AnalysisSequence, CaseIR, ConstraintRowKind, ConstraintSet, DofKind, DofLayout,
     EquilibriumMetrics, IndependentLoadCase, NodeId, PhysicalSystem, PropertyId, ReducedSystem,
@@ -600,7 +600,9 @@ pub(crate) fn assemble_linear_system_from_case(
     }
 
     let rot_pass = if !case.mesh.node_frames.is_empty() {
-        let pass = LocalFrameRotationPass::from_mesh(&case.mesh, &physical.dof_layout)?;
+        let pass = LocalFrameRotationPass::try_new(
+            fem_ir::extract_local_frame_blocks(&case.mesh, &physical.dof_layout)?,
+        )?;
         if !pass.is_empty() {
             Some(Arc::new(pass))
         } else {
@@ -1014,9 +1016,9 @@ impl PyRecoveryStack {
                     let (pass, next, tok) = py
                         .detach(move || -> KernelResult<(Arc<dyn SystemPass>, ReducedSystem, UndoToken)> {
                             let p = match &cset {
-                                Some(cs) => {
-                                    Arc::new(SpcEliminationPass::from_constraint_set(cs, &layout)?)
-                                }
+                                Some(cs) => Arc::new(SpcEliminationPass::try_new(
+                                    fem_ir::extract_spc_prescribed(cs, &layout)?,
+                                )?),
                                 None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
                             };
                             let (next, tok) = p.forward(reduced_in)?;

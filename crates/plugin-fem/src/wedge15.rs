@@ -2,7 +2,7 @@
 //! kinematics, 21-point Gauss quadrature (7-pt degree-5 Dunavant triangle × 3-pt Gauss-Legendre),
 //! stiffness, and internal/body force integration.
 //!
-//! Canonical VTK `Wedge15` node ordering (`kits::variational::mesh::CellType::Wedge15`):
+//! Canonical VTK `Wedge15` node ordering (`fem_ir::mesh::CellType::Wedge15`):
 //! - Bottom corners (`zeta = -1`):    `0:(0,0,-1), 1:(1,0,-1), 2:(0,1,-1)`
 //! - Top corners (`zeta = +1`):       `3:(0,0,+1), 4:(1,0,+1), 5:(0,1,+1)`
 //! - Bottom midsides (`zeta = -1`):   `6:(0-1), 7:(1-2), 8:(2-0)`
@@ -12,7 +12,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::tet4::{invert_3x3_jacobian, is_tangent_6x6_symmetric};
 

@@ -22,7 +22,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{ElemId, LineDistributedLoad, LineLoadScale, LineLoadType};
+use fem_ir::{ElemId, LineDistributedLoad, LineLoadScale, LineLoadType};
 
 const DEGENERATE_LEN_TOL: f64 = 1e-15;
 

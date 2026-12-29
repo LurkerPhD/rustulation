@@ -21,7 +21,7 @@ use kernel::pass::VersionChain;
 use kernel::session::{Budget, CancellationToken, SnapshotId};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain};
 use kits::diagnostics::LocationKind;
-use kits::variational::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
+use fem_ir::{AnalysisSequence, PropertyId, ResultKey, ResultSink};
 use plugin_fem::{smooth_nodal_stresses, FemAssembler, FemAssemblyConfig, SmoothingConfig, SmoothingMethod};
 use plugin_io::{InteractionRecord, VtuPvdConfig, VtuPvdSink, LOC_NODE_SMOOTHED};
 use plugin_materials::constitutive_model_from_spec;
@@ -1316,7 +1316,7 @@ impl PySession {
         let mut custom_map = std::collections::BTreeMap::new();
         if let Some(map) = custom_materials {
             for (mat_id, mat_ref) in map {
-                custom_map.insert(kits::variational::MaterialId(mat_id), mat_ref.model_arc());
+                custom_map.insert(fem_ir::MaterialId(mat_id), mat_ref.model_arc());
             }
         }
         PySol106Stepper::create_with_custom_materials(
@@ -1376,7 +1376,7 @@ impl PySession {
         }
         let mut map = std::collections::BTreeMap::new();
         for (idx, t) in temperatures.into_iter().enumerate() {
-            map.insert(kits::variational::NodeId(idx), t);
+            map.insert(fem_ir::NodeId(idx), t);
         }
         let snap = self
             .inner
@@ -2348,7 +2348,7 @@ fn interaction_record_to_json(rec: &InteractionRecord) -> serde_json::Value {
     })
 }
 
-fn all_subcase_ids(case: &kits::variational::CaseIR) -> Vec<u32> {
+fn all_subcase_ids(case: &fem_ir::CaseIR) -> Vec<u32> {
     match &case.analysis {
         AnalysisSequence::IndependentCases(lcs) => lcs.iter().map(|c| c.id).collect(),
         AnalysisSequence::SequentialSteps(steps) => steps.iter().map(|s| s.id).collect(),
@@ -2461,7 +2461,7 @@ fn parse_storage_arg(storage: &str) -> PyResult<MatrixStorage> {
     }
 }
 
-fn resolve_subcase_cset_id(case: &kits::variational::CaseIR, subcase_id: Option<u32>) -> Option<u32> {
+fn resolve_subcase_cset_id(case: &fem_ir::CaseIR, subcase_id: Option<u32>) -> Option<u32> {
     match &case.analysis {
         AnalysisSequence::IndependentCases(cases) => match subcase_id {
             Some(id) => cases.iter().find(|c| c.id == id).and_then(|c| c.constraint_set_id),
@@ -2475,7 +2475,7 @@ fn resolve_subcase_cset_id(case: &kits::variational::CaseIR, subcase_id: Option<
 }
 
 fn resolve_subcase_thermal_ids(
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     subcase_id: Option<u32>,
 ) -> (Option<u32>, Option<u32>) {
     match &case.analysis {

@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use kernel::data_plane::{DType, DeviceKind, FieldBuffer};
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_GAUSS_POINT, LOC_GLOBAL, LOC_NODE};
-use kits::variational::mesh::{CellType, ElemId, MeshIR, NodeId, PropertyId};
-use kits::variational::solver::{ResultKey, ResultSink};
+use fem_ir::mesh::{CellType, ElemId, MeshIR, NodeId, PropertyId};
+use fem_ir::solver::{ResultKey, ResultSink};
 
 use crate::error::{fs_err, invalid_field_err, sanitize_filename_component};
 use crate::vtu::{infer_tuples_and_components, DatasetKey, LOC_NODE_SMOOTHED};

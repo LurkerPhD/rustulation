@@ -7,7 +7,7 @@ use deck::{
     ExportOptions, ImportOptions, LossyDowngradeConfirmation, NastranExporter, NastranFieldFormat,
     NastranImporter,
 };
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CellType, ConstraintRowKind, DofKind, FrameId, FrameKind, NodeId,
     SectionSpec, StepInheritance,
 };
@@ -1247,7 +1247,7 @@ ENDDATA
     assert!(rep_bend.can_solve());
     assert!(rep_bend.lossless);
     assert_eq!(rep_bend.unsupported_physics_count, 0);
-    use kits::variational::MaterialId;
+    use fem_ir::MaterialId;
     assert_eq!(
         case_bend.properties.values().next().unwrap().section,
         SectionSpec::Shell {
@@ -2084,10 +2084,10 @@ ENDDATA
         .import_str(bdf_ok, &ImportOptions::default())
         .expect("unused/1D single-constant MAT1 must parse without PARSE_ERROR");
     assert!(rep.can_solve());
-    let m2 = &case.materials[&kits::variational::MaterialId(2)];
+    let m2 = &case.materials[&fem_ir::MaterialId(2)];
     assert!(approx_eq(m2.params["E"], 30.0e6, 1.0));
     assert!(!m2.params.contains_key("nu"), "must NOT fabricate nu for E-only MAT1");
-    let m3 = &case.materials[&kits::variational::MaterialId(3)];
+    let m3 = &case.materials[&fem_ir::MaterialId(3)];
     assert!(approx_eq(m3.params["G"], 12.0e6, 1.0));
     assert!(!m3.params.contains_key("nu"), "must NOT fabricate nu for G-only MAT1");
 
@@ -2204,7 +2204,7 @@ ENDDATA
 
 #[test]
 fn nastran_psolid_formulation_selection_and_abaqus_c3d8i_roundtrip() {
-    use kits::variational::Solid3DFormulation;
+    use fem_ir::Solid3DFormulation;
 
     let make_bdf = |psolid_line: &str| {
         format!(
@@ -2293,7 +2293,7 @@ ENDDATA
 
 #[test]
 fn nastran_cquadr_ctriar_resvec_no_lines_mdlprm_and_non_utf8_comments() {
-    use kits::variational::SectionSpec;
+    use fem_ir::SectionSpec;
 
     // 1. CQUADR + CTRIAR + RESVEC=NO + LINES + MDLPRM,HDF5,1 + multi-line SET continuation,
     // even when PARAM,K6ROT,0.0 is set (CQUADR/CTRIAR must preserve active drilling stiffness).

@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_CRATES = {
     "kernel",
     "kits",
+    "fem-ir",
     "deck",
     "plugin-fem",
     "plugin-materials",
@@ -39,15 +40,17 @@ WORKSPACE_CRATES = {
 ALLOWED_WS_DEPS: dict[str, set[str]] = {
     "kernel": set(),
     "kits": {"kernel"},
-    "deck": {"kernel", "kits"},
-    "plugin-fem": {"kernel", "kits"},
-    "plugin-materials": {"kernel", "kits"},
     "plugin-solvers": {"kernel", "kits"},
-    "plugin-io": {"kernel", "kits"},
+    "plugin-materials": {"kernel", "kits"},
+    "fem-ir": {"kernel", "kits"},
+    "deck": {"kernel", "kits", "fem-ir"},
+    "plugin-fem": {"kernel", "kits", "fem-ir"},
+    "plugin-io": {"kernel", "kits", "fem-ir"},
     "plugin-tui": {"kernel"},
     "control": {
         "kernel",
         "kits",
+        "fem-ir",
         "deck",
         "plugin-fem",
         "plugin-materials",
@@ -56,7 +59,7 @@ ALLOWED_WS_DEPS: dict[str, set[str]] = {
     },
     "plugin-fvm": {"kernel", "kits", "plugin-solvers"},
     "plugin-mpm": {"kernel", "kits", "plugin-materials"},
-    "mcp": {"kernel", "kits", "deck", "control"},
+    "mcp": {"kernel", "kits", "fem-ir", "deck", "control"},
 }
 
 FORBIDDEN_KERNEL_TERMS = (
@@ -140,6 +143,16 @@ def check_rust_firewall() -> list[str]:
         for sym in FORBIDDEN_MCP_SYMBOLS:
             if sym in text:
                 errors.append(f"[mcp-firewall] Forbidden plugin symbol '{sym}' in {rs_file.relative_to(REPO_ROOT)}")
+
+    # L2 math (`kits`, `plugin-solvers`), L3 physics (`plugin-materials`), and non-FEM L4 plugins
+    # (`plugin-fvm`, `plugin-mpm`) MUST NEVER reference `fem_ir`!
+    for crate in ("kits", "plugin-solvers", "plugin-materials", "plugin-fvm", "plugin-mpm"):
+        for rs_file in sorted((REPO_ROOT / "crates" / crate / "src").rglob("*.rs")):
+            text = rs_file.read_text(encoding="utf-8")
+            if "fem_ir::" in text or "use fem_ir" in text:
+                errors.append(
+                    f"[layer-purity] Non-FEM crate `{crate}` references `fem_ir` in {rs_file.relative_to(REPO_ROOT)}"
+                )
 
     # Upper-layer NASTRAN SOL sequence numbers (sol101/sol106/...) belong in Python orchestration,
     # never as Rust engine module filenames under `crates/*/src/`.
@@ -258,7 +271,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("OK: Rust workspace firewall (12 crates) + Python SDK acyclic DAG verified.")
+    print("OK: Rust workspace firewall (13 crates) + Python SDK acyclic DAG verified.")
     return 0
 
 

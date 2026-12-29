@@ -4,7 +4,7 @@
 use super::{jacobian_2d, quad8_shape, shell_geom_error, Quad8ShellGeometry, DEGENERATE_SHELL_TOL};
 use crate::quad4::GAUSS_1D_2PT as G;
 use kernel::telemetry::KernelResult;
-use kits::variational::Quad8Formulation;
+use fem_ir::Quad8Formulation;
 
 type Layer = [[f64; 16]; 3];
 type Shear = [[f64; 24]; 2];

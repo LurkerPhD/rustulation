@@ -15,12 +15,12 @@ use std::path::Path;
 
 use control::ControlSession;
 use deck::{DeckError, DeckImporter, ImportOptions, NastranImporter};
-use kits::variational::{DofKind, NodeId};
+use fem_ir::{DofKind, NodeId};
 
 fn solve_bdf_checked(
     bdf: &str,
     check_strict_eq: bool,
-) -> (control::solver_runner::SubcaseResult, kits::variational::CaseIR) {
+) -> (control::solver_runner::SubcaseResult, fem_ir::CaseIR) {
     let (case, report) = NastranImporter
         .import_str(bdf, &ImportOptions::default())
         .expect("BDF import must succeed");
@@ -39,7 +39,7 @@ fn solve_bdf_checked(
     (sc, case)
 }
 
-fn solve_bdf_path(path: &Path) -> (control::solver_runner::Sol101RunResult, kits::variational::CaseIR) {
+fn solve_bdf_path(path: &Path) -> (control::solver_runner::Sol101RunResult, fem_ir::CaseIR) {
     let (case, report) = NastranImporter
         .import_path(path, &ImportOptions::default())
         .unwrap_or_else(|e| panic!("import failed for {}: {e}", path.display()));
@@ -80,7 +80,7 @@ fn node_dofs_6_global(sc: &control::solver_runner::SubcaseResult, ext_gid: i64) 
 
 /// Returns nodal displacements in the node's NASTRAN `CD` output coordinate frame (matching `.f06`).
 fn node_dofs_6_local_cd(
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     sc: &control::solver_runner::SubcaseResult,
     ext_gid: i64,
 ) -> [f64; 6] {

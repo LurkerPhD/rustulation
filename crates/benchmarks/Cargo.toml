@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 kernel = { workspace = true }
 kits = { workspace = true }
+fem-ir = { workspace = true }
 deck = { workspace = true }
 plugin-fem = { workspace = true }
 plugin-materials = { workspace = true }

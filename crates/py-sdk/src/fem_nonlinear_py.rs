@@ -11,7 +11,7 @@ use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag};
 use kernel::session::CancellationToken;
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::continuum::ConstitutiveModel;
-use kits::variational::{CaseIR, MaterialId};
+use fem_ir::{CaseIR, MaterialId};
 use plugin_fem::FemMaterialState;
 use plugin_solvers::nonlinear::NonlinearAnchor;
 use plugin_solvers::{
@@ -455,7 +455,7 @@ impl PySol106Stepper {
         let (storage, _solver_check) =
             build_sol106_linear_solver(solver, deterministic, eff_threads)?;
         let newton_config = build_newton_config(method, rel_tol, abs_tol, max_iters, line_search)?;
-        if case.contact_pairs.iter().any(|pair| pair.formulation == kits::variational::ContactFormulation::AugmentedLagrange) {
+        if case.contact_pairs.iter().any(|pair| pair.formulation == fem_ir::ContactFormulation::AugmentedLagrange) {
             return Err(PyValueError::new_err("Augmented contact requires solve_sol106 with the outer multiplier loop"));
         }
         let evaluator = FemNonlinearEvaluator::build_with_custom_materials(
@@ -832,7 +832,7 @@ impl PySol106Stepper {
             PyValueError::new_err("No active increment to commit")
         })?;
         let target_lambda = state.load_factor;
-        let (u_conv, trial, _) = state.take_converged_trial().ok_or_else(|| {
+        let (u_conv, trial) = state.take_converged_trial().ok_or_else(|| {
             PyValueError::new_err("Active increment has not converged; cannot commit trial state")
         })?;
         py.detach(|| -> KernelResult<()> {

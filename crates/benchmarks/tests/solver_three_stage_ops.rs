@@ -31,7 +31,7 @@ use kernel::plugin::{
 };
 use kernel::session::{Budget, CancellationToken};
 use kernel::telemetry::ErrorCode;
-use kits::variational::{AnalysisSequence, ReducedSystem};
+use fem_ir::{AnalysisSequence, ReducedSystem};
 
 fn make_tridiag_reduced(
     n: usize,

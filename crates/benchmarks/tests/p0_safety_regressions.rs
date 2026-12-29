@@ -20,8 +20,8 @@ use kernel::pass::VersionChain;
 use kernel::plugin::ExpectedDefiniteness;
 use kernel::telemetry::ErrorCode;
 use kits::continuum::ConstitutiveModel;
-use kits::variational::builtin::generate_quad4_grid;
-use kits::variational::{
+use fem_ir::builtin::generate_quad4_grid;
+use fem_ir::{
     AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind, ConstraintSet, ConstraintTerm,
     DofKind, EquilibriumMetrics, IndependentLoadCase, LinearConstraintRow, LoadSet, MaterialId,
     MaterialSpec, NodalLoad, NodeId, PropertyId, PropertySpec, SectionSpec, SystemPass,
@@ -259,7 +259,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -509,7 +509,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),

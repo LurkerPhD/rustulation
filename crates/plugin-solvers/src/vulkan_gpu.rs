@@ -2164,7 +2164,7 @@ impl VulkanPcgSolver {
         }
         drop(st);
 
-        let berr = kits::variational::linear_backward_error(matrix, u_out, rhs)?;
+        let berr = kits::algebra::linear_backward_error(matrix, u_out, rhs)?;
         _prof.set_counter("iterations", iters as f64);
         _prof.set_counter("upload_ms", upload_ms);
         _prof.set_counter("solve_ms", solve_ms);

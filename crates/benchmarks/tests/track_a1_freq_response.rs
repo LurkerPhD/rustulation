@@ -21,7 +21,7 @@ use control::{
     Sol111Config, WorkflowSpec, WorkflowValidator, SOL_108_WORKFLOW_JSON, SOL_111_WORKFLOW_JSON,
 };
 use deck::{import_deck_str, DeckFormat, ImportOptions};
-use kits::variational::{DofKind, NodeId, SolutionType};
+use fem_ir::{DofKind, NodeId, SolutionType};
 
 // ============================================================================
 // 1. SDOF Analytical Complex Amplitude & Phase Verification (< 1e-12)

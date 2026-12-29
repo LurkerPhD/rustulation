@@ -21,7 +21,7 @@ pub use kits::continuum::{
     strain_transform_3d_local_to_global,
 };
 use kits::diagnostics::{domain_error, DomainErrorCode};
-use kits::variational::MaterialSpec;
+use kits::continuum::MaterialSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -776,7 +776,7 @@ pub fn anisotropic3d_plugin_descriptor() -> PluginDescriptor {
 mod tests {
     use super::*;
     use kits::continuum::EngineeringStrain;
-    use kits::variational::MaterialId;
+    use kits::continuum::MaterialId;
 
     #[test]
     fn mat8_plane_stress_compliance_inverse_and_transverse_shear_defaults() {

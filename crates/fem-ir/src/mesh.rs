@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub usize);
@@ -17,8 +17,7 @@ pub struct ElemId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PropertyId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct MaterialId(pub u32);
+pub use kits::continuum::MaterialId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FrameId(pub u32);

@@ -12,8 +12,8 @@ use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::algebra::LinearSolver;
 use kits::continuum::ConstitutiveModel;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
-use kits::variational::builtin::generate_quad4_grid;
-use kits::variational::{
+use fem_ir::builtin::generate_quad4_grid;
+use fem_ir::{
     compute_equilibrium_metrics, AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind,
     ConstraintSet, ContactFormulation, DofKind, DofLayout, ElemId, EquilibriumMetrics,
     IndependentLoadCase, LoadSet, MaterialId, MaterialSpec, NodeId, PhysicalSystem, PropertyId,
@@ -229,7 +229,7 @@ pub fn build_builtin_drucker_prager_case(
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::NonlinearStatic106,
+        sol_type: fem_ir::SolutionType::NonlinearStatic106,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -410,7 +410,9 @@ impl FemNonlinearEvaluator {
             constraint_set_id,
             VersionChain::new(),
         )?;
-        let rotation = LocalFrameRotationPass::from_mesh(&case.mesh, &base_physical.dof_layout)?;
+        let rotation = LocalFrameRotationPass::try_new(
+            fem_ir::extract_local_frame_blocks(&case.mesh, &base_physical.dof_layout)?,
+        )?;
         let n_full = base_physical.dof_layout.num_dofs();
         let mut support_dof_mask = vec![false; n_full];
         let mut prescribed_map: BTreeMap<usize, f64> = BTreeMap::new();
@@ -862,7 +864,6 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
             f_int: f_int_free,
             f_ext: f_ext_free,
             residual,
-            physical_system: None,
             trial: FemTrialHandle {
                 trial_state,
             },
@@ -1465,7 +1466,7 @@ fn analysis_path(case: &CaseIR, selected: Option<u32>) -> KernelResult<Vec<u32>>
 fn resolve_active_nlparm(
     case: &CaseIR,
     subcase_id: Option<u32>,
-) -> Option<&kits::variational::NlparmSpec> {
+) -> Option<&fem_ir::NlparmSpec> {
     if let AnalysisSequence::IndependentCases(cases) = &case.analysis {
         let lc = match subcase_id {
             Some(id) => cases.iter().find(|c| c.id == id),

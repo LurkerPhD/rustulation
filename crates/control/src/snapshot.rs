@@ -17,7 +17,7 @@ use kernel::session::{
 use kernel::telemetry::{
     DiagnosticError, ErrorCode, ErrorDomain, Event, EventKind, EventSink, KernelResult,
 };
-use kits::variational::CaseIR;
+use fem_ir::CaseIR;
 use plugin_io::{
     CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore, MemoryProbeSink,
     SqliteSessionStore,
@@ -1357,7 +1357,7 @@ impl ControlSession {
     pub fn apply_nodal_temperatures(
         &mut self,
         thermal_set_id: u32,
-        nodal_temps: BTreeMap<kits::variational::NodeId, f64>,
+        nodal_temps: BTreeMap<fem_ir::NodeId, f64>,
         default_temp: Option<f64>,
         bind_subcases: bool,
         message: impl Into<String>,
@@ -1374,7 +1374,7 @@ impl ControlSession {
         let mut next_case = base_case.clone();
         next_case.thermal_load_sets.insert(
             thermal_set_id,
-            kits::variational::ThermalLoadSet {
+            fem_ir::ThermalLoadSet {
                 id: thermal_set_id,
                 name: format!("coupled_temp_{thermal_set_id}"),
                 default_temp,
@@ -1383,7 +1383,7 @@ impl ControlSession {
             },
         );
         if bind_subcases {
-            if let kits::variational::AnalysisSequence::IndependentCases(ref mut cases) =
+            if let fem_ir::AnalysisSequence::IndependentCases(ref mut cases) =
                 next_case.analysis
             {
                 for lc in cases.iter_mut() {
@@ -1610,7 +1610,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::NormalModes103,
+            fem_ir::SolutionType::NormalModes103,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1644,7 +1644,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::LinearBuckling105,
+            fem_ir::SolutionType::LinearBuckling105,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1691,7 +1691,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::NonlinearStatic106,
+            fem_ir::SolutionType::NonlinearStatic106,
             None,
         );
         let mut state_bag = StateBag::new();
@@ -1725,7 +1725,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::DirectFreqResponse108,
+            fem_ir::SolutionType::DirectFreqResponse108,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1759,7 +1759,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::ModalFreqResponse111,
+            fem_ir::SolutionType::ModalFreqResponse111,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1793,7 +1793,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::DirectTransient109,
+            fem_ir::SolutionType::DirectTransient109,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1827,7 +1827,7 @@ impl ControlSession {
         let cur_id = self.tree.current_id();
         self.tree.ensure_resident(cur_id)?;
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::ModalTransient112,
+            fem_ir::SolutionType::ModalTransient112,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();
@@ -1884,10 +1884,10 @@ impl ControlSession {
         let attempted_subcases: Vec<u32> = match subcase_ids {
             Some(ids) => ids.to_vec(),
             None => match &case.analysis {
-                kits::variational::AnalysisSequence::IndependentCases(lcs) => {
+                fem_ir::AnalysisSequence::IndependentCases(lcs) => {
                     lcs.iter().map(|c| c.id).collect()
                 }
-                kits::variational::AnalysisSequence::SequentialSteps(st) => {
+                fem_ir::AnalysisSequence::SequentialSteps(st) => {
                     st.iter().map(|s| s.id).collect()
                 }
             },
@@ -1919,7 +1919,7 @@ impl ControlSession {
         }
 
         let spec = builtin_sol_workflow_with_subcases(
-            kits::variational::SolutionType::Static101,
+            fem_ir::SolutionType::Static101,
             subcase_ids.map(|s| s.to_vec()),
         );
         let mut state_bag = StateBag::new();

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kernel::telemetry::KernelResult;
-use kits::variational::{
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, DofKind, ElemId, MaterialId, MeshIR, NodeId, PropertyId,
     SectionSpec,
 };

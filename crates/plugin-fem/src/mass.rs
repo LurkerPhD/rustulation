@@ -13,7 +13,7 @@
 use kernel::data_plane::{CscMatrix, MatrixStorage};
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
-use kits::variational::{
+use fem_ir::{
     CaseIR, CellType, DofKind, DofLayout, ElemId, NodeId, PointMassElement, PropertySpec,
     ScalarMassElement, SectionSpec,
 };
@@ -705,7 +705,7 @@ fn coords_3d<const N: usize>(case: &CaseIR, nodes: &[NodeId]) -> [[f64; 3]; N] {
     out
 }
 
-fn resolve_beam_material_opt(case: &CaseIR, mat_id: kits::variational::MaterialId) -> Option<BeamMaterial> {
+fn resolve_beam_material_opt(case: &CaseIR, mat_id: fem_ir::MaterialId) -> Option<BeamMaterial> {
     let spec = case.materials.get(&mat_id)?;
     let e = spec.params.get("E").copied()?;
     let g = if let Some(&gv) = spec.params.get("G") {

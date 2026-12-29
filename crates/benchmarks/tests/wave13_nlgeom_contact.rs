@@ -29,8 +29,8 @@ use deck::{import_deck_path, import_deck_str, DeckFormat, ImportOptions};
 use kernel::data_plane::MatrixStorage;
 use kernel::session::CancellationToken;
 use kits::continuum::FiniteStrainConstitutiveModel;
-use kits::variational::builtin::{generate_hex8_grid, generate_quad4_grid};
-use kits::variational::{
+use fem_ir::builtin::{generate_hex8_grid, generate_quad4_grid};
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, ContactFormulation,
     ContactPairSpec, ContactSurfaceSpec, DofKind, ElemId, ElementBlock, ExternalIdMap,
     IndependentLoadCase, LoadSet, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId, PropertyId,

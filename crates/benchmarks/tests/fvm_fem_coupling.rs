@@ -22,7 +22,7 @@ use control::{
     WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use kernel::session::Budget;
-use kits::variational::AnalysisSequence;
+use fem_ir::AnalysisSequence;
 use plugin_fvm::{
     register_fvm_operators, BoundaryCondition, FvMesh, FvmCaseArtifact, FvmLinearSolverChoice,
     ScalarTransportSpec, OP_FVM_SOLVE_SCALAR_TRANSPORT, SLOT_FVM_CASE,

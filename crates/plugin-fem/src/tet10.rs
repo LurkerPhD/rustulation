@@ -2,7 +2,7 @@
 //! stiffness, internal/body forces, and curved 6-node `Tri6` face traction/pressure integration.
 //!
 //! Node and outward face ordering strictly follows canonical VTK `Tet10` order matching
-//! `kits::variational::mesh::CellType::Tet10`:
+//! `fem_ir::mesh::CellType::Tet10`:
 //! - Corners:   `0:(0,0,0), 1:(1,0,0), 2:(0,1,0), 3:(0,0,1)`
 //! - Mid-edges: `4:(0-1), 5:(1-2), 6:(2-0), 7:(0-3), 8:(1-3), 9:(2-3)`
 //! - Faces (`Tri6` `[v0, v1, v2, m01, m12, m20]`):
@@ -11,7 +11,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::tet4::{invert_3x3_jacobian, is_tangent_6x6_symmetric};
 

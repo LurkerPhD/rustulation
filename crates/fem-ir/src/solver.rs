@@ -5,7 +5,7 @@ use kernel::data_plane::{FieldBuffer, LocationTag};
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
-pub use crate::algebra::*;
+pub use kits::algebra::*;
 
 /// Unified result export address `(branch_id, subcase_id, step_id, location)` per §5.2.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

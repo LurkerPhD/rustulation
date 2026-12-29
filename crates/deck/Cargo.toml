@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 kernel = { workspace = true }
 kits = { workspace = true }
+fem-ir = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

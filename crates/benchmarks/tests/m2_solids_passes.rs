@@ -15,9 +15,9 @@ use kernel::plugin::PluginRegistry;
 use kernel::telemetry::{ErrorCode, MemoryEventSink};
 use kits::continuum::{ConstitutiveModel, Stress};
 use kits::diagnostics::DomainErrorCode;
-use kits::variational::builtin::generate_hex8_grid;
-use kits::variational::solver::{LinearSolver, Preconditioner};
-use kits::variational::{
+use fem_ir::builtin::generate_hex8_grid;
+use fem_ir::solver::{LinearSolver, Preconditioner};
+use fem_ir::{
     compute_equilibrium_metrics, compute_support_reactions, linear_backward_error,
     AnalysisSequence, BodyForce, CaseIR, CellType, ConstraintId, ConstraintSet, ConstraintTerm,
     DofKind, DofLayout, DofLayoutBuilder, ElemId, ElementBlock, ExternalIdMap, FrameId, GroupId,
@@ -118,7 +118,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -798,8 +798,8 @@ fn m2_gate2_combined_bidirectional_passes_and_physical_recovery() {
     let cset_local = builder_local.build();
 
     let p_rot = Arc::new(LocalFrameRotationPass::from_3d_frames(&rot_specs).unwrap());
-    let p_elim =
-        Arc::new(EliminationConstraintPass::from_constraint_set(&cset_local, &phys.dof_layout).unwrap());
+    let (c_s_loc, c_m_loc) = fem_ir::extract_constraint_matrices(&cset_local, &phys.dof_layout).unwrap();
+    let p_elim = Arc::new(EliminationConstraintPass::try_new(c_s_loc, c_m_loc).unwrap());
     let p_scale = Arc::new(EquilibrationScalingPass::default());
     let p_reord = Arc::new(ReorderingPass::new());
     let p_verify = Arc::new(VerifyMatrixPass::new(VerifyMatrixConfig::default()).unwrap());
@@ -1267,7 +1267,7 @@ fn m2_gate3_exact_constraint_and_solver_cross_validation() {
         }
         fn setup(
             &mut self,
-            _op: &dyn kits::variational::LinearOperator,
+            _op: &dyn fem_ir::LinearOperator,
         ) -> kernel::telemetry::KernelResult<()> {
             Ok(())
         }
@@ -2111,7 +2111,7 @@ fn m2_gate4_capability_negotiation_and_numerical_diagnostics() {
 
 #[test]
 fn m2_gate_hex8_incompatible_bubble_and_eas21_patch_bending_and_consistency() {
-    use kits::variational::Solid3DFormulation;
+    use fem_ir::Solid3DFormulation;
     use plugin_fem::{ExtraNeumannLoads, SurfacePressure};
 
     // ------------------------------------------------------------------------
@@ -2176,8 +2176,11 @@ fn m2_gate_hex8_incompatible_bubble_and_eas21_patch_bending_and_consistency() {
             .assemble_linear_subcase(&case, 1, VersionChain::new())
             .unwrap();
         let spc = Arc::new(
-            SpcEliminationPass::from_constraint_set(&case.constraint_sets[&1], &phys.dof_layout)
-                .unwrap(),
+            SpcEliminationPass::try_new(
+                fem_ir::extract_spc_prescribed(&case.constraint_sets[&1], &phys.dof_layout)
+                    .unwrap(),
+            )
+            .unwrap(),
         );
         let (red, tok) = spc.forward(phys.into_initial_reduced()).unwrap();
         let llt = FaerLltSolver::default();
@@ -2294,8 +2297,11 @@ fn m2_gate_hex8_incompatible_bubble_and_eas21_patch_bending_and_consistency() {
             )
             .unwrap();
         let spc = Arc::new(
-            SpcEliminationPass::from_constraint_set(&case.constraint_sets[&1], &phys.dof_layout)
-                .unwrap(),
+            SpcEliminationPass::try_new(
+                fem_ir::extract_spc_prescribed(&case.constraint_sets[&1], &phys.dof_layout)
+                    .unwrap(),
+            )
+            .unwrap(),
         );
         let (red, tok) = spc.forward(phys.into_initial_reduced()).unwrap();
         let llt = FaerLltSolver::default();

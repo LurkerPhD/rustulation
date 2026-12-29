@@ -14,7 +14,7 @@ use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, Event, EventKin
 use kits::algebra::{LinearSolver, NumericFactor, Preconditioner, SymbolicFactor};
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use kits::time::{run_step_chunk, ChunkConfig, StepMetrics, StopCondition, TimeStepper};
-use kits::variational::{
+use fem_ir::{
     compute_support_reactions, ConstraintRowKind, ConstraintSet, DofKind, IndependentLoadCase,
     PhysicalSystem, PropertyId, RecoveryStack, ReducedSystem, ResultKey, ResultSink, SystemPass,
     SystemSolution, Tload1, Tload2, UndoPayload, UndoToken,
@@ -1039,7 +1039,7 @@ pub fn register_builtin_sol_operators(registry: &mut OperatorRegistry) {
 
 /// Resolves `(active_subcase, optional_preload_subcase)` pairs for `ForEachSubcase`.
 pub fn resolve_subcase_iterations(
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     subcases: Option<&[u32]>,
     selection: &str,
 ) -> KernelResult<Vec<(IndependentLoadCase, Option<IndependentLoadCase>)>> {
@@ -1220,7 +1220,7 @@ fn parse_solver_choice(params: &serde_json::Value) -> KernelResult<LinearSolverC
 fn resolve_effective_sol101_config(
     session: &crate::snapshot::ControlSession,
     state_bag: &crate::state_bag::StateBag,
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     sc_id: u32,
     params: &serde_json::Value,
     use_preload_subcase: bool,
@@ -1980,9 +1980,8 @@ impl WorkflowOperator for PassApplyOperator {
                 };
                 alg.enable_local_rotation = enabled;
                 if enabled && !case.mesh.node_frames.is_empty() {
-                    let rot = LocalFrameRotationPass::from_mesh(
-                        &case.mesh,
-                        &phys.physical.dof_layout,
+                    let rot = LocalFrameRotationPass::try_new(
+                        fem_ir::extract_local_frame_blocks(&case.mesh, &phys.physical.dof_layout)?,
                     )?;
                     if !rot.is_empty() {
                         let rot_arc = Arc::new(rot);
@@ -2037,9 +2036,11 @@ impl WorkflowOperator for PassApplyOperator {
                                             .expect("fast path has base token");
                                         let current_spc = match &phys.constraint_set {
                                             Some(cs) => Arc::new(
-                                                SpcEliminationPass::from_constraint_set(
-                                                    cs,
-                                                    &phys.physical.dof_layout,
+                                                SpcEliminationPass::try_new(
+                                                    fem_ir::extract_spc_prescribed(
+                                                        cs,
+                                                        &phys.physical.dof_layout,
+                                                    )?,
                                                 )?,
                                             ),
                                             None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
@@ -2079,9 +2080,11 @@ impl WorkflowOperator for PassApplyOperator {
                                 let prescribed_zero: Vec<(usize, f64)> =
                                     match &phys.constraint_set {
                                         Some(cs) => {
-                                            let raw_spc = SpcEliminationPass::from_constraint_set(
-                                                cs,
-                                                &phys.physical.dof_layout,
+                                            let raw_spc = SpcEliminationPass::try_new(
+                                                fem_ir::extract_spc_prescribed(
+                                                    cs,
+                                                    &phys.physical.dof_layout,
+                                                )?,
                                             )?;
                                             raw_spc
                                                 .prescribed()
@@ -2094,9 +2097,11 @@ impl WorkflowOperator for PassApplyOperator {
                                 Arc::new(SpcEliminationPass::try_new(prescribed_zero)?)
                             } else {
                                 match &phys.constraint_set {
-                                    Some(cs) => Arc::new(SpcEliminationPass::from_constraint_set(
-                                        cs,
-                                        &phys.physical.dof_layout,
+                                    Some(cs) => Arc::new(SpcEliminationPass::try_new(
+                                        fem_ir::extract_spc_prescribed(
+                                            cs,
+                                            &phys.physical.dof_layout,
+                                        )?,
                                     )?),
                                     None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
                                 }
@@ -2797,7 +2802,7 @@ impl WorkflowOperator for SolverSolveOperator {
         } else {
             let mut u = vec![0.0_f64; input.reduced.active_dof_count];
             num.factor.solve(&input.reduced.rhs, &mut u)?;
-            let berr = kits::variational::linear_backward_error(
+            let berr = fem_ir::linear_backward_error(
                 &num.reduced_matrix,
                 &u,
                 &input.reduced.rhs,
@@ -3075,7 +3080,7 @@ impl WorkflowOperator for SolverIterativeOperator {
                 max_iters,
             )?;
             stats.require_convergence(tol)?;
-            let berr = kits::variational::linear_backward_error(
+            let berr = fem_ir::linear_backward_error(
                 &input.reduced.matrix,
                 &u,
                 &input.reduced.rhs,
@@ -3449,7 +3454,7 @@ impl WorkflowOperator for FemApplyNodalTemperatureOperator {
             let t = v * scale + offset;
             t_min = t_min.min(t);
             t_max = t_max.max(t);
-            nodal_temps.insert(kits::variational::NodeId(i), t);
+            nodal_temps.insert(fem_ir::NodeId(i), t);
         }
 
         let snap_id = session.apply_nodal_temperatures(
@@ -3585,7 +3590,7 @@ impl WorkflowOperator for SolverLinearOperator {
             cache.record_numeric_and_symbolic_hit();
             let mut u_free = vec![0.0_f64; alg.reduced.active_dof_count];
             entry.factor.solve(&alg.reduced.rhs, &mut u_free)?;
-            let berr = kits::variational::linear_backward_error(
+            let berr = fem_ir::linear_backward_error(
                 &entry.reduced_matrix,
                 &u_free,
                 &alg.reduced.rhs,
@@ -5359,8 +5364,8 @@ impl WorkflowOperator for AssembleDynamicLoadOperator {
                 .or_else(|| case.rload2s.first().map(|r| r.sid))
         });
 
-        let mut active_rload1s: Vec<(f64, &kits::variational::Rload1)> = Vec::new();
-        let mut active_rload2s: Vec<(f64, &kits::variational::Rload2)> = Vec::new();
+        let mut active_rload1s: Vec<(f64, &fem_ir::Rload1)> = Vec::new();
+        let mut active_rload2s: Vec<(f64, &fem_ir::Rload2)> = Vec::new();
         if let Some(root_sid) = dload_sid {
             let mut visited = std::collections::BTreeSet::new();
             collect_dload_terms(
@@ -5388,7 +5393,7 @@ impl WorkflowOperator for AssembleDynamicLoadOperator {
             let mut a_vec = vec![0.0_f64; n_dofs];
 
             // (a) DAREA spatial point scale factors (defined in each node's local CD frame -> rotate to global).
-            let mut darea_by_node: BTreeMap<kits::variational::NodeId, ([f64; 3], [f64; 3])> =
+            let mut darea_by_node: BTreeMap<fem_ir::NodeId, ([f64; 3], [f64; 3])> =
                 BTreeMap::new();
             for da in case.darea_loads.iter().filter(|d| d.sid == excite_id) {
                 let entry = darea_by_node
@@ -5573,12 +5578,12 @@ impl WorkflowOperator for AssembleDynamicLoadOperator {
 }
 
 fn collect_dload_terms<'a>(
-    case: &'a kits::variational::CaseIR,
+    case: &'a fem_ir::CaseIR,
     sid: u32,
     parent_scale: f64,
     visited: &mut std::collections::BTreeSet<u32>,
-    out_r1: &mut Vec<(f64, &'a kits::variational::Rload1)>,
-    out_r2: &mut Vec<(f64, &'a kits::variational::Rload2)>,
+    out_r1: &mut Vec<(f64, &'a fem_ir::Rload1)>,
+    out_r2: &mut Vec<(f64, &'a fem_ir::Rload2)>,
 ) -> KernelResult<()> {
     if !visited.insert(sid) {
         return Err(control_error(
@@ -6178,7 +6183,7 @@ impl WorkflowOperator for AssembleTransientLoadOperator {
         for excite_id in unique_excite_ids {
             let mut a_vec = vec![0.0_f64; n_dofs];
 
-            let mut darea_by_node: BTreeMap<kits::variational::NodeId, ([f64; 3], [f64; 3])> =
+            let mut darea_by_node: BTreeMap<fem_ir::NodeId, ([f64; 3], [f64; 3])> =
                 BTreeMap::new();
             for da in case.darea_loads.iter().filter(|d| d.sid == excite_id) {
                 let entry = darea_by_node
@@ -6283,7 +6288,7 @@ impl WorkflowOperator for AssembleTransientLoadOperator {
 }
 
 fn collect_tload_terms(
-    case: &kits::variational::CaseIR,
+    case: &fem_ir::CaseIR,
     sid: u32,
     parent_scale: f64,
     visited: &mut std::collections::BTreeSet<u32>,
@@ -6325,7 +6330,7 @@ fn eval_reduced_transient_force(
     spatial_red: &BTreeMap<u32, Vec<f64>>,
     tload1s: &[(f64, Tload1)],
     tload2s: &[(f64, Tload2)],
-    table_d1s: &BTreeMap<u32, kits::variational::TableD1>,
+    table_d1s: &BTreeMap<u32, fem_ir::TableD1>,
     out: &mut [f64],
 ) {
     out.fill(0.0);
@@ -6494,7 +6499,7 @@ struct DirectNewmarkStepper<'a> {
     spatial_red: &'a BTreeMap<u32, Vec<f64>>,
     tload1s: &'a [(f64, Tload1)],
     tload2s: &'a [(f64, Tload2)],
-    table_d1s: &'a BTreeMap<u32, kits::variational::TableD1>,
+    table_d1s: &'a BTreeMap<u32, fem_ir::TableD1>,
     u: Vec<f64>,
     v: Vec<f64>,
     a: Vec<f64>,
@@ -6945,7 +6950,7 @@ struct ModalNewmarkStepper<'a> {
     modal_spatial: &'a BTreeMap<u32, Vec<f64>>,
     tload1s: &'a [(f64, Tload1)],
     tload2s: &'a [(f64, Tload2)],
-    table_d1s: &'a BTreeMap<u32, kits::variational::TableD1>,
+    table_d1s: &'a BTreeMap<u32, fem_ir::TableD1>,
     q: Vec<f64>,
     qd: Vec<f64>,
     qdd: Vec<f64>,

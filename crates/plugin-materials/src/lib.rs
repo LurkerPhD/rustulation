@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn from_spec_and_invalid_plane_stress_thickness_are_validated() {
-        use kits::variational::{MaterialId, MaterialSpec};
+        use kits::continuum::{MaterialId, MaterialSpec};
 
         let spec = MaterialSpec {
             id: MaterialId(1),

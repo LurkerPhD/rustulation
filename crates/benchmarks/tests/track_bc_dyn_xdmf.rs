@@ -23,9 +23,9 @@ use kits::continuum::{
     EngineeringStrain, Stress,
 };
 use kits::diagnostics::{DomainErrorCode, LOC_ELEMENT_CENTER, LOC_GLOBAL, LOC_NODE};
-use kits::variational::builtin::generate_hex8_grid;
-use kits::variational::solver::{LinearSolver, ResultKey, ResultSink};
-use kits::variational::{
+use fem_ir::builtin::generate_hex8_grid;
+use fem_ir::solver::{LinearSolver, ResultKey, ResultSink};
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, DofKind, ElemId, ElementBlock,
     ExternalIdMap, IndependentLoadCase, LoadSet, MaterialId, MaterialSpec, MeshIR, NodalLoad,
     NodeId, PropertyId, PropertySpec, RecoveryStack, SectionSpec, SolutionType, SystemPass,
@@ -239,7 +239,10 @@ fn solve_sol101_with_model(case: &CaseIR, model: Arc<dyn ConstitutiveModel>) -> 
         .expect("assemble physical system");
     let cset = case.constraint_sets.get(&1).expect("constraint set 1");
     let spc_pass = Arc::new(
-        SpcEliminationPass::from_constraint_set(cset, &physical.dof_layout).expect("spc pass"),
+        SpcEliminationPass::try_new(
+            fem_ir::extract_spc_prescribed(cset, &physical.dof_layout).expect("extract spc"),
+        )
+        .expect("spc pass"),
     );
 
     let (reduced, undo_tok) = spc_pass

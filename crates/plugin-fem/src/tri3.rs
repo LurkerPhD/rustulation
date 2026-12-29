@@ -2,7 +2,7 @@
 //! stiffness, internal force, and body force integration.
 //!
 //! Node and outward edge ordering follows canonical VTK `Tri3` order matching
-//! `kits::variational::mesh::CellType::Tri3`:
+//! `fem_ir::mesh::CellType::Tri3`:
 //! - Node 0: `(0, 0)`
 //! - Node 1: `(1, 0)`
 //! - Node 2: `(0, 1)`
@@ -12,7 +12,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::quad4::extract_in_plane_tangent_3x3;
 

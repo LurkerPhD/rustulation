@@ -2,7 +2,7 @@
 //! stiffness, internal/body forces, and curved 8-node `Quad8` 3D face traction/pressure integration.
 //!
 //! Node and outward face ordering strictly follows canonical VTK `Hex20` order matching
-//! `kits::variational::mesh::CellType::Hex20`:
+//! `fem_ir::mesh::CellType::Hex20`:
 //! - Corners `0..8`:          same as `Hex8`
 //! - Bottom mid-edges `8..12`:  `(0,-1,-1), (1,0,-1), (0,1,-1), (-1,0,-1)`
 //! - Top mid-edges `12..16`:    `(0,-1,1), (1,0,1), (0,1,1), (-1,0,1)`
@@ -14,7 +14,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::quad4::quad4_shape;
 use crate::quad8::{

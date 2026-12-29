@@ -8,142 +8,12 @@ use std::sync::Arc;
 use kernel::telemetry::KernelResult;
 use serde::{Deserialize, Serialize};
 
-use crate::continuum::AnalysisMode;
-use crate::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
-use crate::variational::dof::{ConstraintId, DofKind};
-use crate::variational::mesh::{ElemId, MaterialId, MeshIR, NodeId, PropertyId};
+use kits::continuum::AnalysisMode;
+use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
+use crate::dof::{ConstraintId, DofKind};
+use crate::mesh::{ElemId, MaterialId, MeshIR, NodeId, PropertyId};
 
-/// Declarative material definition referenced by `PropertySpec`.
-///
-/// Thermal expansion coefficients and reference temperature are stored in `params` using
-/// canonical keys:
-/// - Isotropic (`MAT1`): `"alpha"`, `"tref"`
-/// - 2D Orthotropic (`MAT8`): `"a1"`, `"a2"`, `"tref"`
-/// - 2D General Anisotropic (`MAT2`): `"a1"`, `"a2"`, `"a3"`, `"tref"`
-/// - 3D General Anisotropic (`MAT9`): `"a1"`..`"a6"`, `"tref"`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MaterialSpec {
-    pub id: MaterialId,
-    pub name: String,
-    pub model_plugin_id: String,
-    pub params: BTreeMap<String, f64>,
-    pub aliases: Vec<String>,
-}
-
-impl MaterialSpec {
-    /// Returns the material reference temperature `TREF` (default `0.0`).
-    pub fn tref(&self) -> f64 {
-        self.params.get("tref").copied().unwrap_or(0.0)
-    }
-
-    /// Returns the material mass density `rho` (default `0.0`).
-    pub fn density(&self) -> f64 {
-        self.params.get("rho").copied().unwrap_or(0.0)
-    }
-
-    /// Returns the 3D Voigt thermal expansion vector `[α_11, α_22, α_33, α_12, α_23, α_31]`
-    /// in engineering shear strain convention (in material local coordinates).
-    pub fn thermal_expansion_voigt(&self) -> [f64; 6] {
-        let has_aniso = self.params.contains_key("a1")
-            || self.params.contains_key("a2")
-            || self.params.contains_key("a3")
-            || self.params.contains_key("a4")
-            || self.params.contains_key("a5")
-            || self.params.contains_key("a6");
-        if has_aniso {
-            if self.model_plugin_id == "mat.anisotropic3d" {
-                [
-                    self.params.get("a1").copied().unwrap_or(0.0),
-                    self.params.get("a2").copied().unwrap_or(0.0),
-                    self.params.get("a3").copied().unwrap_or(0.0),
-                    self.params.get("a4").copied().unwrap_or(0.0),
-                    self.params.get("a5").copied().unwrap_or(0.0),
-                    self.params.get("a6").copied().unwrap_or(0.0),
-                ]
-            } else {
-                // 2D MAT8 / MAT2: a1 = α_xx, a2 = α_yy, a3 = α_xy (engineering shear)
-                [
-                    self.params.get("a1").copied().unwrap_or(0.0),
-                    self.params.get("a2").copied().unwrap_or(0.0),
-                    0.0,
-                    self.params.get("a3").copied().unwrap_or(0.0),
-                    0.0,
-                    0.0,
-                ]
-            }
-        } else {
-            let a = self.params.get("alpha").copied().unwrap_or(0.0);
-            [a, a, a, 0.0, 0.0, 0.0]
-        }
-    }
-
-    /// Returns the 2D in-plane thermal expansion vector `[α_11, α_22, α_12]` in material coordinates.
-    pub fn thermal_expansion_2d(&self) -> [f64; 3] {
-        let has_2d = self.params.contains_key("a1")
-            || self.params.contains_key("a2")
-            || self.params.contains_key("a3");
-        if has_2d {
-            if self.model_plugin_id == "mat.anisotropic3d" {
-                [
-                    self.params.get("a1").copied().unwrap_or(0.0),
-                    self.params.get("a2").copied().unwrap_or(0.0),
-                    self.params.get("a4").copied().unwrap_or(0.0),
-                ]
-            } else {
-                [
-                    self.params.get("a1").copied().unwrap_or(0.0),
-                    self.params.get("a2").copied().unwrap_or(0.0),
-                    self.params.get("a3").copied().unwrap_or(0.0),
-                ]
-            }
-        } else {
-            let a = self.params.get("alpha").copied().unwrap_or(0.0);
-            [a, a, 0.0]
-        }
-    }
-
-    /// Returns the axial thermal expansion coefficient for 1D rods/beams.
-    pub fn thermal_expansion_axial(&self) -> f64 {
-        self.params
-            .get("alpha")
-            .or_else(|| self.params.get("a1"))
-            .copied()
-            .unwrap_or(0.0)
-    }
-
-    /// Sets isotropic thermal expansion coefficient `alpha` and reference temperature `tref`.
-    pub fn with_thermal_isotropic(mut self, alpha: f64, tref: f64) -> Self {
-        self.params.insert("alpha".to_string(), alpha);
-        self.params.insert("tref".to_string(), tref);
-        self
-    }
-
-    /// Sets 2D orthotropic thermal expansion `[a1, a2]` and reference temperature `tref`.
-    pub fn with_thermal_orthotropic_2d(mut self, a1: f64, a2: f64, tref: f64) -> Self {
-        self.params.insert("a1".to_string(), a1);
-        self.params.insert("a2".to_string(), a2);
-        self.params.insert("tref".to_string(), tref);
-        self
-    }
-
-    /// Sets 2D general anisotropic thermal expansion `[a1, a2, a3]` and reference temperature `tref`.
-    pub fn with_thermal_anisotropic_2d(mut self, a1: f64, a2: f64, a3: f64, tref: f64) -> Self {
-        self.params.insert("a1".to_string(), a1);
-        self.params.insert("a2".to_string(), a2);
-        self.params.insert("a3".to_string(), a3);
-        self.params.insert("tref".to_string(), tref);
-        self
-    }
-
-    /// Sets 3D general anisotropic thermal expansion `[a1..a6]` and reference temperature `tref`.
-    pub fn with_thermal_anisotropic_3d(mut self, a: [f64; 6], tref: f64) -> Self {
-        for (i, &val) in a.iter().enumerate() {
-            self.params.insert(format!("a{}", i + 1), val);
-        }
-        self.params.insert("tref".to_string(), tref);
-        self
-    }
-}
+pub use kits::continuum::MaterialSpec;
 
 /// Single ply in a Classical Lamination Theory composite laminate (`PCOMP` / `PCOMPG`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1386,7 +1256,7 @@ mod serde_arc_mesh {
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use crate::variational::mesh::MeshIR;
+    use crate::mesh::MeshIR;
 
     pub fn serialize<S>(mesh: &Arc<MeshIR>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -2452,7 +2322,7 @@ impl CaseIR {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variational::builtin::generate_quad4_grid;
+    use crate::builtin::generate_quad4_grid;
 
     #[test]
     fn case_ir_validates_sequential_steps_and_constraint_row_kinds() {

@@ -32,8 +32,8 @@ use kernel::pass::VersionLayer;
 use kernel::session::{Budget, CancellationToken, RetentionPolicy, SnapshotId};
 use kernel::telemetry::ErrorCode;
 use kits::diagnostics::{LOC_ELEMENT_CENTER, LOC_NODE};
-use kits::variational::builtin::generate_quad4_grid;
-use kits::variational::{
+use fem_ir::builtin::generate_quad4_grid;
+use fem_ir::{
     AnalysisSequence, CaseIR, CellType, ConstraintId, ConstraintSet, DofKind, ElemId, ElementBlock,
     ExternalIdMap, FrameId, GroupId, IndependentLoadCase, LoadSet, LocalFrame, MaterialId,
     MaterialSpec, MeshIR, NodalLoad, NodeId, PhysicalGroup, PropertyId, PropertySpec, SectionSpec,
@@ -301,7 +301,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -425,7 +425,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),

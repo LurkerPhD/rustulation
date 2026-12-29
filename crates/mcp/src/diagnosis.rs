@@ -17,7 +17,7 @@ use control::{
 use kernel::data_plane::MatrixStorage;
 use kernel::session::{Budget, CancellationToken};
 use kernel::telemetry::{DiagnosticError, ErrorCode};
-use kits::variational::{AnalysisSequence, CaseIR, ConstraintRowKind, DofKind, SolutionType};
+use fem_ir::{AnalysisSequence, CaseIR, ConstraintRowKind, DofKind, SolutionType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 

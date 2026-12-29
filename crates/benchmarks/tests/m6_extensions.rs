@@ -20,10 +20,10 @@ use kernel::plugin::{CommSideEffect, ThreadSafety};
 use kernel::telemetry::ErrorCode;
 use kits::continuum::{AnalysisMode, ConstitutiveModel, Stress};
 use kits::diagnostics::LocationKind;
-use kits::variational::builtin::{
+use fem_ir::builtin::{
     generate_distorted_quad4_patch_2x2, generate_hex8_grid, generate_quad4_grid,
 };
-use kits::variational::{
+use fem_ir::{
     compute_equilibrium_metrics, linear_backward_error, AnalysisSequence, CaseIR, CellType,
     ConstraintId, ConstraintSet, DofKind, ElemId, ElementBlock, ExternalIdMap, FrameId, GroupId,
     IndependentLoadCase, LoadSet, LocalFrame, MaterialId, MaterialSpec, MeshIR, NodalLoad, NodeId,
@@ -115,7 +115,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -143,7 +143,7 @@ fn solve_spc_llt(
     use_bbar: bool,
     extra_f_ext: Option<&[f64]>,
 ) -> (
-    kits::variational::PhysicalSystem,
+    fem_ir::PhysicalSystem,
     Vec<f64>,
     plugin_fem::InternalForceRecovery,
     Vec<f64>,
@@ -214,7 +214,7 @@ fn solve_spc_llt(
 
 fn check_equilibrium(
     mesh: &MeshIR,
-    layout: &kits::variational::DofLayout,
+    layout: &fem_ir::DofLayout,
     f_ext: &[f64],
     r_sup: &[f64],
     mask: &[bool],
@@ -1010,7 +1010,7 @@ fn build_kirsch_mesh(nr: usize, nt: usize, a: f64, r_out: f64, quadratic: bool) 
 /// Computes exact `(L2_disp_error, energy_norm_error)` on a 2D `Quad4` or `Quad8` plane-stress mesh.
 fn compute_2d_l2_and_energy_errors<F>(
     mesh: &MeshIR,
-    layout: &kits::variational::DofLayout,
+    layout: &fem_ir::DofLayout,
     u: &[f64],
     e: f64,
     nu: f64,
@@ -1549,7 +1549,7 @@ statsub_id: None,
         scalar_masses: Vec::new(),
         scalar_points: Vec::new(),
         wtmass: 1.0,
-        sol_type: kits::variational::SolutionType::Static101,
+        sol_type: fem_ir::SolutionType::Static101,
         eigen_methods: BTreeMap::new(),
         coupled_mass: false,
         frequency_tables: BTreeMap::new(),
@@ -1672,7 +1672,7 @@ ENDDATA
     assert!(rep_inp.lossless);
 
     // Solve BOTH CaseIRs independently using FemAssembler + EliminationConstraintPass + FaerLlt!
-    let solve_any = |case: &CaseIR| -> (kits::variational::PhysicalSystem, Vec<f64>, Vec<f64>, Vec<bool>) {
+    let solve_any = |case: &CaseIR| -> (fem_ir::PhysicalSystem, Vec<f64>, Vec<f64>, Vec<bool>) {
         let mut asm = FemAssembler::new(FemAssemblyConfig {
             storage: MatrixStorage::SymmetricLower,
             deterministic: true,

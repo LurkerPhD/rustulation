@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 
 use kernel::session::Budget;
-use kits::variational::{AnalysisSequence, CaseIR, SectionSpec, SolutionType};
+use fem_ir::{AnalysisSequence, CaseIR, SectionSpec, SolutionType};
 use plugin_fem::FemAssembler;
 use serde::{Deserialize, Serialize};
 

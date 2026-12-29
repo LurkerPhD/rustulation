@@ -13,7 +13,7 @@ use control::{
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, LossyDowngradeConfirmation};
 use kernel::session::Budget;
-use kits::variational::SolutionType;
+use fem_ir::SolutionType;
 use plugin_io::SqliteSessionStore;
 
 fn main() -> ExitCode {

@@ -2,7 +2,7 @@
 //! stiffness, internal force, body force, and 3D quadrilateral face traction/pressure integration.
 //!
 //! Node and outward face ordering follows canonical VTK `Hex8` order matching
-//! `kits::variational::mesh::CellType::Hex8`:
+//! `fem_ir::mesh::CellType::Hex8`:
 //! - Bottom (`zeta = -1`): `0:(-1,-1,-1), 1:(+1,-1,-1), 2:(+1,+1,-1), 3:(-1,+1,-1)`
 //! - Top (`zeta = +1`):    `4:(-1,-1,+1), 5:(+1,-1,+1), 6:(+1,+1,+1), 7:(-1,+1,+1)`
 //!
@@ -13,7 +13,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 use crate::quad4::{quad4_shape, GAUSS_1D_2PT, QUAD4_GAUSS_POINTS, QUAD4_GAUSS_WEIGHTS};
 use crate::tet4::{invert_3x3_jacobian, is_tangent_6x6_symmetric};

@@ -12,7 +12,7 @@
 //!   step via exact byte `Seek` offsets.
 //! - Multi-step temporal frames (`SOL 106` / transient stepping) append raw binary field slices
 //!   directly to `.bin` in **O(1)** without retaining heavy arrays in RAM.
-//! - Supports all 11 `CellType` topologies in `kits::variational::mesh` (`Line2`, `Tri3`,
+//! - Supports all 11 `CellType` topologies in `fem_ir::mesh` (`Line2`, `Tri3`,
 //!   `Quad4`, `Quad8`, `Tet4`, `Tet10`, `Hex8`, `Hex20`, `Wedge6`, `Wedge15`, `Pyramid5`) in
 //!   both homogeneous and `TopologyType="Mixed"` meshes.
 
@@ -27,8 +27,8 @@ use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use kits::diagnostics::{
     LOC_ELEMENT_CENTER, LOC_ELEMENT_CORNER, LOC_GAUSS_POINT, LOC_GLOBAL, LOC_NODE,
 };
-use kits::variational::mesh::{CellType, ElemId, MeshIR, NodeId, PropertyId};
-use kits::variational::solver::{ResultKey, ResultSink};
+use fem_ir::mesh::{CellType, ElemId, MeshIR, NodeId, PropertyId};
+use fem_ir::solver::{ResultKey, ResultSink};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event as XmlEvent};
 use quick_xml::Writer;
 use serde::{Deserialize, Serialize};
@@ -1129,7 +1129,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use kits::variational::mesh::{ElementBlock, ExternalIdMap};
+    use fem_ir::mesh::{ElementBlock, ExternalIdMap};
     use quick_xml::events::Event as XmlReadEvent;
     use quick_xml::{Reader, XmlVersion};
 

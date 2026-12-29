@@ -12,7 +12,7 @@ use kernel::plugin::{CommSideEffect, PluginDescriptor, PluginLifecycle, ThreadSa
 use kernel::telemetry::KernelResult;
 use kits::continuum::Stress;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_FEM};
-use kits::variational::{CaseIR, CellType, MaterialId, NodeId, PropertyId};
+use fem_ir::{CaseIR, CellType, MaterialId, NodeId, PropertyId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

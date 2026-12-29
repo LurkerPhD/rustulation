@@ -2,7 +2,7 @@
 //! internal force integration, and consistent Neumann edge traction integration.
 //!
 //! Node ordering follows canonical VTK `Quad4` counter-clockwise order matching
-//! `kits::variational::mesh::CellType::Quad4`:
+//! `fem_ir::mesh::CellType::Quad4`:
 //! - Node 0: `(-1, -1)`
 //! - Node 1: `(+1, -1)`
 //! - Node 2: `(+1, +1)`
@@ -15,7 +15,7 @@
 use kernel::telemetry::KernelResult;
 use kits::continuum::{EngineeringStrain, Stress};
 use kits::diagnostics::{domain_error, DomainErrorCode, EntityLocation, DOMAIN_FEM};
-use kits::variational::ElemId;
+use fem_ir::ElemId;
 
 /// `1 / sqrt(3)` for 2-point Gauss-Legendre quadrature on `[-1, 1]`.
 pub const GAUSS_1D_2PT: f64 = 0.577_350_269_189_625_7;
