@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use control::{
-    DomainAdapterRegistry, DomainTransactionSession, ExecutionTier, GenericMutation,
-    PortableExecutor, WorkflowNode, WorkflowNodeKind, WorkflowSpec,
-};
 use kernel::data_plane::LocationTag;
+use kernel::domain::{DomainAdapterRegistry, DomainTransactionSession, GenericMutation};
+use kernel::operator::{OperatorContext, OperatorRegistry};
+use kernel::session::CancellationToken;
+use kernel::state_bag::StateBag;
 use kits::continuum::AnalysisMode;
 use kits::time::{run_step_chunk, ChunkConfig, StopCondition, StopReason, TimeStepper};
 use plugin_materials::{DruckerPrager, Elastic};
@@ -505,8 +505,8 @@ fn mpm_domain_adapter_and_portable_executor_integration() {
             .particles,
     );
 
-    // Register MpmDomainAdapter in DomainAdapterRegistry and run transactional mutations
-    let mut adapter_reg = DomainAdapterRegistry::with_defaults();
+    // Register MpmDomainAdapter in L1 DomainAdapterRegistry and run transactional mutations
+    let mut adapter_reg = DomainAdapterRegistry::new();
     adapter_reg.register(Arc::new(MpmDomainAdapter::new())).unwrap();
     let adapter = Arc::clone(adapter_reg.get("mpm").unwrap());
 
@@ -544,38 +544,33 @@ fn mpm_domain_adapter_and_portable_executor_integration() {
     assert_eq!(state_diff.entries.len(), 2);
     assert!((state_diff.metrics["delta.gravity_y"] - (-9.81)).abs() < 1e-12);
 
-    // Execute mutated state through PortableExecutor using `mpm.step_chunk` OpInvocation!
+    // Execute mutated state directly through L1 `OperatorRegistry` + `OperatorContext`
+    // with ZERO `control` or `plugin-fem` dependency!
     let seed_state = Arc::new(mutated_art.clone());
-    let mut executor = PortableExecutor::new();
-    executor
-        .register_operator(Arc::new(MpmStepChunkOperator::with_initial_state(
+    let mut op_reg = OperatorRegistry::empty();
+    op_reg
+        .register(Arc::new(MpmStepChunkOperator::with_initial_state(
             seed_state,
         )))
         .unwrap();
+    let op = op_reg.get(OP_MPM_STEP_CHUNK).unwrap();
+    assert!(!op.requires_session());
 
-    let mut spec = WorkflowSpec::new("mpm_gravity_drop", ExecutionTier::Portable);
-    spec.push_node(WorkflowNode::new(
-        "step_chunk_1",
-        WorkflowNodeKind::OpInvocation {
-            op_id: OP_MPM_STEP_CHUNK.to_string(),
-            inputs: BTreeMap::new(),
-            params: json!({
-                "max_steps": 150,
-                "dt": 5.0e-4,
-                "guards": [
-                    { "type": "max_value_exceeds", "field": "velocity", "threshold": 50.0 }
-                ]
-            }),
-            outputs: BTreeMap::new(),
-        },
-    ));
+    let mut bag = StateBag::new();
+    let empty_map = BTreeMap::new();
+    let params = json!({
+        "max_steps": 150,
+        "dt": 5.0e-4,
+        "guards": [
+            { "type": "max_value_exceeds", "field": "velocity", "threshold": 50.0 }
+        ]
+    });
+    let cancel = CancellationToken::new();
+    let mut ctx = OperatorContext::standalone(&mut bag, &empty_map, &params, &empty_map, &cancel);
+    let out = op.execute(&mut ctx).unwrap();
+    assert_eq!(out["steps_executed"], json!(150));
 
-    let report = executor.execute(&spec, None, None).unwrap();
-    assert_eq!(report.executed_nodes, vec!["step_chunk_1".to_string()]);
-    assert_eq!(report.op_outputs["step_chunk_1"]["steps_executed"], json!(150));
-
-    let res_art = report
-        .state_bag
+    let res_art = bag
         .get::<MpmChunkResultArtifact>(SLOT_MPM_RESULT)
         .expect("SLOT_MPM_RESULT must be populated in workflow StateBag");
     assert_eq!(res_art.outcome.steps_executed, 150);
@@ -584,8 +579,7 @@ fn mpm_domain_adapter_and_portable_executor_integration() {
         LocationTag::new("Particle")
     );
 
-    let after_art = report
-        .state_bag
+    let after_art = bag
         .get::<MpmStateArtifact>(SLOT_MPM_STATE)
         .unwrap();
     let cm_before = mutated_art.particles.center_of_mass();

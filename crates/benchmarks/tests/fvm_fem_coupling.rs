@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use control::{
-    build_builtin_case, register_builtin_sol_operators, BuiltinModelSpec, ControlSession,
-    ExecutionTier, OperatorRegistry, PortableExecutor, Sol101ResultArtifact, StateBag,
+    build_builtin_case, builtin_operator_registry, BuiltinModelSpec, ControlSession,
+    ExecutionTier, PortableExecutor, Sol101ResultArtifact, StateBag,
     WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use kernel::session::Budget;
@@ -86,8 +86,7 @@ fn in_process_zero_copy_fvm_to_fem_thermal_expansion_coupling_matches_analytical
     let mut session = ControlSession::new(fem_case).unwrap();
 
     // 3. Register BOTH standard SOL/transfer/auto operators AND FVM operators into ONE registry!
-    let mut registry = OperatorRegistry::new();
-    register_builtin_sol_operators(&mut registry);
+    let mut registry = builtin_operator_registry();
     register_fvm_operators(&mut registry).unwrap();
 
     // 4. Compose a single unified FVM -> Transfer -> FEM WorkflowSpec!

@@ -1,10 +1,9 @@
 //! Cell-Centered Finite Volume Method (FVM) vertical physical closure plugin (`plugin-fvm`).
 //!
-//! Reuses `kernel` (`FieldBuffer`, `CscMatrix`, `SparsityPattern`, `LocationTag`),
-//! `kits::algebra` (`LinearSolver`, `IterativeLinearSolver`, `Preconditioner` via `FaerLu`,
-//! `KrystPcg`, `KrystGmres`), and `control` (`StateArtifact`, `StateBag`, `DomainAdapter`,
-//! `WorkflowOperator`, `PortableExecutor`) with ZERO dependency on `plugin-fem`, `deck`,
-//! or `kits::variational`.
+//! Reuses L1 `kernel` (`FieldBuffer`, `CscMatrix`, `SparsityPattern`, `LocationTag`,
+//! `StateArtifact`, `StateBag`, `DomainAdapter`, `WorkflowOperator`) and L2 `kits` /
+//! `plugin-solvers` (`LinearSolver`, `IterativeLinearSolver`, `Preconditioner`, `transfer`)
+//! with ZERO direct or transitive dependency on `plugin-fem`, `control`, `deck`, or `kits::variational`.
 
 pub mod discretize;
 pub mod mesh;

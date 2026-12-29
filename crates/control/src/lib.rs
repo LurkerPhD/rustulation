@@ -25,9 +25,10 @@ pub mod state_bag;
 pub mod workflow;
 
 pub use domain_adapter::{
-    DomainAdapter, DomainAdapterRegistry, DomainCatalog, DomainEntityEntry, DomainMutationPreview,
-    DomainSnapshotNode, DomainTransactionSession, FemCaseArtifact, FemDomainAdapter,
-    GenericMutation, MutationDiff, StateDiff, SLOT_FEM_CASE,
+    default_domain_adapter_registry, DomainAdapter, DomainAdapterRegistry, DomainCatalog,
+    DomainEntityEntry, DomainMutationPreview, DomainSnapshotNode, DomainTransactionSession,
+    FemCaseArtifact, FemDomainAdapter, FemMutationExt, GenericMutation, MutationDiff, StateDiff,
+    SLOT_FEM_CASE,
 };
 pub use error::{control_error, control_error_code, DOMAIN_CONTROL};
 pub use evaluation::{
@@ -100,13 +101,13 @@ pub use solver_runner::{
 };
 pub use state_bag::{MeshArtifact, StateArtifact, StateBag, SLOT_MODEL_MESH};
 pub use workflow::{
-    build_builtin_case, builtin_sol_workflow, builtin_sol_workflow_with_subcases,
-    BuiltinEchoOperator, BuiltinModelSpec, BuiltinPreflightOperator, ExecutionTier,
-    OperatorContext, OperatorRegistry, PortableExecutor, SourceLocation, WorkflowExportFormat,
-    WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowRunReport, WorkflowSpec,
-    WorkflowValidationReport, WorkflowValidator, SOL_101_WORKFLOW_JSON, SOL_103_WORKFLOW_JSON,
-    SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON, SOL_108_WORKFLOW_JSON, SOL_109_WORKFLOW_JSON,
-    SOL_111_WORKFLOW_JSON, SOL_112_WORKFLOW_JSON,
+    build_builtin_case, builtin_operator_registry, builtin_sol_workflow,
+    builtin_sol_workflow_with_subcases, BuiltinEchoOperator, BuiltinModelSpec,
+    BuiltinPreflightOperator, ExecutionTier, OperatorContext, OperatorRegistry, PortableExecutor,
+    SourceLocation, WorkflowExportFormat, WorkflowNode, WorkflowNodeKind, WorkflowOperator,
+    WorkflowRunReport, WorkflowSpec, WorkflowValidationReport, WorkflowValidator,
+    SOL_101_WORKFLOW_JSON, SOL_103_WORKFLOW_JSON, SOL_105_WORKFLOW_JSON, SOL_106_WORKFLOW_JSON,
+    SOL_108_WORKFLOW_JSON, SOL_109_WORKFLOW_JSON, SOL_111_WORKFLOW_JSON, SOL_112_WORKFLOW_JSON,
 };
 
 /// Returns the crate version string.

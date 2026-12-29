@@ -10,7 +10,7 @@ use control::{
     build_builtin_case, resolve_subcase_iterations, validate_subcase_solve_config,
     ActiveSubcaseArtifact, AttemptIdArtifact, BatchCandidate, BuiltinModelSpec, ConstraintMethod,
     ControlSession, EntityKind, EntitySelector, ExecutionTier, GoldenTarget, LinearSolverChoice,
-    ModelMutation, OperatorContext, OperatorRegistry, PortableExecutor, PrecondChoice,
+    builtin_operator_registry, ModelMutation, OperatorContext, PortableExecutor, PrecondChoice,
     Sol101RunResult, Sol103Config, Sol105Config, Sol108Config, Sol109Config, Sol111Config,
     Sol112Config, SubcaseResult, SubcaseSolveConfig, WorkflowSpec, WorkflowValidator,
     SLOT_ACTIVE_SUBCASE, SLOT_SOL101_ATTEMPT_ID,
@@ -1842,7 +1842,7 @@ impl PySession {
 
         let result_val = py
             .detach(|| -> kernel::telemetry::KernelResult<serde_json::Value> {
-                let registry = OperatorRegistry::with_builtins();
+                let registry = builtin_operator_registry();
                 let op = registry.get(&op_id_owned).ok_or_else(|| {
                     DiagnosticError::new(
                         ErrorDomain::PLUGIN,
@@ -1850,14 +1850,14 @@ impl PySession {
                         format!("Operator '{op_id_owned}' is not registered in OperatorRegistry"),
                     )
                 })?;
-                let mut ctx = OperatorContext {
-                    session: Some(&mut self.inner),
-                    state_bag: &mut state_bag.inner,
-                    inputs: &in_map,
-                    params: &param_val,
-                    outputs: &out_map,
-                    cancel: &cancel,
-                };
+                let mut ctx = OperatorContext::with_host(
+                    Some(&mut self.inner),
+                    &mut state_bag.inner,
+                    &in_map,
+                    &param_val,
+                    &out_map,
+                    &cancel,
+                );
                 op.execute(&mut ctx)
             })
             .map_err(diag_to_pyerr)?;

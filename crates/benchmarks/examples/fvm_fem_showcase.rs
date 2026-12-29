@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use control::{
-    build_builtin_case, register_builtin_sol_operators, BuiltinModelSpec, ControlSession,
-    ExecutionTier, OperatorRegistry, PortableExecutor, Sol101ResultArtifact, StateBag,
+    build_builtin_case, builtin_operator_registry, BuiltinModelSpec, ControlSession,
+    ExecutionTier, PortableExecutor, Sol101ResultArtifact, StateBag,
     WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use kernel::session::Budget;
@@ -85,8 +85,7 @@ fn main() {
     }
 
     let mut session = ControlSession::new(fem_case).unwrap();
-    let mut registry = OperatorRegistry::new();
-    register_builtin_sol_operators(&mut registry);
+    let mut registry = builtin_operator_registry();
     register_fvm_operators(&mut registry).unwrap();
 
     let spec = WorkflowSpec {

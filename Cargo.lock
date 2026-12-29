@@ -1931,7 +1931,6 @@ dependencies = [
 name = "plugin-fvm"
 version = "0.1.0"
 dependencies = [
- "control",
  "kernel",
  "kits",
  "plugin-solvers",
@@ -1968,7 +1967,6 @@ dependencies = [
 name = "plugin-mpm"
 version = "0.1.0"
 dependencies = [
- "control",
  "kernel",
  "kits",
  "plugin-materials",

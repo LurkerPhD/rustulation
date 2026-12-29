@@ -54,8 +54,8 @@ ALLOWED_WS_DEPS: dict[str, set[str]] = {
         "plugin-solvers",
         "plugin-io",
     },
-    "plugin-fvm": {"kernel", "kits", "plugin-solvers", "control"},
-    "plugin-mpm": {"kernel", "kits", "plugin-materials", "control"},
+    "plugin-fvm": {"kernel", "kits", "plugin-solvers"},
+    "plugin-mpm": {"kernel", "kits", "plugin-materials"},
     "mcp": {"kernel", "kits", "deck", "control"},
 }
 

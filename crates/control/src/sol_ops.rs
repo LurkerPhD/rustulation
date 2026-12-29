@@ -492,26 +492,7 @@ impl StateArtifact for ReducedSystemArtifact {
     }
 }
 
-/// Generic domain-agnostic point-cloud field artifact (`points: Arc<[[f64; 3]]>`, `field: FieldBuffer`)
-/// stored in `StateBag` so independent numerical method plugins (FVM, MPM, FEM, Python) can
-/// exchange physical fields zero-copy via `transfer.map_field` with ZERO cross-plugin dependencies.
-#[derive(Debug, Clone)]
-pub struct PointCloudFieldArtifact {
-    pub points: Arc<[[f64; 3]]>,
-    pub field: FieldBuffer,
-}
-
-impl StateArtifact for PointCloudFieldArtifact {
-    fn type_tag(&self) -> &'static str {
-        "transfer.point_cloud_field"
-    }
-    fn memory_bytes(&self) -> usize {
-        self.points.len() * 24 + self.field.len() * 8
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+pub use kits::transfer::PointCloudFieldArtifact;
 
 /// Generic mapped `FieldBuffer` artifact stored in `StateBag` by `transfer.map_field`.
 #[derive(Debug, Clone)]
@@ -1457,7 +1438,7 @@ impl WorkflowOperator for AssembleLinearOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.assemble_linear' requires an active ControlSession",
@@ -1686,7 +1667,7 @@ impl WorkflowOperator for AssembleMassOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.assemble_mass' requires an active ControlSession",
@@ -1771,7 +1752,7 @@ impl WorkflowOperator for AssembleGeometricStiffnessOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.assemble_geometric_stiffness' requires an active ControlSession",
@@ -1874,7 +1855,7 @@ impl WorkflowOperator for PassApplyOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'pass.apply' requires an active ControlSession",
@@ -2443,8 +2424,7 @@ fn extract_algebraic_input(
         let (reuse_pattern_version, reuse_numeric_version, constraint_sig) =
             if let Some(phys) = phys_opt {
                 let has_local_frames = ctx
-                    .session
-                    .as_deref()
+                    .host_ref::<crate::ControlSession>()
                     .and_then(|s| s.current_case().ok())
                     .map(|c| !c.mesh.node_frames.is_empty())
                     .unwrap_or(false);
@@ -2599,8 +2579,7 @@ impl WorkflowOperator for SolverAnalyzeOperator {
         registry.validate_solver_compatibility(&input.reduced.properties, &solver_id, None)?;
 
         let default_threads = ctx
-            .session
-            .as_deref()
+            .host_ref::<crate::ControlSession>()
             .map(|s| s.budget().max_threads.max(1))
             .unwrap_or(1);
         let deterministic = param_bool(
@@ -3141,13 +3120,11 @@ impl WorkflowOperator for SolverIterativeOperator {
 
 fn parse_selection_hints(ctx: &OperatorContext<'_>) -> SelectionHints {
     let default_threads = ctx
-        .session
-        .as_deref()
+        .host_ref::<crate::ControlSession>()
         .map(|s| s.budget().max_threads.max(1))
         .unwrap_or(1);
     let default_mem_bytes = ctx
-        .session
-        .as_deref()
+        .host_ref::<crate::ControlSession>()
         .and_then(|s| s.budget().max_memory_mb)
         .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
     let memory_budget_bytes = param_opt_usize(ctx.params, "memory_budget_bytes")
@@ -3357,7 +3334,7 @@ impl WorkflowOperator for TransferMapFieldOperator {
                     )
                 })?;
             (target.points.to_vec(), target.field.meta().location.clone())
-        } else if let Some(session) = ctx.session.as_deref() {
+        } else if let Some(session) = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()) {
             let case = session.current_case()?;
             (case.mesh.coords.clone(), LocationTag::new("Node"))
         } else {
@@ -3443,7 +3420,7 @@ impl WorkflowOperator for FemApplyNodalTemperatureOperator {
             .clone();
 
         let vals = field_art.field.as_f64_slice()?;
-        let session = ctx.session.as_deref_mut().ok_or_else(|| {
+        let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.apply_nodal_temperature' requires an active ControlSession",
@@ -3511,7 +3488,7 @@ impl WorkflowOperator for SolverLinearOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.linear' requires an active ControlSession",
@@ -3704,7 +3681,7 @@ impl WorkflowOperator for SolverEigenOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.eigen' requires an active ControlSession",
@@ -3943,7 +3920,7 @@ impl WorkflowOperator for PassRecoverOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'pass.recover' requires an active ControlSession",
@@ -4209,7 +4186,7 @@ impl WorkflowOperator for RecoverFieldsOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.recover_fields' requires an active ControlSession",
@@ -4628,7 +4605,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                     .state_bag
                     .get::<AttemptIdArtifact>(SLOT_SOL101_ATTEMPT_ID)
                     .map(|a| a.attempt_id);
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(
                         control_error_code::INVALID_WORKFLOW,
                         "Operator 'control.commit_attempt' requires an active ControlSession",
@@ -4693,7 +4670,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL103_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4729,7 +4706,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL105_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4763,7 +4740,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL106_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4799,7 +4776,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL108_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4835,7 +4812,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL111_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4871,7 +4848,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL109_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4907,7 +4884,7 @@ impl WorkflowOperator for CommitAttemptOperator {
                 });
                 let slot = SLOT_SOL112_RESULT;
                 let artifact = ctx.state_bag.get_dyn(slot).expect("installed result").clone();
-                let session = ctx.session.as_deref_mut().ok_or_else(|| {
+                let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
                     control_error(control_error_code::INVALID_WORKFLOW, "Result commit requires a session")
                 })?;
                 session.commit_artifact(attempt_id, slot, artifact, &mut metrics)?;
@@ -4939,7 +4916,7 @@ impl WorkflowOperator for SolverNonlinearLoopOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref_mut().ok_or_else(|| {
+        let session = ctx.host.as_deref_mut().and_then(|h| h.downcast_mut::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.nonlinear_loop' requires an active ControlSession",
@@ -5043,7 +5020,7 @@ impl WorkflowOperator for SmoothStressesOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'io.smooth_stresses' requires an active ControlSession",
@@ -5193,7 +5170,7 @@ impl WorkflowOperator for ExportVtuOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'io.export_vtu' requires an active ControlSession",
@@ -5322,7 +5299,7 @@ impl WorkflowOperator for AssembleDynamicLoadOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.assemble_dynamic_load' requires an active ControlSession",
@@ -5649,7 +5626,7 @@ impl WorkflowOperator for SolverFreqDirectOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.freq_direct' requires an active ControlSession",
@@ -5858,7 +5835,7 @@ impl WorkflowOperator for SolverFreqModalOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.freq_modal' requires an active ControlSession",
@@ -6124,7 +6101,7 @@ impl WorkflowOperator for AssembleTransientLoadOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'fem.assemble_transient_load' requires an active ControlSession",
@@ -6662,7 +6639,7 @@ impl WorkflowOperator for SolverTransientDirectOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.transient_direct' requires an active ControlSession",
@@ -7117,7 +7094,7 @@ impl WorkflowOperator for SolverTransientModalOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
+        let session = ctx.host.as_deref().and_then(|h| h.downcast_ref::<crate::ControlSession>()).ok_or_else(|| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 "Operator 'solver.transient_modal' requires an active ControlSession",

@@ -18,7 +18,8 @@ use std::sync::Arc;
 use control::{
     build_builtin_case, preflight_analyze, validate_subcase_solve_config, BuiltinModelSpec,
     ConstraintMethod, ControlSession, EntitySelector, ExecutionTier, LinearSolverChoice,
-    MeshArtifact, ModelMutation, OperatorContext, OperatorRegistry, PortableExecutor,
+    builtin_operator_registry, MeshArtifact, ModelMutation, OperatorContext,
+    PortableExecutor,
     PrecondChoice, StateArtifact, WorkflowNode, WorkflowNodeKind, WorkflowOperator, WorkflowSpec,
     WorkflowValidator, ESTIMATE_STAGE_SYMBOLIC_GRAPH_HEURISTIC, SLOT_MODEL_MESH,
 };
@@ -378,7 +379,7 @@ impl WorkflowOperator for MockFdmDiffuseOp {
 #[test]
 fn p1_4_dynamic_op_invocation_registry_validation_and_portable_execution() {
     // (a) Register custom FDM operator dynamically and execute a pure non-FEM Portable workflow!
-    let mut op_registry = OperatorRegistry::new();
+    let mut op_registry = builtin_operator_registry();
     op_registry
         .register(Arc::new(MockFdmDiffuseOp))
         .expect("register fdm.diffuse_step");

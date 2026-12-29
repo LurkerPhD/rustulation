@@ -13,6 +13,37 @@ use serde::{Deserialize, Serialize};
 
 pub use kernel::plugin::{PrecondCapability, SolverCapability};
 
+/// Canonical plugin IDs for built-in algebraic preconditioners.
+pub const PRECOND_IDENTITY_ID: &str = "precond.identity";
+pub const PRECOND_JACOBI_ID: &str = "precond.jacobi";
+pub const PRECOND_IC0_ID: &str = "precond.ic0";
+pub const PRECOND_ILU0_ID: &str = "precond.ilu0";
+pub const PRECOND_AMG_ID: &str = "precond.amg";
+
+/// Orthogonal preconditioner selection for iterative Krylov solvers across all numerical methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecondChoice {
+    #[default]
+    Identity,
+    Jacobi,
+    Ic0,
+    Ilu0,
+    Amg,
+}
+
+impl PrecondChoice {
+    pub fn plugin_id(&self) -> &'static str {
+        match self {
+            Self::Identity => PRECOND_IDENTITY_ID,
+            Self::Jacobi => PRECOND_JACOBI_ID,
+            Self::Ic0 => PRECOND_IC0_ID,
+            Self::Ilu0 => PRECOND_ILU0_ID,
+            Self::Amg => PRECOND_AMG_ID,
+        }
+    }
+}
+
 /// Alias for `kernel::plugin::SolverCapability` exposed at the `kits::algebra` boundary.
 pub type SolverCapabilities = SolverCapability;
 

@@ -1,5 +1,5 @@
 //! A separate test executable isolates the once-only startup catalog installation.
-use control::PrecondChoice;
+use kits::algebra::PrecondChoice;
 use kernel::data_plane::{CscMatrix, SparsityPattern};
 use kernel::pass::{NumericVersion, PatternVersion};
 use kernel::plugin::PluginDescriptor;

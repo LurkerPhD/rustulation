@@ -305,55 +305,7 @@ impl WorkflowNodeKind {
     }
 }
 
-/// Runtime execution context passed to dynamically registered `WorkflowOperator`s.
-pub struct OperatorContext<'a> {
-    pub session: Option<&'a mut ControlSession>,
-    pub state_bag: &'a mut StateBag,
-    pub inputs: &'a BTreeMap<String, String>,
-    pub params: &'a serde_json::Value,
-    pub outputs: &'a BTreeMap<String, String>,
-    pub cancel: &'a CancellationToken,
-}
-
-/// Extensible pure-Rust workflow operator interface (§8.1 #2).
-///
-/// Allows non-FEM domains (FDM/FVM/MPM) and custom control operators to plug into
-/// `WorkflowValidator` and `PortableExecutor` without editing closed enums.
-pub trait WorkflowOperator: Send + Sync {
-    fn op_id(&self) -> &str;
-
-    fn version(&self) -> &str {
-        crate::crate_version()
-    }
-
-    /// Returns `true` if this operator requires a prior `LoadDeck`/`BuildBuiltinModel`
-    /// FEM session; `false` allows standalone or non-FEM workflows.
-    fn requires_session(&self) -> bool {
-        false
-    }
-
-    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value>;
-}
-
-/// Built-in generic domain-agnostic echo/parameter operator (`"core.echo"`).
-#[derive(Debug, Default)]
-pub struct BuiltinEchoOperator;
-
-impl WorkflowOperator for BuiltinEchoOperator {
-    fn op_id(&self) -> &str {
-        "core.echo"
-    }
-
-    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
-        ctx.cancel.check()?;
-        Ok(serde_json::json!({
-            "op_id": self.op_id(),
-            "inputs": ctx.inputs,
-            "params": ctx.params,
-            "outputs": ctx.outputs,
-        }))
-    }
-}
+pub use kernel::operator::{BuiltinEchoOperator, OperatorContext, OperatorRegistry, WorkflowOperator};
 
 /// Built-in Auto-Solve preflight operator (`"control.preflight"`).
 #[derive(Debug, Default)]
@@ -370,12 +322,16 @@ impl WorkflowOperator for BuiltinPreflightOperator {
 
     fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<serde_json::Value> {
         ctx.cancel.check()?;
-        let session = ctx.session.as_deref().ok_or_else(|| {
-            control_error(
-                control_error_code::INVALID_WORKFLOW,
-                "Operator 'control.preflight' requires an active ControlSession",
-            )
-        })?;
+        let session = ctx
+            .host
+            .as_deref()
+            .and_then(|h| h.downcast_ref::<ControlSession>())
+            .ok_or_else(|| {
+                control_error(
+                    control_error_code::INVALID_WORKFLOW,
+                    "Operator 'control.preflight' requires an active ControlSession",
+                )
+            })?;
         let report = session.preflight()?;
         serde_json::to_value(&report).map_err(|e| {
             control_error(
@@ -386,73 +342,14 @@ impl WorkflowOperator for BuiltinPreflightOperator {
     }
 }
 
-/// Dynamic registry mapping `op_id -> Arc<dyn WorkflowOperator>` consulted by
-/// `WorkflowValidator` and `PortableExecutor` for `WorkflowNodeKind::OpInvocation` nodes.
-#[derive(Clone)]
-pub struct OperatorRegistry {
-    operators: BTreeMap<String, Arc<dyn WorkflowOperator>>,
-}
-
-impl Default for OperatorRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl OperatorRegistry {
-    /// Creates an `OperatorRegistry` pre-populated with ALL built-in generic and fine-grained
-    /// SOL operators (`core.echo`, `control.preflight`, `fem.*`, `pass.*`, `solver.*`, `io.*`,
-    /// `control.commit_attempt`) (§8.5).
-    pub fn with_builtins() -> Self {
-        let mut reg = Self {
-            operators: BTreeMap::new(),
-        };
-        let _ = reg.register(Arc::new(BuiltinEchoOperator));
-        let _ = reg.register(Arc::new(BuiltinPreflightOperator));
-        register_builtin_sol_operators(&mut reg);
-        reg
-    }
-
-    /// Creates an `OperatorRegistry` pre-populated with all built-in operators.
-    pub fn new() -> Self {
-        Self::with_builtins()
-    }
-
-    /// Creates an empty `OperatorRegistry` with no built-in operators.
-    pub fn empty() -> Self {
-        Self {
-            operators: BTreeMap::new(),
-        }
-    }
-
-    /// Registers a `WorkflowOperator` under its `op_id()`.
-    pub fn register(&mut self, op: Arc<dyn WorkflowOperator>) -> KernelResult<()> {
-        let id = op.op_id().trim();
-        if id.is_empty() {
-            return Err(control_error(
-                control_error_code::INVALID_WORKFLOW,
-                "WorkflowOperator op_id cannot be empty",
-            ));
-        }
-        self.operators.insert(id.to_string(), op);
-        Ok(())
-    }
-
-    pub fn get(&self, op_id: &str) -> Option<&Arc<dyn WorkflowOperator>> {
-        self.operators.get(op_id)
-    }
-
-    pub fn contains(&self, op_id: &str) -> bool {
-        self.operators.contains_key(op_id)
-    }
-
-    pub fn op_ids(&self) -> Vec<String> {
-        self.operators.keys().cloned().collect()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn WorkflowOperator>)> {
-        self.operators.iter().map(|(k, v)| (k.as_str(), v))
-    }
+/// Creates an L1 [`OperatorRegistry`] pre-populated with ALL built-in generic and fine-grained
+/// SOL operators (`core.echo`, `control.preflight`, `fem.*`, `pass.*`, `solver.*`, `transfer.*`,
+/// `io.*`, `control.commit_attempt`) (§8.5).
+pub fn builtin_operator_registry() -> OperatorRegistry {
+    let mut reg = OperatorRegistry::with_core_builtins();
+    let _ = reg.register(Arc::new(BuiltinPreflightOperator));
+    register_builtin_sol_operators(&mut reg);
+    reg
 }
 
 /// Single node inside a `WorkflowSpec` DAG.
@@ -623,7 +520,7 @@ impl WorkflowValidator {
             supported_ops: ops,
             session_required_ops,
         };
-        validator.register_from_operator_registry(&OperatorRegistry::new());
+        validator.register_from_operator_registry(&builtin_operator_registry());
         validator
     }
 
@@ -1047,7 +944,7 @@ impl Default for PortableExecutor {
 
 impl PortableExecutor {
     pub fn new() -> Self {
-        let operators = OperatorRegistry::new();
+        let operators = builtin_operator_registry();
         let validator = WorkflowValidator::new().with_operator_registry(&operators);
         Self {
             validator,
@@ -1573,14 +1470,14 @@ impl PortableExecutor {
                             node,
                         )
                     })?;
-                    let mut ctx = OperatorContext {
-                        session: session_ref.as_mut(),
+                    let mut ctx = OperatorContext::with_host(
+                        session_ref.as_mut(),
                         state_bag,
                         inputs,
                         params,
                         outputs,
-                        cancel: tok,
-                    };
+                        tok,
+                    );
                     let _prof_op = kernel::profiler::ProfileScope::enter("operator", op_id);
                     let val = op.execute(&mut ctx).map_err(|e| attach_node_context(e, node))?;
                     if op_id == "control.commit_attempt" {

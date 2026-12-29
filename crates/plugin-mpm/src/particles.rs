@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 
-use control::StateArtifact;
+use kernel::state_bag::StateArtifact;
 use kernel::data_plane::{FieldBuffer, LocationTag};
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::continuum::{EngineeringStrain, Stress};

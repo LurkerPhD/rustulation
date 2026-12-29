@@ -6,14 +6,40 @@
 //! zero-copy multiphysics coupling (e.g., FVM cell temperatures -> FEM nodal temperatures,
 //! MPM particle fields -> background grid / FEM nodes).
 
+use std::any::Any;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use kernel::data_plane::{DType, DeviceKind, FieldBuffer, LocationTag};
+use kernel::state_bag::StateArtifact;
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
 use serde::{Deserialize, Serialize};
 
 /// Error domain for cross-method field transfer operations.
 pub const DOMAIN_TRANSFER: &str = "kits.transfer";
+
+/// Generic domain-agnostic point-cloud field artifact (`points: Arc<[[f64; 3]]>`, `field: FieldBuffer`)
+/// stored in `StateBag` so independent numerical method plugins (FVM, MPM, FEM, FDM, Python) can
+/// exchange physical fields zero-copy via `kits::transfer` with ZERO cross-plugin dependencies.
+#[derive(Debug, Clone)]
+pub struct PointCloudFieldArtifact {
+    pub points: Arc<[[f64; 3]]>,
+    pub field: FieldBuffer,
+}
+
+impl StateArtifact for PointCloudFieldArtifact {
+    fn type_tag(&self) -> &'static str {
+        "transfer.point_cloud_field"
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.points.len() * 24 + self.field.len() * 8
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 /// Interpolation kernel used by [`FieldTransferPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

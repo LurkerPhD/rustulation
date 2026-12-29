@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use control::{
-    build_builtin_case, BuiltinModelSpec, DomainAdapter, DomainAdapterRegistry, DomainCatalog,
-    DomainEntityEntry, DomainMutationPreview, DomainTransactionSession, EntitySelector,
-    FemCaseArtifact, FemDomainAdapter, GenericMutation, MeshArtifact, ModelMutation, MutationDiff,
-    MutationDiffEntry, StateArtifact, StateBag, StateDiff, SLOT_MODEL_MESH,
+    build_builtin_case, default_domain_adapter_registry, BuiltinModelSpec, DomainAdapter,
+    DomainCatalog, DomainEntityEntry, DomainMutationPreview, DomainTransactionSession,
+    EntitySelector, FemCaseArtifact, FemDomainAdapter, FemMutationExt, GenericMutation,
+    MeshArtifact, ModelMutation, MutationDiff, MutationDiffEntry, StateArtifact, StateBag,
+    StateDiff, SLOT_MODEL_MESH,
 };
 use kernel::abi::{
     validate_abi_header, ConstitutiveBatchAbiArgs, PluginAbiHeader, ABI_ERR_INVALID_ARGS,
@@ -536,7 +537,7 @@ impl DomainAdapter for FvmDomainAdapter {
 
 #[test]
 fn p2_3_domain_adapter_fem_and_fvm_over_state_bag() {
-    let mut registry = DomainAdapterRegistry::with_defaults();
+    let mut registry = default_domain_adapter_registry();
     registry
         .register(Arc::new(FvmDomainAdapter))
         .expect("register FVM adapter");

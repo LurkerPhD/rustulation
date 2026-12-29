@@ -67,29 +67,7 @@ impl Default for ConstraintMethod {
     }
 }
 
-/// Orthogonal preconditioner selection for iterative Krylov solvers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrecondChoice {
-    #[default]
-    Identity,
-    Jacobi,
-    Ic0,
-    Ilu0,
-    Amg,
-}
-
-impl PrecondChoice {
-    pub fn plugin_id(&self) -> &'static str {
-        match self {
-            Self::Identity => "precond.identity",
-            Self::Jacobi => plugin_solvers::PRECOND_JACOBI_ID,
-            Self::Ic0 => plugin_solvers::PRECOND_IC0_ID,
-            Self::Ilu0 => plugin_solvers::PRECOND_ILU0_ID,
-            Self::Amg => plugin_solvers::PRECOND_AMG_ID,
-        }
-    }
-}
+pub use kits::algebra::PrecondChoice;
 
 /// Resolved against the startup catalog. Never leak or intern caller-supplied strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

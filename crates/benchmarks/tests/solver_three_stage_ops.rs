@@ -17,9 +17,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use control::{
-    build_builtin_case, register_builtin_sol_operators, BuiltinModelSpec, ControlSession,
-    ExecutionTier, LinearSolutionArtifact, NumericFactorArtifact, OperatorContext,
-    OperatorRegistry, PortableExecutor, PreconditionerArtifact, ReducedSystemArtifact,
+    build_builtin_case, BuiltinModelSpec, ControlSession,
+    builtin_operator_registry, ExecutionTier, LinearSolutionArtifact, NumericFactorArtifact,
+    OperatorContext, OperatorRegistry, PortableExecutor, PreconditionerArtifact,
+    ReducedSystemArtifact,
     Sol101ResultArtifact, SolverPlanArtifact, StateBag, SymbolicFactorArtifact, WorkflowNode,
     WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
@@ -90,21 +91,13 @@ fn call_op(
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
     let cancel = CancellationToken::new();
-    let mut ctx = OperatorContext {
-        session: None,
-        state_bag: bag,
-        inputs: &in_map,
-        outputs: &out_map,
-        params: &params,
-        cancel: &cancel,
-    };
+    let mut ctx = OperatorContext::standalone(bag, &in_map, &params, &out_map, &cancel);
     op.execute(&mut ctx)
 }
 
 #[test]
 fn three_stage_solver_operators_reuse_symbolic_and_numeric_factors_pure_algebra() {
-    let mut registry = OperatorRegistry::new();
-    register_builtin_sol_operators(&mut registry);
+    let registry = builtin_operator_registry();
 
     let mut bag = StateBag::new();
     let n = 32usize;
@@ -475,8 +468,7 @@ fn three_stage_solver_operators_compose_end_to_end_multi_subcase_fem_workflow() 
 
 #[test]
 fn iterative_precond_reuse_and_adaptive_selector_operators_pure_algebra() {
-    let mut registry = OperatorRegistry::new();
-    register_builtin_sol_operators(&mut registry);
+    let registry = builtin_operator_registry();
 
     let mut bag = StateBag::new();
     let n = 80usize;

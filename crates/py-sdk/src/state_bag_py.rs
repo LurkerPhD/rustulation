@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use control::{
-    register_builtin_sol_operators, AlgebraicSystemArtifact, FieldBufferArtifact,
-    LinearSolutionArtifact, MatrixArtifact, OperatorContext, OperatorRegistry,
+    builtin_operator_registry, AlgebraicSystemArtifact, FieldBufferArtifact,
+    LinearSolutionArtifact, MatrixArtifact, OperatorContext,
     ReducedSystemArtifact, SmoothedStressArtifact, Sol101ResultArtifact, Sol103ResultArtifact,
     Sol105ResultArtifact, Sol106ResultArtifact, Sol108ResultArtifact, Sol109ResultArtifact,
     Sol111ResultArtifact, Sol112ResultArtifact, SolverPlanArtifact, StateBag,
@@ -423,8 +423,7 @@ impl PyStateBag {
             _ => serde_json::json!({}),
         };
 
-        let mut registry = OperatorRegistry::new();
-        register_builtin_sol_operators(&mut registry);
+        let registry = builtin_operator_registry();
         let op = registry.get(op_id).ok_or_else(|| {
             PyKeyError::new_err(format!("Operator '{op_id}' is not registered"))
         })?;
@@ -439,14 +438,13 @@ impl PyStateBag {
             .detach(|| {
                 let _prof = kernel::profiler::ProfileScope::enter("operator", &op_id_owned);
                 let cancel = CancellationToken::new();
-                let mut ctx = OperatorContext {
-                    session: None,
-                    state_bag: &mut self.inner,
-                    inputs: &in_map,
-                    params: &param_val,
-                    outputs: &out_map,
-                    cancel: &cancel,
-                };
+                let mut ctx = OperatorContext::standalone(
+                    &mut self.inner,
+                    &in_map,
+                    &param_val,
+                    &out_map,
+                    &cancel,
+                );
                 op.execute(&mut ctx)
             })
             .map_err(diag_to_pyerr)?;

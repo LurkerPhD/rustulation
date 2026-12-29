@@ -5,13 +5,13 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use control::{
-    control_error, control_error_code, DomainAdapter, DomainCatalog, DomainEntityEntry,
-    DomainMutationPreview, GenericMutation, MutationDiff, MutationDiffEntry, MutationWarning,
-    OperatorContext, OperatorRegistry, StateArtifact, StateBag, StateDiff, WarningSeverity,
-    WorkflowOperator,
-};
 use kernel::data_plane::FieldBuffer;
+use kernel::domain::{
+    DomainAdapter, DomainCatalog, DomainEntityEntry, DomainMutationPreview, GenericMutation,
+    MutationDiff, MutationDiffEntry, MutationWarning, StateDiff, WarningSeverity,
+};
+use kernel::operator::{OperatorContext, OperatorRegistry, WorkflowOperator};
+use kernel::state_bag::{StateArtifact, StateBag};
 use kernel::telemetry::{ErrorCode, KernelResult};
 use kits::continuum::{AnalysisMode, ConstitutiveModel};
 use kits::time::{run_step_chunk, ChunkConfig, ChunkOutcome, StepMetrics, StopCondition, TimeStepper};
@@ -409,7 +409,7 @@ impl StateArtifact for MpmChunkResultArtifact {
     }
 }
 
-/// Domain-agnostic `control::DomainAdapter` implementation for explicit APIC-MPM (`domain_id = "mpm"`).
+/// Domain-agnostic L1 `kernel::domain::DomainAdapter` implementation for explicit APIC-MPM (`domain_id = "mpm"`).
 ///
 /// Supports transactional mutations over `StateBag`:
 /// - `"set_gravity"`: `{ "gravity": [gx, gy] }`
@@ -425,8 +425,8 @@ impl MpmDomainAdapter {
 
     fn require_state<'a>(state: &'a StateBag) -> KernelResult<&'a MpmStateArtifact> {
         state.get::<MpmStateArtifact>(SLOT_MPM_STATE).ok_or_else(|| {
-            control_error(
-                control_error_code::ENTITY_NOT_FOUND,
+            mpm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("StateBag does not contain MPM state at slot '{SLOT_MPM_STATE}'"),
             )
         })
@@ -439,8 +439,8 @@ impl MpmDomainAdapter {
                     "E" | "youngs_modulus" => (m.youngs_modulus(), value, m.poissons_ratio()),
                     "nu" | "poissons_ratio" => (m.poissons_ratio(), m.youngs_modulus(), value),
                     other => {
-                        return Err(control_error(
-                            control_error_code::INVALID_MUTATION,
+                        return Err(mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             format!("Unknown Elastic parameter '{other}'"),
                         ))
                     }
@@ -487,8 +487,8 @@ impl MpmDomainAdapter {
                         b
                     }
                     other => {
-                        return Err(control_error(
-                            control_error_code::INVALID_MUTATION,
+                        return Err(mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             format!("Unknown DruckerPrager parameter '{other}'"),
                         ))
                     }
@@ -566,8 +566,8 @@ impl DomainAdapter for MpmDomainAdapter {
                         .unwrap_or(Value::Null),
                 )
                 .map_err(|e| {
-                    control_error(
-                        control_error_code::INVALID_MUTATION,
+                    mpm_error(
+                        ErrorCode::INVALID_ARGUMENT,
                         format!("Invalid gravity parameter: {e}"),
                     )
                 })?;
@@ -601,8 +601,8 @@ impl DomainAdapter for MpmDomainAdapter {
                     .get("param")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             "Missing string field 'param' for update_material_param",
                         )
                     })?;
@@ -611,8 +611,8 @@ impl DomainAdapter for MpmDomainAdapter {
                     .get("value")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             "Missing numeric field 'value' for update_material_param",
                         )
                     })?;
@@ -638,8 +638,8 @@ impl DomainAdapter for MpmDomainAdapter {
                     .get("cfl_limit")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             "Missing numeric field 'cfl_limit'",
                         )
                     })?;
@@ -659,8 +659,8 @@ impl DomainAdapter for MpmDomainAdapter {
                     details: Value::Null,
                 })
             }
-            other => Err(control_error(
-                control_error_code::INVALID_MUTATION,
+            other => Err(mpm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("Unsupported MPM mutation op '{other}'"),
             )),
         }
@@ -673,8 +673,8 @@ impl DomainAdapter for MpmDomainAdapter {
     ) -> KernelResult<(StateBag, MutationDiff)> {
         let preview = self.preview_mutation(state, mutation)?;
         if !preview.valid {
-            return Err(control_error(
-                control_error_code::INVALID_MUTATION,
+            return Err(mpm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("MPM mutation '{}' failed validation", mutation.op),
             ));
         }
@@ -686,8 +686,8 @@ impl DomainAdapter for MpmDomainAdapter {
             "set_gravity" => {
                 let g: [f64; 2] = serde_json::from_value(mutation.params["gravity"].clone())
                     .map_err(|e| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        mpm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             format!("Invalid gravity parameter: {e}"),
                         )
                     })?;
@@ -824,8 +824,8 @@ impl WorkflowOperator for MpmStepChunkOperator {
             .cloned()
             .or_else(|| self.initial_state.as_deref().cloned())
             .ok_or_else(|| {
-                control_error(
-                    control_error_code::ENTITY_NOT_FOUND,
+                mpm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     format!("Operator '{OP_MPM_STEP_CHUNK}' missing MPM state at slot '{state_slot}'"),
                 )
             })?;
@@ -835,8 +835,8 @@ impl WorkflowOperator for MpmStepChunkOperator {
             .get("max_steps")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                control_error(
-                    control_error_code::INVALID_WORKFLOW,
+                mpm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     "mpm.step_chunk requires integer param 'max_steps'",
                 )
             })? as usize;
@@ -845,8 +845,8 @@ impl WorkflowOperator for MpmStepChunkOperator {
             .get("dt")
             .and_then(Value::as_f64)
             .ok_or_else(|| {
-                control_error(
-                    control_error_code::INVALID_WORKFLOW,
+                mpm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     "mpm.step_chunk requires numeric param 'dt'",
                 )
             })?;
@@ -854,8 +854,8 @@ impl WorkflowOperator for MpmStepChunkOperator {
         let max_wall_ms = ctx.params.get("max_wall_ms").and_then(Value::as_u64);
         let guards: Vec<StopCondition> = match ctx.params.get("guards") {
             Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-                control_error(
-                    control_error_code::INVALID_WORKFLOW,
+                mpm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     format!("Invalid mpm.step_chunk 'guards' array: {e}"),
                 )
             })?,

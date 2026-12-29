@@ -1,9 +1,9 @@
 //! Explicit APIC Material Point Method (MPM) vertical physical closure plugin (`plugin-mpm`).
 //!
-//! Reuses `kernel` (`FieldBuffer`, `LocationTag`), `kits::continuum` (`ConstitutiveModel::evaluate_batch`),
-//! `kits::time` (`TimeStepper` / `run_step_chunk`), `plugin-materials` (`Elastic` & `DruckerPrager`),
-//! and `control` (`StateArtifact`, `StateBag`, `DomainAdapter`, `WorkflowOperator`, `PortableExecutor`)
-//! with ZERO dependency on `plugin-fem` or `deck`.
+//! Reuses L1 `kernel` (`FieldBuffer`, `LocationTag`, `StateArtifact`, `StateBag`,
+//! `DomainAdapter`, `WorkflowOperator`), L2 `kits::time` (`TimeStepper` / `run_step_chunk`),
+//! and L3 `kits::continuum` + `plugin-materials` (`Elastic` & `DruckerPrager`)
+//! with ZERO direct or transitive dependency on `plugin-fem`, `control`, or `deck`.
 
 pub mod apic;
 pub mod grid;

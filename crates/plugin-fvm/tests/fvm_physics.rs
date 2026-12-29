@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use control::{
-    DomainAdapterRegistry, DomainTransactionSession, ExecutionTier, GenericMutation,
-    PortableExecutor, WorkflowNode, WorkflowNodeKind, WorkflowSpec,
-};
 use kernel::data_plane::LocationTag;
+use kernel::domain::{DomainAdapterRegistry, DomainTransactionSession, GenericMutation};
+use kernel::operator::{OperatorContext, OperatorRegistry};
+use kernel::session::CancellationToken;
+use kernel::state_bag::StateBag;
 use plugin_fvm::{
     solve_scalar_transport, BoundaryCondition, ConvectionScheme, FvMesh, FvmCaseArtifact,
     FvmDomainAdapter, FvmLinearSolverChoice, FvmResultArtifact, FvmSolveScalarTransportOperator,
@@ -352,7 +352,7 @@ fn fvm_domain_adapter_and_portable_executor_integration() {
         FvmCaseArtifact::new(Arc::clone(&mesh), spec, FvmLinearSolverChoice::FaerLu)
             .into_state_bag();
 
-    let mut adapter_reg = DomainAdapterRegistry::with_defaults();
+    let mut adapter_reg = DomainAdapterRegistry::new();
     adapter_reg.register(Arc::new(FvmDomainAdapter::new())).unwrap();
     let adapter = Arc::clone(adapter_reg.get("fvm").unwrap());
 
@@ -386,33 +386,28 @@ fn fvm_domain_adapter_and_portable_executor_integration() {
     let sdiff = tx.diff_snapshots(root_id, snap1).unwrap();
     assert!((sdiff.metrics["delta.boundary.left"] - 10.0).abs() < 1e-12);
 
-    // Run `fvm.solve_scalar_transport` through pure-Rust PortableExecutor!
-    let mut executor = PortableExecutor::new();
-    executor
-        .register_operator(Arc::new(FvmSolveScalarTransportOperator::with_initial_case(
+    // Run `fvm.solve_scalar_transport` directly through L1 `OperatorRegistry` + `OperatorContext`
+    // with ZERO `control` or `plugin-fem` dependency!
+    let mut op_reg = OperatorRegistry::empty();
+    op_reg
+        .register(Arc::new(FvmSolveScalarTransportOperator::with_initial_case(
             Arc::new(mutated_case.clone()),
         )))
         .unwrap();
+    let op = op_reg.get(OP_FVM_SOLVE_SCALAR_TRANSPORT).unwrap();
+    assert!(!op.requires_session());
 
-    let mut wf = WorkflowSpec::new("fvm_inlet_transport", ExecutionTier::Portable);
-    wf.push_node(WorkflowNode::new(
-        "solve_fvm",
-        WorkflowNodeKind::OpInvocation {
-            op_id: OP_FVM_SOLVE_SCALAR_TRANSPORT.to_string(),
-            inputs: BTreeMap::new(),
-            params: json!({}),
-            outputs: BTreeMap::new(),
-        },
-    ));
+    let mut bag = StateBag::new();
+    let empty_map = BTreeMap::new();
+    let params = json!({});
+    let cancel = CancellationToken::new();
+    let mut ctx = OperatorContext::standalone(&mut bag, &empty_map, &params, &empty_map, &cancel);
+    let out = op.execute(&mut ctx).unwrap();
+    assert_eq!(out["location"], json!("Cell"));
 
-    let report = executor.execute(&wf, None, None).unwrap();
-    assert_eq!(report.executed_nodes, vec!["solve_fvm".to_string()]);
-    assert_eq!(report.op_outputs["solve_fvm"]["location"], json!("Cell"));
-
-    let res_art = report
-        .state_bag
+    let res_art = bag
         .get::<FvmResultArtifact>(SLOT_FVM_RESULT)
-        .expect("SLOT_FVM_RESULT must be populated by PortableExecutor");
+        .expect("SLOT_FVM_RESULT must be populated by FvmSolveScalarTransportOperator");
     assert_eq!(res_art.result.phi.meta().location, LocationTag::new("Cell"));
     assert!(res_art.result.flux_balance.imbalance < 1e-12);
 

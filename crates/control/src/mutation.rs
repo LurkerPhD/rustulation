@@ -88,29 +88,7 @@ pub enum ModelMutation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WarningSeverity {
-    Info,
-    Warning,
-    Error,
-}
-
-/// Structured warning emitted by `preview_mutation` (e.g. under-constrained model or invalid params).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MutationWarning {
-    pub code: String,
-    pub severity: WarningSeverity,
-    pub message: String,
-}
-
-/// Exact before/after diff entry for one modified field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MutationDiffEntry {
-    pub field: String,
-    pub before: Value,
-    pub after: Value,
-}
+pub use kernel::domain::{MutationDiffEntry, MutationWarning, WarningSeverity};
 
 /// Dry-run impact analysis returned by `preview_mutation` (§6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

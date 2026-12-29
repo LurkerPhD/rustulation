@@ -7,20 +7,21 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use control::{
-    control_error, control_error_code, DomainAdapter, DomainCatalog, DomainEntityEntry,
-    DomainMutationPreview, GenericMutation, MutationDiff, MutationDiffEntry, MutationWarning,
-    OperatorContext, OperatorRegistry, PointCloudFieldArtifact, StateArtifact, StateBag,
-    StateDiff, WarningSeverity, WorkflowOperator,
-};
-use control::PrecondChoice;
 use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag};
-use kernel::plugin::{
-    ExpectedDefiniteness, NeedsPivoting, PluginRegistry, PrecondRequirement, Symmetry, SystemProperties,
+use kernel::domain::{
+    DomainAdapter, DomainCatalog, DomainEntityEntry, DomainMutationPreview, GenericMutation,
+    MutationDiff, MutationDiffEntry, MutationWarning, StateDiff, WarningSeverity,
 };
+use kernel::operator::{OperatorContext, OperatorRegistry, WorkflowOperator};
 use kernel::pass::VersionChain;
+use kernel::plugin::{
+    ExpectedDefiniteness, NeedsPivoting, PluginRegistry, PrecondRequirement, Symmetry,
+    SystemProperties,
+};
+use kernel::state_bag::{StateArtifact, StateBag};
 use kernel::telemetry::{ErrorCode, KernelResult};
-use kits::algebra::{LinearOperator, Preconditioner};
+use kits::algebra::{LinearOperator, PrecondChoice, Preconditioner};
+use kits::transfer::PointCloudFieldArtifact;
 use plugin_solvers::{
     solvers, AmgConfig, AmgPrecondPlugin, Ic0PrecondPlugin, Ilu0PrecondPlugin, JacobiPrecondPlugin,
     SolverFactory, SolverOptions, SOLVER_FAER_LU_ID, SOLVER_GMRES_ID, SOLVER_PCG_ID,
@@ -407,7 +408,7 @@ impl StateArtifact for FvmResultArtifact {
     }
 }
 
-/// Domain-agnostic `control::DomainAdapter` implementation for cell-centered FVM (`domain_id = "fvm"`).
+/// Domain-agnostic L1 `kernel::domain::DomainAdapter` implementation for cell-centered FVM (`domain_id = "fvm"`).
 ///
 /// Supports transactional mutations over `StateBag`:
 /// - `"set_boundary_value"`: `target = patch_name`, `params = { "value": f64 }`
@@ -424,8 +425,8 @@ impl FvmDomainAdapter {
 
     fn require_case<'a>(state: &'a StateBag) -> KernelResult<&'a FvmCaseArtifact> {
         state.get::<FvmCaseArtifact>(SLOT_FVM_CASE).ok_or_else(|| {
-            control_error(
-                control_error_code::ENTITY_NOT_FOUND,
+            fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("StateBag does not contain FVM case at slot '{SLOT_FVM_CASE}'"),
             )
         })
@@ -478,14 +479,14 @@ impl DomainAdapter for FvmDomainAdapter {
         match mutation.op.as_str() {
             "set_boundary_value" => {
                 let patch_name = mutation.target.as_deref().ok_or_else(|| {
-                    control_error(
-                        control_error_code::INVALID_MUTATION,
+                    fvm_error(
+                        ErrorCode::INVALID_ARGUMENT,
                         "set_boundary_value requires target patch name",
                     )
                 })?;
                 if !art.mesh.boundary_patches.contains_key(patch_name) {
-                    return Err(control_error(
-                        control_error_code::ENTITY_NOT_FOUND,
+                    return Err(fvm_error(
+                        ErrorCode::INVALID_ARGUMENT,
                         format!("Unknown FVM boundary patch '{patch_name}'"),
                     ));
                 }
@@ -494,8 +495,8 @@ impl DomainAdapter for FvmDomainAdapter {
                     .get("value")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        fvm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             "set_boundary_value requires numeric param 'value'",
                         )
                     })?;
@@ -531,8 +532,8 @@ impl DomainAdapter for FvmDomainAdapter {
                     .get("diffusivity")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        fvm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             "set_diffusivity requires numeric param 'diffusivity'",
                         )
                     })?;
@@ -561,8 +562,8 @@ impl DomainAdapter for FvmDomainAdapter {
                         .unwrap_or(Value::Null),
                 )
                 .map_err(|e| {
-                    control_error(
-                        control_error_code::INVALID_MUTATION,
+                    fvm_error(
+                        ErrorCode::INVALID_ARGUMENT,
                         format!("Invalid velocity vector: {e}"),
                     )
                 })?;
@@ -591,8 +592,8 @@ impl DomainAdapter for FvmDomainAdapter {
                         .unwrap_or(Value::Null),
                 )
                 .map_err(|e| {
-                    control_error(
-                        control_error_code::INVALID_MUTATION,
+                    fvm_error(
+                        ErrorCode::INVALID_ARGUMENT,
                         format!("Invalid convection scheme: {e}"),
                     )
                 })?;
@@ -611,8 +612,8 @@ impl DomainAdapter for FvmDomainAdapter {
                     details: Value::Null,
                 })
             }
-            other => Err(control_error(
-                control_error_code::INVALID_MUTATION,
+            other => Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("Unsupported FVM mutation op '{other}'"),
             )),
         }
@@ -625,8 +626,8 @@ impl DomainAdapter for FvmDomainAdapter {
     ) -> KernelResult<(StateBag, MutationDiff)> {
         let preview = self.preview_mutation(state, mutation)?;
         if !preview.valid {
-            return Err(control_error(
-                control_error_code::INVALID_MUTATION,
+            return Err(fvm_error(
+                ErrorCode::INVALID_ARGUMENT,
                 format!("FVM mutation '{}' failed validation", mutation.op),
             ));
         }
@@ -652,8 +653,8 @@ impl DomainAdapter for FvmDomainAdapter {
             "set_velocity" => {
                 next.spec.velocity = serde_json::from_value(mutation.params["velocity"].clone())
                     .map_err(|e| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        fvm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             format!("Invalid velocity vector: {e}"),
                         )
                     })?;
@@ -661,8 +662,8 @@ impl DomainAdapter for FvmDomainAdapter {
             "set_convection_scheme" => {
                 next.spec.scheme = serde_json::from_value(mutation.params["scheme"].clone())
                     .map_err(|e| {
-                        control_error(
-                            control_error_code::INVALID_MUTATION,
+                        fvm_error(
+                            ErrorCode::INVALID_ARGUMENT,
                             format!("Invalid convection scheme: {e}"),
                         )
                     })?;
@@ -811,8 +812,8 @@ impl WorkflowOperator for FvmSolveScalarTransportOperator {
             .cloned()
             .or_else(|| self.initial_case.as_deref().cloned())
             .ok_or_else(|| {
-                control_error(
-                    control_error_code::ENTITY_NOT_FOUND,
+                fvm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     format!(
                         "Operator '{OP_FVM_SOLVE_SCALAR_TRANSPORT}' missing FVM case at slot '{case_slot}'"
                     ),
@@ -822,8 +823,8 @@ impl WorkflowOperator for FvmSolveScalarTransportOperator {
         let solver_choice: FvmLinearSolverChoice = match ctx.params.get("solver") {
             Some(Value::String(id)) => FvmLinearSolverChoice::from_plugin_id(id)?,
             Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-                control_error(
-                    control_error_code::INVALID_WORKFLOW,
+                fvm_error(
+                    ErrorCode::INVALID_ARGUMENT,
                     format!("Invalid FVM solver override: {e}"),
                 )
             })?,
