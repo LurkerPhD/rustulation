@@ -9,5 +9,6 @@ pub mod dag;
 pub mod data_plane;
 pub mod pass;
 pub mod plugin;
+pub mod profiler;
 pub mod session;
 pub mod telemetry;

@@ -1506,6 +1506,9 @@ impl PortableExecutor {
                         true,
                     )?;
 
+                    let mut _prof_loop =
+                        kernel::profiler::ProfileScope::enter("workflow", "ForEachSubcase");
+                    _prof_loop.set_counter("subcase_count", iterations.len() as f64);
                     let mut iter_summaries = Vec::with_capacity(iterations.len());
                     for (lc, preload_lc) in iterations {
                         tok.check()?;
@@ -1578,6 +1581,7 @@ impl PortableExecutor {
                         outputs,
                         cancel: tok,
                     };
+                    let _prof_op = kernel::profiler::ProfileScope::enter("operator", op_id);
                     let val = op.execute(&mut ctx).map_err(|e| attach_node_context(e, node))?;
                     if op_id == "control.commit_attempt" {
                         if let Some(res_art) =

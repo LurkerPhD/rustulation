@@ -92,6 +92,9 @@ Sol112Result = _ext.Sol112Result
 StateBag = _ext.StateBag
 Expr = _ext.Expr
 ExplicitStepper = _ext.ExplicitStepper
+Profiler = _ext.Profiler
+profile = _ext.profile
+profiler_enabled = _ext.profiler_enabled
 
 # Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
 X = Expr.X
@@ -184,6 +187,9 @@ __all__ = [
     "StateBag",
     "Expr",
     "ExplicitStepper",
+    "Profiler",
+    "profile",
+    "profiler_enabled",
     "X",
     "Y",
     "Z",

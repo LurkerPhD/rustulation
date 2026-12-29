@@ -1648,12 +1648,27 @@ pub(crate) fn solve_reduced_system(
                 }
             };
             let before = solver.symbolic_analyze_count();
-            let symbolic = solver.analyze(&reduced.matrix.pattern(), case_versions.pattern)?;
+            let symbolic = {
+                let mut _ps = kernel::profiler::ProfileScope::enter("solver", "direct.analyze");
+                _ps.set_counter("dofs", reduced.active_dof_count as f64);
+                _ps.set_counter("nnz", reduced.matrix.nnz() as f64);
+                solver.analyze(&reduced.matrix.pattern(), case_versions.pattern)?
+            };
             let reused = before.is_some() && before == solver.symbolic_analyze_count();
             let counter = if reused { &cache.symbolic_hits } else { &cache.symbolic_misses };
             counter.fetch_add(1, Ordering::AcqRel);
-            let factor = solver.factorize(symbolic.as_ref(), &reduced.matrix, case_versions.numeric)?;
-            factor.solve(&reduced.rhs, u_out)?;
+            let factor = {
+                let mut _ps = kernel::profiler::ProfileScope::enter("solver", "direct.factorize");
+                _ps.set_counter("dofs", reduced.active_dof_count as f64);
+                _ps.set_counter("nnz", reduced.matrix.nnz() as f64);
+                _ps.set_counter("symbolic_reused", if reused { 1.0 } else { 0.0 });
+                solver.factorize(symbolic.as_ref(), &reduced.matrix, case_versions.numeric)?
+            };
+            {
+                let mut _ps = kernel::profiler::ProfileScope::enter("solver", "direct.solve");
+                _ps.set_counter("dofs", reduced.active_dof_count as f64);
+                factor.solve(&reduced.rhs, u_out)?;
+            }
             Some((reused, Arc::from(factor)))
         }
         LinearSolverChoice::RegisteredIterative { tol, precond, max_iters, .. }
@@ -1664,13 +1679,24 @@ pub(crate) fn solve_reduced_system(
                 options.restart = restart;
             }
             let solver = solvers().iterative(id, options)?;
-            let pc = build_preconditioner(precond, &reduced.matrix)?;
-            solver.solve_assembled(&reduced.matrix, pc.map(Arc::from), &reduced.rhs, u_out, tol, max_iters)?
-                .require_convergence(tol)?;
+            let pc = {
+                let mut _ps = kernel::profiler::ProfileScope::enter("solver", "precond.setup");
+                _ps.set_counter("dofs", reduced.active_dof_count as f64);
+                _ps.set_counter("nnz", reduced.matrix.nnz() as f64);
+                build_preconditioner(precond, &reduced.matrix)?
+            };
+            let mut _ps = kernel::profiler::ProfileScope::enter("solver", "iterative.solve");
+            _ps.set_counter("dofs", reduced.active_dof_count as f64);
+            let stats = solver.solve_assembled(&reduced.matrix, pc.map(Arc::from), &reduced.rhs, u_out, tol, max_iters)?;
+            _ps.set_counter("iterations", stats.iterations as f64);
+            stats.require_convergence(tol)?;
             None
         }
     };
-    let error = kits::variational::linear_backward_error(&reduced.matrix, u_out, &reduced.rhs)?;
+    let error = {
+        let _ps = kernel::profiler::ProfileScope::enter("verify", "linear_backward_error");
+        kits::variational::linear_backward_error(&reduced.matrix, u_out, &reduced.rhs)?
+    };
     kits::algebra::verify_linear_backward_error(error)?;
     Ok(match factor {
         Some((reused, factor)) => (error, reused, Some(factor)),

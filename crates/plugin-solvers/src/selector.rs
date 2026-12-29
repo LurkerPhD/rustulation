@@ -142,6 +142,9 @@ pub struct MatrixProfile {
 impl MatrixProfile {
     /// Extracts an $O(\text{nnz})$ algebraic feature profile from a bare [`CscMatrix`].
     pub fn extract(matrix: &CscMatrix) -> KernelResult<Self> {
+        let mut _prof = kernel::profiler::ProfileScope::enter("solver", "matrix.profile");
+        _prof.set_counter("dofs", matrix.nrows() as f64);
+        _prof.set_counter("nnz", matrix.nnz() as f64);
         if matrix.device() != DeviceKind::Cpu {
             return Err(DiagnosticError::new(
                 ErrorDomain::DATA_PLANE,
@@ -1029,6 +1032,9 @@ pub fn auto_solve_csc(
     u_out: &mut [f64],
     hints: &SelectionHints,
 ) -> KernelResult<AutoSolveReport> {
+    let mut _prof = kernel::profiler::ProfileScope::enter("solver", "solver.auto");
+    _prof.set_counter("dofs", matrix.nrows() as f64);
+    _prof.set_counter("nnz", matrix.nnz() as f64);
     let n = matrix.nrows();
     if rhs.len() != n || u_out.len() != n {
         return Err(DiagnosticError::new(

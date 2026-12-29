@@ -6,6 +6,7 @@ pub mod csv;
 pub mod error;
 pub mod events;
 pub mod memory_probe;
+pub mod profiler;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod vtu;
@@ -26,6 +27,11 @@ pub use events::{
 pub use memory_probe::{
     compute_field_stats, CapturedField, FieldExtremaLocation, FieldStats, MemoryProbeSink,
     StepSnapshot, IO_MEMORY_PROBE_ID,
+};
+pub use profiler::{
+    build_chrome_trace_json, build_folded_stacks, build_profile_report, profiler_trace_descriptor,
+    CounterSample, ProfileEntry, ProfileReport, ProfilerConfig, TraceProfilerPlugin,
+    IO_PROFILER_TRACE_ID,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
@@ -301,6 +307,7 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         memory_probe_descriptor(),
         jsonl_events_descriptor(),
         checkpoint_dir_descriptor(),
+        profiler_trace_descriptor(),
     ];
     #[cfg(feature = "sqlite")]
     descriptors.push(sqlite_store_descriptor());

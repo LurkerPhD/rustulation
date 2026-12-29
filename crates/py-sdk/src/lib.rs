@@ -8,6 +8,7 @@ mod errors;
 mod field_buffer;
 mod freq_py;
 mod p2_ext;
+mod profiler_py;
 mod session;
 mod sol106;
 mod state_bag_py;
@@ -29,6 +30,7 @@ use crate::freq_py::{
     PyFreqResponsePoint, PyFreqResponseSubcaseResult, PySol108Result, PySol111Result,
 };
 use crate::p2_ext::{run_explicit_chunk_demo, PyExplicitStepper, PyExpr};
+use crate::profiler_py::{profile, profiler_enabled, PyProfiler};
 use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
     PySol101Result, PySubcaseResult,
@@ -67,6 +69,10 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(replay_portable_workflow_fn, m)?)?;
     m.add_function(wrap_pyfunction!(eval_constitutive_batch_with_python, m)?)?;
     m.add_function(wrap_pyfunction!(run_explicit_chunk_demo, m)?)?;
+    m.add_function(wrap_pyfunction!(profile, m)?)?;
+    m.add_function(wrap_pyfunction!(profiler_enabled, m)?)?;
+
+    m.add_class::<PyProfiler>()?;
 
     m.add_class::<PyFieldBuffer>()?;
     m.add_class::<PyCscMatrix>()?;
