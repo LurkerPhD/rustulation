@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+use crate::diagnosis::{diagnose_tool_failure, AgentRecovery};
 use control::{
-    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlSession, ExecutionTier,
-    FreqResponseSubcaseResult, GoldenTarget, LinearSolverChoice, ModelMutation, PortableExecutor,
-    PrecondChoice, Sol101ResultArtifact, Sol101RunResult, Sol103Config, Sol103RunResult,
-    Sol105Config, Sol105RunResult, Sol106Config, Sol106RunResult, Sol108Config, Sol108RunResult,
-    Sol109Config, Sol109RunResult, Sol111Config, Sol111RunResult, Sol112Config, Sol112RunResult,
-    SolverPlanArtifact, StateBag, SubcaseSolveConfig, TraceProfilerPlugin, TransientSubcaseResult,
+    build_builtin_case, BuiltinModelSpec, ConstraintMethod, ControlProfiler, ControlSession,
+    ExecutionTier, FreqResponseSubcaseResult, GoldenTarget, LinearSolverChoice, ModelMutation,
+    PortableExecutor, PrecondChoice, Sol101ResultArtifact, Sol101RunResult, Sol103Config,
+    Sol103RunResult, Sol105Config, Sol105RunResult, Sol106Config, Sol106RunResult, Sol108Config,
+    Sol108RunResult, Sol109Config, Sol109RunResult, Sol111Config, Sol111RunResult, Sol112Config,
+    Sol112RunResult, SolverPlanArtifact, StateBag, SubcaseSolveConfig, TransientSubcaseResult,
     WorkflowNode, WorkflowNodeKind, WorkflowSpec, SLOT_SOL101_RESULT,
 };
 use deck::{import_deck_path, DeckFormat, ImportOptions, ImportReport};
@@ -275,7 +276,15 @@ impl McpServer {
 
         match outcome {
             Ok(payload) => jsonrpc_result(req_id, mcp_tool_ok(payload)),
-            Err(diag) => jsonrpc_result(req_id, mcp_tool_err(diag)),
+            Err(diag) => {
+                let sess_ref = args_map
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .and_then(|sid| self.sessions.get(sid));
+                let active = self.session_ids();
+                let recovery = diagnose_tool_failure(tool_name, &args_map, &diag, sess_ref, &active);
+                jsonrpc_result(req_id, mcp_tool_err_with_recovery(diag, recovery))
+            }
         }
     }
 
@@ -483,7 +492,7 @@ impl McpServer {
     fn tool_solve(&mut self, args: &Map<String, Value>) -> KernelResult<Value> {
         let enable_profile = optional_bool(args, "profile")?.unwrap_or(false);
         let trace_path = optional_str(args, "trace_path")?.map(str::to_string);
-        let profiler = enable_profile.then(TraceProfilerPlugin::with_defaults);
+        let profiler = enable_profile.then(ControlProfiler::with_defaults);
         let _prof_guard = profiler.as_ref().map(|p| p.activate());
 
         let (sid, session) = self.get_session_mut(args)?;
@@ -707,12 +716,9 @@ impl McpServer {
             if let Some(path) = &trace_path {
                 prof.write_chrome_trace(path)?;
             }
-            let rep = prof.report();
+            let rep = prof.report_json();
             if let Some(obj) = out.as_object_mut() {
-                obj.insert(
-                    "profile_report".to_string(),
-                    serde_json::to_value(&rep).unwrap_or(Value::Null),
-                );
+                obj.insert("profile_report".to_string(), rep);
             }
         }
         Ok(out)
@@ -1011,8 +1017,8 @@ fn mcp_tool_ok(payload: Value) -> Value {
     })
 }
 
-fn mcp_tool_err(diag: DiagnosticError) -> Value {
-    let diag_val = serde_json::to_value(&diag).unwrap_or_else(|_| {
+fn mcp_tool_err_with_recovery(diag: DiagnosticError, recovery: Option<AgentRecovery>) -> Value {
+    let mut diag_val = serde_json::to_value(&diag).unwrap_or_else(|_| {
         json!({
             "domain": diag.domain.as_str(),
             "code": diag.code.as_str(),
@@ -1022,6 +1028,14 @@ fn mcp_tool_err(diag: DiagnosticError) -> Value {
             "suggestions": [],
         })
     });
+    if let Some(rec) = recovery {
+        if let Some(obj) = diag_val.as_object_mut() {
+            obj.insert(
+                "agent_recovery".to_string(),
+                serde_json::to_value(&rec).unwrap_or(Value::Null),
+            );
+        }
+    }
     let text = serde_json::to_string_pretty(&diag_val).unwrap_or_else(|_| diag_val.to_string());
     json!({
         "content": [
@@ -2826,6 +2840,13 @@ fn solve_tool_definition() -> Value {
     props.insert(
         "rayleigh_alpha".to_string(),
         json!({ "type": "number", "description": "Rayleigh mass-proportional viscous damping alpha (SOL 108 / SOL 111)." }),
+    );
+    props.insert(
+        "auto_diagnose".to_string(),
+        json!({
+            "type": "boolean",
+            "description": "When true (default), run a strictly read-only, budget-bounded diagnostic trial probe on solve failure to return verified executable `next_tools` inside `agent_recovery`."
+        }),
     );
     props.insert(
         "rayleigh_beta".to_string(),

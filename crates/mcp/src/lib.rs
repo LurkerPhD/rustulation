@@ -5,8 +5,10 @@
 //! `kernel`, `kits`, `deck`, `serde`, and `serde_json` — zero direct solver, FEM, IO, or
 //! Python dependencies.
 
+pub mod diagnosis;
 pub mod server;
 
+pub use diagnosis::{diagnose_tool_failure, AgentRecovery, NextToolHint};
 pub use server::{
     McpServer, DOMAIN_MCP, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, TOOL_NAMES,
 };

@@ -15,6 +15,7 @@ pub mod error;
 pub mod evaluation;
 pub mod mutation;
 pub mod preflight;
+pub mod profiling;
 pub mod registry;
 pub mod snapshot;
 pub mod sol106;
@@ -39,7 +40,7 @@ pub use mutation::{
     apply_case_mutation, diff_subcase_results, preview_case_mutation, ModelMutation,
     MutationDiffEntry, MutationPreview, MutationWarning, SnapshotDiff, WarningSeverity,
 };
-pub use plugin_io::{ProfileReport, ProfilerConfig, TraceProfilerPlugin};
+pub use profiling::{ControlProfileGuard, ControlProfiler};
 pub use preflight::{
     preflight_analyze, PreflightMemoryEstimate, PreflightModelSummary, PreflightReport,
     RecipeOption, ESTIMATE_STAGE_SYMBOLIC_GRAPH_HEURISTIC,
