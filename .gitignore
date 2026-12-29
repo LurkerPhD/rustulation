@@ -26,3 +26,5 @@ __pycache__/
 *.xdmf
 
 docs/ignore
+demos/out/
+docs/*.delivery.json

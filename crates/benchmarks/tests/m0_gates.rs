@@ -111,6 +111,117 @@ fn m0_compile_time_dependency_firewall() {
 }
 
 #[test]
+fn m0_workspace_layer_firewall() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    let workspace_crates: BTreeSet<&str> = [
+        "kernel",
+        "kits",
+        "deck",
+        "plugin-fem",
+        "plugin-materials",
+        "plugin-solvers",
+        "plugin-io",
+        "plugin-tui",
+        "plugin-fvm",
+        "plugin-mpm",
+        "control",
+        "mcp",
+        "benchmarks",
+    ]
+    .into_iter()
+    .collect();
+
+    // Exact unidirectional layer dependency whitelist per workspace crate.
+    let allowed_ws_deps: &[(&str, &[&str])] = &[
+        ("kernel", &[]),
+        ("kits", &["kernel"]),
+        ("deck", &["kernel", "kits"]),
+        ("plugin-fem", &["kernel", "kits"]),
+        ("plugin-materials", &["kernel", "kits"]),
+        ("plugin-solvers", &["kernel", "kits"]),
+        ("plugin-io", &["kernel", "kits"]),
+        ("plugin-tui", &["kernel"]),
+        (
+            "control",
+            &[
+                "kernel",
+                "kits",
+                "deck",
+                "plugin-fem",
+                "plugin-materials",
+                "plugin-solvers",
+                "plugin-io",
+            ],
+        ),
+        ("plugin-fvm", &["kernel", "kits", "plugin-solvers", "control"]),
+        ("plugin-mpm", &["kernel", "kits", "plugin-materials", "control"]),
+        ("mcp", &["kernel", "kits", "deck", "control"]),
+    ];
+
+    for (crate_name, allowed) in allowed_ws_deps {
+        let toml_path = workspace_root.join(format!("crates/{crate_name}/Cargo.toml"));
+        let toml_text = fs::read_to_string(&toml_path).unwrap();
+        let deps = parse_dependencies_section(&toml_text);
+        let allowed_set: BTreeSet<String> = allowed.iter().map(|s| (*s).to_string()).collect();
+        let forbidden: Vec<String> = deps
+            .into_iter()
+            .filter(|d| workspace_crates.contains(d.as_str()) && !allowed_set.contains(d))
+            .collect();
+        assert!(
+            forbidden.is_empty(),
+            "Layer firewall violated in crates/{crate_name}/Cargo.toml: forbidden workspace deps {forbidden:?}"
+        );
+    }
+
+    // Prevent `control` from re-exporting raw `plugin_*` types across the L4 -> L5 boundary.
+    let control_lib =
+        fs::read_to_string(workspace_root.join("crates/control/src/lib.rs")).unwrap();
+    for forbidden_reexport in [
+        "pub use plugin_io::",
+        "pub use plugin_fem::",
+        "pub use plugin_materials::",
+        "pub use plugin_solvers::",
+        "pub use plugin_fvm::",
+        "pub use plugin_mpm::",
+    ] {
+        assert!(
+            !control_lib.contains(forbidden_reexport),
+            "crates/control/src/lib.rs must wrap plugin types behind a control facade instead of `{forbidden_reexport}`"
+        );
+    }
+
+    // Ensure `crates/mcp/src/` never names any `plugin_*` crate or `TraceProfilerPlugin`.
+    let mcp_src = workspace_root.join("crates/mcp/src");
+    for entry in fs::read_dir(&mcp_src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for forbidden_sym in [
+            "plugin_fem",
+            "plugin_materials",
+            "plugin_solvers",
+            "plugin_io",
+            "plugin_fvm",
+            "plugin_mpm",
+            "TraceProfilerPlugin",
+        ] {
+            assert!(
+                !text.contains(forbidden_sym),
+                "Forbidden plugin symbol `{forbidden_sym}` leaked into {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn m0_end_to_end_protocol_wiring() {
     // Workspace stubs compile and link cleanly.
     assert_eq!(plugin_fem::crate_version(), "0.1.0");

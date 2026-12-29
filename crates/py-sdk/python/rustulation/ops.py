@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from . import Session, StateBag
+from ._native import Session, StateBag
 from .trace import TracedValue, WorkflowTracer, capture_source_location, get_active_tracer
 
 

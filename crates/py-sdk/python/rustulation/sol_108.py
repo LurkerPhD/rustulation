@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
-from . import CscMatrix, FieldBuffer, Session, Sol108Result, StateBag
+from ._native import CscMatrix, FieldBuffer, Session, Sol108Result, StateBag
 from . import ops
 from .trace import ExecutionTier, TracedValue, capture_source_location, get_active_tracer, trace_workflow
 

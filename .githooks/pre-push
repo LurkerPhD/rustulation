@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+echo "[pre-push] 1/5 Fast architecture invariants (Rust firewall + Python DAG)..."
+python3 scripts/check_arch_invariants.py
+
+echo "[pre-push] 2/5 Compile-time firewall & M0 gates..."
+RUSTFLAGS="-D warnings" cargo test --locked -p benchmarks --test m0_gates
+
+echo "[pre-push] 3/5 MCP dependency firewall & probe recovery tests..."
+RUSTFLAGS="-D warnings" cargo test --locked -p mcp
+
+echo "[pre-push] 4/5 Zero-third-party-solver cleanliness check..."
+RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-features
+
+echo "[pre-push] 5/5 Python SDK regression tests..."
+pytest -q crates/py-sdk/tests

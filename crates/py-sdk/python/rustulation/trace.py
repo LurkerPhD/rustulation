@@ -15,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (
+from ._native import (
     NonPortableWorkflowError,
     freeze_portable_workflow,
     replay_portable_workflow,
