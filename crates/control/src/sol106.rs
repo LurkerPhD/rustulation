@@ -282,6 +282,7 @@ pub struct FemNonlinearEvaluator {
     use_bbar: bool,
     storage: MatrixStorage,
     nlgeom: bool,
+    has_custom_materials: bool,
 }
 
 impl FemNonlinearEvaluator {
@@ -303,11 +304,41 @@ impl FemNonlinearEvaluator {
         use_bbar: bool,
         nlgeom: bool,
     ) -> KernelResult<Self> {
+        Self::build_with_custom_materials(
+            case,
+            subcase_id,
+            storage,
+            deterministic,
+            use_bbar,
+            nlgeom,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Builds a standalone nonlinear evaluator with optional caller-supplied constitutive
+    /// plugin overrides (e.g., `PythonBatchConstitutive` or C-ABI `.so` models) keyed by `MaterialId`.
+    pub fn build_with_custom_materials(
+        case: &CaseIR,
+        subcase_id: Option<u32>,
+        storage: MatrixStorage,
+        deterministic: bool,
+        use_bbar: bool,
+        nlgeom: bool,
+        custom_materials: &BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
+    ) -> KernelResult<Self> {
         let path = analysis_path(case, subcase_id)?;
         if path.len() != 1 {
             return Err(invalid_path("A standalone stepper cannot skip parent steps. Use solve_sol106 to execute the history"));
         }
-        Self::build_step(case, path[0], storage, deterministic, use_bbar, nlgeom)
+        Self::build_step_with_custom(
+            case,
+            path[0],
+            storage,
+            deterministic,
+            use_bbar,
+            nlgeom,
+            custom_materials,
+        )
     }
 
     fn build_step(
@@ -317,6 +348,26 @@ impl FemNonlinearEvaluator {
         deterministic: bool,
         use_bbar: bool,
         nlgeom: bool,
+    ) -> KernelResult<Self> {
+        Self::build_step_with_custom(
+            case,
+            step,
+            storage,
+            deterministic,
+            use_bbar,
+            nlgeom,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn build_step_with_custom(
+        case: &CaseIR,
+        step: u32,
+        storage: MatrixStorage,
+        deterministic: bool,
+        use_bbar: bool,
+        nlgeom: bool,
+        custom_materials: &BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
     ) -> KernelResult<Self> {
         case.validate()?;
         let subcase_id = Some(step);
@@ -335,12 +386,16 @@ impl FemNonlinearEvaluator {
         .with_nlgeom(effective_nlgeom);
 
         for (&mat_id, spec) in &case.materials {
-            let model: Arc<dyn ConstitutiveModel> = match spec.model_plugin_id.as_str() {
-                DRUCKER_PRAGER_PLUGIN_ID => Arc::new(DruckerPrager::from_spec(spec)?),
-                J2_PLASTIC_PLUGIN_ID | J2_PLASTIC_PLUGIN_ALIAS => {
-                    Arc::new(J2Plastic::from_spec(spec)?)
+            let model: Arc<dyn ConstitutiveModel> = if let Some(custom) = custom_materials.get(&mat_id) {
+                Arc::clone(custom)
+            } else {
+                match spec.model_plugin_id.as_str() {
+                    DRUCKER_PRAGER_PLUGIN_ID => Arc::new(DruckerPrager::from_spec(spec)?),
+                    J2_PLASTIC_PLUGIN_ID | J2_PLASTIC_PLUGIN_ALIAS => {
+                        Arc::new(J2Plastic::from_spec(spec)?)
+                    }
+                    _ => plugin_materials::constitutive_model_from_spec(spec)?,
                 }
-                _ => plugin_materials::constitutive_model_from_spec(spec)?,
             };
             assembler.register_material(mat_id, model);
             if effective_nlgeom {
@@ -404,6 +459,7 @@ impl FemNonlinearEvaluator {
             use_bbar,
             storage,
             nlgeom: effective_nlgeom,
+            has_custom_materials: !custom_materials.is_empty(),
         })
     }
 
@@ -463,6 +519,14 @@ impl FemNonlinearEvaluator {
         }).collect()
     }
 
+    /// Returns the unit-increment reference external force vector `f_ext(1.0) - f_ext(0.0)`
+    /// projected onto free DOFs (the reference load vector `q_ref` for Riks arc-length / Newton).
+    pub fn reference_external_force_free(&self) -> KernelResult<Vec<f64>> {
+        let f1 = self.rotation.global_to_local(&self.external_force(1.0))?;
+        let f0 = self.rotation.global_to_local(&self.external_force(0.0))?;
+        Ok(self.free_dofs.iter().map(|&d| f1[d] - f0[d]).collect())
+    }
+
     pub fn initial_committed_state(&self) -> KernelResult<FemMaterialState> {
         self.assembler
             .initial_material_state_for_dofs(&self.case, self.base_physical.dof_layout.num_dofs())
@@ -514,7 +578,8 @@ impl FemNonlinearEvaluator {
     }
 
     fn can_reuse_elastic(&self, committed: &FemMaterialState) -> bool {
-        !self.nlgeom
+        !self.has_custom_materials
+            && !self.nlgeom
             && !self.case.contact_pairs.is_empty()
             && self.case.thermal_load_sets.is_empty()
             && self.case.materials.values().all(|m| m.model_plugin_id == plugin_materials::ELASTIC_PLUGIN_ID)

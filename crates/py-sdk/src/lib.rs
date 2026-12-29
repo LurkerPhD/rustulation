@@ -35,7 +35,7 @@ use crate::session::{
     freeze_portable_workflow_fn, replay_portable_workflow_fn, validate_workflow_fn, PySession,
     PySol101Result, PySubcaseResult,
 };
-use crate::sol106::{PySol106Anchor, PySol106Result, PySol106Stepper};
+use crate::sol106::{PyNonlinearTrial, PySol106Anchor, PySol106Result, PySol106Stepper};
 use crate::state_bag_py::PyStateBag;
 use crate::transient_py::{
     PySol109Result, PySol112Result, PyTransientStepPoint, PyTransientSubcaseResult,
@@ -100,6 +100,7 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol106Result>()?;
     m.add_class::<PySol106Stepper>()?;
     m.add_class::<PySol106Anchor>()?;
+    m.add_class::<PyNonlinearTrial>()?;
     m.add_class::<PyFreqResponsePoint>()?;
     m.add_class::<PyFreqResponseSubcaseResult>()?;
     m.add_class::<PySol108Result>()?;

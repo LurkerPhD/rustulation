@@ -1293,7 +1293,8 @@ impl PySession {
         subcase_id=None,
         deterministic=false,
         use_bbar=false,
-        nlgeom=false
+        nlgeom=false,
+        custom_materials=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn create_sol106_stepper(
@@ -1308,10 +1309,17 @@ impl PySession {
         deterministic: bool,
         use_bbar: bool,
         nlgeom: bool,
+        custom_materials: Option<std::collections::HashMap<u32, PyRef<'_, crate::whitebox::PyPythonBatchConstitutive>>>,
     ) -> PyResult<PySol106Stepper> {
         let case = self.inner.current_case().map_err(diag_to_pyerr)?;
         let thread_budget = self.inner.budget().max_threads.max(1);
-        PySol106Stepper::create(
+        let mut custom_map = std::collections::BTreeMap::new();
+        if let Some(map) = custom_materials {
+            for (mat_id, mat_ref) in map {
+                custom_map.insert(kits::variational::MaterialId(mat_id), mat_ref.model_arc());
+            }
+        }
+        PySol106Stepper::create_with_custom_materials(
             case,
             method,
             solver,
@@ -1324,6 +1332,7 @@ impl PySession {
             thread_budget,
             use_bbar,
             nlgeom,
+            custom_map,
         )
     }
 

@@ -73,6 +73,7 @@ Sol105Result = _ext.Sol105Result
 Sol106Result = _ext.Sol106Result
 Sol106Stepper = _ext.Sol106Stepper
 Sol106Anchor = _ext.Sol106Anchor
+NonlinearTrial = _ext.NonlinearTrial
 FreqResponsePoint = _ext.FreqResponsePoint
 FreqResponseSubcaseResult = _ext.FreqResponseSubcaseResult
 Sol108Result = _ext.Sol108Result

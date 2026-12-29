@@ -4,9 +4,14 @@
 //! `Session.solve_sol106`) and `PySol106Stepper` share `control::FemNonlinearEvaluator` and
 //! `control::run_sol106_incremental`.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use kernel::data_plane::{CscMatrix, FieldBuffer, LocationTag};
 use kernel::session::CancellationToken;
 use kernel::telemetry::{ErrorCode, KernelResult};
-use kits::variational::CaseIR;
+use kits::continuum::ConstitutiveModel;
+use kits::variational::{CaseIR, MaterialId};
 use plugin_fem::FemMaterialState;
 use plugin_solvers::nonlinear::NonlinearAnchor;
 use plugin_solvers::{
@@ -26,6 +31,112 @@ use control::{
 
 use crate::errors::{diag_to_pyerr, serialize_to_py};
 use crate::field_buffer::PyFieldBuffer;
+use crate::whitebox::PyCscMatrix;
+
+/// Immutable trial-state evaluation returned by `Sol106Stepper.evaluate_trial(...)`.
+///
+/// Holds the assembled tangent matrix `K_t` (optional), internal/external/residual vectors,
+/// and the trial constitutive history (`FemTrialHandle`) WITHOUT mutating committed state.
+/// Pass to `stepper.commit_trial(trial)` once your custom nonlinear algorithm (Newton,
+/// Modified Newton, BFGS, Riks arc-length, etc.) has converged.
+#[pyclass(name = "NonlinearTrial")]
+#[derive(Clone)]
+pub struct PyNonlinearTrial {
+    u_trial: Vec<f64>,
+    load_factor: f64,
+    tangent: Option<CscMatrix>,
+    f_int: Vec<f64>,
+    f_ext: Vec<f64>,
+    residual: Vec<f64>,
+    trial_handle: FemTrialHandle,
+}
+
+#[pymethods]
+impl PyNonlinearTrial {
+    #[getter]
+    fn load_factor(&self) -> f64 {
+        self.load_factor
+    }
+
+    #[getter]
+    fn residual_norm(&self) -> f64 {
+        self.residual.iter().map(|v| v * v).sum::<f64>().sqrt()
+    }
+
+    #[getter]
+    fn f_ext_norm(&self) -> f64 {
+        self.f_ext.iter().map(|v| v * v).sum::<f64>().sqrt()
+    }
+
+    #[getter]
+    fn rel_residual(&self) -> f64 {
+        self.residual_norm() / self.f_ext_norm().max(1.0)
+    }
+
+    fn tangent(&self) -> Option<PyCscMatrix> {
+        self.tangent
+            .clone()
+            .map(|k| PyCscMatrix::from_arc(Arc::new(k), None, None))
+    }
+
+    fn u_trial(&self) -> PyResult<PyFieldBuffer> {
+        let fb = FieldBuffer::new_f64(
+            "sol106.u_trial",
+            vec![self.u_trial.len()],
+            LocationTag::new("dof"),
+            None,
+            self.u_trial.clone(),
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    fn f_int(&self) -> PyResult<PyFieldBuffer> {
+        let fb = FieldBuffer::new_f64(
+            "sol106.f_int",
+            vec![self.f_int.len()],
+            LocationTag::new("dof"),
+            None,
+            self.f_int.clone(),
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    fn f_ext(&self) -> PyResult<PyFieldBuffer> {
+        let fb = FieldBuffer::new_f64(
+            "sol106.f_ext",
+            vec![self.f_ext.len()],
+            LocationTag::new("dof"),
+            None,
+            self.f_ext.clone(),
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    fn residual(&self) -> PyResult<PyFieldBuffer> {
+        let fb = FieldBuffer::new_f64(
+            "sol106.residual",
+            vec![self.residual.len()],
+            LocationTag::new("dof"),
+            None,
+            self.residual.clone(),
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NonlinearTrial(load_factor={:.4}, residual_norm={:.3e}, rel_residual={:.3e}, has_tangent={})",
+            self.load_factor,
+            self.residual_norm(),
+            self.rel_residual(),
+            self.tangent.is_some()
+        )
+    }
+}
 
 /// Path-aware converged nonlinear anchor exposed to Python (`Sol106Anchor`).
 #[pyclass(name = "Sol106Anchor")]
@@ -307,6 +418,39 @@ impl PySol106Stepper {
         use_bbar: bool,
         nlgeom: bool,
     ) -> PyResult<Self> {
+        Self::create_with_custom_materials(
+            case,
+            method,
+            solver,
+            rel_tol,
+            abs_tol,
+            max_iters,
+            line_search,
+            subcase_id,
+            deterministic,
+            thread_budget,
+            use_bbar,
+            nlgeom,
+            BTreeMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_custom_materials(
+        case: &CaseIR,
+        method: &str,
+        solver: &str,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_iters: usize,
+        line_search: bool,
+        subcase_id: Option<u32>,
+        deterministic: bool,
+        thread_budget: usize,
+        use_bbar: bool,
+        nlgeom: bool,
+        custom_materials: BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
+    ) -> PyResult<Self> {
         let eff_threads = effective_sol106_thread_budget(thread_budget, deterministic);
         let (storage, _solver_check) =
             build_sol106_linear_solver(solver, deterministic, eff_threads)?;
@@ -314,13 +458,14 @@ impl PySol106Stepper {
         if case.contact_pairs.iter().any(|pair| pair.formulation == kits::variational::ContactFormulation::AugmentedLagrange) {
             return Err(PyValueError::new_err("Augmented contact requires solve_sol106 with the outer multiplier loop"));
         }
-        let evaluator = FemNonlinearEvaluator::build_with_nlgeom(
+        let evaluator = FemNonlinearEvaluator::build_with_custom_materials(
             case,
             subcase_id,
             storage,
             deterministic,
             use_bbar,
             nlgeom,
+            &custom_materials,
         )
         .map_err(diag_to_pyerr)?;
         let (model_version_hash, material_version) = evaluator.anchor_versions();
@@ -354,6 +499,116 @@ impl PySol106Stepper {
     #[getter]
     fn current_load_factor(&self) -> f64 {
         self.current_load_factor
+    }
+
+    #[getter]
+    fn num_free_dofs(&self) -> usize {
+        self.evaluator.num_dofs()
+    }
+
+    /// Returns the committed reduced free-DOF displacement vector as a zero-copy `FieldBuffer`.
+    fn committed_u(&self) -> PyResult<PyFieldBuffer> {
+        let fb = FieldBuffer::new_f64(
+            "sol106.u_committed",
+            vec![self.u_committed.len()],
+            LocationTag::new("dof"),
+            None,
+            self.u_committed.clone(),
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    /// Returns the unit-increment reference external force vector `q_ref = f_ext(1) - f_ext(0)`
+    /// on free DOFs (used by custom Python algorithms such as Riks arc-length or BFGS).
+    fn reference_external_force(&self) -> PyResult<PyFieldBuffer> {
+        let q_ref = self
+            .evaluator
+            .reference_external_force_free()
+            .map_err(diag_to_pyerr)?;
+        let fb = FieldBuffer::new_f64(
+            "sol106.q_ref",
+            vec![q_ref.len()],
+            LocationTag::new("dof"),
+            None,
+            q_ref,
+        )
+        .map_err(diag_to_pyerr)?;
+        Ok(PyFieldBuffer::from_kernel(fb))
+    }
+
+    /// Strictly read-only nonlinear trial evaluation primitive (`eval_tangent_residual`):
+    /// assembles internal force, residual, optional tangent `K_t`, and trial constitutive state
+    /// across all elements/Gauss points inside Rust without mutating committed history.
+    #[pyo3(signature = (u_trial, load_factor, need_tangent=true))]
+    fn evaluate_trial(
+        &self,
+        py: Python<'_>,
+        u_trial: Vec<f64>,
+        load_factor: f64,
+        need_tangent: bool,
+    ) -> PyResult<PyNonlinearTrial> {
+        let expected = self.evaluator.num_dofs();
+        if u_trial.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "u_trial length {} does not match num_free_dofs {}",
+                u_trial.len(),
+                expected
+            )));
+        }
+        let eval = py
+            .detach(|| {
+                self.evaluator
+                    .evaluate_trial(&self.committed_state, &u_trial, load_factor, need_tangent)
+            })
+            .map_err(diag_to_pyerr)?;
+        Ok(PyNonlinearTrial {
+            u_trial,
+            load_factor,
+            tangent: eval.tangent,
+            f_int: eval.f_int,
+            f_ext: eval.f_ext,
+            residual: eval.residual,
+            trial_handle: eval.trial,
+        })
+    }
+
+    /// Transactionally commits a converged [`NonlinearTrial`] into committed plastic/contact
+    /// state, updates recovered physical fields, and advances `step_id` / `path_cursor`.
+    fn commit_trial(&mut self, py: Python<'_>, trial: &PyNonlinearTrial) -> PyResult<Py<PyAny>> {
+        let u_conv = trial.u_trial.clone();
+        let target_lambda = trial.load_factor;
+        let handle = trial.trial_handle.clone();
+        py.detach(|| -> KernelResult<()> {
+            self.committed_state = self.evaluator.commit_trial(
+                &self.committed_state,
+                &u_conv,
+                target_lambda,
+                handle,
+            )?;
+            self.u_committed = u_conv;
+            self.current_load_factor = target_lambda;
+            self.step_id += 1;
+            self.path_cursor.push(target_lambda);
+            self.active_iter_state = None;
+            self.cached_fields = self.evaluator.recover_fields(
+                &self.committed_state,
+                &self.u_committed,
+                self.current_load_factor,
+            )?;
+            Ok(())
+        })
+        .map_err(diag_to_pyerr)?;
+
+        let payload = serde_json::json!({
+            "step_id": self.step_id,
+            "load_factor": self.current_load_factor,
+            "max_displacement": self.cached_fields.max_displacement,
+            "max_kappa": self.cached_fields.max_kappa,
+            "mean_stress": self.cached_fields.mean_stress,
+            "equilibrium_force_error": self.cached_fields.equilibrium.force_error,
+        });
+        serialize_to_py(py, &payload)
     }
 
     #[getter]

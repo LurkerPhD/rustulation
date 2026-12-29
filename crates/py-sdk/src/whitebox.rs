@@ -3029,6 +3029,12 @@ pub struct PyPythonBatchConstitutive {
     inner: Arc<PythonBatchConstitutive>,
 }
 
+impl PyPythonBatchConstitutive {
+    pub(crate) fn model_arc(&self) -> Arc<dyn ConstitutiveModel> {
+        self.inner.clone()
+    }
+}
+
 #[pymethods]
 impl PyPythonBatchConstitutive {
     #[new]
