@@ -12,6 +12,8 @@
 //! - `solver.select` (`MathSolverSelectOperator`)
 //! - `solver.auto` (`MathSolverAutoOperator`)
 //! - `transfer.map_field` (`MathTransferMapFieldOperator`)
+//! - `optim.lbfgsb` (`MathOptimLbfgsbOperator`)
+//! - `optim.mma` (`MathOptimMmaOperator`)
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,6 +30,11 @@ use kits::algebra::{
 use kits::transfer::{FieldBufferArtifact, FieldTransferPlan, PointCloudFieldArtifact, TransferMethod};
 use serde_json::{json, Value};
 
+use crate::optim::{
+    LbfgsbConfig, LbfgsbOptimizer, MmaConfig, MmaOptimizer, MmaResultArtifact, MmaStateArtifact,
+    MmaStepInputArtifact, OptimProblemArtifact, OptimResultArtifact, OPTIM_LBFGSB_ID,
+    OPTIM_MMA_ID,
+};
 use crate::{
     auto_solve_csc, select_solver_for_matrix, solvers, AmgConfig, AmgPrecondPlugin,
     SelectionHints, SolverOptions, SolverPlan,
@@ -724,7 +731,155 @@ impl WorkflowOperator for MathTransferMapFieldOperator {
     }
 }
 
-/// Registers all 8 pure-L2 math & field-transfer micro-operators into an L1 [`OperatorRegistry`].
+/// Pure-L2 bound-constrained L-BFGS-B optimization micro-operator (`optim.lbfgsb`).
+///
+/// Reads [`OptimProblemArtifact`] from `inputs["problem"]` (default `"optim.problem"`),
+/// runs [`LbfgsbOptimizer::minimize_objective`], and writes [`OptimResultArtifact`] to
+/// `outputs["result"]` (default `"optim.result"`).
+#[derive(Debug, Default)]
+pub struct MathOptimLbfgsbOperator;
+
+impl WorkflowOperator for MathOptimLbfgsbOperator {
+    fn op_id(&self) -> &str {
+        OPTIM_LBFGSB_ID
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<Value> {
+        ctx.cancel.check()?;
+        let prob_slot = slot_in(ctx, "problem", "optim.problem");
+        let out_slot = slot_out(ctx, "result", "optim.result").to_string();
+
+        let prob = ctx
+            .state_bag
+            .get::<OptimProblemArtifact>(prob_slot)
+            .ok_or_else(|| {
+                math_op_err(
+                    ErrorCode::INVALID_ARGUMENT,
+                    format!("Operator 'optim.lbfgsb' missing OptimProblemArtifact in '{prob_slot}'"),
+                )
+            })?
+            .clone();
+
+        let defaults = LbfgsbConfig::default();
+        let cfg = LbfgsbConfig {
+            memory: param_usize(ctx.params, "memory", defaults.memory),
+            max_iters: param_usize(ctx.params, "max_iters", defaults.max_iters),
+            grad_tol: param_f64(ctx.params, "grad_tol", defaults.grad_tol),
+            f_tol: param_f64(ctx.params, "f_tol", defaults.f_tol),
+            c1: param_f64(ctx.params, "c1", defaults.c1),
+            c2: param_f64(ctx.params, "c2", defaults.c2),
+            max_ls_evals: param_usize(ctx.params, "max_ls_evals", defaults.max_ls_evals),
+            record_history: param_bool(ctx.params, "record_history", defaults.record_history),
+        };
+        let optimizer = LbfgsbOptimizer::new(cfg)?;
+        let result = optimizer.minimize_objective(
+            &prob.x0,
+            &prob.lower,
+            &prob.upper,
+            prob.objective.as_ref(),
+        )?;
+
+        let summary = json!({
+            "converged": result.converged,
+            "iterations": result.iterations,
+            "f_val": result.f_val,
+            "grad_norm": result.grad_norm,
+            "func_evals": result.func_evals,
+            "slot": out_slot,
+        });
+        ctx.state_bag
+            .insert(out_slot, Arc::new(OptimResultArtifact(result)));
+        Ok(summary)
+    }
+}
+
+/// Pure-L2 Svanberg (1987) MMA outer-step micro-operator (`optim.mma`).
+///
+/// Reads [`MmaStepInputArtifact`] from `inputs["input"]` (default `"optim.mma_input"`),
+/// loads or initializes stateful [`MmaStateArtifact`] in `inputs["state"]` / `outputs["state"]`
+/// (default `"optim.mma_state"`), executes one MMA step, and stores [`MmaResultArtifact`] in
+/// `outputs["result"]` (default `"optim.mma_result"`).
+#[derive(Debug, Default)]
+pub struct MathOptimMmaOperator;
+
+impl WorkflowOperator for MathOptimMmaOperator {
+    fn op_id(&self) -> &str {
+        OPTIM_MMA_ID
+    }
+
+    fn execute(&self, ctx: &mut OperatorContext<'_>) -> KernelResult<Value> {
+        ctx.cancel.check()?;
+        let input_slot = slot_in(ctx, "input", "optim.mma_input");
+        let state_in_slot = slot_in(ctx, "state", "optim.mma_state");
+        let state_out_slot = slot_out(ctx, "state", state_in_slot).to_string();
+        let out_slot = slot_out(ctx, "result", "optim.mma_result").to_string();
+
+        let step_input = ctx
+            .state_bag
+            .get::<MmaStepInputArtifact>(input_slot)
+            .ok_or_else(|| {
+                math_op_err(
+                    ErrorCode::INVALID_ARGUMENT,
+                    format!("Operator 'optim.mma' missing MmaStepInputArtifact in '{input_slot}'"),
+                )
+            })?
+            .0
+            .clone();
+
+        let reset = param_bool(ctx.params, "reset", false);
+        let mut optimizer = if !reset {
+            if let Some(existing) = ctx.state_bag.get::<MmaStateArtifact>(state_in_slot) {
+                existing.0.clone()
+            } else {
+                build_mma_from_params(ctx.params, step_input.x.len(), step_input.g.len())?
+            }
+        } else {
+            build_mma_from_params(ctx.params, step_input.x.len(), step_input.g.len())?
+        };
+
+        let result = optimizer.step(&step_input)?;
+        let summary = json!({
+            "outer_iter": result.outer_iter,
+            "step_norm": result.step_norm,
+            "kkt_norm": result.kkt_norm,
+            "dual_grad_norm": result.dual_grad_norm,
+            "dual_iters": result.dual_iters,
+            "dual_converged": result.dual_converged,
+            "max_constraint_violation": result.max_constraint_violation,
+            "state_slot": state_out_slot,
+            "slot": out_slot,
+        });
+
+        ctx.state_bag
+            .insert(state_out_slot, Arc::new(MmaStateArtifact(optimizer)));
+        ctx.state_bag
+            .insert(out_slot, Arc::new(MmaResultArtifact(result)));
+        Ok(summary)
+    }
+}
+
+fn build_mma_from_params(params: &Value, n: usize, m: usize) -> KernelResult<MmaOptimizer> {
+    let defaults = MmaConfig::default();
+    let cfg = MmaConfig {
+        asy_init: param_f64(params, "asy_init", defaults.asy_init),
+        asy_incr: param_f64(params, "asy_incr", defaults.asy_incr),
+        asy_decr: param_f64(params, "asy_decr", defaults.asy_decr),
+        asy_min_factor: param_f64(params, "asy_min_factor", defaults.asy_min_factor),
+        asy_max_factor: param_f64(params, "asy_max_factor", defaults.asy_max_factor),
+        move_limit: param_f64(params, "move_limit", defaults.move_limit),
+        albefa: param_f64(params, "albefa", defaults.albefa),
+        raa0: param_f64(params, "raa0", defaults.raa0),
+        c_penalty: param_f64(params, "c_penalty", defaults.c_penalty),
+        d_penalty: param_f64(params, "d_penalty", defaults.d_penalty),
+        auto_scale_penalty: param_bool(params, "auto_scale_penalty", defaults.auto_scale_penalty),
+        dual_tol: param_f64(params, "dual_tol", defaults.dual_tol),
+        dual_max_iters: param_usize(params, "dual_max_iters", defaults.dual_max_iters),
+    };
+    MmaOptimizer::new(n, m, cfg)
+}
+
+/// Registers all 10 pure-L2 math, field-transfer, and optimization micro-operators into an L1
+/// [`OperatorRegistry`].
 pub fn register_math_operators(registry: &mut OperatorRegistry) {
     let _ = registry.register(Arc::new(MathSolverAnalyzeOperator));
     let _ = registry.register(Arc::new(MathSolverFactorizeOperator));
@@ -734,6 +889,8 @@ pub fn register_math_operators(registry: &mut OperatorRegistry) {
     let _ = registry.register(Arc::new(MathSolverSelectOperator));
     let _ = registry.register(Arc::new(MathSolverAutoOperator));
     let _ = registry.register(Arc::new(MathTransferMapFieldOperator));
+    let _ = registry.register(Arc::new(MathOptimLbfgsbOperator));
+    let _ = registry.register(Arc::new(MathOptimMmaOperator));
 }
 
 #[cfg(all(test, feature = "backend-faer", feature = "backend-krylov"))]
@@ -851,5 +1008,76 @@ mod tests {
             .get::<FieldBufferArtifact>("transfer.mapped_field")
             .unwrap();
         assert!((mapped.field.as_f64_slice().unwrap()[0] - 150.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod optim_op_tests {
+    use super::*;
+    use crate::optim::{MmaStepInput, OptimObjective};
+    use kernel::operator::{MicroPipeline, PipelineStep};
+    use kernel::session::CancellationToken;
+    use kernel::state_bag::StateBag;
+
+    struct BoundedQuadObj;
+
+    impl OptimObjective for BoundedQuadObj {
+        fn eval(&self, x: &[f64]) -> KernelResult<(f64, Vec<f64>)> {
+            let f = 0.5 * (x[0] - 2.5).powi(2) + 0.5 * (x[1] + 1.5).powi(2);
+            let g = vec![x[0] - 2.5, x[1] + 1.5];
+            Ok((f, g))
+        }
+    }
+
+    #[test]
+    fn pure_l2_optim_micro_operators_execute_without_third_party_backends() {
+        let mut reg = OperatorRegistry::with_core_builtins();
+        register_math_operators(&mut reg);
+
+        let mut bag = StateBag::new();
+        bag.insert(
+            "optim.problem",
+            Arc::new(OptimProblemArtifact {
+                x0: vec![0.0, 0.0],
+                lower: vec![-1.0, -1.0],
+                upper: vec![1.0, 1.0],
+                objective: Arc::new(BoundedQuadObj),
+            }),
+        );
+
+        let mut pipe = MicroPipeline::new("l2_lbfgsb_pipe");
+        pipe.push(
+            PipelineStep::new("opt", OPTIM_LBFGSB_ID).with_params(json!({ "grad_tol": 1e-10 })),
+        );
+        let cancel = CancellationToken::new();
+        let out = pipe.execute(&reg, &mut bag, &cancel).unwrap();
+        assert_eq!(out["opt"]["converged"], json!(true));
+        let res = bag.get::<OptimResultArtifact>("optim.result").unwrap();
+        assert!((res.0.x[0] - 1.0).abs() < 1e-10);
+        assert!((res.0.x[1] - (-1.0)).abs() < 1e-10);
+
+        // Stateful optim.mma micro-operator loop on min x0^2 + x1^2 s.t. 1 - x0 - x1 <= 0
+        let mut mma_pipe = MicroPipeline::new("l2_mma_step");
+        mma_pipe.push(
+            PipelineStep::new("mma", OPTIM_MMA_ID).with_params(json!({ "move_limit": 0.5 })),
+        );
+        let mut x = vec![2.0, 3.0];
+        for _ in 0..40 {
+            let input = MmaStepInput {
+                x: x.clone(),
+                x_min: vec![0.0, 0.0],
+                x_max: vec![5.0, 5.0],
+                f0: x[0] * x[0] + x[1] * x[1],
+                df0_dx: vec![2.0 * x[0], 2.0 * x[1]],
+                g: vec![1.0 - x[0] - x[1]],
+                dg_dx: vec![vec![-1.0, -1.0]],
+            };
+            bag.insert("optim.mma_input", Arc::new(MmaStepInputArtifact(input)));
+            mma_pipe.execute(&reg, &mut bag, &cancel).unwrap();
+            let mres = bag.get::<MmaResultArtifact>("optim.mma_result").unwrap();
+            x = mres.0.x_next.clone();
+        }
+        assert!((x[0] - 0.5).abs() < 1e-3, "x0={}", x[0]);
+        assert!((x[1] - 0.5).abs() < 1e-3, "x1={}", x[1]);
     }
 }

@@ -26,6 +26,7 @@ pub mod mkl_pardiso;
 pub mod nonlinear;
 pub mod ooc;
 pub mod ops;
+pub mod optim;
 #[cfg(feature = "mpi")]
 pub mod mpi_comm;
 #[cfg(feature = "backend-mumps")]
@@ -85,10 +86,17 @@ pub use passes::{
     PASS_LOCAL_FRAME_ROTATION_ID, PASS_REORDERING_ID, PASS_VERIFY_MATRIX_ID, SYSTEM_PASS_SLOT,
 };
 pub use ops::{
-    register_math_operators, MathPrecondSetupOperator, MathSolverAnalyzeOperator,
-    MathSolverAutoOperator, MathSolverFactorizeOperator, MathSolverIterativeOperator,
-    MathSolverPlanArtifact, MathSolverSelectOperator, MathSolverSolveOperator,
-    MathTransferMapFieldOperator,
+    register_math_operators, MathOptimLbfgsbOperator, MathOptimMmaOperator,
+    MathPrecondSetupOperator, MathSolverAnalyzeOperator, MathSolverAutoOperator,
+    MathSolverFactorizeOperator, MathSolverIterativeOperator, MathSolverPlanArtifact,
+    MathSolverSelectOperator, MathSolverSolveOperator, MathTransferMapFieldOperator,
+};
+pub use optim::{
+    lbfgsb_optimizer_descriptor, mma_optimizer_descriptor, projected_gradient_norm, LbfgsbConfig,
+    LbfgsbOptimizer, MmaConfig, MmaOptimizer, MmaResult, MmaResultArtifact, MmaRunResult,
+    MmaStateArtifact, MmaStepInput, MmaStepInputArtifact, OptimIterRecord, OptimObjective,
+    OptimProblemArtifact, OptimResult, OptimResultArtifact, DOMAIN_OPTIM, OPTIM_LBFGSB_ID,
+    OPTIM_MMA_ID, OPTIM_SLOT,
 };
 pub use selector::{
     auto_solve_csc, select_solver_for_matrix, select_solver_plan, solver_auto_descriptor,
@@ -180,6 +188,8 @@ pub fn plugin_descriptors() -> Vec<PluginDescriptor> {
         amg_precond_descriptor(),
         solver_select_descriptor(),
         solver_auto_descriptor(),
+        lbfgsb_optimizer_descriptor(),
+        mma_optimizer_descriptor(),
     ];
 
     #[cfg(feature = "backend-faer")]
@@ -325,6 +335,10 @@ mod tests {
         assert_send_sync::<FullNewtonSolver>();
         assert_send_sync::<ModifiedNewtonSolver>();
         assert_send_sync::<IncrementalNonlinearDriver>();
+        assert_send_sync::<LbfgsbOptimizer>();
+        assert_send_sync::<MmaOptimizer>();
+        assert_send_sync::<MathOptimLbfgsbOperator>();
+        assert_send_sync::<MathOptimMmaOperator>();
 
         #[cfg(feature = "backend-faer")]
         {
@@ -966,6 +980,8 @@ mod tests {
         assert!(reg.get(PASS_VERIFY_MATRIX_ID).is_some());
         assert!(reg.get(NONLINEAR_NEWTON_ID).is_some());
         assert!(reg.get(NONLINEAR_MODIFIED_NEWTON_ID).is_some());
+        assert!(reg.get(OPTIM_LBFGSB_ID).is_some());
+        assert!(reg.get(OPTIM_MMA_ID).is_some());
 
         #[cfg(feature = "backend-faer")]
         {
