@@ -337,6 +337,11 @@ impl SolverCatalog {
                 }),
             )?;
         }
+        #[cfg(feature = "backend-vulkan")]
+        c.register(
+            vulkan_pcg_descriptor(),
+            Iterative(|_| Ok(Box::new(VulkanPcgSolver::try_new(None)?))),
+        )?;
         Ok(c)
     }
 }

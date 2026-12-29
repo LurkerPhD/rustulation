@@ -13,6 +13,7 @@ backend-mumps = ["dep:cc"]
 backend-superlu = ["dep:cc"]
 backend-mkl-pardiso = []
 backend-umfpack = []
+backend-vulkan = []
 
 [dependencies]
 kernel = { workspace = true }

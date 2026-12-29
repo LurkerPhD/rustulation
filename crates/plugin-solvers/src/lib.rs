@@ -31,11 +31,12 @@ pub mod mpi_comm;
 pub mod mumps;
 #[cfg(feature = "backend-superlu")]
 pub mod superlu;
-pub mod umfpack;
 pub mod partition;
 pub mod passes;
 pub mod selector;
 pub mod spc;
+pub mod umfpack;
+pub mod vulkan_gpu;
 
 #[cfg(feature = "backend-faer")]
 pub mod complex_solver;
@@ -87,6 +88,10 @@ pub use selector::{
     solver_select_descriptor, AutoSolveReport, MatrixClass, MatrixProfile, SelectionHints,
     SolverAttemptRecord, SolverCandidate, SolverPlan, SOLVER_AUTO_ID, SOLVER_SELECTOR_SLOT,
     SOLVER_SELECT_ID,
+};
+pub use vulkan_gpu::{
+    probe_vulkan_gpus, vulkan_pcg_descriptor, VulkanDeviceInfo, VulkanGpuSolveReport,
+    VulkanPcgSolver, SOLVER_VULKAN_PCG_ID,
 };
 pub use spc::{
     elimination_mpc_descriptor, spc_elimination_descriptor, EliminationConstraintPass,
