@@ -9,7 +9,7 @@
 //!   `kernel::comm::CommBackend` (including [`MockMultiRankComm`] for deterministic multi-rank
 //!   verification) with local Identity, Jacobi, or local block SA-AMG preconditioning.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use kernel::comm::{global_dot_f64, CommBackend, MockMultiRank, PartitionedIndexMap};
 use kernel::data_plane::{CscMatrix, DeviceKind, MatrixStorage};
@@ -805,6 +805,154 @@ impl DistributedCscMatrix {
         })
     }
 
+    /// True distributed local assembly constructor: builds this rank's `DistributedCscMatrix`
+    /// purely from locally assembled `(global_row, global_col, value)` triplets touching
+    /// `owned_global_ids`, with **ZERO global matrix allocation** on any rank.
+    ///
+    /// Duplicate `(global_row, global_col)` contributions (standard in FEM/FVM element assembly)
+    /// are automatically summed. Off-rank column indices are discovered as ghosts via
+    /// `owner_of_global` and packed into `PartitionedIndexMap` for `MpiComm`.
+    pub fn from_local_triplets<F>(
+        rank: usize,
+        num_ranks: usize,
+        mut owned_global_ids: Vec<usize>,
+        owner_of_global: F,
+        local_triplets: &[(usize, usize, f64)],
+    ) -> KernelResult<Self>
+    where
+        F: Fn(usize) -> usize,
+    {
+        if num_ranks == 0 || rank >= num_ranks {
+            return Err(DiagnosticError::new(
+                ErrorDomain::COMM,
+                ErrorCode::INVALID_ARGUMENT,
+                format!("Invalid rank {rank} for num_ranks {num_ranks}"),
+            ));
+        }
+        owned_global_ids.sort_unstable();
+        owned_global_ids.dedup();
+        let owned_len = owned_global_ids.len();
+
+        let mut owned_map: HashMap<usize, usize> = HashMap::with_capacity(owned_len * 2);
+        for (loc, &gid) in owned_global_ids.iter().enumerate() {
+            owned_map.insert(gid, loc);
+        }
+
+        // Collect all off-rank ghost columns referenced by owned rows.
+        let mut ghost_set: BTreeSet<usize> = BTreeSet::new();
+        for &(gr, gc, val) in local_triplets {
+            if !val.is_finite() {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::DATA_PLANE,
+                    ErrorCode::NUMERICAL_FAILURE,
+                    format!("Non-finite triplet value ({val}) at ({gr}, {gc}) on rank {rank}"),
+                ));
+            }
+            if !owned_map.contains_key(&gr) {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::COMM,
+                    ErrorCode::COMM_ERROR,
+                    format!("Local triplet row {gr} is not owned by rank {rank}"),
+                ));
+            }
+            if !owned_map.contains_key(&gc) {
+                ghost_set.insert(gc);
+            }
+        }
+
+        let ghost_global_ids: Vec<usize> = ghost_set.into_iter().collect();
+        let mut ghost_owners = Vec::with_capacity(ghost_global_ids.len());
+        let mut recv_from: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut ghost_map: HashMap<usize, usize> = HashMap::with_capacity(ghost_global_ids.len() * 2);
+
+        for (gi, &gid) in ghost_global_ids.iter().enumerate() {
+            let owner = owner_of_global(gid);
+            if owner >= num_ranks || owner == rank {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::COMM,
+                    ErrorCode::COMM_ERROR,
+                    format!("Invalid ghost owner {owner} for global DOF {gid} on rank {rank}"),
+                ));
+            }
+            let local_col = owned_len + gi;
+            ghost_owners.push(owner);
+            ghost_map.insert(gid, local_col);
+            recv_from.entry(owner).or_default().push((local_col, gid));
+        }
+
+        let halo_schedule = HaloSchedule {
+            rank,
+            num_ranks,
+            owned_global_ids,
+            ghost_global_ids,
+            ghost_owners,
+            recv_from,
+            send_to: BTreeMap::new(),
+        };
+        let index_map = halo_schedule.to_index_map()?;
+
+        // Group and sum duplicate column entries per owned local row.
+        let mut rows_raw: Vec<Vec<(usize, f64)>> = vec![Vec::new(); owned_len];
+        for &(gr, gc, val) in local_triplets {
+            let lr = owned_map[&gr];
+            let lc = owned_map
+                .get(&gc)
+                .copied()
+                .or_else(|| ghost_map.get(&gc).copied())
+                .expect("column discovered above");
+            rows_raw[lr].push((lc, val));
+        }
+
+        let mut row_ptrs = Vec::with_capacity(owned_len + 1);
+        row_ptrs.push(0usize);
+        let mut col_indices = Vec::new();
+        let mut values = Vec::new();
+        let mut local_diag = vec![0.0_f64; owned_len];
+        let mut block_triplets = Vec::new();
+
+        for (lr, mut entries) in rows_raw.into_iter().enumerate() {
+            entries.sort_unstable_by_key(|&(c, _)| c);
+            let mut merged: Vec<(usize, f64)> = Vec::with_capacity(entries.len());
+            for (c, v) in entries {
+                if let Some(last) = merged.last_mut() {
+                    if last.0 == c {
+                        last.1 += v;
+                        continue;
+                    }
+                }
+                merged.push((c, v));
+            }
+            for (c, v) in merged {
+                if c == lr {
+                    local_diag[lr] = v;
+                }
+                if c < owned_len {
+                    block_triplets.push((lr, c, v));
+                }
+                col_indices.push(c);
+                values.push(v);
+            }
+            row_ptrs.push(col_indices.len());
+        }
+
+        let local_owned_block = CscMatrix::from_triplets(
+            owned_len,
+            owned_len,
+            MatrixStorage::General,
+            &block_triplets,
+        )?;
+
+        Ok(Self {
+            index_map,
+            halo_schedule,
+            row_ptrs,
+            col_indices,
+            values,
+            local_diag,
+            local_owned_block,
+        })
+    }
+
     pub fn index_map(&self) -> &PartitionedIndexMap {
         &self.index_map
     }
@@ -1257,5 +1405,30 @@ mod tests {
         let part = partition_graph_rcb(&deg_coords, &adj, 4).unwrap();
         part.verify_halo_conservation().unwrap();
         assert!((part.load_imbalance() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn from_local_triplets_assembles_without_global_matrix_and_sums_duplicates() {
+        // 4-node 1D bar partitioned across 2 ranks: rank 0 owns {0, 1}, rank 1 owns {2, 3}.
+        // Supply split/duplicate triplets as in element-by-element FEM assembly.
+        let r0 = DistributedCscMatrix::from_local_triplets(
+            0,
+            2,
+            vec![0, 1],
+            |g| usize::from(g >= 2),
+            &[
+                (0, 0, 2.0),
+                (0, 1, -1.0),
+                (1, 0, -1.0),
+                (1, 1, 1.0),
+                (1, 1, 1.0), // duplicate summed -> 2.0
+                (1, 2, -1.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(r0.owned_len(), 2);
+        assert_eq!(r0.ghost_len(), 1);
+        assert_eq!(r0.local_diagonal(), &[2.0, 2.0]);
+        assert_eq!(r0.index_map().ghost_global_ids(), &[2]);
     }
 }
