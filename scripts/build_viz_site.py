@@ -847,6 +847,7 @@ def build_scenes() -> list[dict[str, Any]]:
     x3_verts = [[r4(c) for c in v] for v in c3x["vertices"]]
     x3_tris = c3x["triangles"]
     x3_edges = c3x["edges"]
+    x3_aux_edges = c3x.get("aux_edges", [])
     x3_disp = [[float(f"{c:.6e}") for c in u] for u in c3x["displacements"]]
     x3_vm_mpa = [r4(v / 1e6) for v in c3x["von_mises"]]
     x3_uy_um = [r4(u[1] * 1e6) for u in c3x["displacements"]]
@@ -880,6 +881,7 @@ def build_scenes() -> list[dict[str, Any]]:
             "vertices": x3_verts,
             "triangles": x3_tris,
             "edges": x3_edges,
+            "aux_edges": x3_aux_edges,
             "scalar_fields": [
                 {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": x3_vm_cap, "frames": [x3_vm_mpa]},
                 {"name": "裂纹张开位移 u_y", "unit": "μm", "min": mn_x3uy, "max": mx_x3uy, "frames": [x3_uy_um]},
@@ -919,6 +921,7 @@ def build_scenes() -> list[dict[str, Any]]:
             "vertices": [[r4(c) for c in v] for v in fr["vertices"]],
             "triangles": fr["triangles"],
             "edges": fr["edges"],
+            "aux_edges": fr.get("aux_edges", []),
             "displacements": [[float(f"{c:.6e}") for c in u] for u in fr["displacements"]],
             "scalars": [vm_f, um_f],
         })
@@ -951,6 +954,7 @@ def build_scenes() -> list[dict[str, Any]]:
             "vertices": last_tf["vertices"],
             "triangles": last_tf["triangles"],
             "edges": last_tf["edges"],
+            "aux_edges": last_tf["aux_edges"],
             "scalar_fields": [
                 {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": prop_vm_cap, "frames": [last_tf["scalars"][0]]},
                 {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": prop_umag_max, "frames": [last_tf["scalars"][1]]},
@@ -990,6 +994,7 @@ def build_scenes() -> list[dict[str, Any]]:
     x2_verts = [[r4(c) for c in v] for v in s2x["vertices"]]
     x2_tris = s2x["triangles"]
     x2_edges = s2x["edges"]
+    x2_aux_edges = s2x.get("aux_edges", [])
     x2_disp = [[float(f"{c:.6e}") for c in u] for u in s2x["displacements"]]
     x2_vm_mpa = [r4(v / 1e6) for v in s2x["von_mises"]]
     x2_uy_um = [r4(u[1] * 1e6) for u in s2x["displacements"]]
@@ -1021,6 +1026,7 @@ def build_scenes() -> list[dict[str, Any]]:
             "vertices": x2_verts,
             "triangles": x2_tris,
             "edges": x2_edges,
+            "aux_edges": x2_aux_edges,
             "scalar_fields": [
                 {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": x2_vm_cap, "frames": [x2_vm_mpa]},
                 {"name": "裂纹张开位移 u_y", "unit": "μm", "min": mn_x2uy, "max": mx_x2uy, "frames": [x2_uy_um]},

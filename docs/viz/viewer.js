@@ -239,6 +239,7 @@
   // Dynamic object handles for active scene
   let meshObject = null;
   let meshWireframe = null;
+  let meshAuxWireframe = null;
   let particlePoints = null;
   let particleBox = null;
   let vectorGroup = null;
@@ -752,12 +753,42 @@
       const lineMat = new THREE.LineBasicMaterial({
         color: 0x0f172a,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.48,
         clippingPlanes: clipPlanes,
       });
       meshWireframe = new THREE.LineSegments(lineGeom, lineMat);
       meshWireframe.visible = state.showWireframe;
       contentGroup.add(meshWireframe);
+    }
+
+    // Optional fainter integration auxiliary edges (e.g., XFEM sub-triangulation lines)
+    const auxEdges = mesh.aux_edges && mesh.aux_edges.length > 0 ? mesh.aux_edges : [];
+    const hasTopoAux =
+      mesh.topology_frames &&
+      mesh.topology_frames.some((tf) => tf.aux_edges && tf.aux_edges.length > 0);
+    if (auxEdges.length > 0 || hasTopoAux) {
+      const auxPos = new Float32Array(Math.max(auxEdges.length, 1) * 6);
+      for (let e = 0; e < auxEdges.length; e++) {
+        const a = mesh.vertices[auxEdges[e][0]];
+        const b = mesh.vertices[auxEdges[e][1]];
+        auxPos[6 * e] = a[0];
+        auxPos[6 * e + 1] = a[1];
+        auxPos[6 * e + 2] = a[2];
+        auxPos[6 * e + 3] = b[0];
+        auxPos[6 * e + 4] = b[1];
+        auxPos[6 * e + 5] = b[2];
+      }
+      const auxGeom = new THREE.BufferGeometry();
+      auxGeom.setAttribute("position", new THREE.BufferAttribute(auxPos, 3));
+      const auxMat = new THREE.LineBasicMaterial({
+        color: 0x1e293b,
+        transparent: true,
+        opacity: 0.13,
+        clippingPlanes: clipPlanes,
+      });
+      meshAuxWireframe = new THREE.LineSegments(auxGeom, auxMat);
+      meshAuxWireframe.visible = state.showWireframe && auxEdges.length > 0;
+      contentGroup.add(meshAuxWireframe);
     }
   }
 
@@ -997,6 +1028,8 @@
       let activeTris = mesh.triangles;
       let activeEdges =
         mesh.edges && mesh.edges.length > 0 ? mesh.edges : mesh._derivedEdges || [];
+      let activeAuxEdges =
+        mesh.aux_edges && mesh.aux_edges.length > 0 ? mesh.aux_edges : [];
       let dispFrame = null;
       let topoFrame = null;
 
@@ -1006,6 +1039,7 @@
         activeVerts = topoFrame.vertices || mesh.vertices;
         activeTris = topoFrame.triangles || [];
         activeEdges = topoFrame.edges || [];
+        activeAuxEdges = topoFrame.aux_edges || [];
         dispFrame = topoFrame.displacements || null;
 
         if (mesh._lastTopoIdx !== tIdx) {
@@ -1034,6 +1068,17 @@
             );
             if (meshWireframe.geometry) meshWireframe.geometry.dispose();
             meshWireframe.geometry = newWire;
+          }
+
+          if (meshAuxWireframe) {
+            const newAux = new THREE.BufferGeometry();
+            newAux.setAttribute(
+              "position",
+              new THREE.BufferAttribute(new Float32Array(Math.max(activeAuxEdges.length, 1) * 6), 3)
+            );
+            if (meshAuxWireframe.geometry) meshAuxWireframe.geometry.dispose();
+            meshAuxWireframe.geometry = newAux;
+            meshAuxWireframe.visible = state.showWireframe && activeAuxEdges.length > 0;
           }
         }
       }
@@ -1090,6 +1135,23 @@
           wArr[6 * e + 5] = posArr[3 * ib + 2];
         }
         wAttr.needsUpdate = true;
+      }
+
+      // Sync fainter integration auxiliary edges with deformed vertex positions
+      if (meshAuxWireframe && activeAuxEdges.length > 0) {
+        const aAttr = meshAuxWireframe.geometry.getAttribute("position");
+        const aArr = aAttr.array;
+        for (let e = 0; e < activeAuxEdges.length; e++) {
+          const ia = activeAuxEdges[e][0];
+          const ib = activeAuxEdges[e][1];
+          aArr[6 * e] = posArr[3 * ia];
+          aArr[6 * e + 1] = posArr[3 * ia + 1];
+          aArr[6 * e + 2] = posArr[3 * ia + 2];
+          aArr[6 * e + 3] = posArr[3 * ib];
+          aArr[6 * e + 4] = posArr[3 * ib + 1];
+          aArr[6 * e + 5] = posArr[3 * ib + 2];
+        }
+        aAttr.needsUpdate = true;
       }
 
       // Colorize vertices from active scalar field
@@ -1561,6 +1623,7 @@
     // Clear old WebGL objects
     meshObject = null;
     meshWireframe = null;
+    meshAuxWireframe = null;
     particlePoints = null;
     particleBox = null;
     vectorGroup = null;
@@ -1944,6 +2007,7 @@
       state.showWireframe = !state.showWireframe;
       dom.btnWireframe.classList.toggle("active", state.showWireframe);
       if (meshWireframe) meshWireframe.visible = state.showWireframe;
+      if (meshAuxWireframe) meshAuxWireframe.visible = state.showWireframe;
     });
 
     dom.btnAxes.addEventListener("click", () => {

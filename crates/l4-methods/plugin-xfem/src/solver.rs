@@ -307,7 +307,11 @@ pub struct CodSample2D {
 pub struct SplitSurfaceMesh {
     pub vertices: Vec<[f64; 3]>,
     pub triangles: Vec<[usize; 3]>,
+    /// Primary structural background element edges + opened crack-face edges.
     pub edges: Vec<[usize; 2]>,
+    /// Faint interior sub-triangulation / sub-cell auxiliary edges used for XFEM integration.
+    #[serde(default)]
+    pub aux_edges: Vec<[usize; 2]>,
     pub displacements: Vec<[f64; 3]>,
     pub von_mises: Vec<f64>,
 }
@@ -504,6 +508,28 @@ impl XfemSolution2D {
         let mut vm_cnt: Vec<usize> = Vec::new();
         let mut triangles: Vec<[usize; 3]> = Vec::new();
         let mut edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
+        let mut aux_edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
+
+        let is_primary_edge_2d = |p: [f64; 2], q: [f64; 2], bounds: [f64; 4]| -> bool {
+            let [x0, x1, y0, y1] = bounds;
+            let on_elem_boundary = ((p[0] - x0).abs() <= crack_tol && (q[0] - x0).abs() <= crack_tol)
+                || ((p[0] - x1).abs() <= crack_tol && (q[0] - x1).abs() <= crack_tol)
+                || ((p[1] - y0).abs() <= crack_tol && (q[1] - y0).abs() <= crack_tol)
+                || ((p[1] - y1).abs() <= crack_tol && (q[1] - y1).abs() <= crack_tol);
+            if on_elem_boundary {
+                return true;
+            }
+            let (phi_p, psi_p) = self.crack.signed_distance(p);
+            let (phi_q, psi_q) = self.crack.signed_distance(q);
+            let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+            let (phi_m, psi_m) = self.crack.signed_distance(mid);
+            phi_p.abs() <= crack_tol
+                && psi_p <= crack_tol
+                && phi_q.abs() <= crack_tol
+                && psi_q <= crack_tol
+                && phi_m.abs() <= crack_tol
+                && psi_m <= crack_tol
+        };
 
         let classify_vertex_side = |p: [f64; 2], tri_side: i8| -> i8 {
             // Crack tip itself is continuous (shared between upper/lower faces)
@@ -563,6 +589,7 @@ impl XfemSolution2D {
                     }
                 }
                 ElementCategory::Split | ElementCategory::Tip(_) => {
+                    let bounds = self.mesh.elem_bounds(e);
                     let sub = subdivide_element_2d(&self.mesh, e, &self.crack, cat);
                     for tri in &sub.tris {
                         let cx = (tri.verts[0][0] + tri.verts[1][0] + tri.verts[2][0]) / 3.0;
@@ -575,13 +602,21 @@ impl XfemSolution2D {
                             get_or_insert_vertex(e, tri.verts[2], tri.side, vm),
                         ];
                         triangles.push(ids);
-                        for &(a, b) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
-                            edge_set.insert(if a < b { [a, b] } else { [b, a] });
+                        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+                            let (a, b) = (ids[i], ids[j]);
+                            let key = if a < b { [a, b] } else { [b, a] };
+                            if is_primary_edge_2d(tri.verts[i], tri.verts[j], bounds) {
+                                edge_set.insert(key);
+                            } else {
+                                aux_edge_set.insert(key);
+                            }
                         }
                     }
                 }
             }
         }
+
+        aux_edge_set.retain(|e| !edge_set.contains(e));
 
         let von_mises: Vec<f64> = vm_sum
             .iter()
@@ -593,6 +628,7 @@ impl XfemSolution2D {
             vertices,
             triangles,
             edges: edge_set.into_iter().collect(),
+            aux_edges: aux_edge_set.into_iter().collect(),
             displacements,
             von_mises,
         }

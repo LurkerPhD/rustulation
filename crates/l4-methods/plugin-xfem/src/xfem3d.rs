@@ -930,6 +930,27 @@ impl XfemSolution3D {
         let mut vm_cnt: Vec<usize> = Vec::new();
         let mut triangles: Vec<[usize; 3]> = Vec::new();
         let mut edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
+        let mut aux_edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
+
+        let is_primary_edge_3d = |p: [f64; 3], q: [f64; 3], orig_b: [f64; 6]| -> bool {
+            let [ox0, ox1, oy0, oy1, oz0, oz1] = orig_b;
+            let on_x = ((p[0] - ox0).abs() <= tol && (q[0] - ox0).abs() <= tol)
+                || ((p[0] - ox1).abs() <= tol && (q[0] - ox1).abs() <= tol);
+            let on_y = ((p[1] - oy0).abs() <= tol && (q[1] - oy0).abs() <= tol)
+                || ((p[1] - oy1).abs() <= tol && (q[1] - oy1).abs() <= tol);
+            let on_z = ((p[2] - oz0).abs() <= tol && (q[2] - oz0).abs() <= tol)
+                || ((p[2] - oz1).abs() <= tol && (q[2] - oz1).abs() <= tol);
+            let face_hits = (on_x as u8) + (on_y as u8) + (on_z as u8);
+            if face_hits >= 2 {
+                return true;
+            }
+            // Physical crack lip / front edges (y = y_c, x <= a_c)
+            let on_crack = (p[1] - y_c).abs() <= tol
+                && (q[1] - y_c).abs() <= tol
+                && p[0] <= a_c + tol
+                && q[0] <= a_c + tol;
+            on_crack
+        };
 
         let classify_side = |p: [f64; 3], sub_side: i8| -> i8 {
             if (p[1] - y_c).abs() <= tol && p[0] < a_c - tol {
@@ -964,7 +985,7 @@ impl XfemSolution3D {
             }
         };
 
-        let mut add_quad = |elem: usize, q: [[f64; 3]; 4], sub_side: i8, vm: f64| {
+        let mut add_quad = |elem: usize, orig_b: [f64; 6], q: [[f64; 3]; 4], sub_side: i8, vm: f64| {
             let ids = [
                 get_or_insert(elem, q[0], sub_side, vm),
                 get_or_insert(elem, q[1], sub_side, vm),
@@ -973,18 +994,20 @@ impl XfemSolution3D {
             ];
             triangles.push([ids[0], ids[1], ids[2]]);
             triangles.push([ids[0], ids[2], ids[3]]);
-            for &(a, b) in &[
-                (ids[0], ids[1]),
-                (ids[1], ids[2]),
-                (ids[2], ids[3]),
-                (ids[3], ids[0]),
-            ] {
-                edge_set.insert(if a < b { [a, b] } else { [b, a] });
+            for (i, j) in [(0usize, 1usize), (1, 2), (2, 3), (3, 0)] {
+                let (a, b) = (ids[i], ids[j]);
+                let key = if a < b { [a, b] } else { [b, a] };
+                if is_primary_edge_3d(q[i], q[j], orig_b) {
+                    edge_set.insert(key);
+                } else {
+                    aux_edge_set.insert(key);
+                }
             }
         };
 
         // Emit exterior faces of every Hex8, splitting Split and Tip Hex8 along y = y_crack!
         let mut add_sub_box_exterior = |elem: usize,
+                                        orig_b: [f64; 6],
                                         box_b: [f64; 6],
                                         sub_side: i8,
                                         expose_y_min: bool,
@@ -1005,6 +1028,7 @@ impl XfemSolution3D {
             if ez == 0 {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]],
                     sub_side,
                     vm,
@@ -1014,6 +1038,7 @@ impl XfemSolution3D {
             if ez + 1 == self.mesh.nz {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
                     sub_side,
                     vm,
@@ -1023,6 +1048,7 @@ impl XfemSolution3D {
             if ex == 0 && is_left_half {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
                     sub_side,
                     vm,
@@ -1032,6 +1058,7 @@ impl XfemSolution3D {
             if ex + 1 == self.mesh.nx && is_right_half {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
                     sub_side,
                     vm,
@@ -1041,6 +1068,7 @@ impl XfemSolution3D {
             if (ey == 0 && sub_side <= 0) || expose_y_min {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
                     sub_side,
                     vm,
@@ -1050,6 +1078,7 @@ impl XfemSolution3D {
             if (ey + 1 == self.mesh.ny && sub_side >= 0) || expose_y_max {
                 add_quad(
                     elem,
+                    orig_b,
                     [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
                     sub_side,
                     vm,
@@ -1059,7 +1088,8 @@ impl XfemSolution3D {
 
         for e in 0..self.mesh.num_elems() {
             let (ex, ey, ez) = self.mesh.elem_ijk(e);
-            let [x0, x1, y0, y1, z0, z1] = self.mesh.elem_bounds(e);
+            let orig_b = self.mesh.elem_bounds(e);
+            let [x0, x1, y0, y1, z0, z1] = orig_b;
             let cat = self.elem_category[e];
 
             match cat {
@@ -1067,6 +1097,7 @@ impl XfemSolution3D {
                     // Upper half [y_crack, y1] with exposed crack lip on y_min = y_crack
                     add_sub_box_exterior(
                         e,
+                        orig_b,
                         [x0, x1, y_c, y1, z0, z1],
                         1,
                         true,
@@ -1080,6 +1111,7 @@ impl XfemSolution3D {
                     // Lower half [y0, y_crack] with exposed crack lip on y_max = y_crack
                     add_sub_box_exterior(
                         e,
+                        orig_b,
                         [x0, x1, y0, y_c, z0, z1],
                         -1,
                         ey == 0,
@@ -1096,6 +1128,7 @@ impl XfemSolution3D {
                     if a_c > x0 + tol {
                         add_sub_box_exterior(
                             e,
+                            orig_b,
                             [x0, a_c, y_c, y1, z0, z1],
                             1,
                             true,
@@ -1108,6 +1141,7 @@ impl XfemSolution3D {
                         );
                         add_sub_box_exterior(
                             e,
+                            orig_b,
                             [x0, a_c, y0, y_c, z0, z1],
                             -1,
                             ey == 0,
@@ -1123,6 +1157,7 @@ impl XfemSolution3D {
                     if x1 > a_c + tol {
                         add_sub_box_exterior(
                             e,
+                            orig_b,
                             [a_c, x1, y_c, y1, z0, z1],
                             1,
                             false,
@@ -1135,6 +1170,7 @@ impl XfemSolution3D {
                         );
                         add_sub_box_exterior(
                             e,
+                            orig_b,
                             [a_c, x1, y0, y_c, z0, z1],
                             -1,
                             ey == 0,
@@ -1152,6 +1188,7 @@ impl XfemSolution3D {
                     let side = if cy >= y_c { 1 } else { -1 };
                     add_sub_box_exterior(
                         e,
+                        orig_b,
                         [x0, x1, y0, y1, z0, z1],
                         side,
                         ey == 0,
@@ -1166,6 +1203,8 @@ impl XfemSolution3D {
             }
         }
 
+        aux_edge_set.retain(|e| !edge_set.contains(e));
+
         let von_mises: Vec<f64> = vm_sum
             .iter()
             .zip(&vm_cnt)
@@ -1176,6 +1215,7 @@ impl XfemSolution3D {
             vertices,
             triangles,
             edges: edge_set.into_iter().collect(),
+            aux_edges: aux_edge_set.into_iter().collect(),
             displacements,
             von_mises,
         }

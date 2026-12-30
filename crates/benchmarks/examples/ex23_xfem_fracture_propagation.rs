@@ -40,7 +40,7 @@ fn mesh2d_json(m: &Mesh2D) -> serde_json::Value {
     })
 }
 
-fn split_mesh_fields(s: &SplitSurfaceMesh) -> (serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value) {
+fn split_mesh_fields(s: &SplitSurfaceMesh) -> (serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value) {
     let verts: Vec<[f64; 3]> = s
         .vertices
         .iter()
@@ -56,6 +56,7 @@ fn split_mesh_fields(s: &SplitSurfaceMesh) -> (serde_json::Value, serde_json::Va
         json!(verts),
         json!(s.triangles),
         json!(s.edges),
+        json!(s.aux_edges),
         json!(disps),
         json!(vm),
     )
@@ -98,7 +99,7 @@ fn run_sent_mode1() -> (serde_json::Value, f64, f64, f64) {
         .collect();
 
     let split = sol_main.extract_split_mesh();
-    let (verts, tris, edges, disps, vm) = split_mesh_fields(&split);
+    let (verts, tris, edges, aux_edges, disps, vm) = split_mesh_fields(&split);
     let cod = sol_main.crack_opening_profile(20);
 
     // a/W sweep against Tada-Paris-Irwin handbook curve
@@ -144,6 +145,7 @@ fn run_sent_mode1() -> (serde_json::Value, f64, f64, f64) {
         "vertices": verts,
         "triangles": tris,
         "edges": edges,
+        "aux_edges": aux_edges,
         "displacements": disps,
         "von_mises": vm,
     });
@@ -192,7 +194,7 @@ fn run_mixed_mode_45() -> (serde_json::Value, f64, f64, f64) {
         .collect();
 
     let split = sol.extract_split_mesh();
-    let (verts, tris, edges, disps, vm) = split_mesh_fields(&split);
+    let (verts, tris, edges, aux_edges, disps, vm) = split_mesh_fields(&split);
 
     let payload = json!({
         "mesh": mesh2d_json(&mesh),
@@ -213,6 +215,7 @@ fn run_mixed_mode_45() -> (serde_json::Value, f64, f64, f64) {
         "vertices": verts,
         "triangles": tris,
         "edges": edges,
+        "aux_edges": aux_edges,
         "displacements": disps,
         "von_mises": vm,
     });
@@ -266,7 +269,7 @@ fn run_propagation() -> (serde_json::Value, usize, f64, f64) {
             "num_tip_nodes": rec.num_tip_nodes,
         }));
         let split = rec.split_mesh.as_ref().unwrap();
-        let (verts, tris, edges, disps, vm) = split_mesh_fields(split);
+        let (verts, tris, edges, aux_edges, disps, vm) = split_mesh_fields(split);
         frames.push(json!({
             "step": rec.step,
             "a_len": r5(rec.crack_length),
@@ -277,6 +280,7 @@ fn run_propagation() -> (serde_json::Value, usize, f64, f64) {
             "vertices": verts,
             "triangles": tris,
             "edges": edges,
+            "aux_edges": aux_edges,
             "displacements": disps,
             "von_mises": vm,
         }));
@@ -330,7 +334,7 @@ fn run_crack_3d() -> (serde_json::Value, f64, f64, f64) {
         .fold(0.0_f64, f64::max);
 
     let split = sol.extract_split_surface_mesh();
-    let (verts, tris, edges, disps, vm) = split_mesh_fields(&split);
+    let (verts, tris, edges, aux_edges, disps, vm) = split_mesh_fields(&split);
 
     let payload = json!({
         "mesh": {
@@ -356,6 +360,7 @@ fn run_crack_3d() -> (serde_json::Value, f64, f64, f64) {
         "vertices": verts,
         "triangles": tris,
         "edges": edges,
+        "aux_edges": aux_edges,
         "displacements": disps,
         "von_mises": vm,
     });
