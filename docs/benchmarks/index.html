@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>仿真锈 (Rustulation) — 18 项全功能黄金基准可视化画廊</title>
+  <title>仿真锈 (Rustulation) — 23 项全功能黄金基准可视化画廊</title>
   <style>
     :root {
       --bg:#f6f8fb; --surface:#ffffff; --subtle:#f1f5f9; --border:#d8e1ec;
@@ -49,17 +49,20 @@
   <div class="wrap">
     <header>
       <div>
-        <h1>仿真锈 (Rustulation) — 18 项全功能黄金基准可视化画廊</h1>
-        <p class="sub">全部 18 张三联图（模型 ｜ 计算结果 ｜ 对标结果）均由真实 Rust / Python 求解器现场运行导出，零人工造数 · 16 个物理分层 Crate · 443 Rust + 83 Python 回归全绿</p>
+        <h1>仿真锈 (Rustulation) — 23 项全功能黄金基准可视化画廊</h1>
+        <p class="sub">全部 23 张三联图（模型 ｜ 计算结果 ｜ 对标结果）均由真实 Rust / Python 求解器现场运行导出，零人工造数 · 18 个物理分层 Crate · 全量 Rust + Python 回归全绿</p>
       </div>
       <div class="nav-links">
+        <a class="btn" href="../viz/index.html">2D/3D WebGL 可视化器</a>
         <a class="btn" href="../architecture-diagram.html">5 层架构蓝图</a>
         <a class="btn" href="../architecture.md">架构设计书</a>
         <button class="btn" type="button" onclick="toggleTheme()">切换深浅色</button>
       </div>
     </header>
     <div class="filters">
-      <button class="btn active" onclick="filterCat('all', this)">全部 (18)</button>
+      <button class="btn active" onclick="filterCat('all', this)">全部 (23)</button>
+      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (1)</button>
+      <button class="btn" onclick="filterCat('3d-trans', this)">3D & 瞬态 (4)</button>
       <button class="btn" onclick="filterCat('fem-statics', this)">FEM 静力/壳/梁/约束 (5)</button>
       <button class="btn" onclick="filterCat('fem-dyn', this)">FEM 动力/非线性/热/插件 (6)</button>
       <button class="btn" onclick="filterCat('fvm', this)">FVM · OpenFOAM (1)</button>
@@ -481,6 +484,101 @@
         <div class="cmd-bar">
           <span>Example: <code>examples/ex18_python_multimethod_geo_mcp.py</code></span>
           <code>/home/lurker/miniconda3/bin/python3 examples/ex18_python_multimethod_geo_mcp.py</code>
+        </div>
+      </article>
+      <article class="card" data-cat="3d-trans">
+        <div class="card-head">
+          <div>
+            <span class="tag">3D & 瞬态 · FEM</span>
+            <span class="badge">SOL 109/112 偏差 0.0024%</span>
+            <h2>EX19 · 3D Hex8 悬臂梁瞬态动力学 (SOL 109/112)、3D 模态 & 3D 瞬态热冷却 (SOL 159)</h2>
+            <p class="feat">3D 实体梁 41 帧瞬态振动 + 4 阶 3D 固有振型 + 3D 立方体瞬态冷却 (L2 误差 0.653%)</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=fem_3d_transient_beam">3D 交互演示 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/19_fem_3d_transient_modal.png" alt="Ex19 3D FEM Transient & Modal" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex19_fem_3d_solid_transient_modal.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal</code>
+        </div>
+      </article>
+      <article class="card" data-cat="3d-trans">
+        <div class="card-head">
+          <div>
+            <span class="tag">3D & 瞬态 · FVM</span>
+            <span class="badge">连续残差 8.6e-9 · PISO 0.22%</span>
+            <h2>EX20 · 3D 顶盖驱动立方腔 (12³ SIMPLE+Rhie-Chow)、3D Poiseuille & 瞬态 PISO</h2>
+            <p class="feat">3D 立方腔正交切片 + 216 支 3D 速度矢量箭头 + 30 帧瞬态 PISO 槽道启动</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=fvm_3d_cubic_cavity">3D 交互演示 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/20_fvm_3d_cavity_piso.png" alt="Ex20 3D FVM Cavity & PISO" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex20_fvm_3d_cavity_pipe.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex20_fvm_3d_cavity_pipe</code>
+        </div>
+      </article>
+      <article class="card" data-cat="3d-trans">
+        <div class="card-head">
+          <div>
+            <span class="tag">3D & 瞬态 · FDM</span>
+            <span class="badge">CN 0.28% · 3D 收敛阶 2.01</span>
+            <h2>EX21 · 3D FDM 瞬态热扩散 (StructuredGrid3D Crank-Nicolson 25帧) & 3D Poisson</h2>
+            <p class="feat">3D 15³ 正交三切片瞬态散热动画 + 3D Poisson PCG+SA-AMG 网格收敛阶验证</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=fdm_3d_transient_heat">3D 交互演示 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/21_fdm_3d_heat_poisson.png" alt="Ex21 3D FDM Heat & Poisson" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex21_fdm_3d_heat_poisson.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex21_fdm_3d_heat_poisson</code>
+        </div>
+      </article>
+      <article class="card" data-cat="3d-trans">
+        <div class="card-head">
+          <div>
+            <span class="tag">3D & 瞬态 · MPM</span>
+            <span class="badge">3D 沙柱 R/R0=1.78 · Taylor Rf/R0=2.22</span>
+            <h2>EX22 · 原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 双球对撞</h2>
+            <p class="feat">27 节点二次 B 样条原生 3D MLS-MPM · Drucker-Prager + Simo J2 + 25 帧 3D 粒子动画</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=mpm_3d_granular_collapse">3D 交互演示 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/22_mpm_3d_collapse_taylor.png" alt="Ex22 3D MLS-MPM" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex22_mpm_3d_spheres_collapse</code>
+        </div>
+      </article>
+      <article class="card" data-cat="xfem">
+        <div class="card-head">
+          <div>
+            <span class="tag">2D/3D · XFEM 断裂力学</span>
+            <span class="badge">2D Tada 1.48% · 3D Hex8 0.62% · 弯折 0.34°</span>
+            <h2>EX23 · 2D/3D 扩展有限元 XFEM (`plugin-xfem`)：非协调裂纹、9 步零重划扩展 & 3D 穿透裂纹体</h2>
+            <p class="feat">独立 L4 插件（零跨方法依赖）：Moës 单位分解富集 + Level-Set + 交互积分 + Erdogan-Sih 零重划扩展 + 3D Hex8</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=xfem_3d_edge_crack">3D 交互演示 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/23_xfem_fracture_propagation.png" alt="Ex23 2D/3D XFEM Fracture & Propagation" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 模型 (Model)</h4><p>2D 固定 Quad4 非协调 SENT (a/W=0.2..0.5) + 45° Griffith 中心裂纹 + 初始 35° 斜裂纹 9 步零重划扩展 + 3D Hex8 穿透边裂纹实体块 (6,885 DOFs)。</p></div>
+          <div class="tri-box"><h4>② 计算结果 (Computed)</h4><p>3D 前缘均值 K_I=1.5969 MPa√m (COD z对称 7.35e-6)；9 步扩展尖端角 +35.0°→+0.01°、|K_II/K_I|: 0.394→0.0004。</p></div>
+          <div class="tri-box"><h4>③ 对标结果 (Reference)</h4><p>Tada 2D 误差 1.05%–1.60%，3D 误差 0.62%；Erdogan-Sih 45° 弯折角 -52.79° vs -53.13° (误差 0.34°)。<a href="../viz/index.html?case=xfem_2d_crack_propagation">2D 扩展动画 →</a></p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation</code>
         </div>
       </article>
   </div>

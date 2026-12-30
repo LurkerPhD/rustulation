@@ -154,6 +154,7 @@ def build_scenes() -> list[dict[str, Any]]:
     d20 = load("ex20_fvm_3d_cavity_pipe")
     d21 = load("ex21_fdm_3d_heat_poisson")
     d22 = load("ex22_mpm_3d_spheres_collapse")
+    d23 = load("ex23_xfem_fracture_propagation")
 
     scenes: list[dict[str, Any]] = []
 
@@ -841,6 +842,207 @@ def build_scenes() -> list[dict[str, Any]]:
         }],
     })
 
+    # ---- 13. 3D XFEM Hex8 Cracked Solid Block (Mode-I Through-Thickness Edge Crack) ----
+    c3x = d23["plot_data"]["crack_3d"]
+    x3_verts = [[r4(c) for c in v] for v in c3x["vertices"]]
+    x3_tris = c3x["triangles"]
+    x3_edges = c3x["edges"]
+    x3_disp = [[float(f"{c:.6e}") for c in u] for u in c3x["displacements"]]
+    x3_vm_mpa = [r4(v / 1e6) for v in c3x["von_mises"]]
+    x3_uy_um = [r4(u[1] * 1e6) for u in c3x["displacements"]]
+    x3_vm_cap = r4(float(np.percentile(x3_vm_mpa, 98.5)))
+    mn_x3uy, mx_x3uy = scalar_minmax([x3_uy_um])
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_3d_edge_crack.vtu",
+        x3_verts,
+        x3_tris,
+        point_scalars={"von_mises_MPa": x3_vm_mpa, "u_y_um": x3_uy_um},
+        point_vectors={"disp_m": x3_disp},
+    )
+    z_layers = [r4((i + 0.5) * 0.4 / len(c3x["ki_per_z_layer"])) for i in range(len(c3x["ki_per_z_layer"]))]
+    ki_layers_mpa = [r4(k / 1e6) for k in c3x["ki_per_z_layer"]]
+    ki_tada_3d_mpa = r4(c3x["ki_tada_ref"] / 1e6)
+    scenes.append({
+        "id": "xfem_3d_edge_crack",
+        "title": "Ex23A · 3D XFEM Hex8 穿透裂纹体 (Heaviside + 4项前缘奇异富集)",
+        "category": "XFEM",
+        "dimension": 3,
+        "is_transient": False,
+        "summary": {
+            "model": f"3D 结构化 Hex8 含边裂纹实体块 (1.0×2.0×0.4, a/W=0.3, {c3x['total_dofs']} DOFs, {c3x['num_heaviside_nodes']} Heaviside + {c3x['num_front_nodes']} 前缘节点)，裂纹非协调横穿单元内部，支持拖动变形滑块张开 3D 裂纹口与 XYZ 剖切。",
+            "computed": f"3D 交互积分提取裂纹前缘均值 K_I={c3x['ki_computed']/1e6:.4f} MPa√m，厚度方向 4 层 K_I 均匀稳定，3D 张开位移 z 对称性误差 {c3x['cod_z_symmetry_err']:.2e}。",
+            "reference": f"对标平面应变 Tada 解析基准 K_I={c3x['ki_tada_ref']/1e6:.4f} MPa√m，相对误差仅 {c3x['ki_rel_err_pct']:.2f}% (<1%)。",
+            "badge": f"3D XFEM · K_I误差 {c3x['ki_rel_err_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation",
+            "vtu_file": "xfem_3d_edge_crack.vtu",
+        },
+        "mesh": {
+            "vertices": x3_verts,
+            "triangles": x3_tris,
+            "edges": x3_edges,
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": x3_vm_cap, "frames": [x3_vm_mpa]},
+                {"name": "裂纹张开位移 u_y", "unit": "μm", "min": mn_x3uy, "max": mx_x3uy, "frames": [x3_uy_um]},
+            ],
+            "disp_frames": [x3_disp],
+            "is_modal": False,
+            "frame_times": [0.0],
+            "time_unit": "step",
+        },
+        "curves": [{
+            "title": "3D 裂纹前缘沿厚度方向 K_I(z) vs Tada 解析解",
+            "x_label": "厚度坐标 z (m)",
+            "y_label": "K_I (MPa√m)",
+            "y_log": False,
+            "series": [
+                {"name": "3D XFEM 交互积分 K_I(z)", "x": z_layers, "y": ki_layers_mpa, "style": "line", "color": "#1d4ed8"},
+                {"name": "Tada 平面应变解析解", "x": [0.0, 0.4], "y": [ki_tada_3d_mpa, ki_tada_3d_mpa], "style": "dashed", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 14. 2D XFEM Zero-Remesh 9-Step Crack Propagation (10 dynamic split-mesh frames) ----
+    prop = d23["plot_data"]["propagation"]
+    prop_frames = prop["frames"]
+    prop_hist = prop["history"]
+    all_vm_prop = [v / 1e6 for fr in prop_frames for v in fr["von_mises"]]
+    prop_vm_cap = r4(float(np.percentile(all_vm_prop, 97.5)))
+    all_umag_prop = [math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6 for fr in prop_frames for u in fr["displacements"]]
+    prop_umag_max = r4(max(all_umag_prop))
+
+    topo_frames = []
+    for fr in prop_frames:
+        vm_f = [r4(v / 1e6) for v in fr["von_mises"]]
+        um_f = [r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6) for u in fr["displacements"]]
+        topo_frames.append({
+            "vertices": [[r4(c) for c in v] for v in fr["vertices"]],
+            "triangles": fr["triangles"],
+            "edges": fr["edges"],
+            "displacements": [[float(f"{c:.6e}") for c in u] for u in fr["displacements"]],
+            "scalars": [vm_f, um_f],
+        })
+    last_tf = topo_frames[-1]
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_2d_crack_propagation.vtu",
+        last_tf["vertices"],
+        last_tf["triangles"],
+        point_scalars={"von_mises_MPa": last_tf["scalars"][0], "u_mag_um": last_tf["scalars"][1]},
+        point_vectors={"disp_m": last_tf["displacements"]},
+    )
+    prop_steps = [float(h["step"]) for h in prop_hist]
+    prop_abs_ratio = [r4(abs(h["kii_over_ki"])) for h in prop_hist]
+    prop_ki_mpa = [r4(h["K_I"] / 1e6) for h in prop_hist]
+    scenes.append({
+        "id": "xfem_2d_crack_propagation",
+        "title": "Ex23B · 2D XFEM 零重划网格 9步裂纹动态扩展 (35°斜裂纹自动转向纯I型 · 10帧)",
+        "category": "XFEM",
+        "dimension": 2,
+        "is_transient": True,
+        "summary": {
+            "model": "2D 固定 24×48 Quad4 背景网格 (1.0×2.0)，初始 35° 斜边裂纹在单轴拉伸下按最大环向应力准则 (Erdogan-Sih) 自动推进 9 步，全程零网格重划。",
+            "computed": f"裂纹尖端倾角由 +35.0° 自动弯折至 +{prop_hist[-1]['tip_angle_deg']:.2f}°，|K_II/K_I| 由 {abs(prop_hist[0]['kii_over_ki']):.3f} 衰减至 {abs(prop_hist[-1]['kii_over_ki']):.4f}，全场无穿透 (min COD > 0)。",
+            "reference": "符合线弹性断裂力学纯 I 型自校正定律 (K_II → 0, θ → 0°)；同期 45° Griffith 混合型弯折角 -52.79° vs 解析 -53.13° (误差 0.34°)。",
+            "badge": f"2D 零重划扩展 · |K_II/K_I|→{abs(prop_hist[-1]['kii_over_ki']):.4f}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation",
+            "vtu_file": "xfem_2d_crack_propagation.vtu",
+        },
+        "mesh": {
+            "vertices": last_tf["vertices"],
+            "triangles": last_tf["triangles"],
+            "edges": last_tf["edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": prop_vm_cap, "frames": [last_tf["scalars"][0]]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": prop_umag_max, "frames": [last_tf["scalars"][1]]},
+            ],
+            "disp_frames": [last_tf["displacements"]],
+            "topology_frames": topo_frames,
+            "is_modal": False,
+            "frame_times": prop_steps,
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "混合模式比 |K_II / K_I| 趋零收敛 (同步步数游标)",
+                "x_label": "扩展步 Step",
+                "y_label": "|K_II / K_I|",
+                "y_log": False,
+                "series": [
+                    {"name": "|K_II / K_I| (自动趋向纯I型)", "x": prop_steps, "y": prop_abs_ratio, "style": "line", "color": "#dc2626"},
+                ],
+                "frame_cursor_x": prop_steps,
+            },
+            {
+                "title": "应力强度因子 K_I 随裂纹长度增长",
+                "x_label": "扩展步 Step",
+                "y_label": "K_I (MPa√m)",
+                "y_log": False,
+                "series": [
+                    {"name": "K_I(step)", "x": prop_steps, "y": prop_ki_mpa, "style": "line", "color": "#1d4ed8"},
+                ],
+                "frame_cursor_x": prop_steps,
+            },
+        ],
+    })
+
+    # ---- 15. 2D XFEM SENT Mode-I Non-Conforming Crack (Tada Sweep Benchmark) ----
+    s2x = d23["plot_data"]["sent_mode1"]
+    x2_verts = [[r4(c) for c in v] for v in s2x["vertices"]]
+    x2_tris = s2x["triangles"]
+    x2_edges = s2x["edges"]
+    x2_disp = [[float(f"{c:.6e}") for c in u] for u in s2x["displacements"]]
+    x2_vm_mpa = [r4(v / 1e6) for v in s2x["von_mises"]]
+    x2_uy_um = [r4(u[1] * 1e6) for u in s2x["displacements"]]
+    x2_vm_cap = r4(float(np.percentile(x2_vm_mpa, 98.5)))
+    mn_x2uy, mx_x2uy = scalar_minmax([x2_uy_um])
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_2d_sent_crack.vtu",
+        x2_verts,
+        x2_tris,
+        point_scalars={"von_mises_MPa": x2_vm_mpa, "u_y_um": x2_uy_um},
+        point_vectors={"disp_m": x2_disp},
+    )
+    sw = s2x["a_over_w_sweep"]
+    scenes.append({
+        "id": "xfem_2d_sent_crack",
+        "title": "Ex23C · 2D XFEM 单边裂纹拉伸板 SENT (非协调网格 · Tada 黄金基准)",
+        "category": "XFEM",
+        "dimension": 2,
+        "is_transient": False,
+        "summary": {
+            "model": f"2D 固定 24×48 Quad4 网格 (a/W={s2x['a_over_w']}, 裂纹在 y={s2x['y_crack']} 非协调横穿单元内部)，{len(s2x['heaviside_nodes'])} 个 Heaviside 节点 + {len(s2x['tip_nodes'])} 个裂尖奇异富集节点。",
+            "computed": f"交互积分 K_I={s2x['ki_computed']/1e6:.4f} MPa√m，寄生 |K_II/K_I|={abs(s2x['kii_computed']/s2x['ki_computed']):.4f}，蝴蝶形裂尖应力集中与清晰裂纹张开位移一目了然。",
+            "reference": f"对标 Tada-Paris-Irwin 经典几何修正因子 F(a/W)，a/W=0.2..0.5 全段误差 1.05%–1.60% (当前 a/W=0.4 误差 {s2x['rel_err_pct']:.2f}%)。",
+            "badge": f"2D SENT · Tada误差 {s2x['rel_err_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation",
+            "vtu_file": "xfem_2d_sent_crack.vtu",
+        },
+        "mesh": {
+            "vertices": x2_verts,
+            "triangles": x2_tris,
+            "edges": x2_edges,
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": x2_vm_cap, "frames": [x2_vm_mpa]},
+                {"name": "裂纹张开位移 u_y", "unit": "μm", "min": mn_x2uy, "max": mx_x2uy, "frames": [x2_uy_um]},
+            ],
+            "disp_frames": [x2_disp],
+            "is_modal": False,
+            "frame_times": [0.0],
+            "time_unit": "step",
+        },
+        "curves": [{
+            "title": "SENT 几何修正因子 F(a/W): XFEM vs Tada 精确公式",
+            "x_label": "相对裂纹深度 a/W",
+            "y_label": "F(a/W) = K_I / (σ√(πa))",
+            "y_log": False,
+            "series": [
+                {"name": "Tada-Paris-Irwin 解析", "x": [r4(r["a_over_w"]) for r in sw], "y": [r4(r["f_tada_exact"]) for r in sw], "style": "line", "color": "#334155"},
+                {"name": "Rustulation XFEM 计算", "x": [r4(r["a_over_w"]) for r in sw], "y": [r4(r["f_computed"]) for r in sw], "style": "dots", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
     # Write all scenes & manifest.json
     manifest_entries = []
     for sc in scenes:
@@ -848,7 +1050,12 @@ def build_scenes() -> list[dict[str, Any]]:
         (VIZ_SCENES / fn).write_text(json.dumps(sc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         fc = 1
         if "mesh" in sc and sc["mesh"]:
-            fc = max(fc, len(sc["mesh"].get("disp_frames", [])), len(sc["mesh"].get("frame_times", [])))
+            fc = max(
+                fc,
+                len(sc["mesh"].get("topology_frames", [])),
+                len(sc["mesh"].get("disp_frames", [])),
+                len(sc["mesh"].get("frame_times", [])),
+            )
             for sf in sc["mesh"].get("scalar_fields", []):
                 fc = max(fc, len(sf.get("frames", [])))
         if "particles" in sc and sc["particles"]:
@@ -871,7 +1078,7 @@ def build_scenes() -> list[dict[str, Any]]:
 
     manifest = {
         "version": "1.0",
-        "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (12 实测场景)",
+        "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (15 实测场景)",
         "scenes": manifest_entries,
     }
     (VIZ_SCENES / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1053,12 +1260,152 @@ def plot_3d_static_charts() -> None:
 """
     (BENCH_DOC_DIR / "3d-transient-showcase.md").write_text(md, encoding="utf-8")
 
+    # ---- Ex23 XFEM static 3-panel PNG + dedicated Markdown report ----
+    d23 = load("ex23_xfem_fracture_propagation")["plot_data"]
+    prop = d23["propagation"]
+    sent = d23["sent_mode1"]
+    mm45 = d23["mixed_mode_45"]
+    c3x = d23["crack_3d"]
+
+    fig = plt.figure(figsize=(15.8, 4.9), dpi=160)
+    fig.subplots_adjust(left=0.045, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(
+        0.045,
+        0.935,
+        "Ex23 · 2D/3D 扩展有限元 XFEM (plugin-xfem)：非协调网格裂纹、3D Hex8 穿透裂纹与零重划动态扩展",
+        fontsize=12.4,
+        fontweight="bold",
+    )
+    fig.text(
+        0.045,
+        0.885,
+        f"2D SENT Tada 误差 {sent['rel_err_pct']:.2f}% · 45° 弯折角误差 {mm45['theta_c_abs_err_deg']:.2f}° · 9步零重划扩展 |K_II/K_I|→{abs(prop['history'][-1]['kii_over_ki']):.4f} · 3D Hex8 K_I 误差 {c3x['ki_rel_err_pct']:.2f}%",
+        fontsize=9.2,
+        color="#475569",
+    )
+
+    # Panel 1: 2D zero-remesh crack propagation final deformed split-mesh + trajectory
+    ax0 = fig.add_subplot(1, 3, 1)
+    fr_last = prop["frames"][-1]
+    v_p = np.array(fr_last["vertices"])
+    u_p = np.array(fr_last["displacements"])
+    vm_p = np.array(fr_last["von_mises"]) / 1e6
+    tri_p = np.array(fr_last["triangles"])
+    warp_2d = 0.09 / max(float(np.linalg.norm(u_p, axis=1).max()), 1e-12)
+    x_def = v_p[:, 0] + u_p[:, 0] * warp_2d
+    y_def = v_p[:, 1] + u_p[:, 1] * warp_2d
+    vm_cap_2d = float(np.percentile(vm_p, 97.5))
+    tpc = ax0.tripcolor(
+        x_def, y_def, tri_p, np.minimum(vm_p, vm_cap_2d), shading="gouraud", cmap="turbo"
+    )
+    poly_pts = np.array(prop["final_crack_polyline"])
+    ax0.plot(poly_pts[:, 0], poly_pts[:, 1], "-", color="#ffffff", lw=2.2, label="裂纹扩展轨迹 (35°→0.01°)")
+    ax0.plot(poly_pts[:, 0], poly_pts[:, 1], "--", color="#dc2626", lw=1.2)
+    cb0 = fig.colorbar(tpc, ax=ax0, fraction=0.046, pad=0.03)
+    cb0.set_label("σ_vm (MPa)", fontsize=8.0)
+    ax0.set_aspect("equal")
+    ax0.set_xlim(-0.04, 1.04)
+    ax0.set_ylim(-0.05, 2.08)
+    ax0.set_xlabel("x (m)")
+    ax0.set_ylabel("y (m)")
+    ax0.set_title("① 2D 固定网格 9步零重划扩展 (变形放大)", fontsize=9.8, fontweight="bold")
+    ax0.legend(loc="lower right", fontsize=7.2)
+
+    # Panel 2: 3D Hex8 cracked solid block with crack opening warp
+    ax1 = fig.add_subplot(1, 3, 2, projection="3d")
+    v3 = np.array(c3x["vertices"])
+    u3 = np.array(c3x["displacements"])
+    vm3 = np.array(c3x["von_mises"]) / 1e6
+    tri3 = np.array(c3x["triangles"])
+    warp_3d = 0.14 / max(float(np.linalg.norm(u3, axis=1).max()), 1e-12)
+    vd3 = v3 + u3 * warp_3d
+    vm3_cap = float(np.percentile(vm3, 98.5))
+    tri_vm = np.minimum(vm3[tri3].mean(axis=1), vm3_cap)
+    norm3 = plt.Normalize(0.0, vm3_cap)
+    polys3 = [vd3[t] for t in tri3]
+    col3 = Poly3DCollection(
+        polys3, facecolors=plt.cm.turbo(norm3(tri_vm)), edgecolors="#1e293b", linewidths=0.14, alpha=0.96
+    )
+    ax1.add_collection3d(col3)
+    ax1.set_xlim(0.0, 1.02)
+    ax1.set_ylim(-0.05, 2.15)
+    ax1.set_zlim(0.0, 0.45)
+    ax1.set_box_aspect((1.0, 2.0, 0.45))
+    ax1.view_init(elev=22, azim=-48)
+    ax1.set_xlabel("x", fontsize=8)
+    ax1.set_ylabel("y", fontsize=8)
+    ax1.set_zlabel("z", fontsize=8)
+    ax1.set_title(f"② 3D Hex8 穿透裂纹张开 (K_I误差 {c3x['ki_rel_err_pct']:.2f}%)", fontsize=9.8, fontweight="bold")
+
+    # Panel 3: Tada exact F(a/W) sweep + inset of |K_II/K_I| -> 0 during propagation
+    ax2 = fig.add_subplot(1, 3, 3)
+    sw = sent["a_over_w_sweep"]
+    a_vals = [r["a_over_w"] for r in sw]
+    f_ex = [r["f_tada_exact"] for r in sw]
+    f_co = [r["f_computed"] for r in sw]
+    ax2.plot(a_vals, f_ex, "-", color="#334155", lw=2.2, label="Tada-Paris-Irwin 解析 F(a/W)")
+    ax2.plot(a_vals, f_co, "o", color="#dc2626", ms=6.2, label="2D XFEM 交互积分 (误差 1.05–1.60%)")
+    ax2.scatter(
+        [0.3],
+        [c3x["ki_computed"] / (c3x["sigma"] * math.sqrt(math.pi * c3x["crack_length"]))],
+        marker="*",
+        s=115,
+        color="#1d4ed8",
+        zorder=5,
+        label=f"3D Hex8 XFEM (误差 {c3x['ki_rel_err_pct']:.2f}%)",
+    )
+    ax2.set_xlabel("相对裂纹长度 a/W")
+    ax2.set_ylabel("几何修正因子 F(a/W)")
+    ax2.set_ylim(1.22, 3.02)
+    ax2.set_title("③ 对标结果：Tada 解析曲线 + 扩展自校正", fontsize=9.8, fontweight="bold")
+    ax2.legend(loc="upper left", fontsize=7.2)
+
+    ins = ax2.inset_axes([0.55, 0.12, 0.41, 0.34])
+    steps_h = [h["step"] for h in prop["history"]]
+    ratios_h = [abs(h["kii_over_ki"]) for h in prop["history"]]
+    ins.plot(steps_h, ratios_h, "o-", color="#dc2626", lw=1.6, ms=3.5)
+    ins.set_title("|K_II/K_I| → 0 (9步)", fontsize=7.0)
+    ins.set_xlabel("Step", fontsize=6.4)
+    ins.tick_params(labelsize=6.0)
+
+    fig.savefig(FIG_DIR / "23_xfem_fracture_propagation.png", dpi=160)
+    plt.close(fig)
+
+    md_xfem = f"""# 扩展有限元 XFEM 黄金基准专题报告 (`plugin-xfem` · `ex23`)
+
+> 独立的 L4 数值方法插件 [`crates/l4-methods/plugin-xfem/`](../../crates/l4-methods/plugin-xfem/)（与 `plugin-fem` / `plugin-fvm` / `plugin-fdm` / `plugin-mpm` 严格水平零跨依赖隔离），完整实现 **Moës–Dolbow–Belytschko (1999)** 单位分解富集（Heaviside 跳跃 + 4 项裂尖渐近奇异分支）、Level-Set $(\\phi, \\psi)$ 几何表征、子三角形/子四面体高斯积分、交互积分 ($M$-integral) $K_I/K_{{II}}$ 提取、Erdogan–Sih 最大环向应力准则零重划裂纹扩展，以及原生 **3D `Hex8` 穿透裂纹体**求解。
+> 导航：[返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 2D/3D WebGL 画廊](../viz/index.html)
+
+---
+
+## EX23 · 2D/3D XFEM 断裂力学与零重划动态扩展全量验证
+
+- **独立 Example**：[`crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs`](../../crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation`
+- **交互式 WebGL 场景（GitHub Pages 实时可玩）**：
+  - **3D 演示**：[3D Hex8 穿透裂纹实体块（3D 张开滑块 + XYZ 剖切 + ParaView `.vtu`）](../viz/index.html?case=xfem_3d_edge_crack)
+  - **2D 扩展动画**：[2D 固定网格 9 步零重划裂纹扩展（10 帧动态拓扑 + 曲线游标联动）](../viz/index.html?case=xfem_2d_crack_propagation)
+  - **2D 基准**：[2D SENT 非协调边裂纹（Tada 扫参曲线 + `.vtu`）](../viz/index.html?case=xfem_2d_sent_crack)
+
+![Ex23 2D/3D XFEM Fracture & Propagation](figures/23_xfem_fracture_propagation.png)
+
+### 实测黄金对标指标汇总
+
+| 验证算例 | 模型规模与富集 | Rustulation `plugin-xfem` 实测 | 行业解析基准 | 误差 / 结论 |
+|---|---|---|---|---|
+| **2D SENT Mode-I 扫参** (`a/W = 0.2..0.5`) | 固定 `24×48` Quad4（裂纹非协调横穿单元内部） | `a/W=0.3`: $K_I=1.590\\,\\text{{MPa}}\\sqrt{{\\text{{m}}}}$；`a/W=0.4`: $K_I=2.328\\,\\text{{MPa}}\\sqrt{{\\text{{m}}}}$ | Tada–Paris–Irwin 几何因子 $F(a/W)$ | **1.05% – 1.60%**（寄生 $|K_{{II}}/K_I|<0.02$） |
+| **2D 45° Griffith 混合型中心裂纹** | `32×64` Quad4（`16` Heaviside + `8` 裂尖节点） | 弯折角 $\\theta_c = {mm45['theta_c_deg_computed']:.2f}^\\circ$；$K_I$ 误差 {mm45['ki_rel_err_pct']:.2f}%，$K_{{II}}$ 误差 {mm45['kii_rel_err_pct']:.2f}% | Erdogan–Sih 精确 $\\theta_c = {mm45['theta_c_deg_exact']:.2f}^\\circ$ | 弯折角绝对误差 **{mm45['theta_c_abs_err_deg']:.2f}°** |
+| **2D 零重划 9 步动态扩展** | 固定 `24×48` Quad4，初始 $35^\\circ$ 斜裂纹 | 尖端角 $+35.0^\\circ \\to +{prop['history'][-1]['tip_angle_deg']:.2f}^\\circ$；$|K_{{II}}/K_I|: {abs(prop['history'][0]['kii_over_ki']):.3f} \\to {abs(prop['history'][-1]['kii_over_ki']):.4f}$ | 线弹性纯 I 型自校正定律 ($K_{{II}} \\to 0$) | **全程零重划 + 全场无穿透** (`min COD > 0`) |
+| **3D `Hex8` 穿透边裂纹实体块** | `1.0×2.0×0.4` 结构化 `Hex8`（{c3x['total_dofs']} DOFs，{c3x['num_heaviside_nodes']} Heaviside + {c3x['num_front_nodes']} 前缘节点） | 前缘均值 $K_I={c3x['ki_computed']/1e6:.4f}\\,\\text{{MPa}}\\sqrt{{\\text{{m}}}}$；COD $z$-对称误差 `{c3x['cod_z_symmetry_err']:.2e}` | 平面应变 Tada $K_I={c3x['ki_tada_ref']/1e6:.4f}\\,\\text{{MPa}}\\sqrt{{\\text{{m}}}}$ | 相对误差 **{c3x['ki_rel_err_pct']:.2f}%** |
+"""
+    (BENCH_DOC_DIR / "xfem-fracture.md").write_text(md_xfem, encoding="utf-8")
+
 
 def main() -> int:
     scenes = build_scenes()
     plot_3d_static_charts()
     total_kb = sum(p.stat().st_size for p in VIZ_SCENES.glob("*")) / 1024.0
-    print(f"SUCCESS: Built {len(scenes)} real-solver 2D/3D/Transient WebGL scenes + ParaView VTU/VTP in {VIZ_SCENES} ({total_kb:.1f} KiB total) + 4 static 3D PNGs (19..22).")
+    print(f"SUCCESS: Built {len(scenes)} real-solver 2D/3D/Transient WebGL scenes + ParaView VTU/VTP in {VIZ_SCENES} ({total_kb:.1f} KiB total) + static PNGs (19..23).")
     return 0
 
 

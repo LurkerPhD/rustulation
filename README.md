@@ -1,13 +1,14 @@
 # 仿真锈（Rustulation）
 
-**白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust **17 Crate** + PyTorch 风格 Python 前端，Apache-2.0）。
+**白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust **18 Crate** + PyTorch 风格 Python 前端，Apache-2.0）。
 
 ### 在线交互体验（GitHub Pages · 纯静态零后端，支持 2D/3D WebGL 旋转/剖切/变形/瞬态动画）
-- **交互式 2D/3D WebGL 后处理可视化器（`plugin-viz`）**：[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/) ｜ 本地文件：[docs/viz/index.html](docs/viz/index.html)
-  - 直达 3D/瞬态场景：[3D FEM 悬臂梁瞬态振动 (`SOL 109`, 41帧)](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [3D Scordelis-Lo 曲壳](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [3D FVM 立方腔流 + 矢量场](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [3D FDM 瞬态热扩散 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [3D MLS-MPM 圆柱沙柱坍塌 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [3D Taylor 撞击杆 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) · [Riks 弧长翻转联动](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) · [SIMP 拓扑优化](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology)
+- **交互式 2D/3D WebGL 后处理可视化器（`plugin-viz` · 15 实测场景）**：[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/) ｜ 本地文件：[docs/viz/index.html](docs/viz/index.html)
+  - **2D/3D XFEM 断裂力学直达**：[**3D XFEM Hex8 穿透裂纹体**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [**2D XFEM 零重划 9 步裂纹动态扩展 (10帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) · [**2D SENT 非协调网格裂纹**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_sent_crack)
+  - **更多 3D/瞬态场景**：[3D FEM 悬臂梁瞬态振动 (`SOL 109`, 41帧)](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [3D Scordelis-Lo 曲壳](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [3D FVM 立方腔流 + 矢量场](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [3D FDM 瞬态热扩散 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [3D MLS-MPM 圆柱沙柱坍塌 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [3D Taylor 撞击杆 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) · [Riks 弧长翻转联动](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) · [SIMP 拓扑优化](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology)
   - 每个 3D/2D 场景均附带标准 **ParaView `.vtu` / `.vtp`** 一键下载。
 - **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [在线交互蓝图](https://lurkerphd.github.io/rustulation/architecture-diagram.html) ｜ [设计书 (`docs/architecture.md`)](docs/architecture.md)
-- **22 项黄金基准可视化画廊**：[GitHub 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [3D 与瞬态专题 (`docs/benchmarks/3d-transient-showcase.md`)](docs/benchmarks/3d-transient-showcase.md) ｜ [在线画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)
+- **23 项黄金基准可视化画廊**：[GitHub 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [2D/3D XFEM 断裂专题 (`docs/benchmarks/xfem-fracture.md`)](docs/benchmarks/xfem-fracture.md) ｜ [3D 与瞬态专题 (`docs/benchmarks/3d-transient-showcase.md`)](docs/benchmarks/3d-transient-showcase.md) ｜ [在线画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)
 - **求解器插件指南 & 7 大差异化现场脚本**：[docs/solver-plugins.md](docs/solver-plugins.md) ｜ [`demos/run_all.py`](demos/run_all.py)
 
 ---
@@ -16,10 +17,10 @@
 
 ![仿真锈 5 层微算子架构与硬门禁全景图](docs/architecture-diagram.png)
 
-| 物理层级 | 目录 | Crate 列表（共 17 个） | 独立硬门禁 |
+| 物理层级 | 目录 | Crate 列表（共 18 个） | 独立硬门禁 |
 |---|---|---|---|
 | **L5 应用与交互层** | `crates/l5-apps/` | `py-sdk`、`mcp`、`plugin-tui`、**`plugin-viz`** | [`crates/l5-apps/gate.py`](crates/l5-apps/gate.py)（`mcp` 禁碰 `plugin_*`、`tui`/`viz` 仅 `kernel`、Python DAG 无环） |
-| **L4 数值方法与编排层** | `crates/l4-methods/` | `fem-ir`、`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm`、`deck`、`plugin-io`、`control` | [`crates/l4-methods/gate.py`](crates/l4-methods/gate.py)（**FEM / FVM / FDM / MPM 严格水平零互引**） |
+| **L4 数值方法与编排层** | `crates/l4-methods/` | `fem-ir`、`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm`、**`plugin-xfem`**、`deck`、`plugin-io`、`control` | [`crates/l4-methods/gate.py`](crates/l4-methods/gate.py)（**FEM / FVM / FDM / MPM / XFEM 严格水平零互引**） |
 | **L3 物理与连续介质层** | `crates/l3-physics/` | `continuum`、`plugin-materials` | [`crates/l3-physics/gate.py`](crates/l3-physics/gate.py)（零网格、零 `fem-ir`） |
 | **L2 纯数学算法与求解器层** | `crates/l2-math/` | `kits`、`plugin-solvers` | [`crates/l2-math/gate.py`](crates/l2-math/gate.py)（零物理、零 `continuum`/`fem-ir`、`--no-default-features` 清洁） |
 | **L1 通用微内核底座** | `crates/l1-foundation/` | `kernel` | [`crates/l1-foundation/gate.py`](crates/l1-foundation/gate.py)（0 workspace 依赖、外部依赖 ≤4、零领域术语） |
@@ -28,7 +29,7 @@
 
 ## 二、全功能点独立 Example 与「模型 · 计算结果 · 对标结果」可视化总表
 
-> 下表全部 **18 个独立 Example** 均可直接运行（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/...`），并由 [`scripts/generate_benchmark_gallery.py`](scripts/generate_benchmark_gallery.py) 读取**真实求解器输出 JSON** 自动绘制三联图（**① 模型 ｜ ② 计算结果 ｜ ③ 对标结果**）。
+> 下表全部 **23 个独立 Example** 均可直接运行（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/...`），并由 [`scripts/generate_benchmark_gallery.py`](scripts/generate_benchmark_gallery.py) 与 [`scripts/build_viz_site.py`](scripts/build_viz_site.py) 读取**真实求解器输出 JSON** 自动绘制三联图（**① 模型 ｜ ② 计算结果 ｜ ③ 对标结果**）与 2D/3D WebGL 交互场景。
 
 | 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 可视化三联图 |
 |---|---|---|---|---|---|
@@ -54,20 +55,25 @@
 | **EX20** | **3D & 瞬态 · FVM** | [3D 顶盖驱动立方腔 (`12³ SIMPLE+Rhie-Chow`)、3D Poiseuille & 瞬态 `PISO` 30帧](docs/benchmarks/3d-transient-showcase.md) | [`ex20_fvm_3d_cavity_pipe.rs`](crates/benchmarks/examples/ex20_fvm_3d_cavity_pipe.rs) | **连续 8.6e-9 · PISO 0.22%** | [三联图](docs/benchmarks/figures/20_fvm_3d_cavity_piso.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) |
 | **EX21** | **3D & 瞬态 · FDM** | [3D 瞬态热扩散 (`StructuredGrid3D` Crank-Nicolson 25帧) & 3D Poisson 收敛](docs/benchmarks/3d-transient-showcase.md) | [`ex21_fdm_3d_heat_poisson.rs`](crates/benchmarks/examples/ex21_fdm_3d_heat_poisson.rs) | **CN 0.28% · 3D 收敛阶 2.01** | [三联图](docs/benchmarks/figures/21_fdm_3d_heat_poisson.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) |
 | **EX22** | **3D & 瞬态 · MPM** | [原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 弹性双球对撞](docs/benchmarks/3d-transient-showcase.md) | [`ex22_mpm_3d_spheres_collapse.rs`](crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs) | **R/R0=1.78 (对称 4.4e-15)** | [三联图](docs/benchmarks/figures/22_mpm_3d_collapse_taylor.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) |
+| **EX23** | **2D/3D · XFEM 断裂力学** | [2D/3D XFEM：SENT 非协调裂纹、45° 混合型弯折、9 步零重划扩展 & 3D Hex8 穿透裂纹体](docs/benchmarks/xfem-fracture.md) | [`ex23_xfem_fracture_propagation.rs`](crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs) | **Tada 1.48% · 3D 0.62% · 0.34°** | [三联图](docs/benchmarks/figures/23_xfem_fracture_propagation.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [2D 扩展动画](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 
 ### 专题基准报告直达（每份均含完整模型参数、计算结果、参考解与高清三联图）
-1. **[3D 与瞬态多方法专题 (`ex19`–`ex22` · 四大方法全 3D + 交互 WebGL)](docs/benchmarks/3d-transient-showcase.md)**
-2. **[FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)**
-3. **[FEM 模态/屈曲/CMS、频响瞬态、Riks 弧长、Mortar 接触/预紧/生死、热-力耦合与 Rust `ElementKernel` (`ex06`–`ex11`)](docs/benchmarks/fem-dynamics-nonlinear.md)**
-4. **[FVM 不可压缩流对标 OpenFOAM：Ghia Re=100 方腔、Poiseuille、TVD (`ex12`)](docs/benchmarks/fvm-openfoam.md)**
-5. **[FDM 激波与高阶差分对标 Clawpack / PETSc DMDA：Sod WENO5、4阶 Poisson、热传导 CN、Burgers (`ex13`)](docs/benchmarks/fdm-clawpack.md)**
-6. **[MLS-MPM 对标 Anura3D / Taichi：Bui (2008) 沙柱坍塌、双盘碰撞、J2 Taylor 杆 (`ex14`)](docs/benchmarks/mpm-anura.md)**
-7. **[L2 纯数学最优化 (L-BFGS-B / MMA / SIMP / 无梯度) & L3 工业本构库 (`ex15`–`ex16`)](docs/benchmarks/l2-optim-l3-constitutive.md)**
-8. **[GPU / MPI / 多物理耦合 / Python SDK & 7 大差异化场景 (`ex17`–`ex18` + `demos/`)](docs/benchmarks/gpu-mpi-multiphysics.md)**
+1. **[2D/3D 扩展有限元 XFEM 断裂力学与零重划扩展专题 (`plugin-xfem` · `ex23` · 2D/3D 在线交互)](docs/benchmarks/xfem-fracture.md)**
+2. **[3D 与瞬态多方法专题 (`ex19`–`ex22` · 四大方法全 3D + 交互 WebGL)](docs/benchmarks/3d-transient-showcase.md)**
+3. **[FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)**
+4. **[FEM 模态/屈曲/CMS、频响瞬态、Riks 弧长、Mortar 接触/预紧/生死、热-力耦合与 Rust `ElementKernel` (`ex06`–`ex11`)](docs/benchmarks/fem-dynamics-nonlinear.md)**
+5. **[FVM 不可压缩流对标 OpenFOAM：Ghia Re=100 方腔、Poiseuille、TVD (`ex12`)](docs/benchmarks/fvm-openfoam.md)**
+6. **[FDM 激波与高阶差分对标 Clawpack / PETSc DMDA：Sod WENO5、4阶 Poisson、热传导 CN、Burgers (`ex13`)](docs/benchmarks/fdm-clawpack.md)**
+7. **[MLS-MPM 对标 Anura3D / Taichi：Bui (2008) 沙柱坍塌、双盘碰撞、J2 Taylor 杆 (`ex14`)](docs/benchmarks/mpm-anura.md)**
+8. **[L2 纯数学最优化 (L-BFGS-B / MMA / SIMP / 无梯度) & L3 工业本构库 (`ex15`–`ex16`)](docs/benchmarks/l2-optim-l3-constitutive.md)**
+9. **[GPU / MPI / 多物理耦合 / Python SDK & 7 大差异化场景 (`ex17`–`ex18` + `demos/`)](docs/benchmarks/gpu-mpi-multiphysics.md)**
 
 ---
 
-## 三、代表性算例可视化精选（完整 18 张请见上方各专题页或 [交互画廊](docs/benchmarks/index.html)）
+## 三、代表性算例可视化精选（完整 23 张请见上方各专题页或 [交互画廊](docs/benchmarks/index.html)）
+
+### 0. 2D/3D 扩展有限元 XFEM：零重划 9 步裂纹扩展 & 3D Hex8 穿透裂纹 (`ex23`)
+![Ex23 2D/3D XFEM](docs/benchmarks/figures/23_xfem_fracture_propagation.png)
 
 ### 1. FEM 非线性屈曲后路径：Crisfield Riks 弧长法 (`ex08`)
 ![Ex08 Riks](docs/benchmarks/figures/08_fem_riks_arc_length.png)

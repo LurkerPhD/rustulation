@@ -627,18 +627,29 @@
   }
 
   function computeAutoDispUnit(mesh, radius) {
-    if (!mesh || !mesh.disp_frames || mesh.disp_frames.length === 0) return 1.0;
+    if (!mesh) return 1.0;
     let maxMag = 0;
-    for (let f = 0; f < mesh.disp_frames.length; f++) {
-      const fr = mesh.disp_frames[f];
-      for (let i = 0; i < fr.length; i++) {
-        const d = fr[i];
-        const m = Math.hypot(d[0], d[1], d[2]);
-        if (m > maxMag) maxMag = m;
+    if (mesh.topology_frames && mesh.topology_frames.length > 0) {
+      for (let f = 0; f < mesh.topology_frames.length; f++) {
+        const fr = mesh.topology_frames[f].displacements || [];
+        for (let i = 0; i < fr.length; i++) {
+          const d = fr[i];
+          const m = Math.hypot(d[0], d[1], d[2]);
+          if (m > maxMag) maxMag = m;
+        }
+      }
+    } else if (mesh.disp_frames && mesh.disp_frames.length > 0) {
+      for (let f = 0; f < mesh.disp_frames.length; f++) {
+        const fr = mesh.disp_frames[f];
+        for (let i = 0; i < fr.length; i++) {
+          const d = fr[i];
+          const m = Math.hypot(d[0], d[1], d[2]);
+          if (m > maxMag) maxMag = m;
+        }
       }
     }
     if (maxMag <= 1e-12) return 1.0;
-    // If physical displacement is tiny relative to scene size (< 1%), normalize so 1.0x is clearly visible (8% of radius)
+    // If physical displacement is tiny relative to scene size (< 2%), normalize so 1.0x is clearly visible (8% of radius)
     if (maxMag < radius * 0.02) {
       return (radius * 0.08) / maxMag;
     }
@@ -981,16 +992,61 @@
     // 1) Update Mesh positions (deformation) and vertex colors (scalar field)
     if (scene.mesh && meshObject) {
       const mesh = scene.mesh;
-      const nv = mesh.vertices.length;
+      const hasTopoFrames = Boolean(mesh.topology_frames && mesh.topology_frames.length > 0);
+      let activeVerts = mesh.vertices;
+      let activeTris = mesh.triangles;
+      let activeEdges =
+        mesh.edges && mesh.edges.length > 0 ? mesh.edges : mesh._derivedEdges || [];
+      let dispFrame = null;
+      let topoFrame = null;
+
+      if (hasTopoFrames) {
+        const tIdx = Math.min(state.frameIndex, mesh.topology_frames.length - 1);
+        topoFrame = mesh.topology_frames[tIdx];
+        activeVerts = topoFrame.vertices || mesh.vertices;
+        activeTris = topoFrame.triangles || [];
+        activeEdges = topoFrame.edges || [];
+        dispFrame = topoFrame.displacements || null;
+
+        if (mesh._lastTopoIdx !== tIdx) {
+          mesh._lastTopoIdx = tIdx;
+          const nvT = activeVerts.length;
+          const newGeom = new THREE.BufferGeometry();
+          newGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(nvT * 3), 3));
+          newGeom.setAttribute("color", new THREE.BufferAttribute(new Float32Array(nvT * 3), 3));
+          if (activeTris.length > 0) {
+            const idxArr = new Uint32Array(activeTris.length * 3);
+            for (let t = 0; t < activeTris.length; t++) {
+              idxArr[3 * t] = activeTris[t][0];
+              idxArr[3 * t + 1] = activeTris[t][1];
+              idxArr[3 * t + 2] = activeTris[t][2];
+            }
+            newGeom.setIndex(new THREE.BufferAttribute(idxArr, 1));
+          }
+          if (meshObject.geometry) meshObject.geometry.dispose();
+          meshObject.geometry = newGeom;
+
+          if (meshWireframe) {
+            const newWire = new THREE.BufferGeometry();
+            newWire.setAttribute(
+              "position",
+              new THREE.BufferAttribute(new Float32Array(activeEdges.length * 6), 3)
+            );
+            if (meshWireframe.geometry) meshWireframe.geometry.dispose();
+            meshWireframe.geometry = newWire;
+          }
+        }
+      }
+
+      const nv = activeVerts.length;
       const posAttr = meshObject.geometry.getAttribute("position");
       const colAttr = meshObject.geometry.getAttribute("color");
       const posArr = posAttr.array;
       const colArr = colAttr.array;
 
       // Determine active displacement vector frame + modal sinusoidal factor
-      let dispFrame = null;
       let warpMult = state.deformScale * state.autoDispUnit;
-      if (mesh.disp_frames && mesh.disp_frames.length > 0) {
+      if (!hasTopoFrames && mesh.disp_frames && mesh.disp_frames.length > 0) {
         if (mesh.is_modal) {
           const mIdx = Math.min(state.modalModeIndex, mesh.disp_frames.length - 1);
           dispFrame = mesh.disp_frames[mIdx];
@@ -1002,7 +1058,7 @@
       }
 
       for (let i = 0; i < nv; i++) {
-        const v = mesh.vertices[i];
+        const v = activeVerts[i];
         if (dispFrame && dispFrame[i]) {
           const d = dispFrame[i];
           posArr[3 * i] = v[0] + d[0] * warpMult;
@@ -1015,13 +1071,11 @@
         }
       }
       posAttr.needsUpdate = true;
-      if (mesh.triangles && mesh.triangles.length > 0) {
+      if (activeTris && activeTris.length > 0) {
         meshObject.geometry.computeVertexNormals();
       }
 
       // Sync wireframe edges with deformed vertex positions
-      const activeEdges =
-        mesh.edges && mesh.edges.length > 0 ? mesh.edges : mesh._derivedEdges || [];
       if (meshWireframe && activeEdges.length > 0) {
         const wAttr = meshWireframe.geometry.getAttribute("position");
         const wArr = wAttr.array;
@@ -1042,10 +1096,15 @@
       if (mesh.scalar_fields && mesh.scalar_fields.length > 0) {
         const sIdx = Math.min(state.scalarIndex, mesh.scalar_fields.length - 1);
         const sf = mesh.scalar_fields[sIdx];
-        const sfFrameIdx = mesh.is_modal
-          ? Math.min(state.modalModeIndex, Math.max(0, sf.frames.length - 1))
-          : Math.min(state.frameIndex, Math.max(0, sf.frames.length - 1));
-        const values = sf.frames[sfFrameIdx];
+        let values = null;
+        if (hasTopoFrames && topoFrame && topoFrame.scalars && topoFrame.scalars[sIdx]) {
+          values = topoFrame.scalars[sIdx];
+        } else {
+          const sfFrameIdx = mesh.is_modal
+            ? Math.min(state.modalModeIndex, Math.max(0, sf.frames.length - 1))
+            : Math.min(state.frameIndex, Math.max(0, sf.frames.length - 1));
+          values = sf.frames[sfFrameIdx];
+        }
         const span = Math.max(sf.max - sf.min, 1e-12);
         const modalFactor = mesh.is_modal ? Math.abs(Math.sin(state.modalPhase)) : 1.0;
 
@@ -1476,6 +1535,7 @@
   function computeFrameCount(scene) {
     let n = 1;
     if (scene.mesh) {
+      n = Math.max(n, (scene.mesh.topology_frames || []).length);
       n = Math.max(n, (scene.mesh.disp_frames || []).length);
       n = Math.max(n, (scene.mesh.frame_times || []).length);
       for (const sf of scene.mesh.scalar_fields || []) {
@@ -1525,7 +1585,10 @@
 
     // Build 3D/2D objects
     buildHelpers();
-    if (scene.mesh) buildMeshObjects(scene.mesh);
+    if (scene.mesh) {
+      scene.mesh._lastTopoIdx = -1;
+      buildMeshObjects(scene.mesh);
+    }
     if (scene.particles) buildParticleObjects(scene.particles);
     if (scene.vectors) buildVectorObjects(scene.vectors);
 
@@ -1560,7 +1623,11 @@
     }
 
     // Show/hide deformation & modal controls
-    const hasDisp = Boolean(scene.mesh && scene.mesh.disp_frames && scene.mesh.disp_frames.length > 0);
+    const hasDisp = Boolean(
+      scene.mesh &&
+        ((scene.mesh.disp_frames && scene.mesh.disp_frames.length > 0) ||
+          (scene.mesh.topology_frames && scene.mesh.topology_frames.length > 0))
+    );
     dom.deformCtrl.style.display = hasDisp ? "flex" : "none";
 
     const isModal = Boolean(scene.mesh && scene.mesh.is_modal);
@@ -1724,7 +1791,8 @@
     }
     const ec = (entry.category || "").toUpperCase();
     const target = cat.toUpperCase();
-    return ec === target || ec.startsWith(target) || ec.includes(target);
+    if (target === "L2-L3") return ec.startsWith("L2") || ec.startsWith("L3");
+    return ec === target || ec.startsWith(target + "-") || ec.startsWith(target + " ");
   }
 
   function renderCaseCatalog() {
@@ -1814,7 +1882,8 @@
         state.modalPhase = (state.modalPhase + dt * 3.2 * state.playSpeed) % (Math.PI * 2);
         applyCurrentFrameToWebGL();
       } else if (state.frameCount > 1) {
-        const fps = 12 * state.playSpeed;
+        const baseFps = state.frameCount <= 12 ? 2.5 : 12;
+        const fps = baseFps * state.playSpeed;
         state.frameAccumulator += dt * fps;
         if (state.frameAccumulator >= 1.0) {
           const step = Math.floor(state.frameAccumulator);

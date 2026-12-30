@@ -1,10 +1,10 @@
-# 仿真锈 (Rustulation) — 全量 18 项黄金基准可视化画廊 (Markdown 版)
+# 仿真锈 (Rustulation) — 全量 23 项黄金基准可视化画廊 (Markdown 版)
 
-> 本页专为 **GitHub / Gitee 网页端与本地 Markdown 阅读器** 设计，单页完整展示全部 18 个算例的 **① 模型 ｜ ② 计算结果 ｜ ③ 对标结果** 高清三联图、实测指标与独立 Example 复现命令。
-> 返回总览：[README.md](../../README.md) ｜ [本地交互式 HTML 画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.png)
+> 本页专为 **GitHub / Gitee 网页端与本地 Markdown 阅读器** 设计，单页完整展示全部 23 个算例的 **① 模型 ｜ ② 计算结果 ｜ ③ 对标结果** 高清三联图、实测指标与独立 Example 复现命令。
+> 返回总览：[README.md](../../README.md) ｜ [交互式 2D/3D WebGL 可视化器](../viz/index.html) ｜ [交互式 HTML 画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.png)
 
 ### 按专题快速跳转
-[1. FEM 静力与壳/梁/约束](fem-statics-shells.md) · [2. FEM 动力/非线性/热/插件](fem-dynamics-nonlinear.md) · [3. FVM · OpenFOAM](fvm-openfoam.md) · [4. FDM · Clawpack](fdm-clawpack.md) · [5. MPM · Anura3D](mpm-anura.md) · [6. L2 最优化 & L3 本构](l2-optim-l3-constitutive.md) · [7. GPU / MPI / 多物理](gpu-mpi-multiphysics.md)
+[1. FEM 静力与壳/梁/约束](fem-statics-shells.md) · [2. FEM 动力/非线性/热/插件](fem-dynamics-nonlinear.md) · [3. FVM · OpenFOAM](fvm-openfoam.md) · [4. FDM · Clawpack](fdm-clawpack.md) · [5. MPM · Anura3D](mpm-anura.md) · [6. L2 最优化 & L3 本构](l2-optim-l3-constitutive.md) · [7. GPU / MPI / 多物理](gpu-mpi-multiphysics.md) · [8. 3D & 瞬态四方法专题](3d-transient-showcase.md) · [9. 2D/3D XFEM 断裂力学](xfem-fracture.md)
 
 ---
 
@@ -296,4 +296,55 @@
 
 ---
 
-[↑ 返回画廊顶部](#仿真锈-rustulation--全量-18-项黄金基准可视化画廊-markdown-版) ｜ [返回项目 README](../../README.md)
+## EX19 · 3D Hex8 悬臂梁瞬态动力学 (SOL 109/112)、3D 模态 (SOL 103) & 3D 瞬态热冷却 (SOL 159)
+
+- **专题详单**：[8. 3D & 瞬态四方法专题](3d-transient-showcase.md) ｜ **交互 3D WebGL**：[3D 瞬态振动](../viz/index.html?case=fem_3d_transient_beam) · [3D 模态](../viz/index.html?case=fem_3d_modal_cantilever) · [3D 热冷却](../viz/index.html?case=fem_3d_thermal_cooling)
+- **复现命令**：`cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal`
+
+![Ex19 3D FEM Transient & Modal](figures/19_fem_3d_transient_modal.png)
+
+---
+
+## EX20 · 3D 顶盖驱动立方腔 (12³ SIMPLE+Rhie-Chow)、3D Poiseuille & 瞬态 PISO 启动
+
+- **专题详单**：[8. 3D & 瞬态四方法专题](3d-transient-showcase.md) ｜ **交互 3D WebGL**：[3D 立方腔 + 矢量场](../viz/index.html?case=fvm_3d_cubic_cavity)
+- **复现命令**：`cargo run --release -p benchmarks --example ex20_fvm_3d_cavity_pipe`
+
+![Ex20 3D FVM Cavity & PISO](figures/20_fvm_3d_cavity_piso.png)
+
+---
+
+## EX21 · 3D FDM 瞬态热扩散 (StructuredGrid3D Crank-Nicolson 25帧) & 3D Poisson 收敛
+
+- **专题详单**：[8. 3D & 瞬态四方法专题](3d-transient-showcase.md) ｜ **交互 3D WebGL**：[3D 正交切片瞬态热扩散](../viz/index.html?case=fdm_3d_transient_heat)
+- **复现命令**：`cargo run --release -p benchmarks --example ex21_fdm_3d_heat_poisson`
+
+![Ex21 3D FDM Heat & Poisson](figures/21_fdm_3d_heat_poisson.png)
+
+---
+
+## EX22 · 原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 弹性双球对撞
+
+- **专题详单**：[8. 3D & 瞬态四方法专题](3d-transient-showcase.md) ｜ **交互 3D WebGL**：[3D 沙柱坍塌](../viz/index.html?case=mpm_3d_granular_collapse) · [3D Taylor 撞击](../viz/index.html?case=mpm_3d_taylor_anvil)
+- **复现命令**：`cargo run --release -p benchmarks --example ex22_mpm_3d_spheres_collapse`
+
+![Ex22 3D MLS-MPM](figures/22_mpm_3d_collapse_taylor.png)
+
+---
+
+## EX23 · 2D/3D 扩展有限元 XFEM (`plugin-xfem`)：非协调裂纹、9 步零重划动态扩展 & 3D Hex8 穿透裂纹体
+
+- **专题详单**：[9. 2D/3D XFEM 断裂力学](xfem-fracture.md) ｜ **交互 WebGL**：[3D Hex8 穿透裂纹](../viz/index.html?case=xfem_3d_edge_crack) · [2D 9步零重划扩展动画](../viz/index.html?case=xfem_2d_crack_propagation) · [2D SENT 基准](../viz/index.html?case=xfem_2d_sent_crack)
+- **复现命令**：`cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation`
+
+![Ex23 2D/3D XFEM Fracture & Propagation](figures/23_xfem_fracture_propagation.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 2D 固定 Quad4 非协调 SENT (`a/W=0.2..0.5`) + 45° Griffith 中心裂纹 + 初始 35° 斜裂纹 9 步零重划扩展 + 3D `Hex8` 穿透边裂纹实体块 (`6,885 DOFs`)。 |
+| **② 计算结果 (Computed)** | 3D 前缘均值 $K_I=1.5969\,\text{MPa}\sqrt{\text{m}}$（COD $z$-对称 `7.35e-6`）；9 步扩展尖端角 `+35.0° → +0.01°`、$|K_{II}/K_I|: 0.394 \to 0.0004$。 |
+| **③ 对标结果 (Reference)** | Tada 2D 误差 **1.05%–1.60%**，3D 误差 **0.62%**；Erdogan–Sih 45° 弯折角 `-52.79°` vs `-53.13°`（误差 **0.34°**）。 |
+
+---
+
+[↑ 返回画廊顶部](#仿真锈-rustulation--全量-23-项黄金基准可视化画廊-markdown-版) ｜ [返回项目 README](../../README.md)
