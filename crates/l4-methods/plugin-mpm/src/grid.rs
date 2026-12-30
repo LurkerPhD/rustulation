@@ -18,6 +18,8 @@ pub enum WallBoundary {
     Free,
     /// Zero normal velocity (`v · n = 0`), free tangential sliding (bilateral roller wall).
     Slip,
+    /// Alias variant for free-slip boundary (`v · n = 0`, free tangential sliding).
+    FreeSlip,
     /// Zero normal and tangential velocity (`v = v_wall`, no-slip fixed wall).
     Sticky,
     /// Separating Coulomb friction boundary (Stomakhin et al. 2013 / Klár et al. 2016 / Anura3D):
@@ -284,7 +286,7 @@ pub fn project_boundary_velocity(
     match boundary {
         WallBoundary::Free => [vx, vy],
         WallBoundary::Sticky => v_obj,
-        WallBoundary::Slip => {
+        WallBoundary::Slip | WallBoundary::FreeSlip => {
             let vn = rvx * normal[0] + rvy * normal[1];
             if bilateral_slip || vn < 0.0 {
                 [v_obj[0] + rvx - vn * normal[0], v_obj[1] + rvy - vn * normal[1]]

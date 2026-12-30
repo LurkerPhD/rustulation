@@ -10,6 +10,7 @@
 pub mod apic;
 pub mod constitutive;
 pub mod grid;
+pub mod mpm3d;
 pub mod particles;
 pub mod stepper;
 
@@ -38,6 +39,12 @@ pub use constitutive::{
 pub use grid::{
     project_boundary_velocity, suggest_dt, BackgroundGrid, RigidObstacle, WallBoundary,
     WallConditions,
+};
+pub use mpm3d::{
+    det_3x3, mat3_mul, mls_mpm_step_3d, project_boundary_velocity_3d, reconstruct_svd_3x3,
+    reconstruct_sym_3x3, suggest_dt_3d, svd_3x3, BackgroundGrid3D, FinitePlasticPointResult3D,
+    MpmMaterial3D, MpmStepStats3D, MpmStepper3D, ParticleCloud3D, RigidObstacle3D, Svd3x3,
+    WallConditions3D,
 };
 pub use particles::ParticleCloud;
 pub use stepper::{
