@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use kernel::data_plane::{CscMatrix, MatrixStorage};
+use continuum::{eval_signorini_tresca_2d, uzawa_update_coulomb_2d, ContactRegime};
 use kernel::telemetry::{ErrorCode, KernelResult};
 use serde::{Deserialize, Serialize};
 
@@ -559,22 +560,20 @@ pub fn solve_xfem_2d_contact(
                 }
                 for (gi, kern) in kernels.iter().enumerate() {
                     let (gn, gt) = eval_gp_jump(kern, u_try);
-                    let pn_trial = lam_n[gi] + eps_n * gn;
-                    if pn_trial >= 0.0 {
+                    let law = eval_signorini_tresca_2d(
+                        gn,
+                        gt,
+                        lam_n[gi],
+                        lam_t[gi],
+                        eps_n,
+                        eps_t,
+                        tau_lim_frozen[gi],
+                    );
+                    if law.regime == ContactRegime::Open {
                         continue;
                     }
-                    let pn = pn_trial;
-                    let lim = tau_lim_frozen[gi];
-                    let tt_trial = lam_t[gi] + eps_t * gt;
-                    let tt = if tt_trial.abs() <= lim {
-                        tt_trial
-                    } else if lim > 0.0 {
-                        tt_trial.signum() * lim
-                    } else {
-                        0.0
-                    };
-                    let fx = kern.weight * (pn * kern.normal[0] + tt * kern.tangent[0]);
-                    let fy = kern.weight * (pn * kern.normal[1] + tt * kern.tangent[1]);
+                    let fx = kern.weight * (law.p_n * kern.normal[0] + law.t_t * kern.tangent[0]);
+                    let fy = kern.weight * (law.p_n * kern.normal[1] + law.t_t * kern.tangent[1]);
                     for &(dx, dy, jw) in &kern.jump_terms {
                         let fdx = global_to_free[dx];
                         let fdy = global_to_free[dy];
@@ -599,20 +598,26 @@ pub fn solve_xfem_2d_contact(
             let mut contact_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(n_gp * 32);
             for (gi, kern) in kernels.iter().enumerate() {
                 let (gn, gt) = eval_gp_jump(kern, &u);
-                if lam_n[gi] + eps_n * gn >= 0.0 {
+                let law = eval_signorini_tresca_2d(
+                    gn,
+                    gt,
+                    lam_n[gi],
+                    lam_t[gi],
+                    eps_n,
+                    eps_t,
+                    tau_lim_frozen[gi],
+                );
+                if law.regime == ContactRegime::Open {
                     continue;
                 }
-                let lim = tau_lim_frozen[gi];
-                let tt_trial = lam_t[gi] + eps_t * gt;
-                let is_stick = lim > 0.0 && tt_trial.abs() <= lim;
 
                 let nx = kern.normal[0];
                 let ny = kern.normal[1];
                 let tx = kern.tangent[0];
                 let ty = kern.tangent[1];
-                let kxx = kern.weight * (eps_n * nx * nx + if is_stick { eps_t * tx * tx } else { 0.0 });
-                let kxy = kern.weight * (eps_n * nx * ny + if is_stick { eps_t * tx * ty } else { 0.0 });
-                let kyy = kern.weight * (eps_n * ny * ny + if is_stick { eps_t * ty * ty } else { 0.0 });
+                let kxx = kern.weight * (law.k_nn * nx * nx + law.k_tt * tx * tx);
+                let kxy = kern.weight * (law.k_nn * nx * ny + law.k_tt * tx * ty);
+                let kyy = kern.weight * (law.k_nn * ny * ny + law.k_tt * ty * ty);
 
                 let m = kern.jump_terms.len();
                 for a in 0..m {
@@ -698,14 +703,10 @@ pub fn solve_xfem_2d_contact(
             }
             let pn_old = lam_n[gi];
             let tt_old = lam_t[gi];
-            let pn_new = (pn_old + eps_n * gn).min(0.0);
+            let (pn_new, tt_new, _) =
+                uzawa_update_coulomb_2d(gn, gt, pn_old, tt_old, eps_n, eps_t, cfg.friction_mu);
             lam_n[gi] = pn_new;
-            if pn_new < 0.0 {
-                let lim = -cfg.friction_mu * pn_new;
-                lam_t[gi] = (tt_old + eps_t * gt).clamp(-lim, lim);
-            } else {
-                lam_t[gi] = 0.0;
-            }
+            lam_t[gi] = tt_new;
             max_lam_change = max_lam_change
                 .max((lam_n[gi] - pn_old).abs())
                 .max((lam_t[gi] - tt_old).abs());

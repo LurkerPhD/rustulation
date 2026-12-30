@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kernel::data_plane::{CscMatrix, MatrixStorage};
+use continuum::{eval_signorini_tresca_3d, uzawa_update_coulomb_3d, ContactRegime};
 use kernel::telemetry::{ErrorCode, KernelResult};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -523,25 +524,31 @@ pub fn solve_xfem_3d_contact(
                 }
                 for (gi, kern) in kernels.iter().enumerate() {
                     let (gn, gt) = eval_gp_jump(kern, u_try);
-                    let pn_trial = lam_n[gi] + eps_n * gn;
-                    if pn_trial >= 0.0 {
+                    let law = eval_signorini_tresca_3d(
+                        gn,
+                        gt,
+                        lam_n[gi],
+                        lam_t[gi],
+                        eps_n,
+                        eps_t,
+                        tau_lim_frozen[gi],
+                    );
+                    if law.regime == ContactRegime::Open {
                         continue;
                     }
-                    let pn = pn_trial;
-                    let lim = tau_lim_frozen[gi];
-                    let tt_trial = [lam_t[gi][0] + eps_t * gt[0], lam_t[gi][1] + eps_t * gt[1]];
-                    let tt_mag = tt_trial[0].hypot(tt_trial[1]);
-                    let tt = if tt_mag <= lim {
-                        tt_trial
-                    } else if lim > 0.0 && tt_mag > 1e-30 {
-                        [tt_trial[0] * lim / tt_mag, tt_trial[1] * lim / tt_mag]
-                    } else {
-                        [0.0, 0.0]
-                    };
                     let f_vec = [
-                        kern.weight * (pn * kern.normal[0] + tt[0] * kern.t1[0] + tt[1] * kern.t2[0]),
-                        kern.weight * (pn * kern.normal[1] + tt[0] * kern.t1[1] + tt[1] * kern.t2[1]),
-                        kern.weight * (pn * kern.normal[2] + tt[0] * kern.t1[2] + tt[1] * kern.t2[2]),
+                        kern.weight
+                            * (law.p_n * kern.normal[0]
+                                + law.t_t[0] * kern.t1[0]
+                                + law.t_t[1] * kern.t2[0]),
+                        kern.weight
+                            * (law.p_n * kern.normal[1]
+                                + law.t_t[0] * kern.t1[1]
+                                + law.t_t[1] * kern.t2[1]),
+                        kern.weight
+                            * (law.p_n * kern.normal[2]
+                                + law.t_t[0] * kern.t1[2]
+                                + law.t_t[1] * kern.t2[2]),
                     ];
                     for &(dx, dy, dz, jw) in &kern.jump_terms {
                         for (gd, fc_val) in [(dx, f_vec[0]), (dy, f_vec[1]), (dz, f_vec[2])] {
@@ -565,20 +572,24 @@ pub fn solve_xfem_3d_contact(
             let mut contact_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(n_gp * 64);
             for (gi, kern) in kernels.iter().enumerate() {
                 let (gn, gt) = eval_gp_jump(kern, &u);
-                if lam_n[gi] + eps_n * gn >= 0.0 {
+                let law = eval_signorini_tresca_3d(
+                    gn,
+                    gt,
+                    lam_n[gi],
+                    lam_t[gi],
+                    eps_n,
+                    eps_t,
+                    tau_lim_frozen[gi],
+                );
+                if law.regime == ContactRegime::Open {
                     continue;
                 }
-                let lim = tau_lim_frozen[gi];
-                let tt_trial = [lam_t[gi][0] + eps_t * gt[0], lam_t[gi][1] + eps_t * gt[1]];
-                let is_stick = lim > 0.0 && tt_trial[0].hypot(tt_trial[1]) <= lim;
 
                 let mut k3 = [[0.0_f64; 3]; 3];
                 for p in 0..3 {
                     for q in 0..3 {
-                        let mut val = eps_n * kern.normal[p] * kern.normal[q];
-                        if is_stick {
-                            val += eps_t * (kern.t1[p] * kern.t1[q] + kern.t2[p] * kern.t2[q]);
-                        }
+                        let val = law.k_nn * kern.normal[p] * kern.normal[q]
+                            + law.k_tt * (kern.t1[p] * kern.t1[q] + kern.t2[p] * kern.t2[q]);
                         k3[p][q] = kern.weight * val;
                     }
                 }
@@ -668,20 +679,10 @@ pub fn solve_xfem_3d_contact(
             }
             let pn_old = lam_n[gi];
             let tt_old = lam_t[gi];
-            let pn_new = (pn_old + eps_n * gn).min(0.0);
+            let (pn_new, tt_new, _) =
+                uzawa_update_coulomb_3d(gn, gt, pn_old, tt_old, eps_n, eps_t, cfg.friction_mu);
             lam_n[gi] = pn_new;
-            if pn_new < 0.0 {
-                let lim = -cfg.friction_mu * pn_new;
-                let t_try = [tt_old[0] + eps_t * gt[0], tt_old[1] + eps_t * gt[1]];
-                let mag = t_try[0].hypot(t_try[1]);
-                if mag <= lim {
-                    lam_t[gi] = t_try;
-                } else if mag > 1e-30 {
-                    lam_t[gi] = [t_try[0] * lim / mag, t_try[1] * lim / mag];
-                }
-            } else {
-                lam_t[gi] = [0.0, 0.0];
-            }
+            lam_t[gi] = tt_new;
             max_lam_change = max_lam_change
                 .max((lam_n[gi] - pn_old).abs())
                 .max((lam_t[gi][0] - tt_old[0]).abs())

@@ -8,6 +8,9 @@
 //! - **Frictionless** ($\mu = 0$) and **Coulomb Friction** ($\mu > 0$) with elastic-plastic stick-slip
 //!   tangential return mapping and exact consistent tangent (including unsymmetric slip-normal coupling).
 
+use continuum::{
+    eval_signorini_coulomb_3d, uzawa_normal_pressure_update, ContactRegime, SignoriniCoulombInput,
+};
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
 use fem_ir::{
@@ -109,8 +112,8 @@ impl ContactState {
             {
                 for (i, (dst, src)) in dst_pair.points.iter_mut().zip(src_pair.points.iter()).enumerate() {
                     let area = spec.slave_areas.get(i).copied().unwrap_or(1.0);
-                    let updated = (dst.lambda_n - spec.normal_penalty * area * src.gap_n).max(0.0);
-                    dst.lambda_n = updated;
+                    dst.lambda_n =
+                        uzawa_normal_pressure_update(dst.lambda_n, spec.normal_penalty * area, src.gap_n);
                 }
             }
         }
@@ -270,9 +273,38 @@ pub fn assemble_contact_contributions(
                 continue;
             };
 
-            let raw_p = lambda_n - eps_n * hit.gap_n;
-            let closed_touching = hit.gap_n <= 1e-14;
-            if raw_p <= 0.0 && !closed_touching {
+            // Nodes & weights: slave (+1.0), master facet nodes (-N_a)
+            let mut nodes_w: Vec<(NodeId, f64)> = Vec::with_capacity(1 + hit.master_nodes.len());
+            nodes_w.push((slave_nid, 1.0));
+            for &(mn, na) in &hit.master_nodes {
+                nodes_w.push((mn, -na));
+            }
+
+            let mut du_rel = [0.0; 3];
+            if mu > 0.0 {
+                for &(nid, w) in &nodes_w {
+                    let du = node_delta_u(nid);
+                    for k in 0..dim {
+                        du_rel[k] += w * du[k];
+                    }
+                }
+            }
+
+            // Delegate pointwise Signorini + Coulomb return mapping & consistent tangent to L3 `continuum::interface`
+            let eval = eval_signorini_coulomb_3d(&SignoriniCoulombInput {
+                gap_n: hit.gap_n,
+                normal: hit.normal,
+                dg_t: du_rel,
+                t_prev: comm_pt.t_tangential,
+                prev_slipping: comm_pt.slipping,
+                lambda_n,
+                eps_n,
+                eps_t,
+                mu,
+                activate_zero_gap_touching: true,
+                project_prev_to_tangent_plane: true,
+            });
+            if !eval.active {
                 trial_points.push(ContactPointState {
                     lambda_n,
                     t_tangential: [0.0; 3],
@@ -284,28 +316,32 @@ pub fn assemble_contact_contributions(
                 continue;
             }
 
-            // Active or initially-closed touching contact: assemble normal tangent K_{c,n}
-            // so bodies resting at g_n == 0 are non-singular on iteration 0!
-            let p_n = raw_p.max(0.0);
-            let n = hit.normal;
-            if p_n > 0.0 {
+            let p_n = eval.normal_pressure;
+            if eval.has_positive_pressure {
                 active_count += 1;
                 max_penetration = max_penetration.max((-hit.gap_n).max(0.0));
                 total_normal_force += p_n;
             }
-
-            // Nodes & weights: slave (+1.0), master facet nodes (-N_a)
-            let mut nodes_w: Vec<(NodeId, f64)> = Vec::with_capacity(1 + hit.master_nodes.len());
-            nodes_w.push((slave_nid, 1.0));
-            for &(mn, na) in &hit.master_nodes {
-                nodes_w.push((mn, -na));
+            let slipping = eval.regime == ContactRegime::Slip;
+            if mu > 0.0 {
+                if slipping {
+                    slip_count += 1;
+                } else {
+                    stick_count += 1;
+                }
+                let tt_mag = (eval.traction_t[0] * eval.traction_t[0]
+                    + eval.traction_t[1] * eval.traction_t[1]
+                    + eval.traction_t[2] * eval.traction_t[2])
+                    .sqrt();
+                total_tangential_force += tt_mag;
             }
+            is_symmetric &= eval.is_symmetric;
 
-            // 1. Normal contact force: f_{c,n,I}^{int} = -w_I * p_n * n
+            // Assemble total contact internal force f_{c,I}^{int} = w_I * (-p_n * n + t_t)
             for &(nid, w) in &nodes_w {
                 for k in 0..dim {
                     if let Some(d) = dof_layout.node_dof(nid, dof_for_axis(k)) {
-                        let contrib = -w * p_n * n[k];
+                        let contrib = w * eval.total_traction[k];
                         f_int[d] += contrib;
                         if is_rigid_master && nid == slave_nid {
                             rigid_contact_reactions[d] -= contrib;
@@ -314,143 +350,21 @@ pub fn assemble_contact_contributions(
                 }
             }
 
-            // Normal consistent tangent: K_{c,n,IJ} = eps_n * w_I * w_J * (n ⊗ n)
+            // Scatter exact 3x3 consistent contact tangent K_{c,IJ} = w_I * w_J * C_loc
             if let Some(ref mut b) = builder_opt {
                 for &(ni, wi) in &nodes_w {
                     for &(nj, wj) in &nodes_w {
-                        let scale = eps_n * wi * wj;
+                        let wij = wi * wj;
                         for r in 0..dim {
                             if let Some(dr) = dof_layout.node_dof(ni, dof_for_axis(r)) {
                                 for c in 0..dim {
                                     if let Some(dc) = dof_layout.node_dof(nj, dof_for_axis(c)) {
-                                        b.add_entry(dr, dc, scale * n[r] * n[c]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Coulomb Friction (elastic-plastic tangential return mapping)
-            let mut t_final = [0.0; 3];
-            let mut slipping = false;
-            if mu > 0.0 {
-                // Relative displacement increment Δu_rel = Δu_s - Σ N_a Δu_{m_a} = Σ w_I Δu_I
-                let mut du_rel = [0.0; 3];
-                for &(nid, w) in &nodes_w {
-                    let du = node_delta_u(nid);
-                    for k in 0..dim {
-                        du_rel[k] += w * du[k];
-                    }
-                }
-                let du_n = du_rel[0] * n[0] + du_rel[1] * n[1] + du_rel[2] * n[2];
-                let mut dg_t = [0.0; 3];
-                for k in 0..dim {
-                    dg_t[k] = du_rel[k] - du_n * n[k];
-                }
-
-                // Project committed tangential force onto current tangent plane P_t = I - n ⊗ n
-                let t_old = comm_pt.t_tangential;
-                let t_old_n = t_old[0] * n[0] + t_old[1] * n[1] + t_old[2] * n[2];
-                let mut t_trial = [0.0; 3];
-                for k in 0..dim {
-                    t_trial[k] = (t_old[k] - t_old_n * n[k]) + eps_t * dg_t[k];
-                }
-                let t_trial_norm =
-                    (t_trial[0] * t_trial[0] + t_trial[1] * t_trial[1] + t_trial[2] * t_trial[2])
-                        .sqrt();
-                let dg_t_norm =
-                    (dg_t[0] * dg_t[0] + dg_t[1] * dg_t[1] + dg_t[2] * dg_t[2]).sqrt();
-                let t_max = mu * p_n;
-                let on_committed_slip_cone = dg_t_norm <= 1e-14
-                    && comm_pt.slipping
-                    && t_max > 0.0
-                    && (t_trial_norm - t_max).abs() <= 1e-9 * t_max;
-
-                if (t_trial_norm <= t_max || t_trial_norm <= 1e-30) && !on_committed_slip_cone {
-                    // Stick state
-                    stick_count += 1;
-                    t_final = t_trial;
-                    total_tangential_force += t_trial_norm;
-
-                    // Stick tangent: K_{c,t,IJ} = eps_t * w_I * w_J * (I - n ⊗ n)
-                    if let Some(ref mut b) = builder_opt {
-                        for &(ni, wi) in &nodes_w {
-                            for &(nj, wj) in &nodes_w {
-                                let scale = eps_t * wi * wj;
-                                for r in 0..dim {
-                                    if let Some(dr) = dof_layout.node_dof(ni, dof_for_axis(r)) {
-                                        for c in 0..dim {
-                                            if let Some(dc) =
-                                                dof_layout.node_dof(nj, dof_for_axis(c))
-                                            {
-                                                let pt_rc =
-                                                    (if r == c { 1.0 } else { 0.0 }) - n[r] * n[c];
-                                                b.add_entry(dr, dc, scale * pt_rc);
-                                            }
+                                        let val = wij * eval.tangent[r][c];
+                                        if val != 0.0 {
+                                            b.add_entry(dr, dc, val);
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-                } else {
-                    // Slip state: t_t = μ p_n d̂
-                    slipping = true;
-                    slip_count += 1;
-                    is_symmetric = false;
-                    let d_hat = [
-                        t_trial[0] / t_trial_norm,
-                        t_trial[1] / t_trial_norm,
-                        t_trial[2] / t_trial_norm,
-                    ];
-                    for k in 0..dim {
-                        t_final[k] = t_max * d_hat[k];
-                    }
-                    total_tangential_force += t_max;
-
-                    // Exact consistent slip tangent:
-                    // ∂(w_I t_t)/∂u_J = w_I w_J [ (μ p_n / ||t_trial||) * eps_t * (P_t - d̂ ⊗ d̂)
-                    //                             - μ * eps_n * (d̂ ⊗ n) ]
-                    let orth_coeff = (t_max / t_trial_norm) * eps_t;
-                    let norm_coup = -mu * eps_n;
-                    if let Some(ref mut b) = builder_opt {
-                        for &(ni, wi) in &nodes_w {
-                            for &(nj, wj) in &nodes_w {
-                                let wij = wi * wj;
-                                for r in 0..dim {
-                                    if let Some(dr) = dof_layout.node_dof(ni, dof_for_axis(r)) {
-                                        for c in 0..dim {
-                                            if let Some(dc) =
-                                                dof_layout.node_dof(nj, dof_for_axis(c))
-                                            {
-                                                let pt_rc =
-                                                    (if r == c { 1.0 } else { 0.0 }) - n[r] * n[c];
-                                                let orth_rc = pt_rc - d_hat[r] * d_hat[c];
-                                                let val = wij
-                                                    * (orth_coeff * orth_rc
-                                                        + norm_coup * d_hat[r] * n[c]);
-                                                if val != 0.0 {
-                                                    b.add_entry(dr, dc, val);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Assemble tangential force f_{c,t,I}^{int} = +w_I * t_t
-                for &(nid, w) in &nodes_w {
-                    for k in 0..dim {
-                        if let Some(d) = dof_layout.node_dof(nid, dof_for_axis(k)) {
-                            let contrib = w * t_final[k];
-                            f_int[d] += contrib;
-                            if is_rigid_master && nid == slave_nid {
-                                rigid_contact_reactions[d] -= contrib;
                             }
                         }
                     }
@@ -459,7 +373,7 @@ pub fn assemble_contact_contributions(
 
             trial_points.push(ContactPointState {
                 lambda_n,
-                t_tangential: t_final,
+                t_tangential: eval.traction_t,
                 active: true,
                 slipping,
                 gap_n: hit.gap_n,

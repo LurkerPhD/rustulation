@@ -2,7 +2,7 @@
 
 ## Scope
 Mesh-free, element-free constitutive laws and continuum mechanics shared across FEM, MPM, and FVM:
-- `continuum`: symmetric 3D `Stress` / `EngineeringStrain` Voigt conventions, 3x3 eigendecomposition & analytical invariant derivatives, `MaterialId`, `MaterialSpec`, `ConstitutiveModel` SoA batch trait.
+- `continuum`: symmetric 3D `Stress` / `EngineeringStrain` Voigt conventions, 3x3 eigendecomposition & analytical invariant derivatives, `MaterialId`, `MaterialSpec`, `ConstitutiveModel` SoA batch trait, and `interface` (mesh-free Signorini / Coulomb / Simo–Laursen Uzawa / Bilinear CZM pointwise interface laws shared by FEM, XFEM, and MPM).
 - `plugin-materials`: `Elastic`, `Anisotropic`, `J2Plastic`, `DruckerPrager`, `NeoHookean`, `CAbiConstitutiveAdapter`, dynamic `.so` loader.
 
 ## Hard Rules (Mechanically Enforced)

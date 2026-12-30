@@ -26,6 +26,9 @@
 
 use std::collections::BTreeMap;
 
+use continuum::{
+    eval_signorini_coulomb_3d, uzawa_normal_pressure_update, ContactRegime, SignoriniCoulombInput,
+};
 use fem_ir::{
     ContactFormulation, DofKind, DofLayout, MeshIR, MortarContactPairSpec, NodeId, PhysicalSystem,
 };
@@ -240,7 +243,7 @@ impl MortarContactState {
         trial: &MortarContactState,
     ) {
         for (dst, src) in self.nodes.iter_mut().zip(trial.nodes.iter()) {
-            dst.lambda_n = (dst.lambda_n - spec.normal_penalty * src.gap_n).max(0.0);
+            dst.lambda_n = uzawa_normal_pressure_update(dst.lambda_n, spec.normal_penalty, src.gap_n);
         }
     }
 }
@@ -292,24 +295,6 @@ pub fn assemble_mortar_contact_contributions(
         let prev = committed.nodes.get(j).copied().unwrap_or_default();
         let (jump, gn) = geom.evaluate_jump(op, layout, u_trial);
         let lam_n = if use_al { prev.lambda_n } else { 0.0 };
-        let p_n_raw = lam_n - eps_n * gn;
-
-        if p_n_raw <= 0.0 {
-            trial_nodes.push(MortarNodeState {
-                lambda_n: lam_n,
-                traction_t: [0.0; 3],
-                gap_n: gn,
-                active: false,
-                slipping: false,
-            });
-            continue;
-        }
-
-        active_count += 1;
-        let p_n = p_n_raw;
-        let area = op.area_d;
-        max_penetration = max_penetration.max((-gn).max(0.0));
-        total_normal_force += area * p_n;
 
         // Tangential relative slip increment Δg_t = (I - n ⊗ n) (jump(u_trial) - jump(u_comm))
         let (jump_comm, _) = if committed.u_committed.len() == u_trial.len() {
@@ -322,74 +307,62 @@ pub fn assemble_mortar_contact_contributions(
             jump[1] - jump_comm[1],
             jump[2] - jump_comm[2],
         ];
-        let djump_n = djump[0] * op.normal[0] + djump[1] * op.normal[1] + djump[2] * op.normal[2];
-        let dg_t = [
-            djump[0] - djump_n * op.normal[0],
-            djump[1] - djump_n * op.normal[1],
-            djump[2] - djump_n * op.normal[2],
-        ];
 
-        // Coulomb friction return mapping in traction units (force/area):
-        // t_t resists positive slip dg_t (f_int on slave += area * t_t).
-        let mut t_t = [0.0; 3];
-        let mut slipping = false;
-        let mut c_mat = [[0.0_f64; 3]; 3];
-
-        // Normal consistent tangent: ∂(-p_n n) / ∂(jump) = +eps_n (n ⊗ n)
-        for a in 0..dim {
-            for b in 0..dim {
-                c_mat[a][b] += area * eps_n * op.normal[a] * op.normal[b];
-            }
+        // Delegate pointwise Signorini + Coulomb return mapping & consistent tangent to L3 `continuum::interface`
+        let eval = eval_signorini_coulomb_3d(&SignoriniCoulombInput {
+            gap_n: gn,
+            normal: op.normal,
+            dg_t: djump,
+            t_prev: prev.traction_t,
+            prev_slipping: false,
+            lambda_n: lam_n,
+            eps_n,
+            eps_t,
+            mu,
+            activate_zero_gap_touching: false,
+            project_prev_to_tangent_plane: false,
+        });
+        if !eval.active {
+            trial_nodes.push(MortarNodeState {
+                lambda_n: lam_n,
+                traction_t: [0.0; 3],
+                gap_n: gn,
+                active: false,
+                slipping: false,
+            });
+            continue;
         }
 
+        active_count += 1;
+        let p_n = eval.normal_pressure;
+        let area = op.area_d;
+        max_penetration = max_penetration.max((-gn).max(0.0));
+        total_normal_force += area * p_n;
+        let t_t = eval.traction_t;
+        let slipping = eval.regime == ContactRegime::Slip;
+        is_symmetric &= eval.is_symmetric;
         if mu > 0.0 {
-            let t_trial = [
-                prev.traction_t[0] + eps_t * dg_t[0],
-                prev.traction_t[1] + eps_t * dg_t[1],
-                prev.traction_t[2] + eps_t * dg_t[2],
-            ];
-            let t_norm = (t_trial[0] * t_trial[0]
-                + t_trial[1] * t_trial[1]
-                + t_trial[2] * t_trial[2])
-                .sqrt();
-            let slip_lim = mu * p_n;
-            if t_norm <= slip_lim + 1e-15 {
-                // Stick state: t_t = t_trial, tangent += area * eps_t * (I - n ⊗ n)
-                t_t = t_trial;
-                stick_count += 1;
-                for a in 0..dim {
-                    for b in 0..dim {
-                        let proj = if a == b { 1.0 } else { 0.0 } - op.normal[a] * op.normal[b];
-                        c_mat[a][b] += area * eps_t * proj;
-                    }
-                }
-            } else {
-                // Slip state: t_t = μ p_n d̂, with exact consistent unsymmetric tangent!
-                slipping = true;
+            if slipping {
                 slip_count += 1;
-                is_symmetric = false;
-                let d_hat = [t_trial[0] / t_norm, t_trial[1] / t_norm, t_trial[2] / t_norm];
-                t_t = [slip_lim * d_hat[0], slip_lim * d_hat[1], slip_lim * d_hat[2]];
-                let coeff_t = area * (slip_lim / t_norm) * eps_t;
-                for a in 0..dim {
-                    for b in 0..dim {
-                        let p_ab = if a == b { 1.0 } else { 0.0 } - op.normal[a] * op.normal[b];
-                        let d_ab = d_hat[a] * d_hat[b];
-                        // ∂t_t / ∂(dg_t) * P_t + ∂t_t / ∂(g_n) ⊗ n
-                        c_mat[a][b] += coeff_t * (p_ab - d_ab)
-                            - area * mu * eps_n * d_hat[a] * op.normal[b];
-                    }
-                }
+            } else {
+                stick_count += 1;
             }
             let tt_mag = (t_t[0] * t_t[0] + t_t[1] * t_t[1] + t_t[2] * t_t[2]).sqrt();
             total_tangential_force += area * tt_mag;
         }
 
+        let mut c_mat = [[0.0_f64; 3]; 3];
+        for a in 0..dim {
+            for b in 0..dim {
+                c_mat[a][b] = area * eval.tangent[a][b];
+            }
+        }
+
         // Nodal traction force vector on slave: f_s = area * (-p_n * n + t_t)
         let f_s = [
-            area * (-p_n * op.normal[0] + t_t[0]),
-            area * (-p_n * op.normal[1] + t_t[1]),
-            area * (-p_n * op.normal[2] + t_t[2]),
+            area * eval.total_traction[0],
+            area * eval.total_traction[1],
+            area * eval.total_traction[2],
         ];
 
         // Build list of (node_id, weight_alpha): (+1.0 for slave, -W_{j,a} for master)

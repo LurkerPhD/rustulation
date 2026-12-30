@@ -20,6 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_CONTINUUM};
 
+pub mod interface;
+pub use interface::{
+    eval_signorini_coulomb_3d, eval_signorini_tresca_2d, eval_signorini_tresca_3d,
+    uzawa_normal_pressure_update, uzawa_update_coulomb_2d, uzawa_update_coulomb_3d,
+    BilinearCohesiveLaw, CohesiveEvalOutput, ContactRegime, FrozenTresca2DOutput,
+    FrozenTresca3DOutput, SignoriniCoulombInput, SignoriniCoulombOutput,
+};
+
 /// Stable identifier for a constitutive material definition (shared by FEM, MPM, FVM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MaterialId(pub u32);

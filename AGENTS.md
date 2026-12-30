@@ -6,10 +6,11 @@ Rustulation is a white-box, 5-layer micro-operator numerical simulation framewor
 
 - `crates/l1-foundation/` ([AGENTS.md](crates/l1-foundation/AGENTS.md)): `kernel`
 - `crates/l2-math/` ([AGENTS.md](crates/l2-math/AGENTS.md)): `kits`, `plugin-solvers`
-- `crates/l3-physics/` ([AGENTS.md](crates/l3-physics/AGENTS.md)): `continuum`, `plugin-materials`
-- `crates/l4-methods/` ([AGENTS.md](crates/l4-methods/AGENTS.md)): `fem-ir`, `plugin-fem`, `plugin-fvm`, `plugin-mpm`, `plugin-io`, `deck`, `control`
-- `crates/l5-apps/` ([AGENTS.md](crates/l5-apps/AGENTS.md)): `py-sdk`, `mcp`, `plugin-tui`
+- `crates/l3-physics/` ([AGENTS.md](crates/l3-physics/AGENTS.md)): `continuum` (tensors, `MaterialSpec`, `interface` contact/friction/CZM laws), `plugin-materials`
+- `crates/l4-methods/` ([AGENTS.md](crates/l4-methods/AGENTS.md)): `fem-ir`, `plugin-fem`, `plugin-fvm`, `plugin-fdm`, `plugin-mpm`, `plugin-xfem`, `plugin-io`, `deck`, `control`
+- `crates/l5-apps/` ([AGENTS.md](crates/l5-apps/AGENTS.md)): `py-sdk`, `mcp`, `plugin-tui`, `plugin-viz`
 - `crates/benchmarks/`: cross-layer verification, golden parity, and architecture gates
+- **Auto-generated Plugin & Micro-Operator Index**: [docs/PLUGIN_INDEX.md](docs/PLUGIN_INDEX.md) (kept in zero-drift sync by `scripts/gen_plugin_index.py --check` inside `scripts/check_arch_invariants.py`)
 
 ## Mandatory Verification Commands
 
@@ -27,10 +28,13 @@ Rustulation is a white-box, 5-layer micro-operator numerical simulation framewor
    - Every crate under `crates/l{k}-*/` may depend ONLY on `crates/l1-*/` .. `crates/l{k}-*/` (`layer(dep) <= layer(crate)`), enforced automatically by `scripts/check_arch_invariants.py` and `m0_gates`.
    - **L1 (`l1-foundation`)**: zero workspace deps; `kernel` external deps capped at `{serde, serde_json, rayon, thiserror}`; zero physics/mesh/FEM/domain-IO concepts.
    - **L2 (`l2-math`)**: pure sparse algebra, `PrecondChoice`, `ReducedSystem`/`SystemPass`/`RecoveryStack`, direct/Krylov/AMG/GPU/MPI solvers, eigen, nonlinear Newton (`plugin-solvers::nonlinear`), `ExprIR`, `TimeStepper`, spatial transfer — **ZERO `continuum` and ZERO `fem-ir`!**
-   - **L3 (`l3-physics`)**: mesh-free pointwise/batch continuum tensors, `MaterialSpec`, and constitutive models — **ZERO `fem-ir`!**
-   - **L4 (`l4-methods`)**: `plugin-fem`, `plugin-fvm`, `plugin-mpm` are strictly horizontally isolated (zero direct or transitive cross-dependency); non-FEM methods never depend on `fem-ir`, `deck`, `plugin-io`, or `control`. `control/src/lib.rs` never `pub use plugin_*::` directly.
-   - **L5 (`l5-apps`)**: `mcp` depends ONLY on `{kernel, kits, fem-ir, deck, control}` (zero `plugin_*` symbols); `plugin-tui` depends ONLY on `kernel`.
-2. **Single Unified White-Box SOL Pipeline & Layer Naming**:
+   - **L3 (`l3-physics`)**: mesh-free pointwise/batch continuum tensors, `MaterialSpec`, bulk constitutive models (`plugin-materials`), and pointwise contact/friction/CZM interface laws (`continuum::interface`) — **ZERO `fem-ir`!**
+   - **L4 (`l4-methods`)**: `plugin-fem`, `plugin-fvm`, `plugin-fdm`, `plugin-mpm`, `plugin-xfem` are strictly horizontally isolated (zero direct or transitive cross-dependency); non-FEM methods never depend on `fem-ir`, `deck`, `plugin-io`, or `control`. `control/src/lib.rs` never `pub use plugin_*::` directly.
+   - **L5 (`l5-apps`)**: `mcp` depends ONLY on `{kernel, kits, fem-ir, deck, control}` (zero `plugin_*` symbols); `plugin-tui` and `plugin-viz` depend ONLY on `kernel`.
+2. **Reuse Before Building (Plugin Index First)**:
+   - Before implementing any new solver, constitutive law, contact/interface law, spatial transfer, micro-operator, or numerical method, read [docs/PLUGIN_INDEX.md](docs/PLUGIN_INDEX.md) first and reuse the lowest valid layer (`L1 → L4`).
+   - Whenever adding/removing crates, `pub mod` modules, materials, or `WorkflowOperator`s, run `python3 scripts/gen_plugin_index.py` (enforced mechanically by `scripts/check_arch_invariants.py`).
+3. **Single Unified White-Box SOL Pipeline & Layer Naming**:
    - All SOL sequences (`101/103/105/106/108/109/111/112`) are upper-layer Python workflows in `crates/l5-apps/py-sdk/python/rustulation/` frozen to `crates/l4-methods/control/workflows/`, running through `OperatorRegistry` micro-operators + `StateBag` + `PortableExecutor`. Never create SOL-numbered Rust engine modules (`sol10*.rs` / `sol11*.rs`).
 3. **Zero-Copy & Read-Only Safety Invariants**:
    - Direct 3-stage factors and iterative preconditioners share immutable `Arc` handles in `StateBag` keyed by `VersionChain`.

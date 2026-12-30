@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from _layer_gate_common import LAYER_DIRS  # noqa: E402
+from gen_plugin_index import check_index_up_to_date  # noqa: E402
 
 
 def run_layer_gate(layer_num: int, dir_name: str) -> tuple[list[str], int]:
@@ -67,6 +68,8 @@ def main() -> int:
         errors.extend(l_errs)
         total_crates += l_count
 
+    errors.extend(check_index_up_to_date())
+
     if args.staged:
         errors.extend(check_staged_debris())
 
@@ -77,7 +80,7 @@ def main() -> int:
         return 1
 
     print(
-        f"OK: All 5 per-layer hard gates passed ({total_crates} layered crates, 5 AGENTS.md, 5 gate.py) + Python SDK acyclic DAG verified."
+        f"OK: All 5 per-layer hard gates passed ({total_crates} layered crates, 5 AGENTS.md, 5 gate.py) + Python SDK acyclic DAG + PLUGIN_INDEX.md verified."
     )
     return 0
 
