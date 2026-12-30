@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (33 实测场景 · 7 大型工程 + NLGEOM 大变形)",
+  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (35 实测场景 · 7 大型工程 + NLGEOM / SOL 400)",
   "scenes": [
     {
       "id": "ind_01_nasa_ucrm9_wingbox",
@@ -148,6 +148,36 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 11
+    },
+    {
+      "id": "ex29_nonlinear_dynamic_shell_swing",
+      "title": "EX29A · SOL 400 Generalized-α Nonlinear Dynamic 3D Shell Whip (SO(3) + Restart + OP2)",
+      "category": "SOL 400 · Nonlinear Dynamics",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "SOL 400 + RESTART + OP2",
+      "file": "ex29_nonlinear_dynamic_shell_swing.json",
+      "vtu_file": null,
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 45
+    },
+    {
+      "id": "ex29_coupled_thermo_plastic_bar",
+      "title": "EX29B · 3D Two-Way Coupled Thermo-Plastic Necking (Taylor–Quinney Heating)",
+      "category": "Coupled · Thermo-Plasticity",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "COUPLED THERMO-J2 PASS",
+      "file": "ex29_coupled_thermo_plastic_bar.json",
+      "vtu_file": null,
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 17
     },
     {
       "id": "fem_3d_transient_beam",

@@ -1,6 +1,6 @@
 # 仿真锈（Rustulation）架构与核心协议设计书
 
-> 版本：v2.0（物理 5 层 16-Crate 微算子架构蓝图 · 同步基线 `master @ 65fb2ac`）
+> 版本：v2.1（物理 5 层 18-Crate 微算子架构蓝图 · 同步基线 `master`）
 > 定位：面向现代工程计算与外部 AI Agent 的**白盒、微内核、多数值方法解耦、可组合、可回滚** CAE 数值仿真框架（Apache-2.0）
 
 ---
@@ -19,9 +19,9 @@
    - `crates/l{k}-*/` 内任意 crate 仅允许依赖 `crates/l1-*/` .. `crates/l{k}-*/`（`layer(dep) <= layer(crate)`），由 5 份每层独立的 `AGENTS.md` + `gate.py` 与顶层 `scripts/check_arch_invariants.py`、`m0_gates` 和 `.githooks/` 强制拦截；
    - **L1 (`l1-foundation`)**：零 workspace 依赖，外部依赖硬封顶 `{serde, serde_json, rayon, thiserror}`，零物理/网格/FEM/领域 IO 概念；
    - **L2 (`l2-math`)**：纯稀疏代数、求解器、优化器、表达式、时间积分、空间检索与跨网格传场——**零 `continuum`、零 `fem-ir`**；
-   - **L3 (`l3-physics`)**：无网格点态/批量连续介质张量与本构模型——**零 `fem-ir`、零网格/单元/DOF 概念**；
-   - **L4 (`l4-methods`)**：`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm` **四向水平严格零互引**（直接及传递依赖均为零）；非 FEM 方法严禁依赖 `fem-ir`、`deck`、`plugin-io` 或 `control`；`control/src/lib.rs` 严禁直接 `pub use plugin_*::`；
-   - **L5 (`l5-apps`)**：`mcp` 仅允许依赖 `{kernel, kits, fem-ir, deck, control}`（零 `plugin_*` 符号）；`plugin-tui` 仅依赖 `kernel`；Python SDK 维护严格无环导入 DAG。
+   - **L3 (`l3-physics`)**：无网格点态/批量连续介质张量、本构模型与接触/摩擦/内聚界面律（`continuum::interface`）——**零 `fem-ir`、零网格/单元/DOF 概念**；
+   - **L4 (`l4-methods`)**：`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm`、`plugin-xfem` **五向水平严格零互引**（直接及传递依赖均为零）；非 FEM 方法严禁依赖 `fem-ir`、`deck`、`plugin-io` 或 `control`；`control/src/lib.rs` 严禁直接 `pub use plugin_*::`；
+   - **L5 (`l5-apps`)**：`mcp` 仅允许依赖 `{kernel, kits, fem-ir, deck, control}`（零 `plugin_*` 符号）；`plugin-tui` 与 `plugin-viz` 仅依赖 `kernel`；Python SDK 维护严格无环导入 DAG。
 2. **单一真相源白盒 SOL 管线与零 SOL 编号 Rust 引擎**：
    - 全部 NASTRAN 求解序列（`SOL 101 / 103 / 105 / 106 / 108 / 109 / 111 / 112`）均以白盒 Python 流程定义在 `crates/l5-apps/py-sdk/python/rustulation/sol_<nnn>.py`，冻结为 `crates/l4-methods/control/workflows/sol_<nnn>.workflow.json`，经 `OperatorRegistry` + `StateBag` + `PortableExecutor` 执行；**严禁创建 `sol10*.rs` / `sol11*.rs` 风格的 Rust 引擎模块**。
 3. **控制面与数据面严格分离**：
@@ -37,60 +37,64 @@
 
 ---
 
-## 2. 物理 5 层 16-Crate Workspace 拓扑与硬门禁矩阵
+## 2. 物理 5 层 18-Crate Workspace 拓扑与硬门禁矩阵
 
-### 2.1 仓库物理目录映射（16 个分层 Crate + `benchmarks`）
+### 2.1 仓库物理目录映射（18 个分层 Crate + `benchmarks`）
 
 ```text
 rustulation/
 ├── Cargo.toml                                # Workspace 根配置 (Rust 2021+, 全库统一 f64, Apache-2.0)
 ├── AGENTS.md                                 # 顶层架构与验证宪法
 ├── scripts/
-│   ├── check_arch_invariants.py              # 顶层门禁编排 (<0.2s, 汇总运行 5 份 gate.py + --staged 拦截)
+│   ├── check_arch_invariants.py              # 顶层门禁编排 (<0.2s, 汇总 5 份 gate.py + PLUGIN_INDEX 零漂移校验)
+│   ├── gen_plugin_index.py                   # 自动生成并校验 docs/PLUGIN_INDEX.md 能力与微算子索引表
 │   ├── _layer_gate_common.py                 # 公共依赖拓扑/标识符扫描器
 │   └── run_mpi_verify.sh                     # 持久化 MPICH (/home/lurker/.local/mpi) 4 进程验证脚本
 ├── docs/
-│   ├── architecture.md                       # 本架构设计书 (v2.0)
-│   ├── architecture-diagram.html             # 手工精制独立 SVG/HTML 5 层架构全景图
-│   ├── advantages-showcase.html              # 7 大差异化架构优势交互展示页
+│   ├── architecture.md                       # 本架构设计书 (v2.1 · 18 Crates)
+│   ├── PLUGIN_INDEX.md                       # 自动生成的全仓 18-Crate / 49 微算子复用索引表
+│   ├── architecture-diagram.png              # 5 层 18-Crate 架构全景图
+│   ├── viz/                                  # 零构建交互式 2D/3D/瞬态 WebGL 结果查看器 (GitHub Pages 在线)
 │   └── solver-plugins.md                     # 求解器插件与外部后端接入指南
 └── crates/
     ├── l1-foundation/                        # [L1 通用微内核底座 · 1 Crate] AGENTS.md + gate.py
     │   └── kernel/                           # FieldBuffer/CscMatrix/EntitySet/StateBag/OperatorRegistry/MicroPipeline/VersionChain/DomainAdapter/Profiler/Comm/ABI
     ├── l2-math/                              # [L2 纯数学算法与求解器层 · 2 Crates] AGENTS.md + gate.py
     │   ├── kits/                             # algebra (LinearSolver/PrecondChoice/ReducedSystem/SystemPass/RecoveryStack) · expr (ExprIR) · time (TimeStepper) · spatial (KdTree3D) · transfer
-    │   └── plugin-solvers/                   # Direct (Faer/MUMPS/PARDISO/SuperLU/UMFPACK) · Krylov & SA-AMG · Vulkan GPU (Poly/Mixed-Prec) · MPI · Eigen · Nonlinear · optim (L-BFGS-B/MMA/NM/Powell) · 10 个纯 L2 微算子
-    ├── l3-physics/                           # [L3 无网格连续介质物理与本构层 · 2 Crates] AGENTS.md + gate.py
-    │   ├── continuum/                        # Stress / EngineeringStrain / DeformationGradient / symmetric_eigen_3x3 / MaterialSpec / ConstitutiveModel & FiniteStrainConstitutiveModel
-    │   └── plugin-materials/                 # Elastic / Anisotropic / J2Plastic / DruckerPrager / NeoHookean / MooneyRivlin / Yeoh / Ogden / PronyViscoelastic / NortonBaileyCreep / C-ABI UMAT 动态库加载器
-    ├── l4-methods/                           # [L4 数值方法、领域 IR 与领域 IO 层 · 8 Crates] AGENTS.md + gate.py
+    │   └── plugin-solvers/                   # Direct (Faer/MUMPS/PARDISO/SuperLU/UMFPACK) · Krylov & SA-AMG · Vulkan GPU (Poly/Mixed-Prec) · MPI · Eigen · Nonlinear · optim (L-BFGS-B/MMA/NM/Powell) · 纯 L2 微算子
+    ├── l3-physics/                           # [L3 无网格连续介质物理、本构与界面律 · 2 Crates] AGENTS.md + gate.py
+    │   ├── continuum/                        # Stress / EngineeringStrain / DeformationGradient / symmetric_eigen_3x3 / MaterialSpec / Stateful FiniteStrainConstitutiveModel / interface (Signorini·Coulomb·Uzawa·CZM)
+    │   └── plugin-materials/                 # Elastic / Anisotropic / J2Plastic (小应变 + Simo 1992 有限应变乘法分解 F=Fe·Fp) / DruckerPrager / NeoHookean / MooneyRivlin / Yeoh / Ogden / PronyViscoelastic / NortonBaileyCreep / C-ABI UMAT
+    ├── l4-methods/                           # [L4 数值方法、领域 IR 与领域 IO 层 · 9 Crates] AGENTS.md + gate.py
     │   ├── fem-ir/                           # MeshIR / CaseIR / DofLayout / PhysicalSystem / SUPORT / *TIE / PBEAM 偏移 / EntitySet 子域积分
-    │   ├── plugin-fem/                       # ElementKernel / ElementRegistry / 实体+MITC4(+)+曲面 CQUAD8/CTRIA6+偏移 PBEAM / SUPORT 惯性释放 / 双 Mortar *TIE / Riks 弧长 / 接触 / 大变形 / 分区平滑
+    │   ├── plugin-fem/                       # 全族实体 TL 大变形 (含 Wedge6/15/Pyramid5) / SO(3) 共旋梁壳 (corotational) / SOL 400 非线性隐式动力学 (Generalized-α + 断点续算) / 热-力双向耦合 / 曲面 CQUAD8/CTRIA6 / 双 Mortar 接触与 *TIE / Riks 弧长 / CMS
+    │   ├── plugin-xfem/                      # [水平隔离] 任意非结构 2D (Tri3/Quad4) & 3D (Tet4/Hex8) XFEM 断裂 / M-积分 SIF / 增量裂纹扩展 / Uzawa 增广拉格朗日裂纹面摩擦接触与压剪翼裂纹
     │   ├── plugin-fvm/                       # [水平隔离] 单元中心非结构 FVM / TVD & LeastSquares / SIMPLE & PISO Rhie-Chow Navier-Stokes / OpenFOAM 算例目录解析
     │   ├── plugin-fdm/                       # [水平隔离] PETSc DMDA & Clawpack 结构网格 / WENO5-JS + HLL + SSPRK3 / Euler & Burgers / 4 阶模板 / 隐式 Poisson & Crank-Nicolson 热传导
-    │   ├── plugin-mpm/                       # [水平隔离] Hu-2018 二次 B 样条 MLS-MPM & APIC / 有限变形 Neo-Hookean, Drucker-Prager, J2 / Coulomb 摩擦壁与解析障碍物
-    │   ├── deck/                             # 独立双向卡片互转与体检 CLI (`rdeck`): NASTRAN .bdf ↔ Abaqus .inp (含 S8R/STRI65/PBEAM 偏移/SUPORT/*TIE)
-    │   ├── plugin-io/                        # Binary VTU+PVD / HDF5+XDMF / CSV / MemoryProbe / SQLite 审计与快照库
+    │   ├── plugin-mpm/                       # [水平隔离] 2D/3D Hu-2018 MLS-MPM & APIC / CAD 三角网格体素化 / 复用 L3 有限变形本构 / Coulomb 摩擦边界
+    │   ├── deck/                             # 独立双向卡片互转与体检 CLI (`rdeck`): NASTRAN .bdf ↔ Abaqus .inp (含 BCONTACT/BCTABLE/SOL 601/S8R/PBEAM 偏移/SUPORT/*TIE)
+    │   ├── plugin-io/                        # Binary VTU+PVD / HDF5+XDMF / NASTRAN .f06 & 二进制 .op2 / CSV / MemoryProbe / SQLite 审计与快照库
     │   └── control/                          # SnapshotTree (共享 Arc<MeshIR>) / 3 阶段 SolverCache / PortableExecutor / 冻结 workflows/sol_101..112.workflow.json / 细粒度控制面
-    ├── l5-apps/                              # [L5 应用与交互层 · 3 Crates] AGENTS.md + gate.py
-    │   ├── py-sdk/                           # PyO3 主前端 (独立构建, 无环 DAG): rl.F / rl.fem / rl.fvm / rl.fdm / rl.geo / 白盒 sol_101..sol_112
+    ├── l5-apps/                              # [L5 应用、可视化与交互层 · 4 Crates] AGENTS.md + gate.py
+    │   ├── py-sdk/                           # PyO3 主前端 (独立构建, 无环 DAG): rl.F / rl.fem / rl.fvm / rl.fdm / rl.mpm / rl.optim / rl.geo / 白盒 sol_101..sol_112
     │   ├── mcp/                              # JSON-RPC 2.0 AI 控制面 + 只读有界失败试算诊断 (diagnosis.rs) + next_tools 自愈指令
+    │   ├── plugin-viz/                       # 领域无关 2D/3D/瞬态 WebGL & VTK/ParaView 可视化导出插件 (含 3D 荷载箭头与约束标识, 仅依赖 L1 kernel)
     │   └── plugin-tui/                       # ratatui 终端实时监控看板 (仅依赖 L1 kernel)
-    └── benchmarks/                           # [跨层验证护栏] m0_gates · M1–M6 · BDF-1..7 · Wave 13–15 FEM/FVM/FDM/MPM/L2-Optim/L3-Constitutive/100k-DOF Golden 套件
+    └── benchmarks/                           # [跨层验证护栏] m0_gates · M1–M6 · BDF-1..7 · EX01–EX29 全功能解析/工业基准与可视化套件
 ```
 
 ### 2.2 编译期单向依赖与水平隔离规则
 
 ```text
-L5 (py-sdk, mcp, plugin-tui)
-   ↓   [mcp 仅依赖 {kernel, kits, fem-ir, deck, control}; plugin-tui 仅依赖 kernel]
-L4 ( {fem-ir, plugin-fem, deck, plugin-io, control}  ┃  plugin-fvm  ┃  plugin-fdm  ┃  plugin-mpm )
-   ↓                                                 ┃  ← 四向水平严格零互引，非 FEM 零 fem-ir/deck/io/control
-L3 (continuum, plugin-materials)                     [零 fem-ir / 零网格与单元概念]
+L5 (py-sdk, mcp, plugin-viz, plugin-tui)
+   ↓   [mcp 仅依赖 {kernel, kits, fem-ir, deck, control}; plugin-viz & plugin-tui 仅依赖 kernel]
+L4 ( {fem-ir, plugin-fem, deck, plugin-io, control} ┃ plugin-xfem ┃ plugin-fvm ┃ plugin-fdm ┃ plugin-mpm )
+   ↓                                                ┃  ← 五向水平严格零互引，非 FEM 零 fem-ir/deck/io/control
+L3 (continuum, plugin-materials)                    [零 fem-ir / 零网格与单元概念]
    ↓
-L2 (kits, plugin-solvers)                            [零 continuum / 零 fem-ir; --no-default-features 清洁]
+L2 (kits, plugin-solvers)                           [零 continuum / 零 fem-ir; --no-default-features 清洁]
    ↓
-L1 (kernel)                                          [0 workspace 依赖; 外部依赖上限 4 个]
+L1 (kernel)                                         [0 workspace 依赖; 外部依赖上限 4 个]
 ```
 
 ### 2.3 五层独立宪法与硬门禁矩阵

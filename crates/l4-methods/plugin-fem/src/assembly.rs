@@ -335,7 +335,7 @@ pub struct ExtraNeumannLoads {
 }
 
 /// Per-block SoA history state buffer matching `ConstitutiveModel::state_layout`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockMaterialState {
     pub block_index: usize,
     pub num_gp: usize,
@@ -345,7 +345,7 @@ pub struct BlockMaterialState {
 }
 
 /// Immutable/snapshotable material point history state across all mesh element blocks (§4.1 M5).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FemMaterialState {
     pub blocks: Vec<BlockMaterialState>,
     /// Committed contact state (Augmented-Lagrange multipliers, tangential slip history, committed `u`).

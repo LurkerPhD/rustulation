@@ -1041,3 +1041,532 @@ fn combine_csc(a: &CscMatrix, alpha: f64, b: &CscMatrix, beta: f64) -> KernelRes
     }
     out.freeze()
 }
+
+// ============================================================================
+// Two-Way Coupled Thermo-Mechanical / Thermo-Plastic Solver
+// (`*COUPLED TEMPERATURE-DISPLACEMENT`, Taylor–Quinney Plastic Heating)
+// ============================================================================
+
+/// Configuration for two-way coupled thermo-mechanical / thermo-plastic incremental analysis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoupledThermoMechConfig {
+    /// Time increment `dt > 0`.
+    pub dt: f64,
+    /// Number of coupled time steps.
+    pub num_steps: usize,
+    /// Taylor–Quinney inelastic heat fraction `η_TQ ∈ [0, 1]` (typically `0.9` for metals).
+    pub taylor_quinney_fraction: f64,
+    /// Implicit thermal integrator (`BackwardEuler` or `CrankNicolson`).
+    pub thermal_integrator: ThermalTimeIntegrator,
+    /// Use lumped heat capacitance matrix.
+    pub lumped_capacitance: bool,
+    /// Maximum mechanical Newton iterations per step.
+    pub max_mech_iters: usize,
+    /// Mechanical Newton relative residual tolerance.
+    pub mech_rel_tol: f64,
+    /// Reference temperature `T_ref` for thermal expansion `α (T - T_ref)`.
+    pub t_ref: f64,
+}
+
+impl Default for CoupledThermoMechConfig {
+    fn default() -> Self {
+        Self {
+            dt: 0.1,
+            num_steps: 10,
+            taylor_quinney_fraction: 0.9,
+            thermal_integrator: ThermalTimeIntegrator::BackwardEuler,
+            lumped_capacitance: true,
+            max_mech_iters: 25,
+            mech_rel_tol: 1e-8,
+            t_ref: 293.15,
+        }
+    }
+}
+
+/// Converged state at one step of [`solve_coupled_thermo_mechanical`].
+#[derive(Debug, Clone)]
+pub struct CoupledThermoMechStep {
+    pub step: usize,
+    pub time: f64,
+    pub load_factor: f64,
+    pub u: Vec<f64>,
+    pub temperatures: Vec<f64>,
+    pub max_kappa: f64,
+    pub total_plastic_heat_power: f64,
+}
+
+/// Full history returned by [`solve_coupled_thermo_mechanical`].
+#[derive(Debug, Clone)]
+pub struct CoupledThermoMechResult {
+    pub steps: Vec<CoupledThermoMechStep>,
+    pub final_u: Vec<f64>,
+    pub final_temperatures: Vec<f64>,
+    pub final_material_state: crate::assembly::FemMaterialState,
+}
+
+/// Assembles consistent nodal volumetric heat source `Q_vol = ∫_Ω q_elem N^T dΩ` from per-element
+/// plastic dissipation power densities `q_elem_power` (W/m³) across all 2D & 3D solid blocks.
+pub fn assemble_element_heat_source(
+    case: &CaseIR,
+    q_per_block: &[Vec<f64>],
+) -> KernelResult<Vec<f64>> {
+    let mut q_nodal = vec![0.0; case.mesh.num_nodes()];
+    for (bi, block) in case.mesh.blocks.iter().enumerate() {
+        let Some(elem_q) = q_per_block.get(bi) else {
+            continue;
+        };
+        let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!("Missing PropertyId {:?} in plastic heat source assembly", block.property_id),
+            )
+        })?;
+        let thickness = prop.section.solid2d_thickness().unwrap_or(1.0);
+        for e in 0..block.num_elems() {
+            let qv = elem_q.get(e).copied().unwrap_or(0.0);
+            if qv == 0.0 {
+                continue;
+            }
+            let conn = block.nodes_of(e);
+            let eid = block.elem_ids[e];
+            let ext = case.mesh.external_ids.external_elem_id(eid);
+            match block.cell_type {
+                CellType::Quad4 => {
+                    let mut xy = [[0.0; 2]; 4];
+                    for a in 0..4 {
+                        let c = case.mesh.coords[conn[a].0];
+                        xy[a] = [c[0], c[1]];
+                    }
+                    let gps = quad4_gauss_points(&xy, Some(eid), ext)?;
+                    for (g, gp) in gps.iter().enumerate() {
+                        let w = gp.det_j * QUAD4_GAUSS_WEIGHTS[g] * thickness;
+                        for a in 0..4 {
+                            q_nodal[conn[a].0] += qv * gp.n[a] * w;
+                        }
+                    }
+                }
+                CellType::Tri3 => {
+                    let mut xy = [[0.0; 2]; 3];
+                    for a in 0..3 {
+                        let c = case.mesh.coords[conn[a].0];
+                        xy[a] = [c[0], c[1]];
+                    }
+                    let gp = tri3_gauss_point(&xy, Some(eid), ext)?;
+                    let w = gp.det_j * TRI3_GAUSS_WEIGHT * thickness;
+                    for a in 0..3 {
+                        q_nodal[conn[a].0] += qv * (1.0 / 3.0) * w;
+                    }
+                }
+                CellType::Hex8 => {
+                    let mut xyz = [[0.0; 3]; 8];
+                    for a in 0..8 {
+                        xyz[a] = case.mesh.coords[conn[a].0];
+                    }
+                    let gps = hex8_gauss_points(&xyz, Some(eid), ext)?;
+                    for (g, gp) in gps.iter().enumerate() {
+                        let w = gp.det_j * HEX8_GAUSS_WEIGHTS[g];
+                        for a in 0..8 {
+                            q_nodal[conn[a].0] += qv * gp.n[a] * w;
+                        }
+                    }
+                }
+                CellType::Tet4 => {
+                    let mut xyz = [[0.0; 3]; 4];
+                    for a in 0..4 {
+                        xyz[a] = case.mesh.coords[conn[a].0];
+                    }
+                    let gp = tet4_gauss_point(&xyz, Some(eid), ext)?;
+                    let w = gp.det_j * TET4_GAUSS_WEIGHT;
+                    for a in 0..4 {
+                        q_nodal[conn[a].0] += qv * 0.25 * w;
+                    }
+                }
+                CellType::Wedge6 => {
+                    let mut xyz = [[0.0; 3]; 6];
+                    for a in 0..6 {
+                        xyz[a] = case.mesh.coords[conn[a].0];
+                    }
+                    let gps = wedge6_gauss_points(&xyz, Some(eid), ext)?;
+                    for (g, gp) in gps.iter().enumerate() {
+                        let w = gp.det_j * WEDGE6_GAUSS_WEIGHTS[g];
+                        for a in 0..6 {
+                            q_nodal[conn[a].0] += qv * gp.n[a] * w;
+                        }
+                    }
+                }
+                _ => {
+                    // Uniform nodal fallback for other solid cell types
+                    let n_c = conn.len() as f64;
+                    for &nid in conn {
+                        q_nodal[nid.0] += qv / n_c;
+                    }
+                }
+            }
+        }
+    }
+    Ok(q_nodal)
+}
+
+/// Runs a two-way staggered coupled thermo-mechanical / thermo-plastic incremental simulation
+/// (`*COUPLED TEMPERATURE-DISPLACEMENT`):
+/// 1. Applies the current nodal temperature field `T_n` as thermal expansion load `α (T_n - T_ref)`
+///    inside the nonlinear mechanical equilibrium solve (supporting both small-strain J2/DP and
+///    `NLGEOM` finite-strain multiplicative J2!).
+/// 2. Computes Taylor–Quinney inelastic dissipation power `q_p = η_TQ * (σ_vm * Δκ) / Δt` per element.
+/// 3. Advances the implicit transient heat conduction equation `[C_T] dT/dt + [K_T] T = Q_ext + Q_p`
+///    and feeds `T_{n+1}` back into step `n+1`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_coupled_thermo_mechanical(
+    base_case: &CaseIR,
+    assembler: &crate::assembly::FemAssembler,
+    bc_set: &ThermalBoundarySet,
+    initial_temperatures: &[f64],
+    fixed_mech_dofs: &[(usize, f64)],
+    load_targets: &[f64],
+    config: CoupledThermoMechConfig,
+    solver: &dyn LinearSolver,
+) -> KernelResult<CoupledThermoMechResult> {
+    let n_nodes = base_case.mesh.num_nodes();
+    if initial_temperatures.len() != n_nodes {
+        return Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!(
+                "initial_temperatures length {} != num_nodes {n_nodes}",
+                initial_temperatures.len()
+            ),
+        ));
+    }
+
+    let thermal_sys = assemble_thermal_system(base_case, bc_set, config.lumped_capacitance)?;
+    let (t_free_to_full, t_full_to_free) = build_free_map(
+        n_nodes,
+        &thermal_sys.dirichlet,
+        &thermal_sys.k_cond,
+        Some(&thermal_sys.c_cap),
+    );
+    let nt_free = t_free_to_full.len();
+    let theta = config.thermal_integrator.theta();
+    let inv_dt = 1.0 / config.dt;
+    let lhs_t_full = combine_csc(&thermal_sys.c_cap, inv_dt, &thermal_sys.k_cond, theta)?;
+    let rhs_t_mat = combine_csc(&thermal_sys.c_cap, inv_dt, &thermal_sys.k_cond, -(1.0 - theta))?;
+    let (lhs_t_free, t_dir_shift) = extract_free_matrix_and_dirichlet_shift(
+        &lhs_t_full,
+        &thermal_sys.dirichlet,
+        &t_free_to_full,
+        &t_full_to_free,
+    )?;
+    let t_ver = VersionChain::new().bump_pattern();
+    let sym_t = if nt_free > 0 {
+        Some(solver.analyze(&lhs_t_free.pattern(), t_ver.pattern)?)
+    } else {
+        None
+    };
+    let fac_t = if let Some(ref sym) = sym_t {
+        Some(solver.factorize(sym.as_ref(), &lhs_t_free, t_ver.numeric)?)
+    } else {
+        None
+    };
+
+    // Mechanical DOF partitioning
+    let base_phys = assembler.assemble_physical_system(
+        base_case,
+        Some(1),
+        Some(1),
+        VersionChain::new(),
+    )?;
+    let n_dofs = base_phys.dof_layout.num_dofs();
+    let fixed_map: BTreeMap<usize, f64> = fixed_mech_dofs.iter().copied().collect();
+    let mut m_free_dofs = Vec::with_capacity(n_dofs);
+    let mut m_full_to_free = vec![usize::MAX; n_dofs];
+    for d in 0..n_dofs {
+        if !fixed_map.contains_key(&d) {
+            m_full_to_free[d] = m_free_dofs.len();
+            m_free_dofs.push(d);
+        }
+    }
+    let nm_free = m_free_dofs.len();
+
+    let mut t_cur = initial_temperatures.to_vec();
+    for (&node_idx, &val) in &thermal_sys.dirichlet {
+        t_cur[node_idx] = val;
+    }
+    let mut u_cur = vec![0.0; n_dofs];
+    let mut committed = assembler.initial_material_state_for_dofs(base_case, n_dofs)?;
+    let mut prev_kappa_per_block: Vec<Vec<f64>> = committed
+        .blocks
+        .iter()
+        .map(|b| vec![0.0; b.num_gp])
+        .collect();
+
+    let mut steps = Vec::with_capacity(config.num_steps);
+    let mut m_versions = VersionChain::new();
+    let mut m_cached_pat: Option<kernel::data_plane::SparsityPattern> = None;
+    let mut m_cached_sym: Option<Box<dyn kits::algebra::SymbolicFactor>> = None;
+
+    for step in 1..=config.num_steps {
+        let lam = load_targets
+            .get(step - 1)
+            .copied()
+            .unwrap_or_else(|| (step as f64) / (config.num_steps.max(1) as f64));
+        let time = (step as f64) * config.dt;
+
+        // 1. Inject current temperature field T_cur as thermal strain load into CaseIR
+        let mut step_case = base_case.clone();
+        apply_thermal_field_to_structural_case(&mut step_case, &t_cur, config.t_ref, 9001, 9002);
+        let step_phys = assembler.assemble_physical_system_with_thermal(
+            &step_case,
+            Some(1),
+            &crate::assembly::ExtraNeumannLoads::default(),
+            Some(1),
+            Some(9001),
+            Some(9002),
+            VersionChain::new(),
+        )?;
+        // External force = λ * f_mech + f_thermal(T_cur)
+        let f_ext_step: Vec<f64> = base_phys
+            .f_ext
+            .iter()
+            .zip(step_phys.f_ext.iter())
+            .map(|(&fm, &ftot)| {
+                let f_th = ftot - fm;
+                lam * fm + f_th
+            })
+            .collect();
+
+        // Compute incremental prescribed displacement Δu_c and propagate smoothly into interior
+        // via harmonic elastic predictor K_ff Δu_f = -K_fc Δu_c so boundary strain never piles up
+        // onto a single boundary element layer!
+        let mut du_prescribed = vec![0.0; n_dofs];
+        let mut has_du_c = false;
+        for (&dof, &val) in &fixed_map {
+            let target = lam * val;
+            let delta = target - u_cur[dof];
+            if delta.abs() > 0.0 {
+                du_prescribed[dof] = delta;
+                has_du_c = true;
+            }
+            u_cur[dof] = target;
+        }
+        if has_du_c && nm_free > 0 {
+            let mut k_fc_du = vec![0.0; n_dofs];
+            base_phys.stiffness.spmv(&du_prescribed, &mut k_fc_du)?;
+            let mut rhs_pred = vec![0.0; nm_free];
+            for (i, &g) in m_free_dofs.iter().enumerate() {
+                rhs_pred[i] = -k_fc_du[g];
+            }
+            let mut kb0 = SparseMatrixBuilder::new(nm_free, nm_free, MatrixStorage::General);
+            for col in 0..base_phys.stiffness.ncols() {
+                let fc = m_full_to_free[col];
+                if fc == usize::MAX {
+                    continue;
+                }
+                for idx in base_phys.stiffness.col_ptrs()[col]..base_phys.stiffness.col_ptrs()[col + 1] {
+                    let fr = m_full_to_free[base_phys.stiffness.row_indices()[idx]];
+                    if fr != usize::MAX {
+                        let v = base_phys.stiffness.values()[idx];
+                        kb0.add_entry(fr, fc, v);
+                        if base_phys.stiffness.storage() != MatrixStorage::General && fr != fc {
+                            kb0.add_entry(fc, fr, v);
+                        }
+                    }
+                }
+            }
+            let k0_free = kb0.freeze()?;
+            let pat0 = k0_free.pattern();
+            if m_cached_pat.as_ref() != Some(&pat0) || m_cached_sym.is_none() {
+                m_versions = m_versions.bump_pattern();
+                m_cached_sym = Some(solver.analyze(&pat0, m_versions.pattern)?);
+                m_cached_pat = Some(pat0);
+            } else {
+                m_versions = m_versions.bump_numeric();
+            }
+            let fac0 = solver.factorize(
+                m_cached_sym.as_deref().unwrap(),
+                &k0_free,
+                m_versions.numeric,
+            )?;
+            let mut du_pred = vec![0.0; nm_free];
+            fac0.solve(&rhs_pred, &mut du_pred)?;
+            for (i, &g) in m_free_dofs.iter().enumerate() {
+                u_cur[g] += du_pred[i];
+            }
+        }
+
+        // Mechanical full-Newton equilibrium solve
+        let mut final_nl = None;
+        for _iter in 0..config.max_mech_iters {
+            let nl = assembler.assemble_tangent_and_internal_forces(
+                &step_case,
+                &step_phys,
+                &u_cur,
+                &committed,
+            )?;
+            let mut r_free = vec![0.0; nm_free];
+            let mut r_sq = 0.0;
+            let mut f_sq = 0.0;
+            for (i, &g) in m_free_dofs.iter().enumerate() {
+                let ri = nl.f_int[g] - f_ext_step[g];
+                r_free[i] = ri;
+                r_sq += ri * ri;
+                f_sq += f_ext_step[g] * f_ext_step[g];
+            }
+            let r_norm = r_sq.sqrt();
+            let scale = f_sq.sqrt().max(1.0);
+            if r_norm / scale <= config.mech_rel_tol || r_norm <= 1e-11 {
+                final_nl = Some(nl);
+                break;
+            }
+            // Extract free tangent and solve
+            let mut kb = SparseMatrixBuilder::new(nm_free, nm_free, MatrixStorage::General);
+            for col in 0..nl.tangent.ncols() {
+                let fc = m_full_to_free[col];
+                if fc == usize::MAX {
+                    continue;
+                }
+                for idx in nl.tangent.col_ptrs()[col]..nl.tangent.col_ptrs()[col + 1] {
+                    let fr = m_full_to_free[nl.tangent.row_indices()[idx]];
+                    if fr != usize::MAX {
+                        let v = nl.tangent.values()[idx];
+                        kb.add_entry(fr, fc, v);
+                        if nl.tangent.storage() != MatrixStorage::General && fr != fc {
+                            kb.add_entry(fc, fr, v);
+                        }
+                    }
+                }
+            }
+            let kt_free = kb.freeze()?;
+            let pat = kt_free.pattern();
+            if m_cached_pat.as_ref() != Some(&pat) || m_cached_sym.is_none() {
+                m_versions = m_versions.bump_pattern();
+                m_cached_sym = Some(solver.analyze(&pat, m_versions.pattern)?);
+                m_cached_pat = Some(pat);
+            } else {
+                m_versions = m_versions.bump_numeric();
+            }
+            let fac = solver.factorize(
+                m_cached_sym.as_deref().unwrap(),
+                &kt_free,
+                m_versions.numeric,
+            )?;
+            let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
+            let mut du = vec![0.0; nm_free];
+            fac.solve(&neg_r, &mut du)?;
+            // Damped backtracking guard against NegativeJacobian / plastic stiffness-jump overshoot
+            let mut alpha = 1.0_f64;
+            let mut accepted = false;
+            for _bt in 0..8 {
+                let mut u_cand = u_cur.clone();
+                for (i, &g) in m_free_dofs.iter().enumerate() {
+                    u_cand[g] += alpha * du[i];
+                }
+                if let Ok(nl_cand) = assembler.assemble_tangent_and_internal_forces(
+                    &step_case,
+                    &step_phys,
+                    &u_cand,
+                    &committed,
+                ) {
+                    let r_cand: f64 = m_free_dofs
+                        .iter()
+                        .map(|&g| (nl_cand.f_int[g] - f_ext_step[g]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    if r_cand.is_finite() && (r_cand < r_norm || alpha <= 0.125) {
+                        u_cur = u_cand;
+                        final_nl = Some(nl_cand);
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                for (i, &g) in m_free_dofs.iter().enumerate() {
+                    u_cur[g] += alpha * du[i];
+                }
+                final_nl = Some(nl);
+            }
+        }
+        let nl = final_nl.expect("mechanical evaluation occurred");
+        committed = nl.trial_state;
+
+        // 2. Compute Taylor-Quinney plastic dissipation power density per element
+        let mut q_per_block = Vec::with_capacity(committed.blocks.len());
+        let mut max_kappa = 0.0_f64;
+        for (bi, blk_st) in committed.blocks.iter().enumerate() {
+            let blk = &base_case.mesh.blocks[bi];
+            let n_elem = blk.num_elems();
+            let n_gp_elem = nl.blocks[bi].gauss_points_per_elem.max(1);
+            let mut elem_q = vec![0.0; n_elem];
+            let kappa_slot = match blk_st.num_vars {
+                19 => Some(18),
+                7 => Some(6),
+                _ => None,
+            };
+            if let Some(slot) = kappa_slot {
+                let offset = slot * blk_st.num_gp;
+                for e in 0..n_elem {
+                    let mut p_sum = 0.0;
+                    for g in 0..n_gp_elem {
+                        let gp = e * n_gp_elem + g;
+                        let k_new = blk_st.data[offset + gp];
+                        let dk = (k_new - prev_kappa_per_block[bi][gp]).max(0.0);
+                        prev_kappa_per_block[bi][gp] = k_new;
+                        max_kappa = max_kappa.max(k_new);
+                        let s = nl.blocks[bi].stresses[gp];
+                        let vm = (0.5
+                            * ((s.0[0] - s.0[1]).powi(2)
+                                + (s.0[1] - s.0[2]).powi(2)
+                                + (s.0[2] - s.0[0]).powi(2)
+                                + 6.0 * (s.0[3] * s.0[3] + s.0[4] * s.0[4] + s.0[5] * s.0[5])))
+                            .sqrt();
+                        p_sum += config.taylor_quinney_fraction * vm * dk / config.dt;
+                    }
+                    elem_q[e] = p_sum / (n_gp_elem as f64);
+                }
+            }
+            q_per_block.push(elem_q);
+        }
+        let q_plastic = assemble_element_heat_source(base_case, &q_per_block)?;
+        let total_plastic_heat_power: f64 = q_plastic.iter().sum();
+
+        // 3. Implicit transient thermal update with plastic heat generation
+        if let Some(ref fac) = fac_t {
+            let mut rhs_full = vec![0.0; n_nodes];
+            rhs_t_mat.spmv(&t_cur, &mut rhs_full)?;
+            let mut rhs_free = vec![0.0; nt_free];
+            for (fi, &full_i) in t_free_to_full.iter().enumerate() {
+                rhs_free[fi] = rhs_full[full_i]
+                    + thermal_sys.q_load[full_i]
+                    + q_plastic[full_i]
+                    - t_dir_shift[fi];
+            }
+            let mut t_next_free = vec![0.0; nt_free];
+            fac.solve(&rhs_free, &mut t_next_free)?;
+            for (fi, &full_i) in t_free_to_full.iter().enumerate() {
+                t_cur[full_i] = t_next_free[fi];
+            }
+            for (&node_idx, &val) in &thermal_sys.dirichlet {
+                t_cur[node_idx] = val;
+            }
+        }
+
+        steps.push(CoupledThermoMechStep {
+            step,
+            time,
+            load_factor: lam,
+            u: u_cur.clone(),
+            temperatures: t_cur.clone(),
+            max_kappa,
+            total_plastic_heat_power,
+        });
+    }
+
+    Ok(CoupledThermoMechResult {
+        steps,
+        final_u: u_cur,
+        final_temperatures: t_cur,
+        final_material_state: committed,
+    })
+}

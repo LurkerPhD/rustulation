@@ -16,6 +16,7 @@ pub mod inertia_relief;
 pub mod mass;
 pub mod mortar_contact;
 pub mod nlgeom;
+pub mod nonlinear_dynamics;
 pub mod prestressed;
 pub mod pyramid5;
 pub mod quad4;
@@ -68,11 +69,17 @@ pub use prestressed::{
     activity_mask_from_case, compute_pretension_section_force, ElementActivityMask,
     PreTensionBuildOutput, PreTensionBuilder, DEFAULT_DEACTIVATED_ELEMENT_SCALE,
 };
+pub use nonlinear_dynamics::{
+    FemDynamicEvaluator, GeneralizedAlphaParams, NonlinearDynamicCheckpoint,
+    NonlinearDynamicEvaluator, NonlinearDynamicStep, NonlinearDynamicsConfig,
+    NonlinearDynamicsResult, NonlinearDynamicsSolver,
+};
 pub use thermal::{
-    apply_thermal_field_to_structural_case, assemble_thermal_system,
-    build_thermal_load_set_from_temperatures, solve_steady_thermal, solve_transient_thermal,
-    SteadyThermalResult, ThermalSystem, ThermalTimeIntegrator, TransientThermalConfig,
-    TransientThermalResult,
+    apply_thermal_field_to_structural_case, assemble_element_heat_source, assemble_thermal_system,
+    build_thermal_load_set_from_temperatures, solve_coupled_thermo_mechanical,
+    solve_steady_thermal, solve_transient_thermal, CoupledThermoMechConfig,
+    CoupledThermoMechResult, CoupledThermoMechStep, SteadyThermalResult, ThermalSystem,
+    ThermalTimeIntegrator, TransientThermalConfig, TransientThermalResult,
 };
 pub use tie::{TieBuildOutput, TieConstraintBuilder, TiedSlaveProjection};
 pub use geom_stiff::{

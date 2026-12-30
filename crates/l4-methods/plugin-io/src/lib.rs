@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod f06;
 pub mod memory_probe;
+pub mod op2;
 pub mod profiler;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -22,6 +23,9 @@ pub use error::{IoPluginError, DOMAIN_IO};
 pub use f06::{
     export_f06_displacements, export_f06_eigenvalues, export_f06_spc_forces, write_f06_file,
     F06Config, IO_EXPORT_F06_ID,
+};
+pub use op2::{
+    read_op2_tables, Op2EigenRow, Op2NodalRow, Op2Table, Op2Writer, IO_EXPORT_OP2_ID,
 };
 pub use events::{
     read_events_jsonl, render_static_dashboard_from_dir, render_static_dashboard_html,
