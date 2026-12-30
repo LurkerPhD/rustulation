@@ -314,6 +314,7 @@ fn m0_workspace_layer_firewall() {
         "pub use plugin_fvm::",
         "pub use plugin_mpm::",
         "pub use plugin_fdm::",
+        "pub use plugin_xfem::",
     ] {
         assert!(
             !control_lib.contains(forbidden_reexport),
@@ -337,6 +338,7 @@ fn m0_workspace_layer_firewall() {
             "plugin_fvm",
             "plugin_mpm",
             "plugin_fdm",
+            "plugin_xfem",
             "plugin_viz",
             "TraceProfilerPlugin",
         ] {

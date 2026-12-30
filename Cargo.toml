@@ -15,6 +15,7 @@ members = [
     "crates/l4-methods/plugin-fvm",
     "crates/l4-methods/plugin-mpm",
     "crates/l4-methods/plugin-fdm",
+    "crates/l4-methods/plugin-xfem",
     "crates/l4-methods/plugin-io",
     "crates/l4-methods/deck",
     "crates/l4-methods/control",
@@ -48,6 +49,7 @@ plugin-fem = { path = "crates/l4-methods/plugin-fem" }
 plugin-fvm = { path = "crates/l4-methods/plugin-fvm" }
 plugin-mpm = { path = "crates/l4-methods/plugin-mpm" }
 plugin-fdm = { path = "crates/l4-methods/plugin-fdm" }
+plugin-xfem = { path = "crates/l4-methods/plugin-xfem" }
 plugin-io = { path = "crates/l4-methods/plugin-io" }
 deck = { path = "crates/l4-methods/deck" }
 control = { path = "crates/l4-methods/control" }

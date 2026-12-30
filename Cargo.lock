@@ -107,6 +107,7 @@ dependencies = [
  "plugin-solvers",
  "plugin-tui",
  "plugin-viz",
+ "plugin-xfem",
  "quick-xml",
  "ratatui",
  "serde",
@@ -2052,6 +2053,21 @@ name = "plugin-viz"
 version = "0.1.0"
 dependencies = [
  "kernel",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "plugin-xfem"
+version = "0.1.0"
+dependencies = [
+ "continuum",
+ "kernel",
+ "kits",
+ "plugin-materials",
+ "plugin-solvers",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

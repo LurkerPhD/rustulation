@@ -24,5 +24,6 @@ serde_json = { workspace = true }
 plugin-fvm = { workspace = true }
 plugin-mpm = { workspace = true }
 plugin-fdm = { workspace = true }
+plugin-xfem = { path = "../l4-methods/plugin-xfem" }
 quick-xml = "0.43.0"
 ratatui = "0.30.2"
