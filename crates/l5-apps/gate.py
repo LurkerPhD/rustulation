@@ -4,7 +4,7 @@
 Enforces:
 1. `mcp` depends ONLY on `{kernel, kits, fem-ir, deck, control}` and contains ZERO
    `plugin_*` or `TraceProfilerPlugin` symbols in `mcp/src/`.
-2. `plugin-tui` depends ONLY on L1 `kernel`.
+2. `plugin-tui` and `plugin-viz` depend ONLY on L1 `kernel`.
 3. No SOL-numbered Rust engine modules in `l5-apps/*/src/`.
 4. Strict acyclic Python SDK import DAG in `crates/l5-apps/py-sdk/python/rustulation/`
    (`_native` pure leaf, no sibling back-imports into `__init__`, zero module cycles).
@@ -34,6 +34,7 @@ FORBIDDEN_MCP_SYMBOLS = (
     "plugin_io",
     "plugin_fvm",
     "plugin_mpm",
+    "plugin_viz",
     "TraceProfilerPlugin",
 )
 
@@ -117,6 +118,11 @@ def check() -> tuple[list[str], int]:
             bad_tui = [d for d in ws_deps if d != "kernel"]
             if bad_tui:
                 errors.append(f"[l5-tui] `plugin-tui` must depend ONLY on `kernel`, found: {bad_tui}")
+
+        if crate_name == "plugin-viz":
+            bad_viz = [d for d in ws_deps if d != "kernel"]
+            if bad_viz:
+                errors.append(f"[l5-viz] `plugin-viz` must depend ONLY on `kernel`, found: {bad_viz}")
 
         if crate_name == "mcp":
             allowed_mcp = {"kernel", "kits", "fem-ir", "deck", "control"}

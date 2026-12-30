@@ -106,6 +106,7 @@ dependencies = [
  "plugin-mpm",
  "plugin-solvers",
  "plugin-tui",
+ "plugin-viz",
  "quick-xml",
  "ratatui",
  "serde",
@@ -2043,6 +2044,16 @@ dependencies = [
  "crossterm",
  "kernel",
  "ratatui",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "plugin-viz"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 

@@ -21,6 +21,7 @@ members = [
     # L5 Apps & Interaction
     "crates/l5-apps/mcp",
     "crates/l5-apps/plugin-tui",
+    "crates/l5-apps/plugin-viz",
     # Cross-layer verification & benchmarks
     "crates/benchmarks",
 ]
@@ -51,3 +52,4 @@ plugin-io = { path = "crates/l4-methods/plugin-io" }
 deck = { path = "crates/l4-methods/deck" }
 control = { path = "crates/l4-methods/control" }
 plugin-tui = { path = "crates/l5-apps/plugin-tui" }
+plugin-viz = { path = "crates/l5-apps/plugin-viz" }

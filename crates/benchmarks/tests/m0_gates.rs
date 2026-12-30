@@ -224,13 +224,22 @@ fn m0_workspace_layer_firewall() {
             }
         }
 
-        // 3. L5 mcp & plugin-tui strict rules
+        // 3. L5 mcp, plugin-tui, and plugin-viz strict rules
         if crate_name == "plugin-tui" {
             for dep in &ws_deps {
                 assert_eq!(
                     dep.as_str(),
                     "kernel",
                     "L5 `plugin-tui` must depend ONLY on `kernel`, found `{dep}`"
+                );
+            }
+        }
+        if crate_name == "plugin-viz" {
+            for dep in &ws_deps {
+                assert_eq!(
+                    dep.as_str(),
+                    "kernel",
+                    "L5 `plugin-viz` must depend ONLY on `kernel`, found `{dep}`"
                 );
             }
         }
@@ -328,6 +337,7 @@ fn m0_workspace_layer_firewall() {
             "plugin_fvm",
             "plugin_mpm",
             "plugin_fdm",
+            "plugin_viz",
             "TraceProfilerPlugin",
         ] {
             assert!(
