@@ -1,7 +1,109 @@
 # 仿真锈（Rustulation）
 
-面向外部 AI Agent 亲和的**微内核、插件化、可组合、可回滚**现代 CAE 数值计算框架（Rust + 白盒 Python 前端）。
+**白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust 16 Crate + PyTorch 风格 Python 前端，Apache-2.0）。
 
-- 架构与核心协议设计书：[docs/architecture.md](docs/architecture.md)
-- [求解器插件注册与接入示例](docs/solver-plugins.md)
-- 2020 年旧版历史代码已归档至 git tag `legacy-2020` 与分支 `archive/legacy-2020`。
+- **5 层架构蓝图（手写 SVG/HTML）**：[docs/architecture-diagram.html](docs/architecture-diagram.html)
+- **架构与硬门禁设计书**：[docs/architecture.md](docs/architecture.md)
+- **18 项黄金基准交互式可视化画廊**：[docs/benchmarks/index.html](docs/benchmarks/index.html)
+- **求解器插件注册与接入指南**：[docs/solver-plugins.md](docs/solver-plugins.md)
+- **7 大差异化场景现场脚本**：[`demos/run_all.py`](demos/run_all.py)（3 阶段因子缓存、自适应 `solver.auto`、Vulkan FP64 GPU、零全局矩阵 MPI、FVM×FEM 同进程耦合、AI MCP 只读自愈、Opt-in 自 Profile）
+
+---
+
+## 一、5 层物理目录与硬门禁概览
+
+| 物理层级 | 目录 | Crate 列表（共 16 个） | 独立硬门禁 |
+|---|---|---|---|
+| **L5 应用与交互层** | `crates/l5-apps/` | `py-sdk`、`mcp`、`plugin-tui` | [`crates/l5-apps/gate.py`](crates/l5-apps/gate.py)（`mcp` 禁碰 `plugin_*`、`tui` 仅 `kernel`、Python DAG 无环） |
+| **L4 数值方法与编排层** | `crates/l4-methods/` | `fem-ir`、`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm`、`deck`、`plugin-io`、`control` | [`crates/l4-methods/gate.py`](crates/l4-methods/gate.py)（**FEM / FVM / FDM / MPM 严格水平零互引**） |
+| **L3 物理与连续介质层** | `crates/l3-physics/` | `continuum`、`plugin-materials` | [`crates/l3-physics/gate.py`](crates/l3-physics/gate.py)（零网格、零 `fem-ir`） |
+| **L2 纯数学算法与求解器层** | `crates/l2-math/` | `kits`、`plugin-solvers` | [`crates/l2-math/gate.py`](crates/l2-math/gate.py)（零物理、零 `continuum`/`fem-ir`、`--no-default-features` 清洁） |
+| **L1 通用微内核底座** | `crates/l1-foundation/` | `kernel` | [`crates/l1-foundation/gate.py`](crates/l1-foundation/gate.py)（0 workspace 依赖、外部依赖 ≤4、零领域术语） |
+
+---
+
+## 二、全功能点独立 Example 与「模型 · 计算结果 · 对标结果」可视化总表
+
+> 下表全部 **18 个独立 Example** 均可直接运行（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/...`），并由 [`scripts/generate_benchmark_gallery.py`](scripts/generate_benchmark_gallery.py) 读取**真实求解器输出 JSON** 自动绘制三联图（**① 模型 ｜ ② 计算结果 ｜ ③ 对标结果**）。
+
+| 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 可视化三联图 |
+|---|---|---|---|---|---|
+| **EX01** | FEM 静力与壳/梁/约束 | [Lamé 厚壁圆筒 & Kirsch 圆孔板 (SOL 101)](docs/benchmarks/fem-statics-shells.md) | [`ex01_fem_lame_kirsch.rs`](crates/benchmarks/examples/ex01_fem_lame_kirsch.rs) | **Kt 误差 0.164%** | [三联图](docs/benchmarks/figures/01_fem_lame_kirsch.png) |
+| **EX02** | FEM 静力与壳/梁/约束 | [CQUAD8 Scordelis-Lo 筒壳屋顶 & CTRIA6 简支板](docs/benchmarks/fem-statics-shells.md) | [`ex02_fem_curved_shells.rs`](crates/benchmarks/examples/ex02_fem_curved_shells.rs) | **筒壳误差 0.293%** | [三联图](docs/benchmarks/figures/02_fem_curved_shells.png) |
+| **EX03** | FEM 静力与壳/梁/约束 | [CBEAM / PBEAM 非零中性轴/剪心偏置悬臂梁](docs/benchmarks/fem-statics-shells.md) | [`ex03_fem_offset_beam.rs`](crates/benchmarks/examples/ex03_fem_offset_beam.rs) | **解析误差 4.6e-12** | [三联图](docs/benchmarks/figures/03_fem_offset_beam.png) |
+| **EX04** | FEM 静力与壳/梁/约束 | [SUPORT / SUPORT1 自由体惯性释放 (Inertia Relief)](docs/benchmarks/fem-statics-shells.md) | [`ex04_fem_inertia_relief.rs`](crates/benchmarks/examples/ex04_fem_inertia_relief.rs) | **弯矩误差 1.6e-13** | [三联图](docs/benchmarks/figures/04_fem_inertia_relief.png) |
+| **EX05** | FEM 静力与壳/梁/约束 | [异构非匹配网格 *TIE (Wohlmuth 对偶 Mortar) & *COUPLING](docs/benchmarks/fem-statics-shells.md) | [`ex05_fem_tie_coupling.rs`](crates/benchmarks/examples/ex05_fem_tie_coupling.rs) | **片试验误差 3.4e-15** | [三联图](docs/benchmarks/figures/05_fem_tie_coupling.png) |
+| **EX06** | FEM 动力学、非线性与扩展 | [SOL 103 模态、SOL 105 欧拉屈曲 & Craig-Bampton CMS 超单元](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex06_fem_modal_buckling_cms.rs`](crates/benchmarks/examples/ex06_fem_modal_buckling_cms.rs) | **DOF -94.0% / 误差 0.10%** | [三联图](docs/benchmarks/figures/06_fem_modal_buckling_cms.png) |
+| **EX07** | FEM 动力学、非线性与扩展 | [SOL 108/111 频响分析 (FRF) & SOL 109/112 瞬态动力学](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex07_fem_dynamics_frf_transient.rs`](crates/benchmarks/examples/ex07_fem_dynamics_frf_transient.rs) | **FRF 误差 3.0e-16** | [三联图](docs/benchmarks/figures/07_fem_dynamics_frf_transient.png) |
+| **EX08** | FEM 动力学、非线性与扩展 | [Crisfield Riks 弧长法 (Von Mises 浅桁架跳跃失稳)](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex08_fem_riks_arc_length.rs`](crates/benchmarks/examples/ex08_fem_riks_arc_length.rs) | **全路径误差 2.7e-11** | [三联图](docs/benchmarks/figures/08_fem_riks_arc_length.png) |
+| **EX09** | FEM 动力学、非线性与扩展 | [面-面 Mortar 接触、螺栓预紧 & 生死单元 (*MODEL CHANGE)](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex09_fem_mortar_pretension_birthdeath.rs`](crates/benchmarks/examples/ex09_fem_mortar_pretension_birthdeath.rs) | **Mortar 误差 2.3e-14** | [三联图](docs/benchmarks/figures/09_fem_mortar_pretension_birthdeath.png) |
+| **EX10** | FEM 动力学、非线性与扩展 | [SOL 153 稳态热传导、SOL 159 瞬态冷却 & 热-力耦合](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex10_fem_thermal_coupled.rs`](crates/benchmarks/examples/ex10_fem_thermal_coupled.rs) | **热应力误差 1.2e-16** | [三联图](docs/benchmarks/figures/10_fem_thermal_coupled.png) |
+| **EX11** | FEM 动力学、非线性与扩展 | [外部 Rust ElementKernel + ElementRegistry 自定义非线性单元](docs/benchmarks/fem-dynamics-nonlinear.md) | [`ex11_custom_element_kernel.rs`](crates/benchmarks/examples/ex11_custom_element_kernel.rs) | **解析根误差 3.6e-14** | [三联图](docs/benchmarks/figures/11_custom_element_kernel.png) |
+| **EX12** | FVM 对标 OpenFOAM | [Ghia Re=100 顶盖驱动方腔流、Poiseuille、TVD & OpenFOAM 字典](docs/benchmarks/fvm-openfoam.md) | [`ex12_fvm_openfoam_cavity_poiseuille.rs`](crates/benchmarks/examples/ex12_fvm_openfoam_cavity_poiseuille.rs) | **Ghia u L2=0.35%** | [三联图](docs/benchmarks/figures/12_fvm_openfoam_cavity_poiseuille.png) |
+| **EX13** | FDM 对标 Clawpack / PETSc DMDA | [1D Sod 激波管 (WENO5-JS+HLL) & 4阶 Poisson & 2D 热传导 CN & Burgers](docs/benchmarks/fdm-clawpack.md) | [`ex13_fdm_sod_poisson_heat.rs`](crates/benchmarks/examples/ex13_fdm_sod_poisson_heat.rs) | **Sod 0.50% / 4阶 3.90** | [三联图](docs/benchmarks/figures/13_fdm_sod_poisson_heat.png) |
+| **EX14** | MPM 对标 Anura3D / Taichi | [Bui (2008) 颗粒柱坍塌、双弹性圆盘碰撞 & J2 Taylor 撞击杆](docs/benchmarks/mpm-anura.md) | [`ex14_mpm_bui_disks_taylor.rs`](crates/benchmarks/examples/ex14_mpm_bui_disks_taylor.rs) | **Bui L∞/L0=2.16** | [三联图](docs/benchmarks/figures/14_mpm_bui_disks_taylor.png) |
+| **EX15** | L2 最优化 & L3 工业本构 | [MBB 梁 SIMP 拓扑优化 (MMA) & Svanberg 5杆 & 100D L-BFGS-B & 无梯度优化](docs/benchmarks/l2-optim-l3-constitutive.md) | [`ex15_l2_optim_simp_mma.rs`](crates/benchmarks/examples/ex15_l2_optim_simp_mma.rs) | **柔度 -74.7%** | [三联图](docs/benchmarks/figures/15_l2_optim_simp_mma.png) |
+| **EX16** | L2 最优化 & L3 工业本构 | [L3 本构库：Mooney-Rivlin / Yeoh / Ogden / Prony 粘弹 / Norton-Bailey 蠕变](docs/benchmarks/l2-optim-l3-constitutive.md) | [`ex16_l3_constitutive_curves.rs`](crates/benchmarks/examples/ex16_l3_constitutive_curves.rs) | **解析误差 1e-15** | [三联图](docs/benchmarks/figures/16_l3_constitutive_curves.png) |
+| **EX17** | GPU / MPI / 多物理 / AI 控制面 | [103k-DOF RX 9070 Vulkan GPU (Poly/混合精度) & 3阶段缓存 & solver.auto](docs/benchmarks/gpu-mpi-multiphysics.md) | [`ex17_gpu_mpi_solver_scaling.rs`](crates/benchmarks/examples/ex17_gpu_mpi_solver_scaling.rs) | **GPU 9.4x / 复用 8.2x** | [三联图](docs/benchmarks/figures/17_gpu_mpi_solver_scaling.png) |
+| **EX18** | GPU / MPI / 多物理 / AI 控制面 | [Python SDK 全链路：FVM×FEM 耦合 + rl.geo 圈选积分 + rl.optim/mpm/fdm + 自 Profile](docs/benchmarks/gpu-mpi-multiphysics.md) | [`ex18_python_multimethod_geo_mcp.py`](examples/ex18_python_multimethod_geo_mcp.py) | **耦合 0.93% / 积分 0.0** | [三联图](docs/benchmarks/figures/18_multiphysics_geo_mcp_profiler.png) |
+
+### 专题基准报告直达（每份均含完整模型参数、计算结果、参考解与高清三联图）
+1. **[FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)**
+2. **[FEM 模态/屈曲/CMS、频响瞬态、Riks 弧长、Mortar 接触/预紧/生死、热-力耦合与 Rust `ElementKernel` (`ex06`–`ex11`)](docs/benchmarks/fem-dynamics-nonlinear.md)**
+3. **[FVM 不可压缩流对标 OpenFOAM：Ghia Re=100 方腔、Poiseuille、TVD (`ex12`)](docs/benchmarks/fvm-openfoam.md)**
+4. **[FDM 激波与高阶差分对标 Clawpack / PETSc DMDA：Sod WENO5、4阶 Poisson、热传导 CN、Burgers (`ex13`)](docs/benchmarks/fdm-clawpack.md)**
+5. **[MLS-MPM 对标 Anura3D / Taichi：Bui (2008) 沙柱坍塌、双盘碰撞、J2 Taylor 杆 (`ex14`)](docs/benchmarks/mpm-anura.md)**
+6. **[L2 纯数学最优化 (L-BFGS-B / MMA / SIMP / 无梯度) & L3 工业本构库 (`ex15`–`ex16`)](docs/benchmarks/l2-optim-l3-constitutive.md)**
+7. **[GPU / MPI / 多物理耦合 / Python SDK & 7 大差异化场景 (`ex17`–`ex18` + `demos/`)](docs/benchmarks/gpu-mpi-multiphysics.md)**
+
+---
+
+## 三、代表性算例可视化精选（完整 18 张请见上方各专题页或 [交互画廊](docs/benchmarks/index.html)）
+
+### 1. FEM 非线性屈曲后路径：Crisfield Riks 弧长法 (`ex08`)
+![Ex08 Riks](docs/benchmarks/figures/08_fem_riks_arc_length.png)
+
+### 2. FEM 二阶曲壳：CQUAD8 Scordelis-Lo 筒壳屋顶 & CTRIA6 (`ex02`)
+![Ex02 Curved Shells](docs/benchmarks/figures/02_fem_curved_shells.png)
+
+### 3. FVM 对标 OpenFOAM：Ghia (1982) Re=100 顶盖驱动方腔流 (`ex12`)
+![Ex12 FVM Ghia](docs/benchmarks/figures/12_fvm_openfoam_cavity_poiseuille.png)
+
+### 4. FDM 对标 Clawpack：1D Sod 激波管 WENO5-JS & 4阶 Poisson (`ex13`)
+![Ex13 FDM Sod](docs/benchmarks/figures/13_fdm_sod_poisson_heat.png)
+
+### 5. MLS-MPM 对标 Anura3D：Bui (2008) 沙柱坍塌 & J2 Taylor 撞击杆 (`ex14`)
+![Ex14 MPM Bui](docs/benchmarks/figures/14_mpm_bui_disks_taylor.png)
+
+### 6. L2 纯数学最优化：2D MBB 梁 SIMP 拓扑优化 (Svanberg MMA) (`ex15`)
+![Ex15 L2 Optim SIMP](docs/benchmarks/figures/15_l2_optim_simp_mma.png)
+
+### 7. L3 工业本构库：Mooney-Rivlin / Yeoh / Ogden / Prony / Norton-Bailey (`ex16`)
+![Ex16 L3 Constitutive](docs/benchmarks/figures/16_l3_constitutive_curves.png)
+
+### 8. 103k-DOF RX 9070 Vulkan GPU (Poly/混合精度) & 3阶段缓存 (`ex17`)
+![Ex17 GPU Scaling](docs/benchmarks/figures/17_gpu_mpi_solver_scaling.png)
+
+---
+
+## 四、一键验证与复现命令
+
+```bash
+# 1. 5 层架构硬门禁（<0.2s）
+python3 scripts/check_arch_invariants.py
+
+# 2. 全量 Rust 测试（443 passed, 0 warnings）
+RUSTFLAGS="-D warnings" cargo test --locked --workspace
+
+# 3. Python SDK 回归（83 passed）与 7 大差异化场景
+pytest -q crates/l5-apps/py-sdk/tests
+python3 demos/run_all.py
+
+# 4. 4 进程持久化 MPI 验证
+bash scripts/run_mpi_verify.sh
+
+# 5. 重跑全部 18 个 Example 并重新生成全部三联图、报告与画廊
+python3 scripts/generate_benchmark_gallery.py --run-examples
+```
+
+> 注：2020 年旧版历史代码已归档至 git tag `legacy-2020` 与分支 `archive/legacy-2020`。
