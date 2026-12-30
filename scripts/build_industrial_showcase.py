@@ -133,6 +133,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "frame_times": [0.0],
             "time_unit": "s",
         },
+        "loads": uc.get("loads"),
         "curves": [{
             "title": "NASA uCRM-9 机翼盒段前 6 阶固有频率 (SOL 103)",
             "x_label": "模态阶次", "y_label": "频率 (Hz)", "y_log": False,
@@ -178,6 +179,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "frame_times": [0.0],
             "time_unit": "rad",
         },
+        "loads": bwb.get("loads"),
         "curves": [{
             "title": "NASA N2A BWB 弹性固有频率谱 (Hz)",
             "x_label": "弹性模态阶次", "y_label": "频率 (Hz)", "y_log": False,
@@ -269,6 +271,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "scalar_max": r4(max(0.5, min(mpm["peak_plastic_strain"] * 0.85, 1.5))),
             "bounds": bounds,
         },
+        "loads": mpm.get("loads"),
         "curves": [
             {
                 "title": "航发支架撞击动能演化 KE(t)",
@@ -315,6 +318,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "frame_times": [0.0],
             "time_unit": "s",
         },
+        "loads": sup.get("loads"),
         "curves": [],
     })
 
@@ -348,6 +352,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "frame_times": [0.0],
             "time_unit": "s",
         },
+        "loads": wb.get("loads"),
         "curves": [],
     })
 
@@ -383,6 +388,7 @@ def build_scenes(data: dict[str, Any]) -> list[dict[str, Any]]:
             "frame_times": [0.0],
             "time_unit": "s",
         },
+        "loads": cx.get("loads"),
         "curves": [],
     })
 
@@ -494,6 +500,112 @@ def render_mesh_panel(ax, verts, tris, scalars, disps, warp_frac, elev, azim, cm
     ax.set_facecolor("#f1f5f9")
 
 
+def draw_loads_3d(ax, loads: dict[str, Any] | None, pts_ref: np.ndarray, arrow_frac: float = 0.14, max_arrows: int = 28, swap_yz: bool = False) -> None:
+    if not loads:
+        return
+    span = float(np.linalg.norm(pts_ref.max(axis=0) - pts_ref.min(axis=0)))
+    length = span * arrow_frac
+    origins = loads.get("origins") or []
+    dirs = loads.get("dirs") or []
+    kind = (loads.get("kind") or "force").lower()
+    tip_at_origin = bool(loads.get("tip_at_origin", False))
+    color = "#f59e0b" if kind == "gravity" else "#0284c7" if kind == "velocity" else "#e11d48"
+
+    if origins:
+        step = max(1, len(origins) // max_arrows)
+        ox, oy, oz, ux, uy, uz = [], [], [], [], [], []
+        for i in range(0, len(origins), step):
+            o = origins[i]
+            d = dirs[i]
+            if swap_yz:
+                o = [o[0], o[2], o[1]]
+                d = [d[0], d[2], d[1]]
+            if tip_at_origin:
+                ox.append(o[0] - d[0] * length)
+                oy.append(o[1] - d[1] * length)
+                oz.append(o[2] - d[2] * length)
+            else:
+                ox.append(o[0]); oy.append(o[1]); oz.append(o[2])
+            ux.append(d[0] * length); uy.append(d[1] * length); uz.append(d[2] * length)
+        ax.quiver(ox, oy, oz, ux, uy, uz, color=color, linewidth=1.35, arrow_length_ratio=0.35, normalize=False)
+
+    sups = loads.get("supports") or []
+    if sups:
+        step = max(1, len(sups) // 36)
+        sp = np.asarray(sups[::step], dtype=np.float64)
+        if swap_yz:
+            ax.scatter(sp[:, 0], sp[:, 2], sp[:, 1], color="#10b981", marker="^", s=16, depthshade=False, zorder=10)
+        else:
+            ax.scatter(sp[:, 0], sp[:, 1], sp[:, 2], color="#10b981", marker="^", s=16, depthshade=False, zorder=10)
+
+
+def enrich_verification_scenes_with_loads() -> int:
+    """Attach clean physical load arrows & boundary supports to existing FEM/XFEM WebGL scenes."""
+    updated = 0
+    for fn in sorted(VIZ_SCENES.glob("*.json")):
+        if fn.name == "manifest.json" or fn.name.startswith("ind_"):
+            continue
+        sc = json.loads(fn.read_text(encoding="utf-8"))
+        mesh = sc.get("mesh")
+        if not mesh or not mesh.get("vertices"):
+            continue
+        v = np.asarray(mesh["vertices"], dtype=np.float64)
+        lo = v.min(axis=0); hi = v.max(axis=0)
+        span = np.maximum(hi - lo, 1e-9)
+        sid = sc["id"]
+
+        def pick_boundary(mask, max_n=28):
+            pts = v[mask]
+            if len(pts) == 0:
+                return []
+            if len(pts) > max_n:
+                idx = np.linspace(0, len(pts) - 1, max_n, dtype=int)
+                pts = pts[idx]
+            return [[r4(p[0]), r4(p[1]), r4(p[2])] for p in pts]
+
+        loads = None
+        if sid == "fem_3d_transient_beam":
+            # Cantilever fixed at x=x_min, downward -Z step tip load at x=x_max
+            orig = pick_boundary(v[:, 0] >= hi[0] - 0.01 * span[0], 12)
+            sups = pick_boundary(v[:, 0] <= lo[0] + 0.01 * span[0], 18)
+            loads = {"name": "端部 -Z 阶跃荷载", "unit": "N", "kind": "force", "origins": orig, "dirs": [[0.0, 0.0, -1.0]] * len(orig), "magnitudes": [1.0] * len(orig), "scale": 0.0, "tip_at_origin": True, "supports": sups}
+        elif sid == "fem_3d_scordelis_shell":
+            # Gravity -Z on barrel vault roof, diaphragm supports at curved ends
+            orig = pick_boundary(np.ones(len(v), dtype=bool), 32)
+            sups = pick_boundary(v[:, 1] <= lo[1] + 0.01 * span[1], 18)
+            loads = {"name": "筒壳自重体荷载 (-Z)", "unit": "N/m²", "kind": "gravity", "origins": orig, "dirs": [[0.0, 0.0, -1.0]] * len(orig), "magnitudes": [90.0] * len(orig), "scale": 0.0, "tip_at_origin": False, "supports": sups}
+        elif sid == "fem_2d_kirsch_hole":
+            # Far-field +X tension on right boundary, symmetry constraints on x=0 and y=0
+            orig = pick_boundary(v[:, 0] >= hi[0] - 0.04 * span[0], 14)
+            sups = pick_boundary((v[:, 0] <= lo[0] + 0.01 * span[0]) | (v[:, 1] <= lo[1] + 0.01 * span[1]), 22)
+            loads = {"name": "远场单轴拉伸 σ0 (+X)", "unit": "MPa", "kind": "traction", "origins": orig, "dirs": [[1.0, 0.0, 0.0]] * len(orig), "magnitudes": [100.0] * len(orig), "scale": 0.0, "tip_at_origin": False, "supports": sups}
+        elif sid == "l2_2d_mbb_simp_topology":
+            # MBB half-beam: downward point load at top-left, symmetry on x=0, roller at bottom-right
+            top_left = pick_boundary((v[:, 0] <= lo[0] + 0.03 * span[0]) & (v[:, 1] >= hi[1] - 0.05 * span[1]), 3)
+            sups = pick_boundary((v[:, 0] <= lo[0] + 0.01 * span[0]) | ((v[:, 0] >= hi[0] - 0.03 * span[0]) & (v[:, 1] <= lo[1] + 0.05 * span[1])), 18)
+            loads = {"name": "MBB 跨中集中荷载 (-Y)", "unit": "N", "kind": "force", "origins": top_left, "dirs": [[0.0, -1.0, 0.0]] * len(top_left), "magnitudes": [1.0] * len(top_left), "scale": 0.0, "tip_at_origin": True, "supports": sups}
+        elif sid in ("xfem_2d_wing_crack_contact", "xfem_3d_wing_crack_contact", "xfem_3d_unstructured_tet4_cylinder"):
+            # Uniaxial compression along Y (top pushing down, bottom pushing up)
+            top = pick_boundary(v[:, 1] >= hi[1] - 0.015 * span[1], 18)
+            bot = pick_boundary(v[:, 1] <= lo[1] + 0.015 * span[1], 18)
+            orig = top + bot
+            dirs = [[0.0, -1.0, 0.0]] * len(top) + [[0.0, 1.0, 0.0]] * len(bot)
+            loads = {"name": "单轴压缩荷载 (-σ_c)", "unit": "MPa", "kind": "pressure", "origins": orig, "dirs": dirs, "magnitudes": [10.0] * len(orig), "scale": 0.0, "tip_at_origin": True, "supports": []}
+        elif sid.startswith("xfem_"):
+            # Uniaxial Mode-I/Mixed-Mode tension along Y (top pulling +Y, bottom pulling -Y)
+            top = pick_boundary(v[:, 1] >= hi[1] - 0.015 * span[1], 16)
+            bot = pick_boundary(v[:, 1] <= lo[1] + 0.015 * span[1], 16)
+            orig = top + bot
+            dirs = [[0.0, 1.0, 0.0]] * len(top) + [[0.0, -1.0, 0.0]] * len(bot)
+            loads = {"name": "单轴拉伸荷载 (+σ_y)", "unit": "MPa", "kind": "traction", "origins": orig, "dirs": dirs, "magnitudes": [1.0] * len(orig), "scale": 0.0, "tip_at_origin": False, "supports": []}
+
+        if loads is not None:
+            sc["loads"] = loads
+            fn.write_text(json.dumps(sc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            updated += 1
+    return updated
+
+
 def plot_industrial_overview(data: dict[str, Any]) -> None:
     setup_fonts()
     FIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -515,6 +627,7 @@ def plot_industrial_overview(data: dict[str, Any]) -> None:
     uc = data["nasa_ucrm9"]
     ax1 = fig.add_subplot(2, 3, 1, projection="3d")
     render_mesh_panel(ax1, uc["vertices"], uc["triangles"], uc["u_mag"], uc["displacements"], 0.08, elev=28, azim=-46, max_tris=60000, zoom=0.78, edge_alpha=0.04)
+    draw_loads_3d(ax1, uc.get("loads"), np.asarray(uc["vertices"]), arrow_frac=0.11, max_arrows=24)
     ax1.set_title(
         f"① NASA uCRM-9 客机机翼盒段 (Apache-2.0)\n{uc['num_dofs']:,} DOFs · SOL101 {uc['sol101_time_s']:.2f}s (残差 {uc['backward_error']:.1e}) · f1={uc['frequencies_hz'][0]:.2f}Hz",
         fontsize=9.4, fontweight="bold", color="#0f172a", pad=8,
@@ -561,6 +674,7 @@ def plot_industrial_overview(data: dict[str, Any]) -> None:
     sup = data["industrial_support"]
     ax5 = fig.add_subplot(2, 3, 5, projection="3d")
     render_mesh_panel(ax5, sup["vertices"], sup["triangles"], sup["u_mag"], sup["displacements"], 0.08, elev=24, azim=-50, max_tris=9000, zoom=0.62, edge_alpha=0.12)
+    draw_loads_3d(ax5, sup.get("loads"), np.asarray(sup["vertices"]), arrow_frac=0.11, max_arrows=16)
     ax5.set_title(
         f"⑤ 工业氧气瓶支撑结构 W1000BOstat (BSD-3-Clause)\n{sup['num_dofs']:,} DOFs · 508 弹簧+RBE2/3 · 3重力工况 {sup['sol101_time_s']:.2f}s",
         fontsize=9.4, fontweight="bold", color="#0f172a", pad=8,
@@ -598,6 +712,7 @@ def plot_industrial_overview(data: dict[str, Any]) -> None:
         fp_def[:, 2] = np.clip(fp_def[:, 2], z_lo, z_hi)
         ax6.plot(fp_def[:, 0], fp_def[:, 1], fp_def[:, 2], color="#facc15", lw=2.6)
     set_equal_3d(ax6, cv_def, zoom=0.68)
+    draw_loads_3d(ax6, cx.get("loads"), cv_def, arrow_frac=0.13, max_arrows=14)
     ax6.view_init(elev=18, azim=-36)
     ax6.set_axis_off()
     ax6.set_facecolor("#f1f5f9")
@@ -620,9 +735,10 @@ def main() -> int:
         )
     data = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     scenes = build_scenes(data)
+    n_enriched = enrich_verification_scenes_with_loads()
     plot_industrial_overview(data)
     ind_kb = sum(p.stat().st_size for p in VIZ_SCENES.glob("ind_*.json")) / 1024.0
-    print(f"SUCCESS: Built {len(scenes)} flagship Industrial Showcase WebGL scenes ({ind_kb:.1f} KiB total) + overview PNG.")
+    print(f"SUCCESS: Built {len(scenes)} flagship Industrial Showcase WebGL scenes ({ind_kb:.1f} KiB total) + enriched {n_enriched} verification scenes with loads/supports + overview PNG.")
     return 0
 
 

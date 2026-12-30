@@ -12,8 +12,8 @@ pub use html::{
     write_gallery_launcher_html, write_standalone_scene_html,
 };
 pub use scene::{
-    VizCurvePanel, VizCurveSeries, VizManifest, VizManifestEntry, VizMesh, VizParticleFrame,
-    VizParticles, VizScalarField, VizScene, VizSummary, VizVectors,
+    VizCurvePanel, VizCurveSeries, VizLoadOverlay, VizManifest, VizManifestEntry, VizMesh,
+    VizParticleFrame, VizParticles, VizScalarField, VizScene, VizSummary, VizVectors,
 };
 pub use vtk::{
     mesh_to_vtu_xml, particles_to_vtp_xml, scene_to_vtu_xml, vectors_to_vtp_xml, write_scene_vtu,

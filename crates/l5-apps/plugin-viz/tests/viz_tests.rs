@@ -459,3 +459,28 @@ fn docs_viz_manifest_and_demo_scenes_are_valid() {
         }
     }
 }
+
+#[test]
+fn load_overlay_validation_and_roundtrip() {
+    let mut scene = build_demo_cantilever_scene();
+    scene.loads = Some(plugin_viz::VizLoadOverlay {
+        name: "Tip Load -100 N".to_string(),
+        unit: "N".to_string(),
+        kind: "force".to_string(),
+        origins: vec![[1.0, 0.0, 0.0]],
+        dirs: vec![[0.0, 0.0, -1.0]],
+        magnitudes: vec![100.0],
+        scale: 0.0,
+        tip_at_origin: true,
+        supports: vec![[0.0, 0.0, 0.0]],
+    });
+    scene.validate().expect("valid load overlay");
+    let json = serde_json::to_string(&scene).unwrap();
+    let parsed: VizScene = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.loads, scene.loads);
+
+    // Mismatched dirs length must fail validation cleanly
+    let mut bad = scene.clone();
+    bad.loads.as_mut().unwrap().dirs.clear();
+    assert!(bad.validate().is_err());
+}

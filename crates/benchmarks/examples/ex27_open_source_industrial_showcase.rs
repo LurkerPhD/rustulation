@@ -29,7 +29,10 @@ use std::time::Instant;
 
 use control::{ControlSession, Sol103Config};
 use deck::{DeckImporter, ImportOptions, NastranImporter};
-use fem_ir::{CaseIR, CellType, DofKind, DofLayout, LoadSet, NodalLoad, SolutionType};
+use fem_ir::{
+    AnalysisSequence, CaseIR, CellType, ConstraintRowKind, DofKind, DofLayout, ElemId, LoadSet,
+    NodalLoad, SolutionType,
+};
 use kits::time::{run_step_chunk, ChunkConfig, TimeStepper};
 use plugin_materials::J2Plastic;
 use plugin_mpm::{
@@ -55,6 +58,198 @@ fn r5(v: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+fn stride_sample<T: Clone>(items: &[T], max_keep: usize) -> Vec<T> {
+    if items.len() <= max_keep || max_keep == 0 {
+        return items.to_vec();
+    }
+    let stride = (items.len() as f64) / (max_keep as f64);
+    (0..max_keep)
+        .map(|i| items[((i as f64 * stride).floor() as usize).min(items.len() - 1)].clone())
+        .collect()
+}
+
+/// Extracts real applied load arrows (`nodal_loads`, `tractions`, `varying_tractions`, `body_forces`)
+/// and real clamped SPC support coordinates directly from `CaseIR` for WebGL visualization.
+#[allow(clippy::too_many_arguments)]
+fn extract_case_loads_and_supports(
+    case: &CaseIR,
+    subcase_id: u32,
+    max_arrows: usize,
+    max_supports: usize,
+    name: &str,
+    unit: &str,
+    kind: &str,
+    tip_at_origin: bool,
+) -> Value {
+    let (load_sid, cset_sid) = match &case.analysis {
+        AnalysisSequence::IndependentCases(lcs) => lcs
+            .iter()
+            .find(|c| c.id == subcase_id)
+            .or_else(|| lcs.first())
+            .map(|c| (c.load_set_id, c.constraint_set_id))
+            .unwrap_or((None, None)),
+        AnalysisSequence::SequentialSteps(st) => st
+            .iter()
+            .find(|s| s.id == subcase_id)
+            .or_else(|| st.first())
+            .map(|s| (s.load_set_id, s.constraint_set_id))
+            .unwrap_or((None, None)),
+    };
+
+    let mut elem_loc: HashMap<ElemId, (usize, usize)> = HashMap::new();
+    for (bi, block) in case.mesh.blocks.iter().enumerate() {
+        for (li, &eid) in block.elem_ids.iter().enumerate() {
+            elem_loc.insert(eid, (bi, li));
+        }
+    }
+
+    let mut raw_arrows: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+    if let Some(lid) = load_sid {
+        if let Some(ls) = case.load_sets.get(&lid) {
+            // 1. Nodal forces (sum Fx, Fy, Fz per node)
+            let mut nodal_f: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+            for nl in &ls.nodal_loads {
+                let entry = nodal_f.entry(nl.node.0).or_insert([0.0; 3]);
+                match nl.dof {
+                    DofKind::Tx => entry[0] += nl.value,
+                    DofKind::Ty => entry[1] += nl.value,
+                    DofKind::Tz => entry[2] += nl.value,
+                    _ => {}
+                }
+            }
+            for (nid, f) in nodal_f {
+                let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+                if mag > 1e-12 && nid < case.mesh.coords.len() {
+                    raw_arrows.push((case.mesh.coords[nid], [f[0] / mag, f[1] / mag, f[2] / mag], mag));
+                }
+            }
+            // 2. Uniform surface tractions (PLOAD4)
+            for tr in &ls.tractions {
+                let mag = (tr.traction[0].powi(2) + tr.traction[1].powi(2) + tr.traction[2].powi(2)).sqrt();
+                if mag <= 1e-12 {
+                    continue;
+                }
+                if let Some(&(bi, li)) = elem_loc.get(&tr.elem) {
+                    let block = &case.mesh.blocks[bi];
+                    let conn = block.nodes_of(li);
+                    let mut c = [0.0; 3];
+                    let n_pts = if block.cell_type.dimension() == 2 {
+                        for &n in conn {
+                            let p = case.mesh.coords[n.0];
+                            c[0] += p[0]; c[1] += p[1]; c[2] += p[2];
+                        }
+                        conn.len()
+                    } else if let Some(floc) = block.cell_type.canonical_faces().get(tr.face_idx) {
+                        for &k in *floc {
+                            let p = case.mesh.coords[conn[k].0];
+                            c[0] += p[0]; c[1] += p[1]; c[2] += p[2];
+                        }
+                        floc.len()
+                    } else {
+                        0
+                    };
+                    if n_pts > 0 {
+                        let inv = 1.0 / (n_pts as f64);
+                        raw_arrows.push((
+                            [c[0] * inv, c[1] * inv, c[2] * inv],
+                            [tr.traction[0] / mag, tr.traction[1] / mag, tr.traction[2] / mag],
+                            mag,
+                        ));
+                    }
+                }
+            }
+            // 3. Varying surface tractions
+            for vtr in &ls.varying_tractions {
+                if vtr.corner_tractions.is_empty() {
+                    continue;
+                }
+                let mut avg = [0.0; 3];
+                for t in &vtr.corner_tractions {
+                    avg[0] += t[0]; avg[1] += t[1]; avg[2] += t[2];
+                }
+                let inv = 1.0 / (vtr.corner_tractions.len() as f64);
+                avg[0] *= inv; avg[1] *= inv; avg[2] *= inv;
+                let mag = (avg[0].powi(2) + avg[1].powi(2) + avg[2].powi(2)).sqrt();
+                if mag <= 1e-12 {
+                    continue;
+                }
+                if let Some(&(bi, li)) = elem_loc.get(&vtr.elem) {
+                    let conn = case.mesh.blocks[bi].nodes_of(li);
+                    let mut c = [0.0; 3];
+                    for &n in conn {
+                        let p = case.mesh.coords[n.0];
+                        c[0] += p[0]; c[1] += p[1]; c[2] += p[2];
+                    }
+                    let inv_n = 1.0 / (conn.len().max(1) as f64);
+                    raw_arrows.push((
+                        [c[0] * inv_n, c[1] * inv_n, c[2] * inv_n],
+                        [avg[0] / mag, avg[1] / mag, avg[2] / mag],
+                        mag,
+                    ));
+                }
+            }
+            // 4. Gravity / body forces (only if no explicit nodal/traction arrows)
+            if raw_arrows.is_empty() && !ls.body_forces.is_empty() {
+                let mut gsum = [0.0; 3];
+                for bf in &ls.body_forces {
+                    gsum[0] += bf.force_per_vol[0];
+                    gsum[1] += bf.force_per_vol[1];
+                    gsum[2] += bf.force_per_vol[2];
+                }
+                let mag = (gsum[0].powi(2) + gsum[1].powi(2) + gsum[2].powi(2)).sqrt();
+                if mag > 1e-12 {
+                    let dir = [gsum[0] / mag, gsum[1] / mag, gsum[2] / mag];
+                    let sampled_coords = stride_sample(&case.mesh.coords, max_arrows);
+                    for p in sampled_coords {
+                        raw_arrows.push((p, dir, mag));
+                    }
+                }
+            }
+        }
+    }
+
+    let sampled_arrows = stride_sample(&raw_arrows, max_arrows);
+    let origins: Vec<[f64; 3]> = sampled_arrows.iter().map(|a| [r4(a.0[0]), r4(a.0[1]), r4(a.0[2])]).collect();
+    let dirs: Vec<[f64; 3]> = sampled_arrows.iter().map(|a| [r4(a.1[0]), r4(a.1[1]), r4(a.1[2])]).collect();
+    let magnitudes: Vec<f64> = sampled_arrows.iter().map(|a| r4(a.2)).collect();
+
+    // Extract unique SPC constrained nodes
+    let mut spc_nodes: Vec<usize> = Vec::new();
+    let mut seen_spc = std::collections::BTreeSet::new();
+    if let Some(cid) = cset_sid {
+        if let Some(cs) = case.constraint_sets.get(&cid) {
+            for row in &cs.rows {
+                if row.kind == ConstraintRowKind::Support && row.terms.len() == 1 {
+                    let nid = row.terms[0].node.0;
+                    if nid < case.mesh.coords.len() && seen_spc.insert(nid) {
+                        spc_nodes.push(nid);
+                    }
+                }
+            }
+        }
+    }
+    let sampled_spc = stride_sample(&spc_nodes, max_supports);
+    let supports: Vec<[f64; 3]> = sampled_spc
+        .iter()
+        .map(|&nid| {
+            let p = case.mesh.coords[nid];
+            [r4(p[0]), r4(p[1]), r4(p[2])]
+        })
+        .collect();
+
+    json!({
+        "name": name,
+        "unit": unit,
+        "kind": kind,
+        "origins": origins,
+        "dirs": dirs,
+        "magnitudes": magnitudes,
+        "scale": 0.0,
+        "tip_at_origin": tip_at_origin,
+        "supports": supports,
+    })
 }
 
 /// Extracts nodal 3D translational displacement `[ux, uy, uz]` for every mesh node from a full DOF vector.
@@ -371,6 +566,38 @@ fn run_simjeb_bracket_mpm(obj_path: &Path) -> Value {
         tris.len()
     );
 
+    // Sample initial impact velocity arrows (-260 m/s downward) + rigid anvil support grid at y=0
+    let init_pts: Vec<[f64; 3]> = keep
+        .iter()
+        .map(|&i| [r4(stepper.particles.x[i]), r4(stepper.particles.y[i]), r4(stepper.particles.z[i])])
+        .collect();
+    let init_pos_0: Vec<[f64; 3]> = frames[0]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()])
+        .collect();
+    let top_pts: Vec<[f64; 3]> = {
+        let ymax = init_pos_0.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let ymin = init_pos_0.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let cut = ymin + 0.72 * (ymax - ymin);
+        let hi: Vec<[f64; 3]> = init_pos_0.iter().copied().filter(|p| p[1] >= cut).collect();
+        stride_sample(&hi, 48)
+    };
+    let mut anvil_supports: Vec<[f64; 3]> = Vec::new();
+    let xmin = init_pos_0.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let xmax = init_pos_0.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let zmin = init_pos_0.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+    let zmax = init_pos_0.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+    for ix in 0..7 {
+        for iz in 0..4 {
+            let x = xmin + (xmax - xmin) * (ix as f64 / 6.0);
+            let z = zmin + (zmax - zmin) * (iz as f64 / 3.0);
+            anvil_supports.push([r4(x), 0.0, r4(z)]);
+        }
+    }
+    let _ = init_pts;
+
     json!({
         "name": "MIT/GE SimJEB Jet Engine Bracket (bracket_115.obj)",
         "source": "simjeb/simjeb.github.io (MIT License)",
@@ -387,6 +614,17 @@ fn run_simjeb_bracket_mpm(obj_path: &Path) -> Value {
         "ke_history": ke_history,
         "max_kappa_history": max_kappa_history,
         "frames": frames,
+        "loads": {
+            "name": "初始撞击速度 v0 = -260 m/s",
+            "unit": "m/s",
+            "kind": "velocity",
+            "origins": top_pts,
+            "dirs": vec![[0.0, -1.0, 0.0]; top_pts.len()],
+            "magnitudes": vec![v_impact.abs(); top_pts.len()],
+            "scale": 0.0,
+            "tip_at_origin": true,
+            "supports": anvil_supports,
+        },
     })
 }
 
@@ -475,6 +713,30 @@ fn run_cad_housing_xfem_3d(case: &CaseIR) -> Value {
         max_u
     );
 
+    // Collect real CAD XFEM surface traction arrows & clamped support nodes
+    let mut xfem_origins: Vec<[f64; 3]> = Vec::new();
+    for st in &bc.surface_tractions {
+        let fnodes = st.face.nodes();
+        let inv = 1.0 / (fnodes.len().max(1) as f64);
+        let mut c = [0.0; 3];
+        for &i in fnodes {
+            c[0] += mesh.nodes[i][0];
+            c[1] += mesh.nodes[i][1];
+            c[2] += mesh.nodes[i][2];
+        }
+        xfem_origins.push([r5(c[0] * inv), r5(c[1] * inv), r5(c[2] * inv)]);
+    }
+    let xfem_origins = stride_sample(&xfem_origins, 48);
+    let mut xfem_sup_ids = std::collections::BTreeSet::new();
+    let mut xfem_supports = Vec::new();
+    for nc in &bc.nodal_constraints {
+        if xfem_sup_ids.insert(nc.node) {
+            let p = mesh.nodes[nc.node];
+            xfem_supports.push([r5(p[0]), r5(p[1]), r5(p[2])]);
+        }
+    }
+    let xfem_supports = stride_sample(&xfem_supports, 64);
+
     json!({
         "name": "3D CAD Housing Unstructured Tet4 XFEM (contact.bdf solid body)",
         "source": "SteveDoyle2/pyNastran (BSD-3-Clause)",
@@ -496,6 +758,17 @@ fn run_cad_housing_xfem_3d(case: &CaseIR) -> Value {
             "displacements": ov.displacements.iter().map(|d| [r5(d[0]), r5(d[1]), r5(d[2])]).collect::<Vec<_>>(),
             "front_polyline": ov.front_polyline,
             "front_displacements": ov.front_displacements,
+        },
+        "loads": {
+            "name": "上法兰单轴拉伸面力 +60 MPa",
+            "unit": "MPa",
+            "kind": "traction",
+            "origins": xfem_origins,
+            "dirs": vec![[0.0, 1.0, 0.0]; xfem_origins.len()],
+            "magnitudes": vec![60.0; xfem_origins.len()],
+            "scale": 0.0,
+            "tip_at_origin": false,
+            "supports": xfem_supports,
         }
     })
 }
@@ -576,6 +849,16 @@ fn main() {
             sc101.u_full.len(),
             sc101.backward_error
         );
+        let ucrm_loads = extract_case_loads_and_supports(
+            &case,
+            1,
+            110,
+            96,
+            "均布 Z 向气动升力 (+100 N/节点)",
+            "N",
+            "force",
+            false,
+        );
         json!({
             "name": "NASA uCRM-9 Airliner Wingbox",
             "source": "smdogroup/tacs (Apache-2.0) / NASA CRM",
@@ -594,6 +877,7 @@ fn main() {
             "u_mag": umag,
             "mode1_displacements": mode1_disps,
             "mode1_u_mag": mode1_umag,
+            "loads": ucrm_loads,
         })
     } else {
         json!(null)
@@ -626,6 +910,16 @@ fn main() {
             case.mesh.num_elements(),
             sc.dof_layout.num_dofs()
         );
+        let bwb_loads = extract_case_loads_and_supports(
+            &case,
+            1,
+            0,
+            90,
+            "对称面边界条件 (SOL 103 自由固有模态)",
+            "",
+            "force",
+            false,
+        );
         json!({
             "name": "NASA N2A Blended Wing Body Aircraft",
             "source": "SteveDoyle2/pyNastran (BSD-3-Clause) / NASA N2A",
@@ -641,6 +935,7 @@ fn main() {
             "lines": lines,
             "displacements": disps,
             "u_mag": umag,
+            "loads": bwb_loads,
         })
     } else {
         json!(null)
@@ -711,6 +1006,16 @@ fn main() {
             sc.u_full.len(),
             sc.backward_error
         );
+        let sup_loads = extract_case_loads_and_supports(
+            &case,
+            2,
+            64,
+            80,
+            "三向重力加速度体荷载 (GRAV 工况 2)",
+            "N/mm³",
+            "gravity",
+            false,
+        );
         json!({
             "name": "Industrial Oxygen-Bottle Support Structure (W1000BOstat)",
             "source": "SteveDoyle2/pyNastran (BSD-3-Clause)",
@@ -726,6 +1031,7 @@ fn main() {
             "lines": lines,
             "displacements": disps,
             "u_mag": umag,
+            "loads": sup_loads,
         })
     } else {
         json!(null)
@@ -750,6 +1056,16 @@ fn main() {
             sc.u_full.len(),
             sc.backward_error
         );
+        let wb_loads = extract_case_loads_and_supports(
+            &case,
+            1,
+            120,
+            80,
+            "1,632 单元气动面压力 (PLOAD4)",
+            "psi",
+            "pressure",
+            true,
+        );
         json!({
             "name": "Stitched 3D Aircraft Wingbox (1,632 PLOAD4 + 193 CBUSH)",
             "source": "SteveDoyle2/pyNastran (BSD-3-Clause)",
@@ -763,6 +1079,7 @@ fn main() {
             "triangles": tris,
             "displacements": disps,
             "u_mag": umag,
+            "loads": wb_loads,
         })
     } else {
         json!(null)

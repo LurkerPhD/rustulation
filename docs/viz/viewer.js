@@ -118,6 +118,7 @@
     autoDispUnit: 1.0,
     showWireframe: true,
     showAxes: true,
+    showLoads: true,
     showVectors: true,
     xraySolid: false,
     clipPct: [100, 100, 100],
@@ -156,8 +157,10 @@
 
     btnWireframe: document.getElementById("btn-wireframe"),
     btnAxes: document.getElementById("btn-axes"),
+    btnLoads: document.getElementById("btn-loads"),
     btnXray: document.getElementById("btn-xray"),
     btnVectors: document.getElementById("btn-vectors"),
+    loadLegendHud: document.getElementById("load-legend-hud"),
 
     cbHud: document.getElementById("colorbar-hud"),
     cbTitle: document.getElementById("cb-title"),
@@ -247,6 +250,7 @@
   let particlePoints = null;
   let particleBox = null;
   let vectorGroup = null;
+  let loadGroup = null;
 
   // Three orthogonal local clipping planes (X, Y, Z)
   const clipPlanes = [
@@ -1032,6 +1036,186 @@
     contentGroup.add(vectorGroup);
   }
 
+  function buildLoadOverlayObjects(loads) {
+    if (!loads) return;
+    const origins = loads.origins || [];
+    const dirs = loads.dirs || [];
+    const mags = loads.magnitudes || [];
+    const supports = loads.supports || [];
+    if (origins.length === 0 && supports.length === 0) return;
+
+    loadGroup = new THREE.Group();
+    const radius = Math.max(state.sceneBounds.radius, 1e-4);
+
+    // 1) Solid 3D load arrows (cylindrical shaft + conical arrowhead — crisp on HiDPI!)
+    if (origins.length > 0) {
+      let maxMag = 0;
+      for (let i = 0; i < mags.length; i++) {
+        maxMag = Math.max(maxMag, Math.abs(mags[i]));
+      }
+      if (maxMag < 1e-18) maxMag = 1.0;
+
+      const baseLen =
+        Number.isFinite(loads.scale) && loads.scale > 0 ? loads.scale : radius * 0.17;
+      const tipAtOrigin = Boolean(loads.tip_at_origin);
+      const kind = (loads.kind || "force").toLowerCase();
+      let rgb = [1.0, 0.18, 0.39]; // vivid crimson-red for force / pressure / traction
+      if (kind === "gravity") rgb = [0.96, 0.62, 0.04]; // golden-amber
+      else if (kind === "velocity") rgb = [0.02, 0.72, 0.85]; // bright cyan
+
+      const sides = 6;
+      // Per arrow: shaft cylinder (2*sides tris) + head cone (sides tris) = 3*sides tris = 9*sides verts = 27*sides floats
+      const posArr = new Float32Array(origins.length * sides * 27);
+      const dirVec = new THREE.Vector3();
+      const uVec = new THREE.Vector3();
+      const vVec = new THREE.Vector3();
+      const upRef = new THREE.Vector3(0, 1, 0);
+      const altRef = new THREE.Vector3(1, 0, 0);
+
+      let cur = 0;
+      const pushTri = (ax, ay, az, bx, by, bz, cx, cy, cz) => {
+        posArr[cur++] = ax; posArr[cur++] = ay; posArr[cur++] = az;
+        posArr[cur++] = bx; posArr[cur++] = by; posArr[cur++] = bz;
+        posArr[cur++] = cx; posArr[cur++] = cy; posArr[cur++] = cz;
+      };
+
+      for (let i = 0; i < origins.length; i++) {
+        const o = origins[i];
+        const d = dirs[i];
+        const mag = Math.abs(mags[i]);
+        if (mag < 1e-18) continue;
+        dirVec.set(d[0], d[1], d[2]);
+        if (dirVec.lengthSq() < 1e-18) continue;
+        dirVec.normalize();
+
+        const norm = mag / maxMag;
+        const len = baseLen * (0.45 + 0.55 * norm);
+        const shaftRad = len * 0.038;
+        const headRad = len * 0.115;
+        const headLen = len * 0.30;
+        const shaftLen = len - headLen;
+
+        // Start & tip coordinates
+        const sx = tipAtOrigin ? o[0] - dirVec.x * len : o[0];
+        const sy = tipAtOrigin ? o[1] - dirVec.y * len : o[1];
+        const sz = tipAtOrigin ? o[2] - dirVec.z * len : o[2];
+        const mx = sx + dirVec.x * shaftLen;
+        const my = sy + dirVec.y * shaftLen;
+        const mz = sz + dirVec.z * shaftLen;
+        const tx = sx + dirVec.x * len;
+        const ty = sy + dirVec.y * len;
+        const tz = sz + dirVec.z * len;
+
+        const ref = Math.abs(dirVec.dot(upRef)) < 0.9 ? upRef : altRef;
+        uVec.crossVectors(dirVec, ref).normalize();
+        vVec.crossVectors(dirVec, uVec).normalize();
+
+        for (let s = 0; s < sides; s++) {
+          const a0 = (s / sides) * Math.PI * 2;
+          const a1 = ((s + 1) / sides) * Math.PI * 2;
+          const c0 = Math.cos(a0), s0 = Math.sin(a0);
+          const c1 = Math.cos(a1), s1 = Math.sin(a1);
+          const r0x = uVec.x * c0 + vVec.x * s0;
+          const r0y = uVec.y * c0 + vVec.y * s0;
+          const r0z = uVec.z * c0 + vVec.z * s0;
+          const r1x = uVec.x * c1 + vVec.x * s1;
+          const r1y = uVec.y * c1 + vVec.y * s1;
+          const r1z = uVec.z * c1 + vVec.z * s1;
+
+          // Shaft quad (2 tris)
+          const b0x = sx + r0x * shaftRad, b0y = sy + r0y * shaftRad, b0z = sz + r0z * shaftRad;
+          const b1x = sx + r1x * shaftRad, b1y = sy + r1y * shaftRad, b1z = sz + r1z * shaftRad;
+          const m0x = mx + r0x * shaftRad, m0y = my + r0y * shaftRad, m0z = mz + r0z * shaftRad;
+          const m1x = mx + r1x * shaftRad, m1y = my + r1y * shaftRad, m1z = mz + r1z * shaftRad;
+          pushTri(b0x, b0y, b0z, b1x, b1y, b1z, m1x, m1y, m1z);
+          pushTri(b0x, b0y, b0z, m1x, m1y, m1z, m0x, m0y, m0z);
+
+          // Arrowhead cone
+          const h0x = mx + r0x * headRad, h0y = my + r0y * headRad, h0z = mz + r0z * headRad;
+          const h1x = mx + r1x * headRad, h1y = my + r1y * headRad, h1z = mz + r1z * headRad;
+          pushTri(tx, ty, tz, h0x, h0y, h0z, h1x, h1y, h1z);
+        }
+      }
+
+      if (cur > 0) {
+        const arrowGeom = new THREE.BufferGeometry();
+        arrowGeom.setAttribute("position", new THREE.BufferAttribute(posArr.subarray(0, cur), 3));
+        arrowGeom.computeVertexNormals();
+        const arrowMat = new THREE.MeshPhongMaterial({
+          color: new THREE.Color(rgb[0], rgb[1], rgb[2]),
+          emissive: new THREE.Color(rgb[0] * 0.25, rgb[1] * 0.25, rgb[2] * 0.25),
+          shininess: 35,
+          side: THREE.DoubleSide,
+          clippingPlanes: clipPlanes,
+        });
+        loadGroup.add(new THREE.Mesh(arrowGeom, arrowMat));
+      }
+    }
+
+    // 2) Clamped / SPC support markers (emerald-green 3D octahedra)
+    if (supports.length > 0) {
+      const sz = radius * 0.018;
+      // 8 faces per octahedron = 24 verts = 72 floats
+      const supPos = new Float32Array(supports.length * 72);
+      let sc = 0;
+      const pTri = (a, b, c) => {
+        supPos[sc++] = a[0]; supPos[sc++] = a[1]; supPos[sc++] = a[2];
+        supPos[sc++] = b[0]; supPos[sc++] = b[1]; supPos[sc++] = b[2];
+        supPos[sc++] = c[0]; supPos[sc++] = c[1]; supPos[sc++] = c[2];
+      };
+      for (let i = 0; i < supports.length; i++) {
+        const [x, y, z] = supports[i];
+        const px = [x + sz, y, z], nx = [x - sz, y, z];
+        const py = [x, y + sz, z], ny = [x, y - sz, z];
+        const pz = [x, y, z + sz], nz = [x, y, z - sz];
+        pTri(py, px, pz); pTri(py, pz, nx); pTri(py, nx, nz); pTri(py, nz, px);
+        pTri(ny, pz, px); pTri(ny, nx, pz); pTri(ny, nz, nx); pTri(ny, px, nz);
+      }
+      const supGeom = new THREE.BufferGeometry();
+      supGeom.setAttribute("position", new THREE.BufferAttribute(supPos, 3));
+      supGeom.computeVertexNormals();
+      const supMat = new THREE.MeshPhongMaterial({
+        color: 0x10b981,
+        emissive: 0x064e3b,
+        shininess: 30,
+        side: THREE.DoubleSide,
+        clippingPlanes: clipPlanes,
+      });
+      loadGroup.add(new THREE.Mesh(supGeom, supMat));
+    }
+
+    loadGroup.visible = state.showLoads;
+    contentGroup.add(loadGroup);
+  }
+
+  function updateLoadLegendHud() {
+    if (!dom.loadLegendHud) return;
+    const loads = state.activeScene && state.activeScene.loads;
+    if (!loads || !state.showLoads) {
+      dom.loadLegendHud.style.display = "none";
+      return;
+    }
+    const nArrows = (loads.origins || []).length;
+    const nSups = (loads.supports || []).length;
+    if (nArrows === 0 && nSups === 0) {
+      dom.loadLegendHud.style.display = "none";
+      return;
+    }
+    const kind = (loads.kind || "force").toLowerCase();
+    const dotColor = kind === "gravity" ? "#f59e0b" : kind === "velocity" ? "#06b6d4" : "#ff2e63";
+    const parts = [];
+    if (nArrows > 0) {
+      const label = loads.name || "外荷载";
+      const unitStr = loads.unit ? ` (${loads.unit})` : "";
+      parts.push(`<span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;border-radius:50%;background:${dotColor};display:inline-block;"></span>荷载: ${label}${unitStr}</span>`);
+    }
+    if (nSups > 0) {
+      parts.push(`<span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;transform:rotate(45deg);background:#10b981;display:inline-block;"></span>固定约束 SPC (×${nSups})</span>`);
+    }
+    dom.loadLegendHud.innerHTML = parts.join(" &nbsp;·&nbsp; ");
+    dom.loadLegendHud.style.display = "flex";
+  }
+
   // ---------------------------------------------------------------------------
   // 6. Dynamic Frame, Deformation, Colormap & Clipping Updates
   // ---------------------------------------------------------------------------
@@ -1743,6 +1927,7 @@
     particlePoints = null;
     particleBox = null;
     vectorGroup = null;
+    loadGroup = null;
     clearGroup(contentGroup);
 
     // Bounds & auto deformation scale
@@ -1770,6 +1955,7 @@
     }
     if (scene.particles) buildParticleObjects(scene.particles);
     if (scene.vectors) buildVectorObjects(scene.vectors);
+    if (scene.loads) buildLoadOverlayObjects(scene.loads);
 
     // Scalar selector dropdown
     dom.scalarSelect.innerHTML = "";
@@ -1823,8 +2009,18 @@
       dom.modeCtrl.style.display = "none";
     }
 
-    // Vectors & X-ray toggle button visibility
+    // Vectors, Loads & X-ray toggle button visibility
     dom.btnVectors.style.display = scene.vectors ? "inline-flex" : "none";
+    if (dom.btnLoads) {
+      const hasLoads = Boolean(
+        scene.loads &&
+          ((scene.loads.origins && scene.loads.origins.length > 0) ||
+            (scene.loads.supports && scene.loads.supports.length > 0))
+      );
+      dom.btnLoads.style.display = hasLoads ? "inline-flex" : "none";
+      dom.btnLoads.classList.toggle("active", state.showLoads);
+      updateLoadLegendHud();
+    }
     dom.btnWireframe.style.display = scene.mesh ? "inline-flex" : "none";
     const hasCrackOv = Boolean(
       scene.mesh &&
@@ -2156,6 +2352,15 @@
       dom.btnVectors.classList.toggle("active", state.showVectors);
       if (vectorGroup) vectorGroup.visible = state.showVectors;
     });
+
+    if (dom.btnLoads) {
+      dom.btnLoads.addEventListener("click", () => {
+        state.showLoads = !state.showLoads;
+        dom.btnLoads.classList.toggle("active", state.showLoads);
+        if (loadGroup) loadGroup.visible = state.showLoads;
+        updateLoadLegendHud();
+      });
+    }
 
     // Scalar field & colormap
     dom.scalarSelect.addEventListener("change", () => {

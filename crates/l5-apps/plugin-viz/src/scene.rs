@@ -114,6 +114,8 @@ pub struct VizScene {
     pub particles: Option<VizParticles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors: Option<VizVectors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<VizLoadOverlay>,
     #[serde(default)]
     pub curves: Vec<VizCurvePanel>,
 }
@@ -137,6 +139,7 @@ impl VizScene {
             mesh: None,
             particles: None,
             vectors: None,
+            loads: None,
             curves: Vec::new(),
         }
     }
@@ -198,6 +201,9 @@ impl VizScene {
         }
         if let Some(vectors) = &self.vectors {
             vectors.validate()?;
+        }
+        if let Some(loads) = &self.loads {
+            loads.validate()?;
         }
         for curve in &self.curves {
             curve.validate()?;
@@ -826,6 +832,79 @@ impl VizVectors {
             {
                 return Err(VizPluginError::InvalidScene(format!(
                     "vector {i} contains NaN or Inf"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 2D/3D applied load arrows & boundary-condition support markers overlay.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VizLoadOverlay {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    /// Visual style hint: `"force"`, `"pressure"`, `"traction"`, `"gravity"`, or `"velocity"`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub origins: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub dirs: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub magnitudes: Vec<f32>,
+    /// Optional explicit arrow length (`<= 0.0` = automatic fraction of scene bounding radius).
+    #[serde(default)]
+    pub scale: f32,
+    /// When `true`, arrowhead tip touches `origin` (inward pushing force/pressure);
+    /// when `false`, arrow tail starts at `origin` (outward tension/lift/velocity).
+    #[serde(default)]
+    pub tip_at_origin: bool,
+    /// Optional 3D positions of clamped / constrained support nodes (rendered as green BC glyphs).
+    #[serde(default)]
+    pub supports: Vec<[f32; 3]>,
+}
+
+impl VizLoadOverlay {
+    /// Validates load overlay array lengths and finiteness.
+    pub fn validate(&self) -> Result<(), VizPluginError> {
+        let n = self.origins.len();
+        if self.dirs.len() != n || self.magnitudes.len() != n {
+            return Err(VizPluginError::InvalidScene(format!(
+                "loads length mismatch: origins={n}, dirs={}, magnitudes={}",
+                self.dirs.len(),
+                self.magnitudes.len()
+            )));
+        }
+        if !self.scale.is_finite() || self.scale < 0.0 {
+            return Err(VizPluginError::InvalidScene(format!(
+                "loads scale must be finite and >= 0, got {}",
+                self.scale
+            )));
+        }
+        for i in 0..n {
+            let o = self.origins[i];
+            let d = self.dirs[i];
+            let m = self.magnitudes[i];
+            if !o[0].is_finite()
+                || !o[1].is_finite()
+                || !o[2].is_finite()
+                || !d[0].is_finite()
+                || !d[1].is_finite()
+                || !d[2].is_finite()
+                || !m.is_finite()
+            {
+                return Err(VizPluginError::InvalidScene(format!(
+                    "load arrow {i} contains NaN or Inf"
+                )));
+            }
+        }
+        for (i, s) in self.supports.iter().enumerate() {
+            if !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite() {
+                return Err(VizPluginError::InvalidScene(format!(
+                    "support marker {i} contains NaN or Inf"
                 )));
             }
         }
