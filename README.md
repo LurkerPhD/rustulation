@@ -14,14 +14,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-23%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-26%20Verified%20Examples-0969da.svg" alt="26 Benchmarks"></a>
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-30%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
+  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Showcase%20%2B%20Verification-7%20Industrial%20%2B%2026%20Analytical-0969da.svg" alt="Industrial Showcase + 26 Verification Benchmarks"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>Live 2D/3D WebGL Viewer</strong></a> ·
-  <a href="docs/benchmarks/README.md"><strong>26-Benchmark Gallery</strong></a> ·
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>Live 2D/3D WebGL Showcase (30 Scenes)</strong></a> ·
+  <a href="#large-scale-industrial-showcase-capability--scale"><strong>Industrial Models</strong></a> ·
+  <a href="#correctness-verification--analytical-benchmarks-ex01ex26"><strong>Verification Benchmarks</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>Plugin &amp; Operator Index</strong></a> ·
   <a href="https://lurkerphd.github.io/rustulation/architecture-diagram.html"><strong>Architecture Blueprint</strong></a> ·
   <a href="#quick-start"><strong>Quick Start</strong></a> ·
@@ -36,11 +37,26 @@
 
 ---
 
-## Live Interactive 2D/3D WebGL Demos (GitHub Pages · Zero Backend)
+## Large-Scale Industrial Showcase (Capability & Scale)
 
-Explore **23 real-solver 2D, 3D, and transient simulations** directly in your browser with interactive orbit/zoom, XYZ slice planes, deformation scaling, X-ray internal crack surfaces, timeline playback, and one-click **ParaView `.vtu` / `.vtp`** downloads:
+> **Capability & Scale Showcase (Not Calibration):** Every model below is a real, publicly available, **100% permissive-licensed** (Apache-2.0 / BSD-3-Clause / MIT) aerospace or industrial structure solved end-to-end by Rustulation's native Rust solvers. Raw upstream meshes are fetched on demand via [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) and automatically re-verified once daily by [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml). For analytical and golden-reference accuracy verification, see [Correctness Verification & Analytical Benchmarks](#correctness-verification--analytical-benchmarks-ex01ex26) below.
 
-👉 **Open All 23 Scenes:** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *(local copy: [`docs/viz/index.html`](docs/viz/index.html))*
+![Rustulation Large-Scale Open-Source Industrial Showcase](docs/benchmarks/figures/27_open_source_industrial_showcase.png)
+
+👉 **Launch Interactive 3D WebGL Showcase (30 Total Scenes · 7 Flagship Industrial First):** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *(local copy: [`docs/viz/index.html`](docs/viz/index.html))*
+
+| # | Real Open-Source Model (Upstream License) | Scale & Engineering Features | Rustulation Native Solve | Live 3D WebGL |
+| :--- | :--- | :--- | :--- | :--- |
+| **01** | **NASA uCRM-9 Airliner Wingbox** (`smdogroup/tacs`, **Apache-2.0**) | **23,738 nodes · 25,055 `CQUADR` · 142,428 DOFs** (242 wing panels/spars/ribs) | `SOL 101` **1.69 s** (`berr 1.2e-16`) · `SOL 103` **14.84 s** (`f1 = 1.68 Hz`) | [**Interactive 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_01_nasa_ucrm9_wingbox) |
+| **02** | **NASA N2A Blended Wing Body Aircraft** (`pyNastran`, **BSD-3-Clause**) | **10,135 nodes · 9,424 elems · 53,696 DOFs** (`63 PCOMP` composites, `153 RBE2`, `CBAR`, `CONM2`) | `SOL 103` **2.33 s** (`f = 2.62, 5.18, 11.65, 15.77 Hz`) | [**Modal Animation**](https://lurkerphd.github.io/rustulation/viz/?case=ind_02_nasa_bwb_aircraft) |
+| **03** | **NASA iSat Deployed Spacecraft** (`pyNastran`, **BSD-3-Clause**) | **5,367 nodes · 5,427 elems · 32,202 DOFs** (`73 CORD2R`, `790 CBAR`, `96 CBUSH`, `43 RBE2`, `CHEXA`) | Free-Free `SOL 103` **4.04 s** (6 rigid + `0.92, 1.59, 2.46 Hz`) | [**Orbital Modal 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_03_nasa_isat_spacecraft) |
+| **04** | **MIT/GE SimJEB Jet Engine Bracket** (`simjeb`, **MIT**) | **31,236-tri real CAD `.obj`** → **9,104 Ti-6Al-4V J2 particles** (`260 m/s` impact) | 3D MLS-MPM **2.09 s** (487 steps, `κ_max = 1.23`) | [**Impact Animation**](https://lurkerphd.github.io/rustulation/viz/?case=ind_04_simjeb_bracket_mpm) |
+| **05** | **Industrial Oxygen-Bottle Support (`W1000BOstat`)** (`pyNastran`, **BSD-3-Clause**) | **6,375 nodes · 38,167 DOFs** (`5,740 shells`, `508 CELAS2`, `RBE2`/`RBE3`, 3-axis `GRAV`) | `SOL 101` (3 subcases) **0.68 s** (`berr 1.9e-18`) | [**Interactive 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_05_industrial_support) |
+| **06** | **Stitched 3D Aircraft Wingbox** (`pyNastran`, **BSD-3-Clause**) | **2,675 nodes · 16,050 DOFs** (`2,464 CQUAD4`, `193 CBUSH` fasteners, `1,632 PLOAD4`, `CORD2C/S`) | `SOL 101` **0.14 s** (`berr 1.5e-17`) | [**Interactive 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_06_stitched_wingbox) |
+| **07** | **3D CAD Unstructured `Tet4` XFEM & Glued Contact (`contact.bdf`)** (`pyNastran`, **BSD-3-Clause**) | **1,137 real CAD `Tet4` + 414 `CQUAD4`** (`BCTABLE IGLUE=1 → *TIE` + 3D XFEM fracture) | Glued `SOL 101` **0.03 s** (`berr 1.0e-18`) · 3D XFEM **0.03 s** | [**CAD XFEM X-Ray**](https://lurkerphd.github.io/rustulation/viz/?case=ind_07_cad_tet4_xfem) |
+
+<details>
+<summary><strong>More Live WebGL Scenes (23 Analytical & Multi-Method Verification Demos)</strong></summary>
 
 | Category | Live Interactive Scenes |
 | :--- | :--- |
@@ -49,6 +65,8 @@ Explore **23 real-solver 2D, 3D, and transient simulations** directly in your br
 | **3D FEM & Nonlinear** | [**3D Transient Cantilever (`SOL 109`, 41 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [**3D Scordelis-Lo Curved Shell**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [**Riks Arc-Length Snap-Through**](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) |
 | **3D FVM / FDM / MPM** | [**3D Cubic Cavity Flow + Vectors**](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [**3D Transient Heat Diffusion (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [**3D MLS-MPM Granular Collapse (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [**3D Taylor Anvil Impact (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) |
 | **L2 Topology Optimization** | [**2D MBB Beam SIMP Topology Optimization (MMA)**](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology) |
+
+</details>
 
 ---
 
@@ -209,9 +227,9 @@ When a solve fails (e.g., unconstrained rigid-body mode or divergent iterative p
 
 ---
 
-## Complete 26-Benchmark Verification Matrix (`EX01`–`EX26`)
+## Correctness Verification & Analytical Benchmarks (`EX01`–`EX26`)
 
-All 26 standalone examples are runnable via `cargo run --release -p benchmarks --example <name>` (or `python3 examples/ex18_python_multimethod_geo_mcp.py`).
+While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-capability--scale) above demonstrates scale and real-CAD engineering capability, the 26 compact analytical & industry-standard cases below serve as Rustulation's **mathematical correctness verification suite** (comparing against closed-form elasticity/fracture solutions, NAFEMS, OpenFOAM, Clawpack, and Anura3D):
 
 | ID | Domain / Standard | Benchmark & Thematic Report | Standalone Example | Measured Accuracy / Speedup | Figure & Live 3D/2D |
 | :--- | :--- | :--- | :--- | :--- | :--- |

@@ -10,17 +10,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fem_ir::{
     AnalysisSequence, BodyForce, BushingElement, CaseIR, CellType, CompositePly, ConstraintId,
-    ConstraintRowKind, ConstraintSet, ConstraintTerm, DareaLoad, DloadCombo, DofKind,
-    DynamicLoadType, EigenMethodSpec, EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId,
-    FrameKind, FrequencySpec, FrequencyTable, GroupId, IndependentLoadCase, Line2ElementAux,
-    LineDistributedLoad, LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame,
-    LseqEntry, MaterialId, MaterialSpec, MeshIR, ModalDampingType, NlparmSpec, NodalLoad, NodeId,
+    ConstraintRowKind, ConstraintSet, ConstraintTerm, ContactFormulation, ContactPairSpec,
+    ContactSurfaceSpec, DareaLoad, DloadCombo, DofKind, DynamicLoadType, EigenMethodSpec,
+    EigenNormSpec, ElemId, ElementBlock, ExternalIdMap, FrameId, FrameKind, FrequencySpec,
+    FrequencyTable, GroupId, IndependentLoadCase, Line2ElementAux, LineDistributedLoad,
+    LineLoadScale, LineLoadType, LinearConstraintRow, LoadSet, LocalFrame, LseqEntry, MaterialId,
+    MaterialSpec, MeshIR, ModalDampingType, MortarContactPairSpec, NlparmSpec, NodalLoad, NodeId,
     PhysicalGroup, PointMassElement, PropertyId, PropertySpec, Quad4Formulation, Rload1, Rload2,
     RotationalBodyForce, ScalarMassElement, ScalarSpringElement, SectionSpec,
     ShellMaterialOrientation, ShellThermalLoad, Solid3DFormulation, SolutionType, SuportDof,
     SurfaceTraction, TabDmp1, TableD1, TableInterpMode, ThermalAnalysisMode, ThermalBoundarySet,
     ThermalConvectionBc, ThermalDirichletBc, ThermalFluxBc, ThermalLoadSet, ThermalMaterialSpec,
-    Tload1, Tload2, TstepSpec, VaryingSurfaceTraction,
+    TieConstraintSpec, TieMasterSurface, Tload1, Tload2, TstepSpec, VaryingSurfaceTraction,
 };
 
 use crate::error::DeckError;
@@ -494,6 +495,40 @@ struct RawMats1 {
     line: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RawBcBody {
+    bsid: i64,
+    fric: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RawBcTablePair {
+    slave_bid: i64,
+    master_bid: i64,
+    fric: Option<f64>,
+    error_tol: Option<f64>,
+    glued: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawBctSetPair {
+    src_id: i64,
+    tgt_id: i64,
+    fric: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RawMatt1 {
+    mid: i64,
+    t_e: Option<i64>,
+    t_g: Option<i64>,
+    t_nu: Option<i64>,
+    t_rho: Option<i64>,
+    t_a: Option<i64>,
+    file: Option<String>,
+    line: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ParsedSubcase {
     id: u32,
@@ -512,6 +547,8 @@ struct ParsedSubcase {
     tstep: Option<i64>,
     nlparm: Option<i64>,
     suport1: Option<i64>,
+    bcontact: Option<i64>,
+    bcset: Option<i64>,
 }
 
 fn build_case_ir(
@@ -558,12 +595,12 @@ fn build_case_ir(
                     format!("Linear buckling analysis (SOL {sol} -> SOL 105)"),
                 ));
             }
-            "106" | "NLSTATIC" | "NLSTATICS" => {
+            "106" | "601" | "NLSTATIC" | "NLSTATICS" => {
                 sol_type = SolutionType::NonlinearStatic106;
                 report.record(ReportItem::exact(
                     "SOL",
                     Some("SOL 106".to_string()),
-                    "Nonlinear static analysis (SOL 106)",
+                    format!("Nonlinear static analysis (SOL {sol} -> SOL 106)"),
                 ));
             }
             "108" | "SEDFREQ" | "DFREQ" => {
@@ -687,6 +724,14 @@ fn build_case_ir(
     let mut raw_temps: Vec<RawTempEntry> = Vec::new();
     let mut raw_tempds: BTreeMap<i64, f64> = BTreeMap::new();
     let mut raw_tempp1s: Vec<RawTempp1Entry> = Vec::new();
+    let mut raw_bsurfs: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut raw_bcbodies: BTreeMap<i64, RawBcBody> = BTreeMap::new();
+    let mut raw_bctables: BTreeMap<i64, Vec<RawBcTablePair>> = BTreeMap::new();
+    let mut raw_bsurfs_faces: BTreeMap<i64, Vec<(i64, [i64; 3])>> = BTreeMap::new();
+    let mut raw_bctsets: BTreeMap<i64, Vec<RawBctSetPair>> = BTreeMap::new();
+    let mut raw_bctpara_tied: BTreeMap<i64, bool> = BTreeMap::new();
+    let mut raw_tablem1s: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut raw_matt1s: BTreeMap<i64, RawMatt1> = BTreeMap::new();
     let mut raw_spcs: Vec<RawSpcEntry> = Vec::new();
     let mut raw_spc1s: Vec<RawSpc1Range> = Vec::new();
     let mut raw_spcadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
@@ -2029,6 +2074,242 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
+            "BSURF" => {
+                let sid = req_i64(card, 0, "ID")?;
+                let mut eids = Vec::new();
+                let mut i = 1usize;
+                while i < card.fields.len() {
+                    let tok = card.fields[i].trim();
+                    if tok.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    if tok.eq_ignore_ascii_case("THRU") {
+                        if let (Some(&start), Some(end_raw)) = (eids.last(), card.fields.get(i + 1)) {
+                            if let Ok(end) = parse_nastran_i64(end_raw) {
+                                for e in (start + 1)..=end {
+                                    eids.push(e);
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Ok(eid) = parse_nastran_i64(tok) {
+                        eids.push(eid);
+                    }
+                    i += 1;
+                }
+                let n = eids.len();
+                raw_bsurfs.entry(sid).or_default().extend(eids);
+                report.record(
+                    ReportItem::exact(
+                        "BSURF",
+                        Some(format!("BSURF({sid}, {n} elems)")),
+                        "MSC NASTRAN contact body element surface definition",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCBODY" => {
+                let bid = req_i64(card, 0, "BID")?;
+                let bsid = opt_i64(card, 3)?.unwrap_or(bid);
+                let fric = opt_f64(card, 5)?.unwrap_or(0.0).max(0.0);
+                raw_bcbodies.insert(bid, RawBcBody { bsid, fric });
+                report.record(
+                    ReportItem::exact(
+                        "BCBODY",
+                        Some(format!("BCBODY({bid}, BSURF={bsid}, mu={fric})")),
+                        "MSC NASTRAN deformable 3D contact body",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCTABLE" => {
+                let tid = req_i64(card, 0, "ID")?;
+                let mut pairs = Vec::new();
+                let mut cur_slave: Option<(i64, Option<f64>, Option<f64>, bool)> = None;
+                let mut i = 1usize;
+                while i < card.fields.len() {
+                    let tok = card.fields[i].trim().to_ascii_uppercase();
+                    if tok == "SLAVE" {
+                        let sbid = opt_i64(card, i + 1)?.unwrap_or(0);
+                        let error_tol = opt_f64(card, i + 2)?.filter(|v| v.is_finite() && *v > 0.0);
+                        let fric = opt_f64(card, i + 4)?.filter(|v| v.is_finite() && *v >= 0.0);
+                        let glued = opt_i64(card, i + 6)?.is_some_and(|v| v > 0);
+                        cur_slave = Some((sbid, error_tol, fric, glued));
+                        i += 2;
+                        continue;
+                    }
+                    if tok == "MASTERS" {
+                        if let Some((sbid, error_tol, fric, glued)) = cur_slave {
+                            let mut j = i + 1;
+                            while j < card.fields.len() {
+                                let mtok = card.fields[j].trim();
+                                if mtok.eq_ignore_ascii_case("SLAVE")
+                                    || mtok.eq_ignore_ascii_case("MASTERS")
+                                {
+                                    break;
+                                }
+                                if let Ok(mbid) = parse_nastran_i64(mtok) {
+                                    pairs.push(RawBcTablePair {
+                                        slave_bid: sbid,
+                                        master_bid: mbid,
+                                        fric,
+                                        error_tol,
+                                        glued,
+                                    });
+                                }
+                                j += 1;
+                            }
+                            i = j;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let np = pairs.len();
+                raw_bctables.entry(tid).or_default().extend(pairs);
+                report.record(
+                    ReportItem::exact(
+                        "BCTABLE",
+                        Some(format!("BCTABLE({tid}, {np} pair(s))")),
+                        "MSC NASTRAN contact pair table",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BSURFS" => {
+                let sid = req_i64(card, 0, "ID")?;
+                let mut faces = Vec::new();
+                // First line has ID at field 0, blanks at 1..3, then groups of (EID, G1, G2, G3) starting at field 3.
+                // Continuation lines are padded to multiples of 8 fields, each holding two 4-tuples (EID, G1, G2, G3).
+                let mut idx = 3usize;
+                while idx + 3 < card.fields.len() {
+                    let f0 = card.fields[idx].trim();
+                    if f0.is_empty() {
+                        idx += 1;
+                        continue;
+                    }
+                    if let (Ok(eid), Ok(g1), Ok(g2), Ok(g3)) = (
+                        parse_nastran_i64(f0),
+                        parse_nastran_i64(card.fields[idx + 1].trim()),
+                        parse_nastran_i64(card.fields[idx + 2].trim()),
+                        parse_nastran_i64(card.fields[idx + 3].trim()),
+                    ) {
+                        faces.push((eid, [g1, g2, g3]));
+                        idx += 4;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                let nf = faces.len();
+                raw_bsurfs_faces.entry(sid).or_default().extend(faces);
+                report.record(
+                    ReportItem::exact(
+                        "BSURFS",
+                        Some(format!("BSURFS({sid}, {nf} faces)")),
+                        "NX NASTRAN solid element face contact region",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCRPARA" => {
+                let rid = req_i64(card, 0, "CRID")?;
+                report.record(
+                    ReportItem::exact(
+                        "BCRPARA",
+                        Some(format!("BCRPARA({rid})")),
+                        "NX NASTRAN contact region parameters",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCTSET" => {
+                let sid = req_i64(card, 0, "CSID")?;
+                let mut idx = 1usize;
+                let mut count = 0usize;
+                while idx + 1 < card.fields.len() {
+                    let s_raw = card.fields[idx].trim();
+                    let t_raw = card.fields[idx + 1].trim();
+                    if !s_raw.is_empty() && !t_raw.is_empty() {
+                        if let (Ok(src_id), Ok(tgt_id)) =
+                            (parse_nastran_i64(s_raw), parse_nastran_i64(t_raw))
+                        {
+                            let fric = opt_f64(card, idx + 2)?.unwrap_or(0.0).max(0.0);
+                            raw_bctsets.entry(sid).or_default().push(RawBctSetPair {
+                                src_id,
+                                tgt_id,
+                                fric,
+                            });
+                            count += 1;
+                        }
+                    }
+                    idx += 7;
+                }
+                report.record(
+                    ReportItem::exact(
+                        "BCTSET",
+                        Some(format!("BCTSET({sid}, {count} pair(s))")),
+                        "NX NASTRAN surface-to-surface contact/tie set",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCTPARA" => {
+                let pid = req_i64(card, 0, "CSID")?;
+                let mut tied = false;
+                let mut idx = 1usize;
+                while idx + 1 < card.fields.len() {
+                    let key = card.fields[idx].trim().to_ascii_uppercase();
+                    let val = card.fields[idx + 1].trim();
+                    if key == "TIED" && parse_nastran_i64(val).ok() == Some(1) {
+                        tied = true;
+                    }
+                    if key == "TYPE" && parse_nastran_i64(val).ok() == Some(2) {
+                        tied = true;
+                    }
+                    idx += 2;
+                }
+                raw_bctpara_tied.insert(pid, tied);
+                report.record(
+                    ReportItem::exact(
+                        "BCTPARA",
+                        Some(format!("BCTPARA({pid}, tied={tied})")),
+                        "NX NASTRAN contact set parameters",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "TABLEM1" => {
+                let tbl = parse_tabled1(card)?;
+                let tid = i64::from(tbl.id);
+                raw_tablem1s.insert(tid, tbl.points);
+                report.record(
+                    ReportItem::exact(
+                        "TABLEM1",
+                        Some(format!("TABLEM1({tid})")),
+                        "Temperature-dependent material property table",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "MATT1" => {
+                let mid = req_i64(card, 0, "MID")?;
+                raw_matt1s.insert(
+                    mid,
+                    RawMatt1 {
+                        mid,
+                        t_e: opt_i64(card, 1)?,
+                        t_g: opt_i64(card, 2)?,
+                        t_nu: opt_i64(card, 3)?,
+                        t_rho: opt_i64(card, 4)?,
+                        t_a: opt_i64(card, 5)?,
+                        file: card.file.clone(),
+                        line: card.line,
+                    },
+                );
+            }
             "MDLPRM" => {
                 // `MDLPRM` carries key-value pairs `(NAME1, VAL1, NAME2, VAL2, ...)`.
                 // Pure output/format switches (e.g., `MDLPRM,HDF5,1`) are non-physical and safely
@@ -2287,6 +2568,72 @@ fn build_case_ir(
                     eid_end: None,
                     ..pl.clone()
                 });
+            }
+        }
+    }
+
+    // Evaluate MATT1 temperature-dependent material tables when temperature is uniform (TEMPD only).
+    if !raw_matt1s.is_empty() {
+        let has_varying_temp = !raw_temps.is_empty() || !raw_tempp1s.is_empty();
+        let uniform_t_init: Option<f64> = subcases
+            .iter()
+            .filter_map(|sc| sc.temp_init)
+            .find_map(|tid| raw_tempds.get(&tid).copied())
+            .or_else(|| raw_tempds.values().next().copied());
+        let eval_table = |pts: &[(f64, f64)], t: f64| -> Option<f64> {
+            if pts.is_empty() {
+                return None;
+            }
+            if t <= pts[0].0 {
+                return Some(pts[0].1);
+            }
+            for w in pts.windows(2) {
+                if t >= w[0].0 && t <= w[1].0 {
+                    let denom = (w[1].0 - w[0].0).max(1e-30);
+                    let alpha = (t - w[0].0) / denom;
+                    return Some(w[0].1 + alpha * (w[1].1 - w[0].1));
+                }
+            }
+            Some(pts.last().unwrap().1)
+        };
+        for m in raw_matt1s.values() {
+            if has_varying_temp || uniform_t_init.is_none() {
+                report.record(
+                    ReportItem::unsupported_physics(
+                        "MATT1",
+                        format!(
+                            "Temperature-dependent MATT1({}) with spatially varying temperature is unsupported (Fail-Closed)",
+                            m.mid
+                        ),
+                    )
+                    .with_source(m.file.clone(), Some(m.line)),
+                );
+            } else if let (Some(t0), Some(mat)) = (uniform_t_init, raw_materials.get_mut(&m.mid)) {
+                if let Some(val) = m.t_e.and_then(|tid| raw_tablem1s.get(&tid)).and_then(|pts| eval_table(pts, t0)) {
+                    mat.params.insert("E".to_string(), val);
+                }
+                if let Some(val) = m.t_nu.and_then(|tid| raw_tablem1s.get(&tid)).and_then(|pts| eval_table(pts, t0)) {
+                    mat.params.insert("nu".to_string(), val);
+                }
+                if let Some(val) = m.t_rho.and_then(|tid| raw_tablem1s.get(&tid)).and_then(|pts| eval_table(pts, t0)) {
+                    mat.params.insert("rho".to_string(), val);
+                }
+                if let Some(val) = m.t_a.and_then(|tid| raw_tablem1s.get(&tid)).and_then(|pts| eval_table(pts, t0)) {
+                    mat.params.insert("alpha".to_string(), val);
+                }
+                if let Some(val) = m.t_g.and_then(|tid| raw_tablem1s.get(&tid)).and_then(|pts| eval_table(pts, t0)) {
+                    mat.params.insert("G".to_string(), val);
+                } else if let (Some(&e), Some(&nu)) = (mat.params.get("E"), mat.params.get("nu")) {
+                    mat.params.insert("G".to_string(), e / (2.0 * (1.0 + nu)));
+                }
+                report.record(
+                    ReportItem::exact(
+                        "MATT1",
+                        Some(format!("MAT1({}) @ T={t0}", m.mid)),
+                        "Evaluated MATT1/TABLEM1 material properties at uniform initial temperature TEMPD",
+                    )
+                    .with_source(m.file.clone(), Some(m.line)),
+                );
             }
         }
     }
@@ -4482,10 +4829,15 @@ fn build_case_ir(
             tstep: default_tstep,
             nlparm: default_nlparm,
             suport1: None,
+            bcontact: None,
+            bcset: None,
         }]
     } else {
         subcases
     };
+
+    let active_bcontacts: BTreeSet<i64> = effective_subcases.iter().filter_map(|sc| sc.bcontact).collect();
+    let active_bcsets: BTreeSet<i64> = effective_subcases.iter().filter_map(|sc| sc.bcset).collect();
 
     let mut independent_cases = Vec::with_capacity(effective_subcases.len());
     let mut subcase_suport1s: Vec<(u32, u32)> = Vec::new();
@@ -5041,6 +5393,229 @@ fn build_case_ir(
         case.set_thermal_bc_set(&bc_set);
     }
 
+    // --- Resolve MSC NASTRAN BCONTACT (BCTABLE/BCBODY/BSURF) & NX NASTRAN BCSET (BCTSET/BCTPARA/BSURFS) ---
+    let max_e_mat = case
+        .materials
+        .values()
+        .filter_map(|m| m.params.get("E").copied())
+        .fold(0.0_f64, f64::max);
+    let auto_contact_penalty = if max_e_mat > 0.0 { 10.0 * max_e_mat } else { 1.0e6 };
+
+    // Helper: map internal ElemId -> (block_idx, local_idx)
+    let mut elem_loc: HashMap<ElemId, (usize, usize)> = HashMap::new();
+    for (bi, block) in case.mesh.blocks.iter().enumerate() {
+        for (li, &eid) in block.elem_ids.iter().enumerate() {
+            elem_loc.insert(eid, (bi, li));
+        }
+    }
+
+    // Active MSC BCONTACT IDs from subcases
+    if !active_bcontacts.is_empty() && !raw_bctables.is_empty() {
+        // Count sorted face node tuples across all 3D solid elements to find exterior boundary faces
+        let mut solid_face_counts: HashMap<Vec<usize>, usize> = HashMap::new();
+        for block in &case.mesh.blocks {
+            if block.cell_type.dimension() == 3 {
+                for li in 0..block.num_elems() {
+                    let conn = block.nodes_of(li);
+                    for &f in block.cell_type.canonical_faces() {
+                        let mut key: Vec<usize> = f.iter().map(|&k| conn[k].0).collect();
+                        key.sort_unstable();
+                        *solid_face_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let resolve_bsurf_body = |bid: i64| -> (Vec<NodeId>, Vec<(ElemId, usize)>, f64, bool) {
+            let mut nodes = BTreeSet::new();
+            let mut faces = Vec::new();
+            let mut has_solid = false;
+            let Some(body) = raw_bcbodies.get(&bid) else {
+                return (Vec::new(), Vec::new(), 0.0, false);
+            };
+            let Some(eids) = raw_bsurfs.get(&body.bsid) else {
+                return (Vec::new(), Vec::new(), body.fric, false);
+            };
+            for &ext_eid in eids {
+                let Some(eid) = case.mesh.external_ids.internal_elem_id(ext_eid) else {
+                    continue;
+                };
+                let Some(&(bi, li)) = elem_loc.get(&eid) else {
+                    continue;
+                };
+                let block = &case.mesh.blocks[bi];
+                let conn = block.nodes_of(li);
+                if block.cell_type.dimension() == 2 {
+                    faces.push((eid, 0));
+                    for &n in conn {
+                        nodes.insert(n);
+                    }
+                } else if block.cell_type.dimension() == 3 {
+                    has_solid = true;
+                    for (fi, &f) in block.cell_type.canonical_faces().iter().enumerate() {
+                        let mut key: Vec<usize> = f.iter().map(|&k| conn[k].0).collect();
+                        key.sort_unstable();
+                        if solid_face_counts.get(&key).copied().unwrap_or(0) == 1 {
+                            faces.push((eid, fi));
+                            for &k in f {
+                                nodes.insert(conn[k]);
+                            }
+                        }
+                    }
+                }
+            }
+            (nodes.into_iter().collect(), faces, body.fric, has_solid)
+        };
+        let mut glued_ties: Vec<TieConstraintSpec> = Vec::new();
+        for tid in active_bcontacts {
+            if let Some(pairs) = raw_bctables.get(&tid) {
+                for (pi, p) in pairs.iter().enumerate() {
+                    let (slave_nodes, slave_faces, s_fric, slave_is_solid) =
+                        resolve_bsurf_body(p.slave_bid);
+                    let (master_nodes, master_faces, m_fric, master_is_solid) =
+                        resolve_bsurf_body(p.master_bid);
+                    if !slave_nodes.is_empty() && !master_faces.is_empty() {
+                        if p.glued {
+                            // For shell-edge-to-solid-face glued T-joints (IGLUE=1), orient the
+                            // 2D shell nodes as slave projecting onto the 3D solid exterior faces.
+                            let (tie_slaves, tie_master_faces) =
+                                if slave_is_solid && !master_is_solid && !slave_faces.is_empty() {
+                                    (master_nodes, slave_faces)
+                                } else {
+                                    (slave_nodes, master_faces)
+                                };
+                            glued_ties.push(TieConstraintSpec {
+                                name: format!("BCTABLE_GLUE_{tid}_{}", pi + 1),
+                                slave_nodes: tie_slaves,
+                                slave_faces: Vec::new(),
+                                master: TieMasterSurface::ElementFaces {
+                                    faces: tie_master_faces,
+                                },
+                                position_tolerance: p.error_tol,
+                                coupled_dofs: vec![DofKind::Tx, DofKind::Ty, DofKind::Tz],
+                            });
+                        } else {
+                            let mu = p.fric.unwrap_or_else(|| s_fric.max(m_fric));
+                            case.contact_pairs.push(ContactPairSpec {
+                                name: format!("BCTABLE_{tid}_{}", pi + 1),
+                                slave_nodes,
+                                slave_areas: Vec::new(),
+                                master: ContactSurfaceSpec::ElementFaces { faces: master_faces },
+                                formulation: ContactFormulation::Penalty,
+                                normal_penalty: auto_contact_penalty,
+                                friction_coeff: mu,
+                                tangential_penalty: None,
+                                al_penetration_tol: 1e-9,
+                                al_max_augments: 25,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !glued_ties.is_empty() {
+            case.set_tie_specs(&glued_ties);
+        }
+        if !case.contact_pairs.is_empty() {
+            case.sol_type = SolutionType::NonlinearStatic106;
+        }
+    }
+
+    // Active NX BCSET (BCTSET / BCTPARA / BSURFS)
+    if !active_bcsets.is_empty() && !raw_bctsets.is_empty() {
+        let resolve_bsurfs_region = |rid: i64| -> (Vec<NodeId>, Vec<(ElemId, usize)>) {
+            let mut nodes = BTreeSet::new();
+            let mut faces = Vec::new();
+            let Some(entries) = raw_bsurfs_faces.get(&rid) else {
+                return (Vec::new(), Vec::new());
+            };
+            for &(ext_eid, g3) in entries {
+                let Some(eid) = case.mesh.external_ids.internal_elem_id(ext_eid) else {
+                    continue;
+                };
+                let Some(&(bi, li)) = elem_loc.get(&eid) else {
+                    continue;
+                };
+                let req_nids: Vec<NodeId> = g3
+                    .iter()
+                    .filter_map(|&g| case.mesh.external_ids.internal_node_id(g))
+                    .collect();
+                if req_nids.len() < 3 {
+                    continue;
+                }
+                let block = &case.mesh.blocks[bi];
+                let conn = block.nodes_of(li);
+                for (fi, &f) in block.cell_type.canonical_faces().iter().enumerate() {
+                    if req_nids.iter().all(|rn| f.iter().any(|&k| conn[k] == *rn)) {
+                        faces.push((eid, fi));
+                        for &k in f {
+                            nodes.insert(conn[k]);
+                        }
+                        break;
+                    }
+                }
+            }
+            (nodes.into_iter().collect(), faces)
+        };
+        let mut nx_ties: Vec<TieConstraintSpec> = Vec::new();
+        let mut nx_mortars: Vec<MortarContactPairSpec> = Vec::new();
+        for csid in active_bcsets {
+            let is_tied = raw_bctpara_tied.get(&csid).copied().unwrap_or(false);
+            if let Some(pairs) = raw_bctsets.get(&csid) {
+                for (pi, p) in pairs.iter().enumerate() {
+                    let (slave_nodes, slave_faces) = resolve_bsurfs_region(p.src_id);
+                    let (_master_nodes, master_faces) = resolve_bsurfs_region(p.tgt_id);
+                    if slave_nodes.is_empty() || master_faces.is_empty() {
+                        continue;
+                    }
+                    let pname = format!("BCTSET_{csid}_{}", pi + 1);
+                    if is_tied {
+                        nx_ties.push(TieConstraintSpec {
+                            name: pname,
+                            slave_nodes,
+                            slave_faces,
+                            master: TieMasterSurface::ElementFaces { faces: master_faces },
+                            position_tolerance: None,
+                            coupled_dofs: Vec::new(),
+                        });
+                    } else {
+                        if !slave_faces.is_empty() {
+                            nx_mortars.push(MortarContactPairSpec {
+                                name: pname.clone(),
+                                slave_faces,
+                                master_faces: master_faces.clone(),
+                                formulation: ContactFormulation::Penalty,
+                                normal_penalty: auto_contact_penalty,
+                                friction_coeff: p.fric,
+                                tangential_penalty: None,
+                                al_penetration_tol: 1e-9,
+                                al_max_augments: 25,
+                                position_tolerance: None,
+                            });
+                        }
+                        case.contact_pairs.push(ContactPairSpec {
+                            name: pname,
+                            slave_nodes,
+                            slave_areas: Vec::new(),
+                            master: ContactSurfaceSpec::ElementFaces { faces: master_faces },
+                            formulation: ContactFormulation::Penalty,
+                            normal_penalty: auto_contact_penalty,
+                            friction_coeff: p.fric,
+                            tangential_penalty: None,
+                            al_penetration_tol: 1e-9,
+                            al_max_augments: 25,
+                        });
+                    }
+                }
+            }
+        }
+        if !nx_ties.is_empty() {
+            case.set_tie_specs(&nx_ties);
+        }
+        if !nx_mortars.is_empty() {
+            case.set_mortar_contact_pairs(&nx_mortars);
+        }
+    }
+
     case.validate()?;
 
     if options.check_mesh_quality {
@@ -5090,6 +5665,8 @@ fn parse_case_control(
     let mut global_tstep: Option<i64> = None;
     let mut global_nlparm: Option<i64> = None;
     let mut global_suport1: Option<i64> = None;
+    let mut global_bcontact: Option<i64> = None;
+    let mut global_bcset: Option<i64> = None;
     let mut global_label: Option<String> = None;
     let mut subcases: Vec<ParsedSubcase> = Vec::new();
     let mut in_subcase = false;
@@ -5136,6 +5713,8 @@ fn parse_case_control(
                 tstep: global_tstep,
                 nlparm: global_nlparm,
                 suport1: global_suport1,
+                bcontact: global_bcontact,
+                bcset: global_bcset,
             });
             in_subcase = true;
             report.record(
@@ -5493,6 +6072,42 @@ fn parse_case_control(
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if key_base == "BCONTACT" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.bcontact = Some(val);
+                    }
+                } else {
+                    global_bcontact = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "BCONTACT=",
+                        Some(format!("BCTABLE({val})")),
+                        "MSC NASTRAN Case Control contact table selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
+        } else if key_base == "BCSET" {
+            if let Ok(val) = rhs_raw.parse::<i64>() {
+                if in_subcase {
+                    if let Some(sc) = subcases.last_mut() {
+                        sc.bcset = Some(val);
+                    }
+                } else {
+                    global_bcset = Some(val);
+                }
+                report.record(
+                    ReportItem::exact(
+                        "BCSET=",
+                        Some(format!("BCTSET({val})")),
+                        "NX NASTRAN Case Control contact/tie set selection",
+                    )
+                    .with_source(cl.file.clone(), Some(cl.line)),
+                );
+            }
         } else if key_base == "RESVEC"
             && (rhs_raw.eq_ignore_ascii_case("NO")
                 || rhs_raw.eq_ignore_ascii_case("NONE")
@@ -5542,7 +6157,9 @@ fn parse_case_control(
             || global_loadset.is_some()
             || global_tstep.is_some()
             || global_nlparm.is_some()
-            || global_suport1.is_some())
+            || global_suport1.is_some()
+            || global_bcontact.is_some()
+            || global_bcset.is_some())
     {
         subcases.push(ParsedSubcase {
             id: 1,
@@ -5561,6 +6178,8 @@ fn parse_case_control(
             tstep: global_tstep,
             nlparm: global_nlparm,
             suport1: global_suport1,
+            bcontact: global_bcontact,
+            bcset: global_bcset,
         });
     }
 
@@ -5952,6 +6571,32 @@ fn classify_param_card(
         return;
     }
 
+    if matches!(param_name.as_str(), "ALPHA1" | "ALPHA2") {
+        let is_zero = param_val.is_empty()
+            || parse_nastran_f64(&param_val).ok().is_some_and(|v| v == 0.0);
+        if is_zero {
+            report.record(
+                ReportItem::exact(
+                    card_tag,
+                    Some(format!("RayleighDamping({param_name}=0)")),
+                    format!("Zero Rayleigh damping parameter PARAM,{param_name},{param_val}"),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        } else {
+            report.record(
+                ReportItem::unsupported_physics(
+                    card_tag,
+                    format!(
+                        "Non-zero Rayleigh damping PARAM,{param_name},{param_val} is unsupported (Fail-Closed)"
+                    ),
+                )
+                .with_source(card.file.clone(), Some(card.line)),
+            );
+        }
+        return;
+    }
+
     let is_non_physical_param = param_name.starts_with("PRT")
         || matches!(
             param_name.as_str(),
@@ -5978,6 +6623,9 @@ fn classify_param_card(
                 | "USETSEL"
                 | "NASPRT"
                 | "RCONDK"
+                | "F56"
+                | "OIBULK"
+                | "UNITSYS"
         );
 
     if is_non_physical_param {

@@ -319,6 +319,159 @@ impl ParticleCloud3D {
         Ok(self.len() - start)
     }
 
+    /// Populates a closed 3D triangle mesh (e.g. from an `.obj` or `.stl` CAD surface) with
+    /// material points using exact odd-even `+Z` ray-casting over a 2D XY spatial hash grid.
+    ///
+    /// - `vertices`: 3D vertex coordinates `[x, y, z]` already transformed into world MPM units.
+    /// - `triangles`: 0-based vertex index triples `[i0, i1, i2]` forming a closed watertight surface.
+    /// - `dx`, `ppc_per_dim`: background cell size and particles per cell per axis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_closed_triangle_mesh(
+        &mut self,
+        vertices: &[[f64; 3]],
+        triangles: &[[usize; 3]],
+        dx: f64,
+        ppc_per_dim: usize,
+        rho: f64,
+        initial_vel: [f64; 3],
+        body_id: u32,
+    ) -> KernelResult<usize> {
+        if vertices.is_empty()
+            || triangles.is_empty()
+            || ![dx, rho].iter().chain(&initial_vel).all(|v| v.is_finite())
+            || dx <= 0.0
+            || ppc_per_dim == 0
+            || rho <= 0.0
+        {
+            return Err(mpm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                "Invalid 3D closed triangle mesh particle generation parameters",
+            ));
+        }
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for v in vertices {
+            for k in 0..3 {
+                if !v[k].is_finite() {
+                    return Err(mpm_error(
+                        ErrorCode::INVALID_ARGUMENT,
+                        "Non-finite vertex coordinate in triangle mesh",
+                    ));
+                }
+                mn[k] = mn[k].min(v[k]);
+                mx[k] = mx[k].max(v[k]);
+            }
+        }
+        let step = dx / (ppc_per_dim as f64);
+        let nx_p = (((mx[0] - mn[0]) / step).ceil() as usize).max(1);
+        let ny_p = (((mx[1] - mn[1]) / step).ceil() as usize).max(1);
+        let nz_p = (((mx[2] - mn[2]) / step).ceil() as usize).max(1);
+
+        // Build 2D XY spatial bin grid over triangle bounding boxes for fast Z-column ray casting.
+        let mut bins: Vec<Vec<usize>> = vec![Vec::new(); nx_p * ny_p];
+        for (ti, tri) in triangles.iter().enumerate() {
+            if tri[0] >= vertices.len() || tri[1] >= vertices.len() || tri[2] >= vertices.len() {
+                return Err(mpm_error(
+                    ErrorCode::INVALID_ARGUMENT,
+                    format!("Triangle {ti} vertex index out of bounds"),
+                ));
+            }
+            let v0 = vertices[tri[0]];
+            let v1 = vertices[tri[1]];
+            let v2 = vertices[tri[2]];
+            let x_lo = v0[0].min(v1[0]).min(v2[0]);
+            let x_hi = v0[0].max(v1[0]).max(v2[0]);
+            let y_lo = v0[1].min(v1[1]).min(v2[1]);
+            let y_hi = v0[1].max(v1[1]).max(v2[1]);
+            let ix0 = (((x_lo - mn[0]) / step).floor().max(0.0) as usize).min(nx_p - 1);
+            let ix1 = (((x_hi - mn[0]) / step).floor().max(0.0) as usize).min(nx_p - 1);
+            let iy0 = (((y_lo - mn[1]) / step).floor().max(0.0) as usize).min(ny_p - 1);
+            let iy1 = (((y_hi - mn[1]) / step).floor().max(0.0) as usize).min(ny_p - 1);
+            for iy in iy0..=iy1 {
+                let row = iy * nx_p;
+                for ix in ix0..=ix1 {
+                    bins[row + ix].push(ti);
+                }
+            }
+        }
+
+        let vol0 = step * step * step;
+        let mass = rho * vol0;
+        let start = self.len();
+        let mut z_hits: Vec<f64> = Vec::with_capacity(16);
+
+        for iy in 0..ny_p {
+            // Deterministic irrational micro-offset avoids exact vertex/edge ray degeneracies.
+            let py = mn[1] + (iy as f64 + 0.500_000_13) * step;
+            let row = iy * nx_p;
+            for ix in 0..nx_p {
+                let bin = &bins[row + ix];
+                if bin.is_empty() {
+                    continue;
+                }
+                let px = mn[0] + (ix as f64 + 0.500_000_07) * step;
+                z_hits.clear();
+                for &ti in bin {
+                    let tri = triangles[ti];
+                    let a = vertices[tri[0]];
+                    let b = vertices[tri[1]];
+                    let c = vertices[tri[2]];
+                    let e1x = b[0] - a[0];
+                    let e1y = b[1] - a[1];
+                    let e2x = c[0] - a[0];
+                    let e2y = c[1] - a[1];
+                    let det = e1x * e2y - e1y * e2x;
+                    if det.abs() < 1e-18 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let dx0 = px - a[0];
+                    let dy0 = py - a[1];
+                    let u = (dx0 * e2y - dy0 * e2x) * inv_det;
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let v = (e1x * dy0 - e1y * dx0) * inv_det;
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let z_hit = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+                    z_hits.push(z_hit);
+                }
+                if z_hits.len() < 2 {
+                    continue;
+                }
+                z_hits.sort_by(|a, b| a.total_cmp(b));
+                // Pair up sorted z-intersections: interior intervals are [z_hits[2k], z_hits[2k+1]]
+                let n_pairs = z_hits.len() / 2;
+                let px_clean = mn[0] + (ix as f64 + 0.5) * step;
+                let py_clean = mn[1] + (iy as f64 + 0.5) * step;
+                for k in 0..n_pairs {
+                    let z_lo = z_hits[2 * k];
+                    let z_hi = z_hits[2 * k + 1];
+                    if z_hi <= z_lo {
+                        continue;
+                    }
+                    let iz0 = (((z_lo - mn[2]) / step).ceil().max(0.0) as usize).min(nz_p);
+                    let iz1 = (((z_hi - mn[2]) / step).floor().max(0.0) as usize).min(nz_p);
+                    for iz in iz0..=iz1 {
+                        let pz = mn[2] + (iz as f64 + 0.5) * step;
+                        if pz > z_lo && pz < z_hi {
+                            self.push([px_clean, py_clean, pz], initial_vel, mass, vol0, body_id);
+                        }
+                    }
+                }
+            }
+        }
+        if self.len() == start {
+            return Err(mpm_error(
+                ErrorCode::INVALID_ARGUMENT,
+                "Triangle mesh produced zero interior particles at given resolution",
+            ));
+        }
+        Ok(self.len() - start)
+    }
+
     /// Validates internal SoA vector lengths and finiteness/positivity of particle quantities.
     pub fn validate(&self) -> KernelResult<()> {
         let n = self.len();
@@ -637,5 +790,41 @@ impl StateArtifact for ParticleCloud3D {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_triangle_mesh_unit_cube_voxelization() {
+        // Watertight unit cube [0, 1]^3 triangulated into 12 triangles.
+        let verts = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let tris = vec![
+            [0, 2, 1], [0, 3, 2], // z=0
+            [4, 5, 6], [4, 6, 7], // z=1
+            [0, 1, 5], [0, 5, 4], // y=0
+            [2, 3, 7], [2, 7, 6], // y=1
+            [0, 4, 7], [0, 7, 3], // x=0
+            [1, 2, 6], [1, 6, 5], // x=1
+        ];
+        let mut cloud = ParticleCloud3D::new();
+        let n = cloud
+            .add_closed_triangle_mesh(&verts, &tris, 0.25, 2, 1000.0, [0.0, -10.0, 0.0], 7)
+            .unwrap();
+        // step = 0.25 / 2 = 0.125 -> 8 x 8 x 8 = 512 exact interior particles, total mass = 1000.0 kg
+        assert_eq!(n, 512);
+        assert!((cloud.total_mass() - 1000.0).abs() < 1e-9);
+        cloud.validate().unwrap();
     }
 }

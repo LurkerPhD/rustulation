@@ -31,3 +31,4 @@ __pycache__/
 docs/ignore
 demos/out/
 docs/*.delivery.json
+data/external_models/

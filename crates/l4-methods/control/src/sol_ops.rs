@@ -1421,7 +1421,22 @@ impl WorkflowOperator for AssembleLinearOperator {
             });
         let eff_det = deterministic || thread_budget <= 1;
 
-        let cset = match lc.constraint_set_id {
+        let expanded_case = crate::solver_runner::expand_case_ties_if_present(case)?;
+        let case = expanded_case.as_ref();
+        let effective_cid = lc.constraint_set_id.or_else(|| {
+            match &case.analysis {
+                fem_ir::AnalysisSequence::IndependentCases(lcs) => lcs
+                    .iter()
+                    .find(|c| c.id == lc.id)
+                    .and_then(|c| c.constraint_set_id),
+                fem_ir::AnalysisSequence::SequentialSteps(steps) => steps
+                    .iter()
+                    .find(|s| s.id == lc.id)
+                    .and_then(|s| s.constraint_set_id),
+            }
+        });
+
+        let cset = match effective_cid {
             Some(cid) => Some(
                 case.constraint_sets
                     .get(&cid)

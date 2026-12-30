@@ -11,8 +11,9 @@ use fem_ir::{
     IndependentLoadCase, Line2ElementAux, LinearConstraintRow, LoadSet, LocalFrame, MaterialId,
     MaterialSpec, MeshIR, ModelChangeKind, ModelChangeSpec, MortarContactPairSpec, NodalLoad,
     NodeId, PhysicalGroup, PreTensionSectionSpec, PropertyId, PropertySpec, SectionSpec,
-    SequentialStep, Solid3DFormulation, SolutionType, StepInheritance, SurfaceTraction,
-    ThermalLoadSet, TieConstraintSpec, TieMasterSurface,
+    SequentialStep, Solid3DFormulation, SolutionType, StepInheritance, SurfaceTraction, TableD1,
+    TableInterpMode, ThermalLoadSet, TieConstraintSpec, TieMasterSurface, Tload1, TstepSpec,
+    DareaLoad, DynamicLoadType,
 };
 
 use crate::abaqus::parser::{parse_abaqus_blocks, split_csv_fields, AbaqusBlock, AbaqusDataLine};
@@ -110,6 +111,10 @@ enum StepProcedure {
     },
     Buckle {
         nd: Option<usize>,
+    },
+    Dynamic {
+        dt: f64,
+        total_time: f64,
     },
 }
 
@@ -1875,6 +1880,49 @@ fn build_abaqus_case_ir(
                         .with_source(block.file.clone(), Some(block.line)),
                 );
             }
+            "*DYNAMIC" => {
+                let mut dt = 1.0e-3_f64;
+                let mut total_time = 1.0_f64;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first().filter(|s| !s.is_empty()) {
+                        dt = parse_f64(f0, dl, "*DYNAMIC")?;
+                    }
+                    if let Some(f1) = fields.get(1).filter(|s| !s.is_empty()) {
+                        total_time = parse_f64(f1, dl, "*DYNAMIC")?;
+                    } else {
+                        total_time = dt;
+                    }
+                }
+                if !dt.is_finite() || dt <= 0.0 || !total_time.is_finite() || total_time <= 0.0 {
+                    report.record(
+                        ReportItem::unsupported_physics(
+                            "*DYNAMIC",
+                            format!("Invalid *DYNAMIC time step (dt={dt}, total_time={total_time}, Fail-Closed)"),
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                } else {
+                    if let Some(step) = raw_steps.last_mut() {
+                        step.procedure = StepProcedure::Dynamic { dt, total_time };
+                    }
+                    metadata.insert("abaqus.dynamic.dt".to_string(), format!("{dt:.6e}"));
+                    metadata.insert(
+                        "abaqus.dynamic.total_time".to_string(),
+                        format!("{total_time:.6e}"),
+                    );
+                    report.record(
+                        ReportItem::approximate(
+                            "*DYNAMIC",
+                            Some(format!("dt={dt:.3e}, T={total_time:.3e}")),
+                            "Implicit dynamic step (*DYNAMIC) mapped to DirectTransient109 (linear) or quasi-static NonlinearStatic106 (when contact/NLGEOM active)",
+                            "Constant time increment dt with step loading; inertial term omitted when combined with nonlinear contact/NLGEOM",
+                            "Transient wave/inertia response may differ for nonlinear contact *DYNAMIC steps",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                }
+            }
             "*FREQUENCY" => {
                 let mut nd: Option<usize> = None;
                 let mut v1_hz: Option<f64> = None;
@@ -3460,16 +3508,84 @@ fn build_abaqus_case_ir(
     }
 
     // Determine effective SolutionType & AnalysisSequence for *FREQUENCY (SOL 103),
-    // *BUCKLE (SOL 105), *PLASTIC (SOL 106), or default *STATIC (SOL 101).
+    // *BUCKLE (SOL 105), *DYNAMIC (SOL 109 / nonlinear SOL 106), *PLASTIC (SOL 106), or default *STATIC (SOL 101).
     let mut sol_type = SolutionType::Static101;
     let mut coupled_mass = false;
-    let analysis = if let Some((idx, proc)) = step_procedures
-        .iter()
-        .enumerate()
-        .find(|(_, p)| matches!(p, StepProcedure::Frequency { .. } | StepProcedure::Buckle { .. }))
-    {
+    let mut tsteps: BTreeMap<u32, TstepSpec> = BTreeMap::new();
+    let mut table_d1s: BTreeMap<u32, TableD1> = BTreeMap::new();
+    let mut darea_loads: Vec<DareaLoad> = Vec::new();
+    let mut tload1s: Vec<Tload1> = Vec::new();
+    let analysis = if let Some((idx, proc)) = step_procedures.iter().enumerate().find(|(_, p)| {
+        matches!(
+            p,
+            StepProcedure::Frequency { .. }
+                | StepProcedure::Buckle { .. }
+                | StepProcedure::Dynamic { .. }
+        )
+    }) {
         let st = &seq_steps[idx];
         match *proc {
+            StepProcedure::Dynamic { dt, total_time } => {
+                if effective_nlgeom || has_plastic_material || !raw_contact_pairs.is_empty() {
+                    sol_type = SolutionType::NonlinearStatic106;
+                    AnalysisSequence::SequentialSteps(seq_steps)
+                } else {
+                    sol_type = SolutionType::DirectTransient109;
+                    coupled_mass = true;
+                    let n_steps = ((total_time / dt).round() as usize).max(1);
+                    tsteps.insert(
+                        1,
+                        TstepSpec {
+                            sid: 1,
+                            segments: vec![(n_steps, dt, 1)],
+                        },
+                    );
+                    table_d1s.insert(
+                        1,
+                        TableD1 {
+                            id: 1,
+                            x_axis: TableInterpMode::Linear,
+                            y_axis: TableInterpMode::Linear,
+                            points: vec![(0.0, 1.0), (total_time.max(dt) * 2.0, 1.0)],
+                        },
+                    );
+                    if let Some(lid) = st.load_set_id {
+                        if let Some(ls) = load_sets.get(&lid) {
+                            for nl in &ls.nodal_loads {
+                                darea_loads.push(DareaLoad {
+                                    sid: 1,
+                                    node_id: nl.node,
+                                    dof: nl.dof,
+                                    scale: nl.value,
+                                });
+                            }
+                        }
+                    }
+                    tload1s.push(Tload1 {
+                        sid: 1,
+                        excite_id: 1,
+                        delay: 0.0,
+                        load_type: DynamicLoadType::Load,
+                        tid: 1,
+                    });
+                    AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
+                        id: 1,
+                        name: st.name.clone(),
+                        load_set_id: None,
+                        constraint_set_id: st.constraint_set_id,
+                        temp_load_set_id: None,
+                        temp_init_set_id: None,
+                        method_id: None,
+                        statsub_id: None,
+                        frequency_set_id: None,
+                        dload_set_id: Some(1),
+                        sdamping_set_id: None,
+                        loadset_id: None,
+                        tstep_set_id: Some(1),
+                        nlparm_set_id: None,
+                    }])
+                }
+            }
             StepProcedure::Frequency { nd, v1_hz, v2_hz } => {
                 sol_type = SolutionType::NormalModes103;
                 coupled_mass = true;
@@ -3991,8 +4107,8 @@ fn build_abaqus_case_ir(
         eigen_methods,
         coupled_mass,
         frequency_tables: BTreeMap::new(),
-        table_d1s: BTreeMap::new(),
-        darea_loads: Vec::new(),
+        table_d1s,
+        darea_loads,
         rload1s: Vec::new(),
         rload2s: Vec::new(),
         dload_combos: BTreeMap::new(),
@@ -4001,8 +4117,8 @@ fn build_abaqus_case_ir(
         param_g: 0.0,
         param_w3: 0.0,
         param_w4: 0.0,
-        tsteps: BTreeMap::new(),
-        tload1s: Vec::new(),
+        tsteps,
+        tload1s,
         tload2s: Vec::new(),
         nlparms: BTreeMap::new(),
         nlgeom: effective_nlgeom,

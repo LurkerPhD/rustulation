@@ -645,7 +645,7 @@ pub(crate) fn constraint_structure_signature(
 
 /// Automatically expands any `*TIE` (`TieConstraintSpec`) entries on `case` via
 /// [`TieConstraintBuilder`] into `InternalMpc` rows attached to every subcase's `ConstraintSet`.
-fn expand_case_ties_if_present(case: &CaseIR) -> KernelResult<Cow<'_, CaseIR>> {
+pub(crate) fn expand_case_ties_if_present(case: &CaseIR) -> KernelResult<Cow<'_, CaseIR>> {
     let tie_specs = case.tie_specs();
     if tie_specs.is_empty() {
         return Ok(Cow::Borrowed(case));

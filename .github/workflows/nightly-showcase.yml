@@ -1,0 +1,43 @@
+name: Nightly Large-Scale Industrial Showcase
+
+on:
+  schedule:
+    # Run once daily at 18:00 UTC (02:00 CST) — keeps per-commit CI fast while verifying
+    # all 7 large-scale open-source industrial showcase models end-to-end every 24 hours.
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  industrial-showcase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch permissive-licensed external industrial models (SHA-256 verified)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch_external_models.py
+
+      - name: Run all 7 large-scale industrial showcase models (release)
+        run: |
+          mkdir -p /tmp/gallery_data
+          cargo run --release --locked -p benchmarks --example ex27_open_source_industrial_showcase -- \
+            --json /tmp/gallery_data/ex27_open_source_industrial_showcase.json
+
+      - name: Upload nightly showcase solver metrics & JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-industrial-showcase-json
+          path: /tmp/gallery_data/ex27_open_source_industrial_showcase.json
+          retention-days: 7

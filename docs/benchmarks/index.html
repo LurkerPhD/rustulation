@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>仿真锈 (Rustulation) — 23 项全功能黄金基准可视化画廊</title>
+  <title>仿真锈 (Rustulation) — 大型工程展示与 26 项正确性验证画廊</title>
   <style>
     :root {
       --bg:#f6f8fb; --surface:#ffffff; --subtle:#f1f5f9; --border:#d8e1ec;
@@ -49,8 +49,8 @@
   <div class="wrap">
     <header>
       <div>
-        <h1>仿真锈 (Rustulation) — 23 项全功能黄金基准可视化画廊</h1>
-        <p class="sub">全部 23 张三联图（模型 ｜ 计算结果 ｜ 对标结果）均由真实 Rust / Python 求解器现场运行导出，零人工造数 · 18 个物理分层 Crate · 全量 Rust + Python 回归全绿</p>
+        <h1>仿真锈 (Rustulation) — 大型工程优先展示 &amp; 26 项正确性验证画廊</h1>
+        <p class="sub">顶部优先展示 7 项 100% 宽松许可大型开源真实工程模型（功能与规模展示，非率定），下方为 26 项解析解与行业标准正确性验证 · 全部由真实求解器现场导出</p>
       </div>
       <div class="nav-links">
         <a class="btn" href="../viz/index.html">2D/3D WebGL 可视化器</a>
@@ -60,8 +60,9 @@
       </div>
     </header>
     <div class="filters">
-      <button class="btn active" onclick="filterCat('all', this)">全部 (25)</button>
-      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (3)</button>
+      <button class="btn active" onclick="filterCat('all', this)">全部 (27)</button>
+      <button class="btn" onclick="filterCat('industrial', this)">🏭 大型工程展示 (优先)</button>
+      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (4)</button>
       <button class="btn" onclick="filterCat('3d-trans', this)">3D & 瞬态 (4)</button>
       <button class="btn" onclick="filterCat('fem-statics', this)">FEM 静力/壳/梁/约束 (5)</button>
       <button class="btn" onclick="filterCat('fem-dyn', this)">FEM 动力/非线性/热/插件 (6)</button>
@@ -72,6 +73,29 @@
       <button class="btn" onclick="filterCat('hpc', this)">GPU / MPI / 多物理 (2)</button>
     </div>
     
+      <article class="card" data-cat="industrial">
+        <div class="card-head">
+          <div>
+            <span class="tag">🏭 大型工程展示 · 优先推荐</span>
+            <span class="badge">142,428 DOFs · 100% 宽松许可 · 每日 CI 复跑</span>
+            <h2>EX27 · 大规模开源真实工业模型全链路求解展示（7 大模型）</h2>
+            <p class="feat">NASA uCRM-9 (14.2万 DOF) · NASA N2A 复材客机 (63 PCOMP) · NASA iSat 卫星 (73 CORD2R) · MIT/GE 航发支架 3D MLS-MPM · 3.8万 DOF 工业支架 · 真实 CAD Tet4 XFEM</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=ind_01_nasa_ucrm9_wingbox">进入 3D WebGL 展厅 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/27_open_source_industrial_showcase.png" alt="大规模开源真实工业模型全链路求解展示" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 真实开源模型（100% 宽松许可）</h4><p>全部来自 Apache-2.0（NASA uCRM-9）、BSD-3-Clause（NASA N2A BWB、NASA iSat、W1000BOstat、拼接机翼、contact.bdf）与 MIT（MIT/GE SimJEB 航发支架）。</p></div>
+          <div class="tri-box"><h4>② 仿真锈实测表现</h4><p>14.2 万自由度 uCRM-9 静力 1.69s（残差 1.2e-16）、模态 14.84s；5.4 万自由度 BWB 复材客机模态 2.33s；31,236 面 GE 支架 3D MPM 撞击 2.09s；真实 CAD Tet4 XFEM 0.03s。</p></div>
+          <div class="tri-box"><h4>③ 定位与复现方式</h4><p>作为<strong>大规模功能展示（非率定）</strong>，由每日定时 GitHub Actions（nightly-showcase.yml）自动拉取复跑；下方 EX01–EX26 承担数学正确性验证职责。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex27_open_source_industrial_showcase.rs</code></span>
+          <code>python3 scripts/fetch_external_models.py &amp;&amp; cargo run --release -p benchmarks --example ex27_open_source_industrial_showcase</code>
+        </div>
+      </article>
       <article class="card" data-cat="fem-statics">
         <div class="card-head">
           <div>
@@ -93,6 +117,29 @@
         <div class="cmd-bar">
           <span>Example: <code>crates/benchmarks/examples/ex01_fem_lame_kirsch.rs</code></span>
           <code>cargo run --release -p benchmarks --example ex01_fem_lame_kirsch</code>
+        </div>
+      </article>
+      <article class="card" data-cat="industrial">
+        <div class="card-head">
+          <div>
+            <span class="tag">🏭 大型工程展示 · 优先推荐</span>
+            <span class="badge">142,428 DOFs · 100% 宽松许可 · 每日 CI 复跑</span>
+            <h2>EX27 · 大规模开源真实工业模型全链路求解展示（7 大模型）</h2>
+            <p class="feat">NASA uCRM-9 (14.2万 DOF) · NASA N2A 复材客机 (63 PCOMP) · NASA iSat 卫星 (73 CORD2R) · MIT/GE 航发支架 3D MLS-MPM · 3.8万 DOF 工业支架 · 真实 CAD Tet4 XFEM</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=ind_01_nasa_ucrm9_wingbox">进入 3D WebGL 展厅 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/27_open_source_industrial_showcase.png" alt="大规模开源真实工业模型全链路求解展示" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 真实开源模型（100% 宽松许可）</h4><p>全部来自 Apache-2.0（NASA uCRM-9）、BSD-3-Clause（NASA N2A BWB、NASA iSat、W1000BOstat、拼接机翼、contact.bdf）与 MIT（MIT/GE SimJEB 航发支架）。</p></div>
+          <div class="tri-box"><h4>② 仿真锈实测表现</h4><p>14.2 万自由度 uCRM-9 静力 1.69s（残差 1.2e-16）、模态 14.84s；5.4 万自由度 BWB 复材客机模态 2.33s；31,236 面 GE 支架 3D MPM 撞击 2.09s；真实 CAD Tet4 XFEM 0.03s。</p></div>
+          <div class="tri-box"><h4>③ 定位与复现方式</h4><p>作为<strong>大规模功能展示（非率定）</strong>，由每日定时 GitHub Actions（nightly-showcase.yml）自动拉取复跑；下方 EX01–EX26 承担数学正确性验证职责。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex27_open_source_industrial_showcase.rs</code></span>
+          <code>python3 scripts/fetch_external_models.py &amp;&amp; cargo run --release -p benchmarks --example ex27_open_source_industrial_showcase</code>
         </div>
       </article>
       <article class="card" data-cat="fem-statics">
@@ -118,6 +165,29 @@
           <code>cargo run --release -p benchmarks --example ex02_fem_curved_shells</code>
         </div>
       </article>
+      <article class="card" data-cat="industrial">
+        <div class="card-head">
+          <div>
+            <span class="tag">🏭 大型工程展示 · 优先推荐</span>
+            <span class="badge">142,428 DOFs · 100% 宽松许可 · 每日 CI 复跑</span>
+            <h2>EX27 · 大规模开源真实工业模型全链路求解展示（7 大模型）</h2>
+            <p class="feat">NASA uCRM-9 (14.2万 DOF) · NASA N2A 复材客机 (63 PCOMP) · NASA iSat 卫星 (73 CORD2R) · MIT/GE 航发支架 3D MLS-MPM · 3.8万 DOF 工业支架 · 真实 CAD Tet4 XFEM</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=ind_01_nasa_ucrm9_wingbox">进入 3D WebGL 展厅 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/27_open_source_industrial_showcase.png" alt="大规模开源真实工业模型全链路求解展示" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 真实开源模型（100% 宽松许可）</h4><p>全部来自 Apache-2.0（NASA uCRM-9）、BSD-3-Clause（NASA N2A BWB、NASA iSat、W1000BOstat、拼接机翼、contact.bdf）与 MIT（MIT/GE SimJEB 航发支架）。</p></div>
+          <div class="tri-box"><h4>② 仿真锈实测表现</h4><p>14.2 万自由度 uCRM-9 静力 1.69s（残差 1.2e-16）、模态 14.84s；5.4 万自由度 BWB 复材客机模态 2.33s；31,236 面 GE 支架 3D MPM 撞击 2.09s；真实 CAD Tet4 XFEM 0.03s。</p></div>
+          <div class="tri-box"><h4>③ 定位与复现方式</h4><p>作为<strong>大规模功能展示（非率定）</strong>，由每日定时 GitHub Actions（nightly-showcase.yml）自动拉取复跑；下方 EX01–EX26 承担数学正确性验证职责。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex27_open_source_industrial_showcase.rs</code></span>
+          <code>python3 scripts/fetch_external_models.py &amp;&amp; cargo run --release -p benchmarks --example ex27_open_source_industrial_showcase</code>
+        </div>
+      </article>
       <article class="card" data-cat="fem-statics">
         <div class="card-head">
           <div>
@@ -141,6 +211,29 @@
           <code>cargo run --release -p benchmarks --example ex03_fem_offset_beam</code>
         </div>
       </article>
+      <article class="card" data-cat="industrial">
+        <div class="card-head">
+          <div>
+            <span class="tag">🏭 大型工程展示 · 优先推荐</span>
+            <span class="badge">142,428 DOFs · 100% 宽松许可 · 每日 CI 复跑</span>
+            <h2>EX27 · 大规模开源真实工业模型全链路求解展示（7 大模型）</h2>
+            <p class="feat">NASA uCRM-9 (14.2万 DOF) · NASA N2A 复材客机 (63 PCOMP) · NASA iSat 卫星 (73 CORD2R) · MIT/GE 航发支架 3D MLS-MPM · 3.8万 DOF 工业支架 · 真实 CAD Tet4 XFEM</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=ind_01_nasa_ucrm9_wingbox">进入 3D WebGL 展厅 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/27_open_source_industrial_showcase.png" alt="大规模开源真实工业模型全链路求解展示" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 真实开源模型（100% 宽松许可）</h4><p>全部来自 Apache-2.0（NASA uCRM-9）、BSD-3-Clause（NASA N2A BWB、NASA iSat、W1000BOstat、拼接机翼、contact.bdf）与 MIT（MIT/GE SimJEB 航发支架）。</p></div>
+          <div class="tri-box"><h4>② 仿真锈实测表现</h4><p>14.2 万自由度 uCRM-9 静力 1.69s（残差 1.2e-16）、模态 14.84s；5.4 万自由度 BWB 复材客机模态 2.33s；31,236 面 GE 支架 3D MPM 撞击 2.09s；真实 CAD Tet4 XFEM 0.03s。</p></div>
+          <div class="tri-box"><h4>③ 定位与复现方式</h4><p>作为<strong>大规模功能展示（非率定）</strong>，由每日定时 GitHub Actions（nightly-showcase.yml）自动拉取复跑；下方 EX01–EX26 承担数学正确性验证职责。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex27_open_source_industrial_showcase.rs</code></span>
+          <code>python3 scripts/fetch_external_models.py &amp;&amp; cargo run --release -p benchmarks --example ex27_open_source_industrial_showcase</code>
+        </div>
+      </article>
       <article class="card" data-cat="fem-statics">
         <div class="card-head">
           <div>
@@ -162,6 +255,29 @@
         <div class="cmd-bar">
           <span>Example: <code>crates/benchmarks/examples/ex04_fem_inertia_relief.rs</code></span>
           <code>cargo run --release -p benchmarks --example ex04_fem_inertia_relief</code>
+        </div>
+      </article>
+      <article class="card" data-cat="industrial">
+        <div class="card-head">
+          <div>
+            <span class="tag">🏭 大型工程展示 · 优先推荐</span>
+            <span class="badge">142,428 DOFs · 100% 宽松许可 · 每日 CI 复跑</span>
+            <h2>EX27 · 大规模开源真实工业模型全链路求解展示（7 大模型）</h2>
+            <p class="feat">NASA uCRM-9 (14.2万 DOF) · NASA N2A 复材客机 (63 PCOMP) · NASA iSat 卫星 (73 CORD2R) · MIT/GE 航发支架 3D MLS-MPM · 3.8万 DOF 工业支架 · 真实 CAD Tet4 XFEM</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=ind_01_nasa_ucrm9_wingbox">进入 3D WebGL 展厅 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/27_open_source_industrial_showcase.png" alt="大规模开源真实工业模型全链路求解展示" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 真实开源模型（100% 宽松许可）</h4><p>全部来自 Apache-2.0（NASA uCRM-9）、BSD-3-Clause（NASA N2A BWB、NASA iSat、W1000BOstat、拼接机翼、contact.bdf）与 MIT（MIT/GE SimJEB 航发支架）。</p></div>
+          <div class="tri-box"><h4>② 仿真锈实测表现</h4><p>14.2 万自由度 uCRM-9 静力 1.69s（残差 1.2e-16）、模态 14.84s；5.4 万自由度 BWB 复材客机模态 2.33s；31,236 面 GE 支架 3D MPM 撞击 2.09s；真实 CAD Tet4 XFEM 0.03s。</p></div>
+          <div class="tri-box"><h4>③ 定位与复现方式</h4><p>作为<strong>大规模功能展示（非率定）</strong>，由每日定时 GitHub Actions（nightly-showcase.yml）自动拉取复跑；下方 EX01–EX26 承担数学正确性验证职责。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex27_open_source_industrial_showcase.rs</code></span>
+          <code>python3 scripts/fetch_external_models.py &amp;&amp; cargo run --release -p benchmarks --example ex27_open_source_industrial_showcase</code>
         </div>
       </article>
       <article class="card" data-cat="fem-statics">

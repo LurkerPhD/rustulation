@@ -14,14 +14,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-23%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-26%20Verified%20Examples-0969da.svg" alt="26 Benchmarks"></a>
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-30%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
+  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Showcase%20%2B%20Verification-7%20Industrial%20%2B%2026%20Analytical-0969da.svg" alt="7 大型工程 + 26 项正确性验证"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>在线 2D/3D WebGL 可视化</strong></a> ·
-  <a href="docs/benchmarks/README.md"><strong>26 项黄金基准画廊</strong></a> ·
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>在线 2D/3D WebGL 展厅（30 场景）</strong></a> ·
+  <a href="#大规模开源真实工业模型优先展示功能展示--非率定"><strong>大型工程模型展示</strong></a> ·
+  <a href="#正确性验证与解析解标准案例ex01ex26"><strong>正确性验证基准</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>插件与微算子索引表</strong></a> ·
   <a href="https://lurkerphd.github.io/rustulation/architecture-diagram.html"><strong>5 层架构蓝图</strong></a> ·
   <a href="#快速开始"><strong>快速开始</strong></a> ·
@@ -36,11 +37,26 @@
 
 ---
 
-## 在线交互式 2D/3D WebGL 演示（GitHub Pages · 零后端纯静态）
+## 大规模开源真实工业模型优先展示（功能展示 · 非率定）
 
-浏览器直接打开全部 **23 个真实求解器产出的 2D / 3D / 瞬态动画场景**，支持三维旋转缩放、XYZ 任意剖切、变形倍率滑块、透视实体 X-Ray 内部裂纹面、帧播放联动曲线，以及一键下载标准 **ParaView `.vtu` / `.vtp`** 文件：
+> **定位说明**：以下全部为真实公开、**100% 宽松开源协议**（Apache-2.0 / BSD-3-Clause / MIT，零 GPL / 非商用污染）的航空航天与工业工程模型，由仿真锈原生 Rust 求解器端到端算通，**专门作为大规模工程能力展示（不作商业黄金率定）**。上游原始网格不在主仓冗余存储，按需通过 [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) 拉取并由 [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml) 每日定时 CI/CD 自动复跑；解析解与小型标准对标见下文 [正确性验证与解析解标准案例](#正确性验证与解析解标准案例ex01ex26)。
 
-👉 **进入全部 23 个交互场景：** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *（本地文件：[`docs/viz/index.html`](docs/viz/index.html)）*
+![仿真锈大规模开源真实工业模型全链路求解展示](docs/benchmarks/figures/27_open_source_industrial_showcase.png)
+
+👉 **进入在线 3D WebGL 展厅（共 30 场景 · 7 项大型工程置顶）：** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *（本地文件：[`docs/viz/index.html`](docs/viz/index.html)）*
+
+| 序号 | 真实开源工程模型（上游协议） | 网格规模与工程特征 | 仿真锈原生实测求解 | 在线 3D 交互 |
+| :--- | :--- | :--- | :--- | :--- |
+| **01** | **NASA uCRM-9 客机机翼盒段**（`smdogroup/tacs`，**Apache-2.0**） | **23,738 节点 · 25,055 `CQUADR` · 142,428 DOFs**（242 组蒙皮/翼梁/翼肋） | `SOL 101` **1.69 s**（残差 `1.2e-16`）· `SOL 103` **14.84 s**（`f1 = 1.68 Hz`） | [**3D 实时交互**](https://lurkerphd.github.io/rustulation/viz/?case=ind_01_nasa_ucrm9_wingbox) |
+| **02** | **NASA N2A 翼身融合客机（BWB）**（`pyNastran`，**BSD-3-Clause**） | **10,135 节点 · 9,424 单元 · 53,696 DOFs**（63 组 `PCOMP` 复材铺层、153 `RBE2`、`CBAR`） | `SOL 103` **2.33 s**（`f = 2.62, 5.18, 11.65, 15.77 Hz`） | [**3D 模态动画**](https://lurkerphd.github.io/rustulation/viz/?case=ind_02_nasa_bwb_aircraft) |
+| **03** | **NASA iSat 展开态航天器卫星**（`pyNastran`，**BSD-3-Clause**） | **5,367 节点 · 5,427 单元 · 32,202 DOFs**（73 组 `CORD2R`、790 `CBAR`、96 `CBUSH`、`CHEXA`） | 无约束自由 `SOL 103` **4.04 s**（6 阶 0Hz 刚体 + `0.92, 1.59, 2.46 Hz`） | [**在轨模态 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_03_nasa_isat_spacecraft) |
+| **04** | **MIT/GE SimJEB 航空发动机支架**（`simjeb`，**MIT**） | **31,236 三角面真实 CAD `.obj`** → **9,104 Ti-6Al-4V J2 粒子**（`260 m/s` 撞击） | 3D MLS-MPM **2.09 s**（487 步，峰值塑性应变 `κ = 1.23`） | [**3D 撞击动画**](https://lurkerphd.github.io/rustulation/viz/?case=ind_04_simjeb_bracket_mpm) |
+| **05** | **工业氧气瓶支撑结构 `W1000BOstat`**（`pyNastran`，**BSD-3-Clause**） | **6,375 节点 · 38,167 DOFs**（5,740 壳、508 `CELAS2`、`RBE2`/`RBE3`、三向 `GRAV`） | `SOL 101`（3 工况复用分解）**0.68 s**（残差 `1.9e-18`） | [**3D 实时交互**](https://lurkerphd.github.io/rustulation/viz/?case=ind_05_industrial_support) |
+| **06** | **3D 紧固件拼接机翼盒段**（`pyNastran`，**BSD-3-Clause**） | **2,675 节点 · 16,050 DOFs**（2,464 `CQUAD4`、193 `CBUSH`、1,632 `PLOAD4`、`CORD2C/S`） | `SOL 101` **0.14 s**（残差 `1.5e-17`） | [**3D 实时交互**](https://lurkerphd.github.io/rustulation/viz/?case=ind_06_stitched_wingbox) |
+| **07** | **真实 CAD 非结构 `Tet4` 三维 XFEM 与固连接触**（`contact.bdf`，**BSD-3-Clause**） | **1,137 真实 CAD `Tet4` + 414 `CQUAD4`**（`BCTABLE IGLUE=1 → *TIE` + 3D XFEM 断裂） | 固连 `SOL 101` **0.03 s**（残差 `1.0e-18`）· 3D XFEM **0.03 s** | [**透视裂纹 3D**](https://lurkerphd.github.io/rustulation/viz/?case=ind_07_cad_tet4_xfem) |
+
+<details>
+<summary><strong>展开其余 23 项解析解与多方法正确性验证 WebGL 交互场景</strong></summary>
 
 | 领域分类 | 在线可交互 WebGL 场景直达 |
 | :--- | :--- |
@@ -49,6 +65,8 @@
 | **3D FEM 与非线性结构** | [**3D 悬臂梁瞬态振动 (`SOL 109`, 41帧)**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [**3D Scordelis-Lo 曲壳屋顶**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [**Crisfield Riks 弧长翻转失稳**](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) |
 | **3D FVM / FDM / MPM** | [**3D 顶盖驱动立方腔流 + 矢量场**](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [**3D 瞬态热扩散 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [**3D MLS-MPM 圆柱沙柱坍塌 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [**3D Taylor 撞击杆 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) |
 | **L2 纯数学拓扑优化** | [**2D MBB 梁 SIMP 拓扑优化 (Svanberg MMA)**](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology) |
+
+</details>
 
 ---
 
@@ -207,9 +225,9 @@ cargo run --release -p mcp --bin rustulation-mcp
 
 ---
 
-## 全量 26 项独立 Example 与黄金基准对标总表（`EX01`–`EX26`）
+## 正确性验证与解析解标准案例（`EX01`–`EX26`）
 
-全部 26 个算例均可直接复现（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/ex18_python_multimethod_geo_mcp.py`）：
+上述[大规模开源工业模型](#大规模开源真实工业模型优先展示功能展示--非率定)负责展示工程规模与端到端能力，下面 26 项小型与解析解标准案例则作为仿真锈的**数学正确性验证套件**（对标弹性/断裂闭式解析解、NAFEMS、OpenFOAM、Clawpack、Anura3D）：
 
 | 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 三联图 & 在线交互 |
 | :--- | :--- | :--- | :--- | :--- | :--- |

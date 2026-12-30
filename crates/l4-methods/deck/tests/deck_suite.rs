@@ -2368,4 +2368,79 @@ ENDDATA
     assert_eq!(case_path.mesh.num_elements(), 1);
 }
 
+#[test]
+fn nastran_bctable_glued_tie_and_abaqus_dynamic() {
+    // 1. MSC NASTRAN BCONTACT + BSURF + BCBODY + BCTABLE(IGLUE=1) maps to TieConstraintSpec
+    let bdf = "\
+SOL 101
+CEND
+BCONTACT = 5
+SPC = 1
+LOAD = 1
+BEGIN BULK
+MAT1, 1, 2.1+5, , 0.3
+PSOLID, 1, 1
+PSHELL, 2, 1, 0.5, 1, , 1
+GRID, 1, 0, 0., 0., 0.
+GRID, 2, 0, 1., 0., 0.
+GRID, 3, 0, 0., 1., 0.
+GRID, 4, 0, 0., 0., 1.
+GRID, 5, 0, 1.05, 0., 0.
+GRID, 6, 0, 2.05, 0., 0.
+GRID, 7, 0, 2.05, 1., 0.
+GRID, 8, 0, 1.05, 1., 0.
+CTETRA, 10, 1, 1, 2, 3, 4
+CQUAD4, 20, 2, 5, 6, 7, 8
+SPC1, 1, 123, 1, 3, 4
+FORCE, 1, 6, 0, 10.0, 0.0, 1.0, 0.0
+BSURF, 1, 10
+BSURF, 3, 20
+BCBODY, 2, 3D, DEFORM, 1, 0, 0.0
+BCBODY, 4, 3D, DEFORM, 3, 0, 0.0
+BCTABLE        5                       1
+        SLAVE          2     0.5                               1
+        MASTERS        4
+ENDDATA
+";
+    let (case, rep) = NastranImporter
+        .import_str(bdf, &ImportOptions::default())
+        .expect("BCONTACT/BCTABLE glued contact must import cleanly");
+    assert!(rep.can_solve());
+    assert_eq!(case.tie_specs().len(), 1);
+    assert_eq!(case.tie_specs()[0].position_tolerance, Some(0.5));
+
+    // 2. Abaqus *DYNAMIC step maps to DirectTransient109 (linear) with TstepSpec
+    let inp = "\
+*NODE
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 1.0, 1.0, 0.0
+4, 0.0, 1.0, 0.0
+*ELEMENT, TYPE=CPS4, ELSET=EALL
+1, 1, 2, 3, 4
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210e9, 0.3
+*DENSITY
+7800.0
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+0.01
+*STEP
+*DYNAMIC
+1e-3, 5e-3
+*BOUNDARY
+1, 1, 2
+4, 1, 2
+*CLOAD
+2, 1, 100.0
+*END STEP
+";
+    let (acase, arep) = AbaqusImporter
+        .import_str(inp, &ImportOptions::default())
+        .expect("Abaqus *DYNAMIC must import cleanly");
+    assert!(arep.can_solve());
+    assert_eq!(acase.sol_type, fem_ir::SolutionType::DirectTransient109);
+    assert_eq!(acase.tsteps.get(&1).map(|t| t.total_steps()), Some(5));
+}
+
 
