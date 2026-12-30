@@ -156,6 +156,7 @@ def build_scenes() -> list[dict[str, Any]]:
     d22 = load("ex22_mpm_3d_spheres_collapse")
     d23 = load("ex23_xfem_fracture_propagation")
     d24 = load("ex24_xfem_3d_crack_propagation")
+    d25 = load("ex25_xfem_wing_crack_contact")
 
     scenes: list[dict[str, Any]] = []
 
@@ -1292,6 +1293,165 @@ def build_scenes() -> list[dict[str, Any]]:
         ],
     })
 
+    # ---- 19. 2D XFEM Compressive Frictional-Contact S-Shaped Wing Crack (8 frames) ----
+    w2 = d25["plot_data"]["wing_crack_2d"]
+    sw25 = d25["plot_data"]["friction_sweep"]
+    w2_all_vm = [v / 1e6 for fr in w2["frames"] for v in fr["solid"]["von_mises"]]
+    w2_vm_cap = r4(float(np.percentile(w2_all_vm, 98.0)))
+    w2_all_u = [
+        math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6
+        for fr in w2["frames"]
+        for u in fr["solid"]["displacements"]
+    ]
+    w2_umax = r4(max(w2_all_u)) if w2_all_u else 1.0
+    w2_topo = []
+    for fr in w2["frames"]:
+        sol = fr["solid"]
+        vm_f = [r4(v / 1e6) for v in sol["von_mises"]]
+        um_f = [r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6) for u in sol["displacements"]]
+        w2_topo.append({
+            "vertices": sol["vertices"],
+            "triangles": sol["triangles"],
+            "edges": sol["edges"],
+            "aux_edges": sol.get("aux_edges", []),
+            "displacements": [[float(f"{c:.6e}") for c in u] for u in sol["displacements"]],
+            "scalars": [vm_f, um_f],
+        })
+    w2_last = w2_topo[-1]
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_2d_wing_crack_contact.vtu",
+        w2_last["vertices"],
+        w2_last["triangles"],
+        point_scalars={"von_mises_MPa": w2_last["scalars"][0], "u_mag_um": w2_last["scalars"][1]},
+        point_vectors={"disp_m": w2_last["displacements"]},
+    )
+    w2_hist = w2["history"]
+    w2_steps = [float(h["step"]) for h in w2_hist]
+    w2_cod_um = [r4(h["max_wing_opening"] * 1e6) for h in w2_hist]
+    scenes.append({
+        "id": "xfem_2d_wing_crack_contact",
+        "title": "Ex25A · 2D 压剪摩擦接触 XFEM：单轴受压 S 形翼裂纹 (Wing Crack · μ=0.3 · 8帧)",
+        "category": "XFEM",
+        "dimension": 2,
+        "is_transient": True,
+        "summary": {
+            "model": "2D 固定 36×72 Quad4 岩板 (2.0×4.0)，中心预置 45° 斜裂纹，上下施加单轴压缩 σ_c=1.0 MPa。裂纹面施加 Signorini 防穿透接触 + Coulomb 摩擦 (μ=0.3，Simo-Laursen 增广拉格朗日)。",
+            "computed": f"主斜裂纹全程紧密闭合滑移无穿透 (最大穿透仅 {w2['max_penetration']:.2e} m)，两端尖端萌生拉张翼裂纹并向竖直主压应力轴弯折，翼部张开位移增至 {w2['final_wing_opening']*1e6:.2f} μm。",
+            "reference": f"45° 压剪摩擦扫描 μ=0..1.2 对标解析公式 K_II=max(0,|τ|-μ|σ_n|)√(πa)：μ=0.3 误差仅 {sw25[2]['rel_err_pct']:.2f}%，K_I≈0，μ=1.2 完全摩擦自锁。",
+            "badge": f"2D 压裂接触 · μ=0.3 误差 {sw25[2]['rel_err_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact",
+            "vtu_file": "xfem_2d_wing_crack_contact.vtu",
+        },
+        "mesh": {
+            "vertices": w2_last["vertices"],
+            "triangles": w2_last["triangles"],
+            "edges": w2_last["edges"],
+            "aux_edges": w2_last["aux_edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": w2_vm_cap, "frames": [w2_last["scalars"][0]]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": w2_umax, "frames": [w2_last["scalars"][1]]},
+            ],
+            "disp_frames": [w2_last["displacements"]],
+            "topology_frames": w2_topo,
+            "is_modal": False,
+            "frame_times": w2_steps,
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "压剪库仑摩擦扫描 K_II(μ): XFEM vs 解析解 (μ=1.2 完全自锁)",
+                "x_label": "摩擦系数 μ",
+                "y_label": "SIF (MPa√m)",
+                "y_log": False,
+                "series": [
+                    {"name": "解析 K_II=(|τ|-μ|σ_n|)√(πa)", "x": [r["mu"] for r in sw25], "y": [r["kii_exact_mpa"] for r in sw25], "style": "line", "color": "#334155"},
+                    {"name": "XFEM 接触计算 K_II", "x": [r["mu"] for r in sw25], "y": [r["kii_computed_mpa"] for r in sw25], "style": "dots", "color": "#dc2626"},
+                    {"name": "闭合裂纹 K_I (≈0)", "x": [r["mu"] for r in sw25], "y": [r["ki_mpa"] for r in sw25], "style": "dashed", "color": "#059669"},
+                ],
+                "frame_cursor_x": [],
+            },
+            {
+                "title": "翼裂纹拉张张开位移 COD 演化 (主裂纹闭合滑移 + 翼部张开)",
+                "x_label": "扩展步 Step",
+                "y_label": "最大翼部张开 COD (μm)",
+                "y_log": False,
+                "series": [
+                    {"name": "最大翼部张开位移", "x": w2_steps, "y": w2_cod_um, "style": "line", "color": "#1d4ed8"},
+                ],
+                "frame_cursor_x": w2_steps,
+            },
+        ],
+    })
+
+    # ---- 20. 3D XFEM Compressive Frictional-Contact Wing Crack (6 frames + X-Ray overlay) ----
+    w3 = d25["plot_data"]["wing_crack_3d"]
+    w3_topo, w3_ov, w3_vm_cap, w3_umax = build_3d_prop_frames(w3["frames"])
+    w3_last = w3_topo[-1]
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_3d_wing_crack_contact.vtu",
+        w3_last["vertices"],
+        w3_last["triangles"],
+        point_scalars={"von_mises_MPa": w3_last["scalars"][0], "u_mag_um": w3_last["scalars"][1]},
+        point_vectors={"disp_m": w3_last["displacements"]},
+    )
+    w3_hist = w3["history"]
+    w3_steps = [float(h["step"]) for h in w3_hist]
+    w3_cod_um = [r4(h["max_wing_opening"] * 1e6) for h in w3_hist]
+    w3_ki = [r4(h["ki_avg"] / 1e6) for h in w3_hist]
+    scenes.append({
+        "id": "xfem_3d_wing_crack_contact",
+        "title": "Ex25B · 3D 压剪摩擦接触 XFEM：单轴受压 3D 翼裂纹扩展 (μ=0.3 · 6帧透视)",
+        "category": "XFEM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": "3D 固定 10×20×3 Hex8 岩块 (1.2×2.4×0.4)，初始 45° 穿透斜裂纹受单轴竖向压缩 σ_c=1.0 MPa，裂纹面施加 3D 各向同性库仑摩擦接触 (μ=0.3) 与显式 3D 曲面推进。",
+            "computed": f"初始步纯 II 型起裂角 +{w3['init_kink_deg']:.2f}° (理论 70.53°)，全程防穿透最大误差仅 {w3['max_penetration']:.2e} m，3D 翼部张开位移达 {w3_cod_um[-1]:.2f} μm，裂纹面积增至 {w3['area_growth_ratio']:.2f}×。",
+            "reference": "精确再现受压斜裂纹「主裂纹摩擦滑移闭合 + 裂尖纯 II 型 70.5° 折转萌生拉张翼裂纹」的三维力学行为。",
+            "badge": f"3D 压裂翼裂纹 · 起裂 {w3['init_kink_deg']:.1f}°",
+            "example_cmd": "cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact",
+            "vtu_file": "xfem_3d_wing_crack_contact.vtu",
+        },
+        "mesh": {
+            "vertices": w3_last["vertices"],
+            "triangles": w3_last["triangles"],
+            "edges": w3_last["edges"],
+            "aux_edges": w3_last["aux_edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": w3_vm_cap, "frames": [w3_last["scalars"][0]]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": w3_umax, "frames": [w3_last["scalars"][1]]},
+            ],
+            "disp_frames": [w3_last["displacements"]],
+            "topology_frames": w3_topo,
+            "crack_overlay_frames": w3_ov,
+            "is_modal": False,
+            "frame_times": w3_steps,
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "3D 翼裂纹张开位移 COD (μm) 与张开型 K_I 演化",
+                "x_label": "扩展步 Step",
+                "y_label": "翼部张开 COD (μm)",
+                "y_log": False,
+                "series": [
+                    {"name": "3D 翼部最大张开 COD", "x": w3_steps, "y": w3_cod_um, "style": "line", "color": "#dc2626"},
+                ],
+                "frame_cursor_x": w3_steps,
+            },
+            {
+                "title": "3D 前缘均值 K_I 随翼裂纹张开由 0 转正",
+                "x_label": "扩展步 Step",
+                "y_label": "K_I (MPa√m)",
+                "y_log": False,
+                "series": [
+                    {"name": "前缘均值 K_I", "x": w3_steps, "y": w3_ki, "style": "line", "color": "#1d4ed8"},
+                ],
+                "frame_cursor_x": w3_steps,
+            },
+        ],
+    })
+
     # Write all scenes & manifest.json
     manifest_entries = []
     for sc in scenes:
@@ -1327,7 +1487,7 @@ def build_scenes() -> list[dict[str, Any]]:
 
     manifest = {
         "version": "1.0",
-        "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (18 实测场景)",
+        "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (20 实测场景)",
         "scenes": manifest_entries,
     }
     (VIZ_SCENES / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1729,6 +1889,97 @@ def plot_3d_static_charts() -> None:
     ins3.tick_params(labelsize=5.8)
 
     fig.savefig(FIG_DIR / "24_xfem_3d_crack_propagation.png", dpi=160)
+    plt.close(fig)
+
+    # ---- Ex25 Compressive Frictional-Contact XFEM & Wing Crack static 3-panel PNG ----
+    d25 = load("ex25_xfem_wing_crack_contact")["plot_data"]
+    sw25 = d25["friction_sweep"]
+    w2 = d25["wing_crack_2d"]
+    w3 = d25["wing_crack_3d"]
+
+    fig = plt.figure(figsize=(15.8, 4.9), dpi=160)
+    fig.subplots_adjust(left=0.045, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(
+        0.045,
+        0.935,
+        "Ex25 · 2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 单轴受压 S 形翼裂纹 (Wing Crack) 扩展",
+        fontsize=12.4,
+        fontweight="bold",
+    )
+    fig.text(
+        0.045,
+        0.885,
+        f"45° 压剪 μ=0.3 误差 {sw25[2]['rel_err_pct']:.2f}% (K_I≈0, μ=1.2 完全自锁) · 2D/3D 翼裂纹最大穿透 ≤{max(w2['max_penetration'], w3['max_penetration']):.1e}m · 3D 起裂角 {w3['init_kink_deg']:.2f}°",
+        fontsize=9.2,
+        color="#475569",
+    )
+
+    # Panel 1: 2D S-shaped Wing Crack deformed contour + trajectory
+    ax0 = fig.add_subplot(1, 3, 1)
+    fr2_last = w2["frames"][-1]["solid"]
+    v2 = np.array(fr2_last["vertices"])
+    u2 = np.array(fr2_last["displacements"])
+    vm2 = np.array(fr2_last["von_mises"]) / 1e6
+    tri2 = np.array(fr2_last["triangles"])
+    warp2 = 0.08 / max(float(np.linalg.norm(u2, axis=1).max()), 1e-12)
+    vm2_cap = float(np.percentile(vm2, 98.0))
+    tpc2 = ax0.tripcolor(
+        v2[:, 0] + u2[:, 0] * warp2,
+        v2[:, 1] + u2[:, 1] * warp2,
+        tri2,
+        np.minimum(vm2, vm2_cap),
+        shading="gouraud",
+        cmap="turbo",
+    )
+    pts2 = np.array(w2["final_crack_polyline"])
+    ax0.plot(pts2[:, 0], pts2[:, 1], "-", color="#ffffff", lw=2.2, label="S 形翼裂纹路径 (主裂纹闭合+翼部张开)")
+    ax0.plot(pts2[:, 0], pts2[:, 1], "--", color="#dc2626", lw=1.2)
+    cb2 = fig.colorbar(tpc2, ax=ax0, fraction=0.046, pad=0.03)
+    cb2.set_label("σ_vm (MPa)", fontsize=8.0)
+    ax0.set_aspect("equal")
+    ax0.set_xlim(-0.05, 2.05)
+    ax0.set_ylim(-0.05, 4.05)
+    ax0.set_xlabel("x (m)")
+    ax0.set_ylabel("y (m)")
+    ax0.set_title("① 2D 单轴受压 S 形翼裂纹 (μ=0.3)", fontsize=9.8, fontweight="bold")
+    ax0.legend(loc="lower right", fontsize=6.6)
+
+    # Panel 2: 3D Compressive Wing Crack surface
+    ax1 = fig.add_subplot(1, 3, 2, projection="3d")
+    ov3 = w3["frames"][-1]["crack_overlay"]
+    nh = len(ov3["vertices"]) // 2
+    v3_up = np.array(ov3["vertices"][:nh])
+    tris3 = [t for t in ov3["triangles"] if max(t) < nh]
+    polys3 = [v3_up[t] for t in tris3]
+    y3 = np.array([v3_up[t, 1].mean() for t in tris3])
+    n3 = plt.Normalize(y3.min(), y3.max())
+    col3 = Poly3DCollection(polys3, facecolors=plt.cm.plasma(n3(y3)), edgecolors="#1e293b", linewidths=0.35, alpha=0.92)
+    ax1.add_collection3d(col3)
+    fp3 = np.array(ov3["front_polyline"])
+    ax1.plot(fp3[:, 0], fp3[:, 1], fp3[:, 2], color="#facc15", lw=2.6)
+    ax1.set_xlim(0.0, 0.75)
+    ax1.set_ylim(0.95, 1.85)
+    ax1.set_zlim(0.0, 0.45)
+    ax1.view_init(elev=22, azim=-52)
+    ax1.set_xlabel("x", fontsize=8)
+    ax1.set_ylabel("y", fontsize=8)
+    ax1.set_zlabel("z", fontsize=8)
+    ax1.set_title(f"② 3D 压剪翼裂纹面 (起裂 {w3['init_kink_deg']:.1f}°)", fontsize=9.8, fontweight="bold")
+
+    # Panel 3: Coulomb friction sweep K_II(mu) vs exact + K_I = 0
+    ax2 = fig.add_subplot(1, 3, 3)
+    mus = [r["mu"] for r in sw25]
+    ax2.plot(mus, [r["kii_exact_mpa"] for r in sw25], "-", color="#334155", lw=2.2, label="解析解 (|τ|-μ|σ_n|)√(πa)")
+    ax2.plot(mus, [r["kii_computed_mpa"] for r in sw25], "o", color="#dc2626", ms=6.2, label=f"XFEM 接触 K_II (μ=0.3 误差 {sw25[2]['rel_err_pct']:.2f}%)")
+    ax2.plot(mus, [r["ki_mpa"] for r in sw25], "s--", color="#059669", ms=4.5, lw=1.4, label="闭合裂纹 K_I (精确≈0)")
+    ax2.axvline(1.0, color="#64748b", ls=":", lw=1.2)
+    ax2.text(1.015, 0.20, "μ≥tan45°\n完全自锁", fontsize=7.5, color="#475569")
+    ax2.set_xlabel("库仑摩擦系数 μ")
+    ax2.set_ylabel("应力强度因子 (MPa√m)")
+    ax2.set_title("③ 对标结果：45° 压剪摩擦滑移与自锁", fontsize=9.8, fontweight="bold")
+    ax2.legend(loc="upper right", fontsize=7.0)
+
+    fig.savefig(FIG_DIR / "25_xfem_wing_crack_contact.png", dpi=160)
     plt.close(fig)
 
 

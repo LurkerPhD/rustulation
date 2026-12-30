@@ -52,7 +52,7 @@ pub fn richard_3d_criterion(ki: f64, kii: f64, kiii: f64, nu: f64) -> (f64, f64,
     let k1_pos = ki.max(0.0);
     let k_eq = 0.5 * k1_pos
         + 0.5 * (k1_pos * k1_pos + 4.0 * (ALPHA1 * kii).powi(2) + 4.0 * (ALPHA2 * kiii).powi(2)).sqrt();
-    let theta_c_deg = erdogan_sih_kink_angle(ki, kii);
+    let theta_c_deg = erdogan_sih_kink_angle(ki, kii).to_degrees();
     let denom = ((1.0 - 2.0 * nu) * ki.abs()).max(1e-12 * k_eq.max(1.0));
     let psi_c_deg = (0.5 * (2.0 * kiii).atan2(denom)).to_degrees().clamp(-45.0, 45.0);
     (k_eq, theta_c_deg, psi_c_deg)

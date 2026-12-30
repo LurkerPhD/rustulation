@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (18 实测场景)",
+  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (20 实测场景)",
   "scenes": [
     {
       "id": "fem_3d_transient_beam",
@@ -234,7 +234,7 @@
       "dimension": 3,
       "is_transient": true,
       "is_modal": false,
-      "badge": "3D 增量起裂 · P:675→295kN",
+      "badge": "3D 增量起裂 · P:675→276kN",
       "file": "xfem_3d_incremental_kic.json",
       "vtu_file": "xfem_3d_incremental_kic.vtu",
       "has_mesh": true,
@@ -249,7 +249,7 @@
       "dimension": 3,
       "is_transient": true,
       "is_modal": false,
-      "badge": "3D 非平面扭转 · 跨度 0.32m",
+      "badge": "3D 非平面扭转 · 跨度 0.17m",
       "file": "xfem_3d_twisting_mixed_mode.json",
       "vtu_file": "xfem_3d_twisting_mixed_mode.vtu",
       "has_mesh": true,
@@ -271,6 +271,36 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 7
+    },
+    {
+      "id": "xfem_2d_wing_crack_contact",
+      "title": "Ex25A · 2D 压剪摩擦接触 XFEM：单轴受压 S 形翼裂纹 (Wing Crack · μ=0.3 · 8帧)",
+      "category": "XFEM",
+      "dimension": 2,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "2D 压裂接触 · μ=0.3 误差 1.86%",
+      "file": "xfem_2d_wing_crack_contact.json",
+      "vtu_file": "xfem_2d_wing_crack_contact.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 8
+    },
+    {
+      "id": "xfem_3d_wing_crack_contact",
+      "title": "Ex25B · 3D 压剪摩擦接触 XFEM：单轴受压 3D 翼裂纹扩展 (μ=0.3 · 6帧透视)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "3D 压裂翼裂纹 · 起裂 70.5°",
+      "file": "xfem_3d_wing_crack_contact.json",
+      "vtu_file": "xfem_3d_wing_crack_contact.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 6
     }
   ]
 }

@@ -12,6 +12,8 @@
 //! and L3 `continuum` / `plugin-materials` — ZERO dependency on `fem-ir`, `plugin-fem`, `plugin-fvm`,
 //! `plugin-fdm`, `plugin-mpm`, `deck`, `plugin-io`, or `control`.
 
+pub mod contact2d;
+pub mod contact3d;
 pub mod enrichment;
 pub mod level_set;
 pub mod ops;
@@ -39,6 +41,16 @@ pub(crate) fn xfem_error(code: impl Into<String>, message: impl Into<String>) ->
     DiagnosticError::new(DOMAIN_XFEM, code, message)
 }
 
+pub use contact2d::{
+    compute_sif_2d_contact, frictional_inclined_crack_exact_kii, propagate_wing_crack_2d,
+    solve_xfem_2d_contact, uniaxial_compression_y, ContactConfig2D, ContactXfemSolution2D,
+    CrackContactPoint2D, WingCrackConfig2D, WingCrackResult2D, WingCrackStepRecord2D,
+};
+pub use contact3d::{
+    compute_front_sifs_3d_contact, propagate_wing_crack_3d, solve_xfem_3d_contact,
+    uniaxial_compression_3d_y, ContactConfig3D, ContactXfemSolution3D, CrackContactPoint3D,
+    WingCrackConfig3D, WingCrackResult3D, WingCrackStepRecord3D,
+};
 pub use enrichment::{
     branch_functions, branch_gradients_global, branch_gradients_local, eval_branch_at_point,
     heaviside, heaviside_side, shifted_heaviside,

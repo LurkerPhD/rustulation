@@ -3,12 +3,12 @@
 **白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust **18 Crate** + PyTorch 风格 Python 前端，Apache-2.0）。
 
 ### 在线交互体验（GitHub Pages · 纯静态零后端，支持 2D/3D WebGL 旋转/剖切/变形/瞬态动画）
-- **交互式 2D/3D WebGL 后处理可视化器（`plugin-viz` · 18 实测场景）**：[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/) ｜ 本地文件：[docs/viz/index.html](docs/viz/index.html)
-  - **3D 裂纹扩展实时演示（含「透视实体」内部裂纹面）**：[**3D 增量加载 $K_{Ic}$ 起裂与 $P\text{-}\delta$ 软化 (12帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [**3D 非平面 I+II+III 螺旋扭转扩展 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) · [**3D 半椭圆弯曲前缘非均匀扩展 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_semi_elliptical_growth) · [**3D Hex8 穿透裂纹体**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [**2D 零重划 9 步扩展 (10帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation)
+- **交互式 2D/3D WebGL 后处理可视化器（`plugin-viz` · 20 实测场景）**：[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/) ｜ 本地文件：[docs/viz/index.html](docs/viz/index.html)
+  - **2D/3D 压剪接触翼裂纹 & 3D 裂纹扩展演示**：[**2D 压剪摩擦接触 S 形翼裂纹 (8帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [**3D 压剪摩擦接触翼裂纹 (6帧透视)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) · [**3D 增量加载 $K_{Ic}$ 起裂软化 (12帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [**3D 非平面 I+II+III 螺旋扭转 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) · [**3D 半椭圆弯曲前缘 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_semi_elliptical_growth)
   - **更多 3D/瞬态场景**：[3D FEM 悬臂梁瞬态振动 (`SOL 109`, 41帧)](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [3D Scordelis-Lo 曲壳](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [3D FVM 立方腔流 + 矢量场](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [3D FDM 瞬态热扩散 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [3D MLS-MPM 圆柱沙柱坍塌 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [3D Taylor 撞击杆 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) · [Riks 弧长翻转联动](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) · [SIMP 拓扑优化](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology)
   - 每个 3D/2D 场景均附带标准 **ParaView `.vtu` / `.vtp`** 一键下载。
 - **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [在线交互蓝图](https://lurkerphd.github.io/rustulation/architecture-diagram.html) ｜ [设计书 (`docs/architecture.md`)](docs/architecture.md)
-- **24 项黄金基准可视化画廊**：[GitHub 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [2D/3D XFEM 断裂专题 (`docs/benchmarks/xfem-fracture.md`)](docs/benchmarks/xfem-fracture.md) ｜ [3D 与瞬态专题 (`docs/benchmarks/3d-transient-showcase.md`)](docs/benchmarks/3d-transient-showcase.md) ｜ [在线画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)
+- **25 项黄金基准可视化画廊**：[GitHub 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [2D/3D XFEM 断裂专题 (`docs/benchmarks/xfem-fracture.md`)](docs/benchmarks/xfem-fracture.md) ｜ [3D 与瞬态专题 (`docs/benchmarks/3d-transient-showcase.md`)](docs/benchmarks/3d-transient-showcase.md) ｜ [在线画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)
 - **求解器插件指南 & 7 大差异化现场脚本**：[docs/solver-plugins.md](docs/solver-plugins.md) ｜ [`demos/run_all.py`](demos/run_all.py)
 
 ---
@@ -29,7 +29,7 @@
 
 ## 二、全功能点独立 Example 与「模型 · 计算结果 · 对标结果」可视化总表
 
-> 下表全部 **24 个独立 Example** 均可直接运行（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/...`），并由 [`scripts/generate_benchmark_gallery.py`](scripts/generate_benchmark_gallery.py) 与 [`scripts/build_viz_site.py`](scripts/build_viz_site.py) 读取**真实求解器输出 JSON** 自动绘制三联图（**① 模型 ｜ ② 计算结果 ｜ ③ 对标结果**）与 2D/3D WebGL 交互场景。
+> 下表全部 **25 个独立 Example** 均可直接运行（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/...`），并由 [`scripts/generate_benchmark_gallery.py`](scripts/generate_benchmark_gallery.py) 与 [`scripts/build_viz_site.py`](scripts/build_viz_site.py) 读取**真实求解器输出 JSON** 自动绘制三联图（**① 模型 ｜ ② 计算结果 ｜ ③ 对标结果**）与 2D/3D WebGL 交互场景。
 
 | 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 可视化三联图 |
 |---|---|---|---|---|---|
@@ -57,6 +57,7 @@
 | **EX22** | **3D & 瞬态 · MPM** | [原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 弹性双球对撞](docs/benchmarks/3d-transient-showcase.md) | [`ex22_mpm_3d_spheres_collapse.rs`](crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs) | **R/R0=1.78 (对称 4.4e-15)** | [三联图](docs/benchmarks/figures/22_mpm_3d_collapse_taylor.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) |
 | **EX23** | **2D/3D · XFEM 断裂力学** | [2D/3D XFEM：SENT 非协调裂纹、45° 混合型弯折、9 步零重划扩展 & 3D Hex8 穿透裂纹体](docs/benchmarks/xfem-fracture.md) | [`ex23_xfem_fracture_propagation.rs`](crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs) | **Tada 1.48% · 3D 0.62% · 0.34°** | [三联图](docs/benchmarks/figures/23_xfem_fracture_propagation.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [2D 扩展动画](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 | **EX24** | **3D · XFEM 显式曲面裂纹扩展** | [3D 显式曲面扩展：增量加载 $K_{Ic}$ 软化、非平面 I+II+III 螺旋扭转、半椭圆弯曲前缘 & Sneddon 币形裂纹](docs/benchmarks/xfem-fracture.md) | [`ex24_xfem_3d_crack_propagation.rs`](crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs) | **NR 0.7% · Sneddon 5.9% · 软化 -56%** | [三联图](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png) · [3D 增量软化](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [3D 扭转](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) · [3D 半椭圆](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_semi_elliptical_growth) |
+| **EX25** | **2D/3D · XFEM 压剪摩擦接触** | [2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 单轴受压翼裂纹 (Wing Crack) 扩展](docs/benchmarks/xfem-fracture.md) | [`ex25_xfem_wing_crack_contact.rs`](crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs) | **μ=0.3 误差 1.86% · 起裂 70.5°** | [三联图](docs/benchmarks/figures/25_xfem_wing_crack_contact.png) · [2D 翼裂纹](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [3D 翼裂纹](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) |
 
 ### 专题基准报告直达（每份均含完整模型参数、计算结果、参考解与高清三联图）
 1. **[2D/3D 扩展有限元 XFEM 断裂力学与零重划扩展专题 (`plugin-xfem` · `ex23` · 2D/3D 在线交互)](docs/benchmarks/xfem-fracture.md)**
@@ -71,9 +72,12 @@
 
 ---
 
-## 三、代表性算例可视化精选（完整 24 张请见上方各专题页或 [交互画廊](docs/benchmarks/index.html)）
+## 三、代表性算例可视化精选（完整 25 张请见上方各专题页或 [交互画廊](docs/benchmarks/index.html)）
 
-### 0A. 3D 显式曲面 XFEM 扩展：增量 $K_{Ic}$ 软化、I+II+III 螺旋扭转 & 半椭圆弯曲前缘 (`ex24`)
+### 0A. 2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 翼裂纹扩展 (`ex25`)
+![Ex25 2D/3D Compressive Wing Crack Contact](docs/benchmarks/figures/25_xfem_wing_crack_contact.png)
+
+### 0B. 3D 显式曲面 XFEM 扩展：增量 $K_{Ic}$ 软化、I+II+III 螺旋扭转 & 半椭圆弯曲前缘 (`ex24`)
 ![Ex24 3D XFEM Crack Propagation](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png)
 
 ### 0B. 2D/3D 扩展有限元 XFEM：零重划 9 步裂纹扩展 & 3D Hex8 穿透裂纹 (`ex23`)

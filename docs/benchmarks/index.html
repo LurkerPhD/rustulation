@@ -60,8 +60,8 @@
       </div>
     </header>
     <div class="filters">
-      <button class="btn active" onclick="filterCat('all', this)">全部 (24)</button>
-      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (2)</button>
+      <button class="btn active" onclick="filterCat('all', this)">全部 (25)</button>
+      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (3)</button>
       <button class="btn" onclick="filterCat('3d-trans', this)">3D & 瞬态 (4)</button>
       <button class="btn" onclick="filterCat('fem-statics', this)">FEM 静力/壳/梁/约束 (5)</button>
       <button class="btn" onclick="filterCat('fem-dyn', this)">FEM 动力/非线性/热/插件 (6)</button>
@@ -602,6 +602,29 @@
         <div class="cmd-bar">
           <span>Example: <code>crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs</code></span>
           <code>cargo run --release -p benchmarks --example ex24_xfem_3d_crack_propagation</code>
+        </div>
+      </article>
+      <article class="card" data-cat="xfem">
+        <div class="card-head">
+          <div>
+            <span class="tag">2D/3D · XFEM 压剪摩擦接触</span>
+            <span class="badge">μ=0.3 误差 1.86% · 3D 起裂 70.53° · 零穿透</span>
+            <h2>EX25 · 2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 翼裂纹 (Wing Crack) 扩展</h2>
+            <p class="feat">独立 L4 插件：Simo-Laursen 增广拉格朗日 Signorini+Coulomb 接触 + 裂纹面牵引力交互积分修正 + 2D/3D 翼裂纹</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=xfem_2d_wing_crack_contact">2D 翼裂纹交互 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/25_xfem_wing_crack_contact.png" alt="Ex25 2D/3D Compressive Wing Crack Contact" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 模型 (Model)</h4><p>45° 斜裂纹岩板/岩块在单轴压缩 σ_c=1.0 MPa 下施加密闭防穿透接触与库仑摩擦 (μ=0..1.2)，无需重划网格。</p></div>
+          <div class="tri-box"><h4>② 计算结果 (Computed)</h4><p>主斜裂纹紧密闭合无穿透 (≤1.4e-9 m)，翼部拉张张开至 4.65 / 5.68 μm；μ=1.2 完全自锁。<a href="../viz/index.html?case=xfem_3d_wing_crack_contact">3D 翼裂纹交互 →</a></p></div>
+          <div class="tri-box"><h4>③ 对标结果 (Reference)</h4><p>对标摩擦解析公式 K_II=(|τ|-μ|σ_n|)√(πa) 误差仅 1.86% (K_I≈0)，3D 纯 II 型起裂角 70.53° 精确命中理论值。</p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact</code>
         </div>
       </article>
   </div>
