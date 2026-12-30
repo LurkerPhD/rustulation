@@ -14,14 +14,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-20%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-25%20Verified%20Examples-0969da.svg" alt="25 Benchmarks"></a>
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-23%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
+  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-26%20Verified%20Examples-0969da.svg" alt="26 Benchmarks"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
   <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>Live 2D/3D WebGL Viewer</strong></a> ·
-  <a href="docs/benchmarks/README.md"><strong>25-Benchmark Gallery</strong></a> ·
+  <a href="docs/benchmarks/README.md"><strong>26-Benchmark Gallery</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>Plugin &amp; Operator Index</strong></a> ·
   <a href="https://lurkerphd.github.io/rustulation/architecture-diagram.html"><strong>Architecture Blueprint</strong></a> ·
   <a href="#quick-start"><strong>Quick Start</strong></a> ·
@@ -38,12 +38,13 @@
 
 ## Live Interactive 2D/3D WebGL Demos (GitHub Pages · Zero Backend)
 
-Explore **20 real-solver 2D, 3D, and transient simulations** directly in your browser with interactive orbit/zoom, XYZ slice planes, deformation scaling, X-ray internal crack surfaces, timeline playback, and one-click **ParaView `.vtu` / `.vtp`** downloads:
+Explore **23 real-solver 2D, 3D, and transient simulations** directly in your browser with interactive orbit/zoom, XYZ slice planes, deformation scaling, X-ray internal crack surfaces, timeline playback, and one-click **ParaView `.vtu` / `.vtp`** downloads:
 
-👉 **Open All 20 Scenes:** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *(local copy: [`docs/viz/index.html`](docs/viz/index.html))*
+👉 **Open All 23 Scenes:** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *(local copy: [`docs/viz/index.html`](docs/viz/index.html))*
 
 | Category | Live Interactive Scenes |
 | :--- | :--- |
+| **Unstructured 2D/3D XFEM** | [**2D Unstructured `Tri3` Holed Plate (7 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [**3D Curved `Tet4` Cylinder Contact (X-Ray)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [**3D Curved Holed `Hex8` Solid (6 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
 | **XFEM Fracture & Contact** | [**2D Compressive Wing Crack (Frictional Contact, 8 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [**3D Compressive Wing Crack (X-Ray, 6 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) · [**3D Incremental $K_{Ic}$ Softening (12 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [**3D Non-Planar I+II+III Twist (7 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) · [**3D Semi-Elliptical Growth (7 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_semi_elliptical_growth) · [**2D Zero-Remesh Propagation (10 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 | **3D FEM & Nonlinear** | [**3D Transient Cantilever (`SOL 109`, 41 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [**3D Scordelis-Lo Curved Shell**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [**Riks Arc-Length Snap-Through**](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) |
 | **3D FVM / FDM / MPM** | [**3D Cubic Cavity Flow + Vectors**](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [**3D Transient Heat Diffusion (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [**3D MLS-MPM Granular Collapse (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [**3D Taylor Anvil Impact (25 frames)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) |
@@ -103,7 +104,7 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. Run Any Standalone Benchmark Example (`EX01`–`EX25`)
+### 2. Run Any Standalone Benchmark Example (`EX01`–`EX26`)
 
 ```bash
 # 2D/3D Frictional-Contact XFEM & Compressive Wing Crack propagation
@@ -172,42 +173,45 @@ When a solve fails (e.g., unconstrained rigid-body mode or divergent iterative p
 
 > Every figure below is generated directly from real Rust/Python solver JSON outputs in a standardized **3-panel layout (Model · Computed Field · Analytical / Industry Benchmark)**. Browse all 25 reports in the **[Full Markdown Gallery](docs/benchmarks/README.md)** or **[Online HTML Gallery](https://lurkerphd.github.io/rustulation/benchmarks/index.html)**.
 
-### 1. 2D/3D Frictional-Contact XFEM & Compressive Wing Crack (`ex25`)
+### 1. Unstructured 2D (`Tri3`/Holed) & 3D (`Tet4` Cylinder / Holed `Hex8`) XFEM (`ex26`)
+![Ex26 Unstructured 2D/3D XFEM](docs/benchmarks/figures/26_xfem_unstructured_meshes.png)
+
+### 2. 2D/3D Frictional-Contact XFEM & Compressive Wing Crack (`ex25`)
 ![Ex25 2D/3D Compressive Wing Crack Contact](docs/benchmarks/figures/25_xfem_wing_crack_contact.png)
 
-### 2. 3D Explicit-Surface XFEM: $K_{Ic}$ Softening, I+II+III Twist & Semi-Elliptical Growth (`ex24`)
+### 3. 3D Explicit-Surface XFEM: $K_{Ic}$ Softening, I+II+III Twist & Semi-Elliptical Growth (`ex24`)
 ![Ex24 3D XFEM Crack Propagation](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png)
 
-### 3. 2D/3D XFEM Zero-Remesh Propagation & 3D Hex8 Edge Crack (`ex23`)
+### 4. 2D/3D XFEM Zero-Remesh Propagation & 3D Hex8 Edge Crack (`ex23`)
 ![Ex23 2D/3D XFEM](docs/benchmarks/figures/23_xfem_fracture_propagation.png)
 
-### 4. FEM Nonlinear Snap-Through: Crisfield Riks Arc-Length Method (`ex08`)
+### 5. FEM Nonlinear Snap-Through: Crisfield Riks Arc-Length Method (`ex08`)
 ![Ex08 Riks](docs/benchmarks/figures/08_fem_riks_arc_length.png)
 
-### 5. FEM Curved Shells: CQUAD8 Scordelis-Lo Barrel Vault & CTRIA6 (`ex02`)
+### 6. FEM Curved Shells: CQUAD8 Scordelis-Lo Barrel Vault & CTRIA6 (`ex02`)
 ![Ex02 Curved Shells](docs/benchmarks/figures/02_fem_curved_shells.png)
 
-### 6. FVM vs OpenFOAM: Ghia (1982) Re=100 Lid-Driven Cavity (`ex12`)
+### 7. FVM vs OpenFOAM: Ghia (1982) Re=100 Lid-Driven Cavity (`ex12`)
 ![Ex12 FVM Ghia](docs/benchmarks/figures/12_fvm_openfoam_cavity_poiseuille.png)
 
-### 7. FDM vs Clawpack: 1D Sod Shock Tube (WENO5-JS + HLL) & 4th-Order Poisson (`ex13`)
+### 8. FDM vs Clawpack: 1D Sod Shock Tube (WENO5-JS + HLL) & 4th-Order Poisson (`ex13`)
 ![Ex13 FDM Sod](docs/benchmarks/figures/13_fdm_sod_poisson_heat.png)
 
-### 8. MLS-MPM vs Anura3D: Bui (2008) Granular Collapse & J2 Taylor Anvil (`ex14`)
+### 9. MLS-MPM vs Anura3D: Bui (2008) Granular Collapse & J2 Taylor Anvil (`ex14`)
 ![Ex14 MPM Bui](docs/benchmarks/figures/14_mpm_bui_disks_taylor.png)
 
-### 9. L2 Optimization & L3 Constitutive Library: SIMP MMA (`ex15`) & Hyperelastic/Viscoelastic/Creep (`ex16`)
+### 10. L2 Optimization & L3 Constitutive Library: SIMP MMA (`ex15`) & Hyperelastic/Viscoelastic/Creep (`ex16`)
 ![Ex15 L2 Optim SIMP](docs/benchmarks/figures/15_l2_optim_simp_mma.png)
 ![Ex16 L3 Constitutive](docs/benchmarks/figures/16_l3_constitutive_curves.png)
 
-### 10. 103k-DOF RX 9070 Vulkan GPU & 3-Stage Factor Reuse Scaling (`ex17`)
+### 11. 103k-DOF RX 9070 Vulkan GPU & 3-Stage Factor Reuse Scaling (`ex17`)
 ![Ex17 GPU Scaling](docs/benchmarks/figures/17_gpu_mpi_solver_scaling.png)
 
 ---
 
-## Complete 25-Benchmark Verification Matrix (`EX01`–`EX25`)
+## Complete 26-Benchmark Verification Matrix (`EX01`–`EX26`)
 
-All 25 standalone examples are runnable via `cargo run --release -p benchmarks --example <name>` (or `python3 examples/ex18_python_multimethod_geo_mcp.py`).
+All 26 standalone examples are runnable via `cargo run --release -p benchmarks --example <name>` (or `python3 examples/ex18_python_multimethod_geo_mcp.py`).
 
 | ID | Domain / Standard | Benchmark & Thematic Report | Standalone Example | Measured Accuracy / Speedup | Figure & Live 3D/2D |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -236,6 +240,7 @@ All 25 standalone examples are runnable via `cargo run --release -p benchmarks -
 | **EX23** | 2D/3D · XFEM Fracture | [2D SENT, 45° Mixed-Mode, 9-Step Zero-Remesh & 3D Hex8 Edge Crack](docs/benchmarks/xfem-fracture.md) | [`ex23_xfem_fracture_propagation.rs`](crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs) | **Tada 1.48% · 3D 0.62% · 0.34°** | [Figure](docs/benchmarks/figures/23_xfem_fracture_propagation.png) · [3D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [2D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 | **EX24** | 3D · XFEM Propagation | [3D Explicit-Surface Growth: $K_{Ic}$ Softening, I+II+III Twist, Semi-Elliptical & Sneddon](docs/benchmarks/xfem-fracture.md) | [`ex24_xfem_3d_crack_propagation.rs`](crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs) | **NR 0.92% · Sneddon 5.9% · Softening -56%** | [Figure](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png) · [3D Softening](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [3D Twist](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) |
 | **EX25** | 2D/3D · XFEM Contact | [Compressive Frictional-Contact XFEM: Coulomb Slip/Lock & 2D/3D Wing Crack](docs/benchmarks/xfem-fracture.md) | [`ex25_xfem_wing_crack_contact.rs`](crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs) | **μ=0.3 err 1.86% · Kink 70.5°** | [Figure](docs/benchmarks/figures/25_xfem_wing_crack_contact.png) · [2D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [3D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) |
+| **EX26** | 2D/3D · Unstructured XFEM | [Arbitrary Unstructured `Tri3`/`Quad4`/`Tet4`/`Hex8`: Holed Plate, Curved `Tet4` Cylinder Contact & Holed 3D Solid](docs/benchmarks/xfem-fracture.md) | [`ex26_xfem_unstructured_meshes.rs`](crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs) | **Mixed 1.72% · Tet4 5.83% · Pen 4.8e-10** | [Figure](docs/benchmarks/figures/26_xfem_unstructured_meshes.png) · [2D Hole](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [3D Cylinder](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [3D Hole](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
 
 ### Thematic Benchmark Reports
 1. [2D/3D XFEM Fracture, Propagation & Contact (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)

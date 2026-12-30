@@ -7,7 +7,10 @@
 //! - 3D Hex8 decomposition into 6 Kuhn tetrahedra + plane-clipping marching tetrahedra
 //!   with Keast/Hammer tetrahedron Gauss quadrature and extruded Duffy front quadrature.
 
-use crate::level_set::{clip_crack_to_box, Crack2D, CrackPlane3D, ElementCategory, Mesh2D};
+use crate::level_set::{Crack2D, CrackPlane3D, ElementCategory, Mesh2D};
+use crate::mesh2d::{
+    clip_crack_to_polygon, collect_ccw_polygon_corners, polygon_perimeter_param, ray_polygon_exit,
+};
 
 /// Physical 2D quadrature point with integration weight and crack side tag (`+1`, `-1`, or `0`).
 #[derive(Debug, Clone, Copy)]
@@ -164,54 +167,6 @@ pub fn dunavant_tri_13() -> &'static [(f64, f64, f64, f64)] {
     ]
 }
 
-/// Perimeter parameter `t in [0, 4)` of a point lying on the boundary of axis-aligned quad
-/// `[x0, x1, y0, y1]` (0..1 bottom, 1..2 right, 2..3 top, 3..4 left).
-fn quad_perimeter_param(p: [f64; 2], bounds: [f64; 4]) -> f64 {
-    let [x0, x1, y0, y1] = bounds;
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let d_bot = (p[1] - y0).abs() / dy;
-    let d_right = (p[0] - x1).abs() / dx;
-    let d_top = (p[1] - y1).abs() / dy;
-    let d_left = (p[0] - x0).abs() / dx;
-
-    let min_d = d_bot.min(d_right).min(d_top).min(d_left);
-    if (d_bot - min_d).abs() < 1e-12 {
-        ((p[0] - x0) / dx).clamp(0.0, 1.0)
-    } else if (d_right - min_d).abs() < 1e-12 {
-        1.0 + ((p[1] - y0) / dy).clamp(0.0, 1.0)
-    } else if (d_top - min_d).abs() < 1e-12 {
-        2.0 + ((x1 - p[0]) / dx).clamp(0.0, 1.0)
-    } else {
-        3.0 + ((y1 - p[1]) / dy).clamp(0.0, 1.0)
-    }
-}
-
-/// Collects CCW quad corners strictly between perimeter parameters `t_from` and `t_to` (mod 4).
-fn collect_ccw_corners(bounds: [f64; 4], t_from: f64, t_to: f64) -> Vec<[f64; 2]> {
-    let [x0, x1, y0, y1] = bounds;
-    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    let eps = 1e-9;
-    let mut out = Vec::with_capacity(4);
-    let span = (t_to - t_from).rem_euclid(4.0);
-    if span <= eps {
-        return out;
-    }
-    // Check corners at parameter k in {0, 1, 2, 3} sorted by CCW distance from t_from.
-    let mut hits: Vec<(f64, [f64; 2])> = Vec::with_capacity(4);
-    for (k, &c) in corners.iter().enumerate() {
-        let d = (k as f64 - t_from).rem_euclid(4.0);
-        if d > eps && d < span - eps {
-            hits.push((d, c));
-        }
-    }
-    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, c) in hits {
-        out.push(c);
-    }
-    out
-}
-
 /// Removes consecutive duplicate vertices from a closed polygon.
 fn clean_polygon(pts: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
@@ -317,28 +272,7 @@ pub fn triangulate_simple_polygon(poly: &[[f64; 2]], side: i8, min_area: f64) ->
     tris
 }
 
-/// Ray-box exit point from `origin` (inside or on box `bounds`) along unit direction `dir`.
-fn ray_box_exit(origin: [f64; 2], dir: [f64; 2], bounds: [f64; 4]) -> [f64; 2] {
-    let [x0, x1, y0, y1] = bounds;
-    let mut t_min = f64::INFINITY;
-    if dir[0] > 1e-15 {
-        t_min = t_min.min((x1 - origin[0]) / dir[0]);
-    } else if dir[0] < -1e-15 {
-        t_min = t_min.min((x0 - origin[0]) / dir[0]);
-    }
-    if dir[1] > 1e-15 {
-        t_min = t_min.min((y1 - origin[1]) / dir[1]);
-    } else if dir[1] < -1e-15 {
-        t_min = t_min.min((y0 - origin[1]) / dir[1]);
-    }
-    let t = t_min.max(0.0);
-    [
-        (origin[0] + t * dir[0]).clamp(x0, x1),
-        (origin[1] + t * dir[1]).clamp(y0, y1),
-    ]
-}
-
-/// Subdivides a 2D Quad4 element into conforming sub-triangles respecting the crack geometry:
+/// Subdivides a 2D `Tri3` or `Quad4` element into conforming sub-triangles respecting the crack geometry:
 /// - `Split`: splits along the clipped crack polyline chain into `side = +1` and `side = -1` polygons
 /// - `Tip(tip_idx)`: fans triangles directly around the crack tip `T` (vertex 0 = `T`) split along
 ///   the crack face and extension ray so Duffy quadrature cancels `1/r` and split visualization is exact.
@@ -349,51 +283,59 @@ pub fn subdivide_element_2d(
     crack: &Crack2D,
     cat: ElementCategory,
 ) -> QuadSubdivision2D {
-    let bounds = mesh.elem_bounds(elem);
-    let corners = mesh.elem_corners(elem);
-    let elem_area = mesh.hx() * mesh.hy();
-    let tol = 1e-10 * mesh.h_char();
+    let (poly_arr, poly_len) = mesh.elem_polygon(elem);
+    let poly = &poly_arr[..poly_len];
+    let elem_area = mesh.elem_area(elem);
+    let h_loc = elem_area.sqrt().max(1e-12);
+    let tol = 1e-10 * h_loc;
     let min_area = 1e-13 * elem_area;
 
     match cat {
         ElementCategory::Standard | ElementCategory::Blending => {
-            let cx = 0.5 * (bounds[0] + bounds[1]);
-            let cy = 0.5 * (bounds[2] + bounds[3]);
-            let (phi_c, _) = crack.signed_distance([cx, cy]);
+            let c = mesh.elem_centroid(elem);
+            let (phi_c, _) = crack.signed_distance(c);
             let side = if phi_c >= 0.0 { 1 } else { -1 };
+            let tris = if poly_len == 3 {
+                vec![SubTri2D {
+                    verts: [poly[0], poly[1], poly[2]],
+                    side,
+                }]
+            } else {
+                vec![
+                    SubTri2D {
+                        verts: [poly[0], poly[1], poly[2]],
+                        side,
+                    },
+                    SubTri2D {
+                        verts: [poly[0], poly[2], poly[3]],
+                        side,
+                    },
+                ]
+            };
             QuadSubdivision2D {
-                tris: vec![
-                    SubTri2D {
-                        verts: [corners[0], corners[1], corners[2]],
-                        side,
-                    },
-                    SubTri2D {
-                        verts: [corners[0], corners[2], corners[3]],
-                        side,
-                    },
-                ],
+                tris,
                 is_tip: false,
                 tip_pos: None,
             }
         }
         ElementCategory::Split => {
-            let chain = clip_crack_to_box(crack, bounds);
+            let chain = clip_crack_to_polygon(crack, poly);
             if chain.len() < 2 {
                 return subdivide_element_2d(mesh, elem, crack, ElementCategory::Standard);
             }
             let p_enter = chain[0];
             let p_exit = *chain.last().unwrap();
-            let t_enter = quad_perimeter_param(p_enter, bounds);
-            let t_exit = quad_perimeter_param(p_exit, bounds);
+            let t_enter = polygon_perimeter_param(p_enter, poly);
+            let t_exit = polygon_perimeter_param(p_exit, poly);
 
-            // Polygon on left of chain (+1 side): chain forward, then quad corners CCW from t_exit -> t_enter
+            // Polygon on left of chain (+1 side): chain forward, then polygon corners CCW from t_exit -> t_enter
             let mut poly_pos = chain.clone();
-            poly_pos.extend(collect_ccw_corners(bounds, t_exit, t_enter));
+            poly_pos.extend(collect_ccw_polygon_corners(poly, t_exit, t_enter));
             let poly_pos = clean_polygon(&poly_pos, tol);
 
-            // Polygon on right of chain (-1 side): chain reversed, then quad corners CCW from t_enter -> t_exit
+            // Polygon on right of chain (-1 side): chain reversed, then polygon corners CCW from t_enter -> t_exit
             let mut poly_neg: Vec<[f64; 2]> = chain.iter().copied().rev().collect();
-            poly_neg.extend(collect_ccw_corners(bounds, t_enter, t_exit));
+            poly_neg.extend(collect_ccw_polygon_corners(poly, t_enter, t_exit));
             let poly_neg = clean_polygon(&poly_neg, tol);
 
             let mut tris = triangulate_simple_polygon(&poly_pos, 1, min_area);
@@ -407,7 +349,7 @@ pub fn subdivide_element_2d(
         ElementCategory::Tip(tip_idx) => {
             let tips = crack.tips();
             let tip = tips[tip_idx];
-            let chain = clip_crack_to_box(crack, bounds);
+            let chain = clip_crack_to_polygon(crack, poly);
             // Order chain so that it runs from entry boundary point to `tip.pos`.
             let ordered_chain: Vec<[f64; 2]> = if chain.len() >= 2 {
                 let d_first = ((chain[0][0] - tip.pos[0]).powi(2)
@@ -423,29 +365,27 @@ pub fn subdivide_element_2d(
                 }
             } else {
                 // Fallback: trace backwards along -tip.tangent to boundary
-                let p_back = ray_box_exit(tip.pos, [-tip.tangent[0], -tip.tangent[1]], bounds);
+                let p_back = ray_polygon_exit(tip.pos, [-tip.tangent[0], -tip.tangent[1]], poly);
                 vec![p_back, tip.pos]
             };
 
             let p_enter = ordered_chain[0];
-            let p_ext = ray_box_exit(tip.pos, tip.tangent, bounds);
-            let t_enter = quad_perimeter_param(p_enter, bounds);
-            let t_ext = quad_perimeter_param(p_ext, bounds);
+            let p_ext = ray_polygon_exit(tip.pos, tip.tangent, poly);
+            let t_enter = polygon_perimeter_param(p_enter, poly);
+            let t_ext = polygon_perimeter_param(p_ext, poly);
 
-            // For a start tip, `tip.normal` is opposite to the crack polyline's left normal.
-            // Determine consistent global `phi` side of the two half-polygons!
             let side_left_of_chain: i8 = if tip.is_start { -1 } else { 1 };
             let side_right_of_chain: i8 = -side_left_of_chain;
 
             // Boundary segments on the left of `p_enter -> tip -> p_ext` (CCW from t_ext to t_enter)
             let mut bnd_left = vec![p_ext];
-            bnd_left.extend(collect_ccw_corners(bounds, t_ext, t_enter));
+            bnd_left.extend(collect_ccw_polygon_corners(poly, t_ext, t_enter));
             bnd_left.push(p_enter);
             let bnd_left = clean_polygon(&bnd_left, tol);
 
             // Boundary segments on the right of `p_enter -> tip -> p_ext` (CCW from t_enter to t_ext)
             let mut bnd_right = vec![p_enter];
-            bnd_right.extend(collect_ccw_corners(bounds, t_enter, t_ext));
+            bnd_right.extend(collect_ccw_polygon_corners(poly, t_enter, t_ext));
             bnd_right.push(p_ext);
             let bnd_right = clean_polygon(&bnd_right, tol);
 
@@ -536,7 +476,7 @@ pub fn append_duffy_triangle_points(
     }
 }
 
-/// Generates physical quadrature points for a 2D Quad4 element according to its XFEM category.
+/// Generates physical quadrature points for a 2D `Tri3` or `Quad4` element according to its XFEM category.
 pub fn element_quadrature_2d(
     mesh: &Mesh2D,
     elem: usize,
@@ -544,47 +484,9 @@ pub fn element_quadrature_2d(
     cat: ElementCategory,
     has_tip_nodes: bool,
 ) -> Vec<GaussPoint2D> {
-    let [x0, x1, y0, y1] = mesh.elem_bounds(elem);
-    let hx = x1 - x0;
-    let hy = y1 - y0;
-
     match cat {
-        ElementCategory::Standard => {
-            let gl = gauss_legendre_1d(2);
-            let mut pts = Vec::with_capacity(4);
-            let jac = 0.25 * hx * hy;
-            for &(eta, wy) in gl {
-                let y = 0.5 * ((1.0 - eta) * y0 + (1.0 + eta) * y1);
-                for &(xi, wx) in gl {
-                    let x = 0.5 * ((1.0 - xi) * x0 + (1.0 + xi) * x1);
-                    pts.push(GaussPoint2D {
-                        x,
-                        y,
-                        weight: wx * wy * jac,
-                        side: 0,
-                    });
-                }
-            }
-            pts
-        }
-        ElementCategory::Blending => {
-            let gl = gauss_legendre_1d(5);
-            let mut pts = Vec::with_capacity(25);
-            let jac = 0.25 * hx * hy;
-            for &(eta, wy) in gl {
-                let y = 0.5 * ((1.0 - eta) * y0 + (1.0 + eta) * y1);
-                for &(xi, wx) in gl {
-                    let x = 0.5 * ((1.0 - xi) * x0 + (1.0 + xi) * x1);
-                    pts.push(GaussPoint2D {
-                        x,
-                        y,
-                        weight: wx * wy * jac,
-                        side: 0,
-                    });
-                }
-            }
-            pts
-        }
+        ElementCategory::Standard => mesh.uncut_quadrature_2d(elem, 2),
+        ElementCategory::Blending => mesh.uncut_quadrature_2d(elem, 5),
         ElementCategory::Split => {
             let sub = subdivide_element_2d(mesh, elem, crack, cat);
             let rule = if has_tip_nodes {

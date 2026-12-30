@@ -9,10 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::enrichment::heaviside_side;
 use crate::level_set::{CrackTip2D, ElementCategory};
 use crate::quadrature::{
-    append_duffy_triangle_points, dunavant_tri_13, element_quadrature_2d, gauss_legendre_1d,
-    subdivide_element_2d, tri_area, GaussPoint2D,
+    append_duffy_triangle_points, dunavant_tri_13, subdivide_element_2d, tri_area, GaussPoint2D,
 };
-use crate::solver::{quad4_shape_and_grad, ElasticMaterial2D, XfemSolution2D};
+use crate::solver::{ElasticMaterial2D, XfemSolution2D};
 
 /// Auxiliary Williams asymptotic crack-tip state in tip-local Cartesian coordinates `(x_1, x_2)`.
 #[derive(Debug, Clone, Copy)]
@@ -187,7 +186,8 @@ fn rotate_state_to_tip_local(
 pub fn compute_sif_2d(sol: &XfemSolution2D, tip_idx: usize, q_radius: f64) -> SifResult2D {
     let mesh = &sol.mesh;
     let tip = sol.enrichment.tips[tip_idx];
-    let r_q = q_radius.max(1.5 * mesh.h_char());
+    let h_tip = mesh.local_h_at(tip.pos);
+    let r_q = q_radius.max(1.5 * h_tip);
     let r_q2 = r_q * r_q;
 
     let mut q_nodal = vec![0.0_f64; mesh.num_nodes()];
@@ -203,40 +203,23 @@ pub fn compute_sif_2d(sol: &XfemSolution2D, tip_idx: usize, q_radius: f64) -> Si
     let mut m2 = 0.0_f64;
 
     for e in 0..mesh.num_elems() {
-        let nodes = mesh.elem_nodes(e);
-        let q_elem = [
-            q_nodal[nodes[0]],
-            q_nodal[nodes[1]],
-            q_nodal[nodes[2]],
-            q_nodal[nodes[3]],
-        ];
-        let q_sum = q_elem[0] + q_elem[1] + q_elem[2] + q_elem[3];
+        let nodes = mesh.elem_nodes_slice(e);
+        let nn_e = nodes.len();
+        let mut q_elem = [0.0_f64; 4];
+        let mut q_sum = 0.0;
+        for a in 0..nn_e {
+            q_elem[a] = q_nodal[nodes[a]];
+            q_sum += q_elem[a];
+        }
         // grad(q) == 0 everywhere outside the transition ring (all 0 or all 1)
-        if q_sum <= 0.0 || q_sum >= 4.0 {
+        if q_sum <= 0.0 || q_sum >= (nn_e as f64) {
             continue;
         }
 
         let cat = sol.enrichment.elem_category[e];
         let qpts: Vec<GaussPoint2D> = match cat {
             ElementCategory::Standard | ElementCategory::Blending => {
-                // High-order 5x5 Gauss in the M-integral ring
-                let [x0, x1, y0, y1] = mesh.elem_bounds(e);
-                let jac = 0.25 * (x1 - x0) * (y1 - y0);
-                let gl = gauss_legendre_1d(5);
-                let mut pts = Vec::with_capacity(25);
-                for &(eta, wy) in gl {
-                    let y = 0.5 * ((1.0 - eta) * y0 + (1.0 + eta) * y1);
-                    for &(xi, wx) in gl {
-                        let x = 0.5 * ((1.0 - xi) * x0 + (1.0 + xi) * x1);
-                        pts.push(GaussPoint2D {
-                            x,
-                            y,
-                            weight: wx * wy * jac,
-                            side: 0,
-                        });
-                    }
-                }
-                pts
+                mesh.uncut_quadrature_2d(e, 5)
             }
             ElementCategory::Split => {
                 let sub = subdivide_element_2d(mesh, e, &sol.crack, cat);
@@ -271,12 +254,11 @@ pub fn compute_sif_2d(sol: &XfemSolution2D, tip_idx: usize, q_radius: f64) -> Si
 
         for gp in qpts {
             let pos = [gp.x, gp.y];
-            let [xi, eta] = mesh.physical_to_ref(e, pos);
-            let (_, dn) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
+            let (_, dn, _) = mesh.eval_shape_and_grad(e, pos);
 
             let mut dq_dx = 0.0;
             let mut dq_dy = 0.0;
-            for a in 0..4 {
+            for a in 0..nn_e {
                 dq_dx += dn[a][0] * q_elem[a];
                 dq_dy += dn[a][1] * q_elem[a];
             }
@@ -310,8 +292,6 @@ pub fn compute_sif_2d(sol: &XfemSolution2D, tip_idx: usize, q_radius: f64) -> Si
     let kii = 0.5 * e_star * m2;
     let j_integral = (ki * ki + kii * kii) / e_star;
     let theta_c_rad = erdogan_sih_kink_angle(ki, kii);
-
-    let _ = element_quadrature_2d; // keep import clean if refactored
 
     SifResult2D {
         ki,
@@ -354,6 +334,8 @@ pub fn griffith_inclined_exact(sigma: f64, a: f64, beta_rad: f64) -> (f64, f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quadrature::gauss_legendre_1d;
+    use crate::solver::quad4_shape_and_grad;
     use crate::level_set::{Crack2D, Mesh2D};
     use crate::solver::PlaneMode;
 

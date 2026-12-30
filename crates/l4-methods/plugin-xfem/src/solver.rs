@@ -17,6 +17,7 @@ use crate::enrichment::{eval_branch_at_point, heaviside, heaviside_side, shifted
 use crate::level_set::{
     classify_mesh_2d, Crack2D, ElementCategory, EnrichmentMap, Mesh2D, NodeEnrichment,
 };
+use crate::mesh2d::is_edge_on_polygon_boundary;
 use crate::quadrature::{element_quadrature_2d, gauss_legendre_1d, subdivide_element_2d};
 use crate::xfem_error;
 
@@ -152,20 +153,94 @@ pub struct NodalConstraint2D {
     pub value: f64,
 }
 
+/// Uniform traction `[tx, ty]` applied directly to an arbitrary boundary segment `(n0, n1)`
+/// on an unstructured 2D mesh (curved edges, holes, inclined boundaries).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SegmentTraction2D {
+    pub n0: usize,
+    pub n1: usize,
+    pub tx: f64,
+    pub ty: f64,
+}
+
 /// Complete boundary conditions (tractions + essential constraints) for 2D XFEM.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoundaryConditions2D {
     pub tractions: Vec<EdgeTraction>,
+    #[serde(default)]
+    pub segment_tractions: Vec<SegmentTraction2D>,
     pub constraints: Vec<NodalConstraint2D>,
+}
+
+/// Collects all boundary edge segments `(n0, n1, length)` lying on `side` of any structured or
+/// unstructured 2D mesh (works seamlessly on `Tri3`, `Quad4`, mixed, and holed domains).
+pub fn collect_edge_side_segments_2d(mesh: &Mesh2D, side: EdgeSide) -> Vec<(usize, usize, f64)> {
+    if mesh.is_structured() {
+        return match side {
+            EdgeSide::Bottom => (0..mesh.nx)
+                .map(|ex| (mesh.node_id(ex, 0), mesh.node_id(ex + 1, 0), mesh.hx()))
+                .collect(),
+            EdgeSide::Top => (0..mesh.nx)
+                .map(|ex| {
+                    (
+                        mesh.node_id(ex, mesh.ny),
+                        mesh.node_id(ex + 1, mesh.ny),
+                        mesh.hx(),
+                    )
+                })
+                .collect(),
+            EdgeSide::Left => (0..mesh.ny)
+                .map(|ey| (mesh.node_id(0, ey), mesh.node_id(0, ey + 1), mesh.hy()))
+                .collect(),
+            EdgeSide::Right => (0..mesh.ny)
+                .map(|ey| {
+                    (
+                        mesh.node_id(mesh.nx, ey),
+                        mesh.node_id(mesh.nx, ey + 1),
+                        mesh.hy(),
+                    )
+                })
+                .collect(),
+        };
+    }
+
+    let tol = 1e-6 * mesh.h_char().max(1e-12);
+    let mut segs = Vec::new();
+    for [n0, n1] in mesh.boundary_edges() {
+        let p0 = mesh.node_coords(n0);
+        let p1 = mesh.node_coords(n1);
+        let on_side = match side {
+            EdgeSide::Bottom => {
+                (p0[1] - mesh.y_min).abs() <= tol && (p1[1] - mesh.y_min).abs() <= tol
+            }
+            EdgeSide::Top => {
+                (p0[1] - mesh.y_max).abs() <= tol && (p1[1] - mesh.y_max).abs() <= tol
+            }
+            EdgeSide::Left => {
+                (p0[0] - mesh.x_min).abs() <= tol && (p1[0] - mesh.x_min).abs() <= tol
+            }
+            EdgeSide::Right => {
+                (p0[0] - mesh.x_max).abs() <= tol && (p1[0] - mesh.x_max).abs() <= tol
+            }
+        };
+        if on_side {
+            let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            if len > 1e-14 {
+                segs.push((n0, n1, len));
+            }
+        }
+    }
+    segs
 }
 
 impl BoundaryConditions2D {
     /// Self-equilibrating uniform uniaxial tension `sigma` along `+Y` (top) and `-Y` (bottom)
     /// with minimal 3-DOF rigid-body-mode elimination on the uncracked right corners
     /// `(x_max, y_min)` (`ux = uy = 0`) and `(x_max, y_max)` (`ux = 0`).
+    /// Works on both structured and arbitrary unstructured / holed 2D meshes.
     pub fn uniaxial_tension_y(mesh: &Mesh2D, sigma: f64) -> Self {
-        let br = mesh.node_id(mesh.nx, 0);
-        let tr = mesh.node_id(mesh.nx, mesh.ny);
+        let br = mesh.nearest_node([mesh.x_max, mesh.y_min]);
+        let tr = mesh.nearest_node([mesh.x_max, mesh.y_max]);
         Self {
             tractions: vec![
                 EdgeTraction {
@@ -179,6 +254,7 @@ impl BoundaryConditions2D {
                     ty: -sigma,
                 },
             ],
+            segment_tractions: Vec::new(),
             constraints: vec![
                 NodalConstraint2D {
                     node: br,
@@ -333,9 +409,8 @@ impl XfemSolution2D {
     /// Evaluates the exact XFEM displacement `[ux, uy]` at point `pos` inside `elem`
     /// with optional crack side disambiguation (`side = +1` or `-1` for crack faces).
     pub fn eval_displacement_in_elem(&self, elem: usize, pos: [f64; 2], side: i8) -> [f64; 2] {
-        let [xi, eta] = self.mesh.physical_to_ref(elem, pos);
-        let (n_val, _) = quad4_shape_and_grad(xi, eta, self.mesh.hx(), self.mesh.hy());
-        let nodes = self.mesh.elem_nodes(elem);
+        let (n_val, _, nn_e) = self.mesh.eval_shape_and_grad(elem, pos);
+        let nodes = self.mesh.elem_nodes_slice(elem);
         let h_pt = if side != 0 {
             heaviside_side(side)
         } else {
@@ -346,7 +421,7 @@ impl XfemSolution2D {
         let mut uy = 0.0;
         let mut cached_branch: [Option<[f64; 4]>; 2] = [None, None];
 
-        for a in 0..4 {
+        for a in 0..nn_e {
             let nid = nodes[a];
             let na = n_val[a];
             ux += na * self.u[2 * nid];
@@ -381,9 +456,8 @@ impl XfemSolution2D {
         pos: [f64; 2],
         side: i8,
     ) -> ([[f64; 2]; 2], [f64; 3]) {
-        let [xi, eta] = self.mesh.physical_to_ref(elem, pos);
-        let (n_val, dn) = quad4_shape_and_grad(xi, eta, self.mesh.hx(), self.mesh.hy());
-        let nodes = self.mesh.elem_nodes(elem);
+        let (n_val, dn, nn_e) = self.mesh.eval_shape_and_grad(elem, pos);
+        let nodes = self.mesh.elem_nodes_slice(elem);
         let h_pt = if side != 0 {
             heaviside_side(side)
         } else {
@@ -393,7 +467,7 @@ impl XfemSolution2D {
         let mut grad = [[0.0; 2]; 2];
         let mut cached_branch: [Option<([f64; 4], [[f64; 2]; 4])>; 2] = [None, None];
 
-        for a in 0..4 {
+        for a in 0..nn_e {
             let nid = nodes[a];
             let na = n_val[a];
             let dnx = dn[a][0];
@@ -510,13 +584,8 @@ impl XfemSolution2D {
         let mut edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
         let mut aux_edge_set: BTreeSet<[usize; 2]> = BTreeSet::new();
 
-        let is_primary_edge_2d = |p: [f64; 2], q: [f64; 2], bounds: [f64; 4]| -> bool {
-            let [x0, x1, y0, y1] = bounds;
-            let on_elem_boundary = ((p[0] - x0).abs() <= crack_tol && (q[0] - x0).abs() <= crack_tol)
-                || ((p[0] - x1).abs() <= crack_tol && (q[0] - x1).abs() <= crack_tol)
-                || ((p[1] - y0).abs() <= crack_tol && (q[1] - y0).abs() <= crack_tol)
-                || ((p[1] - y1).abs() <= crack_tol && (q[1] - y1).abs() <= crack_tol);
-            if on_elem_boundary {
+        let is_primary_edge_2d = |p: [f64; 2], q: [f64; 2], poly: &[[f64; 2]]| -> bool {
+            if is_edge_on_polygon_boundary(p, q, poly, crack_tol) {
                 return true;
             }
             let (phi_p, psi_p) = self.crack.signed_distance(p);
@@ -571,25 +640,38 @@ impl XfemSolution2D {
 
         for e in 0..self.mesh.num_elems() {
             let cat = self.enrichment.elem_category[e];
+            let (poly_arr, poly_len) = self.mesh.elem_polygon(e);
+            let poly = &poly_arr[..poly_len];
             match cat {
                 ElementCategory::Standard | ElementCategory::Blending => {
-                    let corners = self.mesh.elem_corners(e);
-                    let cx = 0.25 * (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]);
-                    let cy = 0.25 * (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]);
-                    let (phi_c, _) = self.crack.signed_distance([cx, cy]);
+                    let c = self.mesh.elem_centroid(e);
+                    let (phi_c, _) = self.crack.signed_distance(c);
                     let side = if phi_c >= 0.0 { 1 } else { -1 };
-                    let (_, stress) = self.eval_grad_u_and_stress_in_elem(e, [cx, cy], side);
+                    let (_, stress) = self.eval_grad_u_and_stress_in_elem(e, c, side);
                     let vm = self.material.von_mises(stress);
-                    let ids: [usize; 4] =
-                        std::array::from_fn(|k| get_or_insert_vertex(e, corners[k], side, vm));
-                    triangles.push([ids[0], ids[1], ids[2]]);
-                    triangles.push([ids[0], ids[2], ids[3]]);
-                    for &(a, b) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[3]), (ids[3], ids[0])] {
-                        edge_set.insert(if a < b { [a, b] } else { [b, a] });
+                    let mut ids = [0usize; 4];
+                    for k in 0..poly_len {
+                        ids[k] = get_or_insert_vertex(e, poly[k], side, vm);
+                    }
+                    if poly_len == 3 {
+                        triangles.push([ids[0], ids[1], ids[2]]);
+                        for &(a, b) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
+                            edge_set.insert(if a < b { [a, b] } else { [b, a] });
+                        }
+                    } else {
+                        triangles.push([ids[0], ids[1], ids[2]]);
+                        triangles.push([ids[0], ids[2], ids[3]]);
+                        for &(a, b) in &[
+                            (ids[0], ids[1]),
+                            (ids[1], ids[2]),
+                            (ids[2], ids[3]),
+                            (ids[3], ids[0]),
+                        ] {
+                            edge_set.insert(if a < b { [a, b] } else { [b, a] });
+                        }
                     }
                 }
                 ElementCategory::Split | ElementCategory::Tip(_) => {
-                    let bounds = self.mesh.elem_bounds(e);
                     let sub = subdivide_element_2d(&self.mesh, e, &self.crack, cat);
                     for tri in &sub.tris {
                         let cx = (tri.verts[0][0] + tri.verts[1][0] + tri.verts[2][0]) / 3.0;
@@ -605,7 +687,7 @@ impl XfemSolution2D {
                         for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
                             let (a, b) = (ids[i], ids[j]);
                             let key = if a < b { [a, b] } else { [b, a] };
-                            if is_primary_edge_2d(tri.verts[i], tri.verts[j], bounds) {
+                            if is_primary_edge_2d(tri.verts[i], tri.verts[j], poly) {
                                 edge_set.insert(key);
                             } else {
                                 aux_edge_set.insert(key);
@@ -660,11 +742,11 @@ pub fn solve_xfem_2d(
 
     for e in 0..mesh.num_elems() {
         let cat = enrichment.elem_category[e];
-        let nodes = mesh.elem_nodes(e);
+        let nodes = mesh.elem_nodes_slice(e);
         edofs.clear();
         let mut has_tip_nodes = false;
 
-        for &nid in &nodes {
+        for &nid in nodes {
             edofs.push(2 * nid);
             edofs.push(2 * nid + 1);
             if let Some(hdof) = dof_table.heaviside_dof[nid] {
@@ -685,8 +767,7 @@ pub fn solve_xfem_2d(
 
         for gp in qpts {
             let pos = [gp.x, gp.y];
-            let [xi, eta] = mesh.physical_to_ref(e, pos);
-            let (n_val, dn) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
+            let (n_val, dn, nn_e) = mesh.eval_shape_and_grad(e, pos);
             let h_pt = if gp.side != 0 {
                 heaviside_side(gp.side)
             } else {
@@ -696,7 +777,7 @@ pub fn solve_xfem_2d(
             let mut cached_branch: [Option<([f64; 4], [[f64; 2]; 4])>; 2] = [None, None];
             b_cols.clear();
 
-            for a in 0..4 {
+            for a in 0..nn_e {
                 let nid = nodes[a];
                 let na = n_val[a];
                 let dnx = dn[a][0];
@@ -761,53 +842,54 @@ pub fn solve_xfem_2d(
 
     // 2. Assemble edge traction loads (including any enriched DOFs active on boundary edges).
     let gl2 = gauss_legendre_1d(2);
+    let mut seg_loads: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
     for trac in &bc.tractions {
         if trac.tx == 0.0 && trac.ty == 0.0 {
             continue;
         }
-        let edges_iter: Vec<(usize, usize, f64)> = match trac.edge {
-            EdgeSide::Bottom => (0..mesh.nx)
-                .map(|ex| (mesh.node_id(ex, 0), mesh.node_id(ex + 1, 0), mesh.hx()))
-                .collect(),
-            EdgeSide::Top => (0..mesh.nx)
-                .map(|ex| (mesh.node_id(ex, mesh.ny), mesh.node_id(ex + 1, mesh.ny), mesh.hx()))
-                .collect(),
-            EdgeSide::Left => (0..mesh.ny)
-                .map(|ey| (mesh.node_id(0, ey), mesh.node_id(0, ey + 1), mesh.hy()))
-                .collect(),
-            EdgeSide::Right => (0..mesh.ny)
-                .map(|ey| (mesh.node_id(mesh.nx, ey), mesh.node_id(mesh.nx, ey + 1), mesh.hy()))
-                .collect(),
-        };
-        for (n0, n1, seg_len) in edges_iter {
-            let p0 = mesh.node_coords(n0);
-            let p1 = mesh.node_coords(n1);
-            let jac = 0.5 * seg_len * thickness;
-            for &(s, w) in gl2 {
-                let n_edge = [0.5 * (1.0 - s), 0.5 * (1.0 + s)];
-                let pos = [
-                    n_edge[0] * p0[0] + n_edge[1] * p1[0],
-                    n_edge[0] * p0[1] + n_edge[1] * p1[1],
-                ];
-                let h_pt = heaviside(crack.signed_distance(pos).0);
-                let wj = w * jac;
-                for (k, &nid) in [n0, n1].iter().enumerate() {
-                    let nk = n_edge[k];
-                    f_global[2 * nid] += wj * nk * trac.tx;
-                    f_global[2 * nid + 1] += wj * nk * trac.ty;
-                    if let Some(hdof) = dof_table.heaviside_dof[nid] {
-                        let sh = shifted_heaviside(h_pt, dof_table.node_h[nid]);
-                        f_global[hdof] += wj * nk * sh * trac.tx;
-                        f_global[hdof + 1] += wj * nk * sh * trac.ty;
-                    }
-                    if let Some((tip_idx, tdof)) = dof_table.tip_dof[nid] {
-                        let (f_pt, _) = eval_branch_at_point(pos, &enrichment.tips[tip_idx], None);
-                        let f_node = dof_table.node_branch[nid];
-                        for alpha in 0..4 {
-                            let sf = f_pt[alpha] - f_node[alpha];
-                            f_global[tdof + 2 * alpha] += wj * nk * sf * trac.tx;
-                            f_global[tdof + 2 * alpha + 1] += wj * nk * sf * trac.ty;
-                        }
+        for (n0, n1, seg_len) in collect_edge_side_segments_2d(mesh, trac.edge) {
+            seg_loads.push((n0, n1, seg_len, trac.tx, trac.ty));
+        }
+    }
+    for st in &bc.segment_tractions {
+        if st.tx == 0.0 && st.ty == 0.0 {
+            continue;
+        }
+        let p0 = mesh.node_coords(st.n0);
+        let p1 = mesh.node_coords(st.n1);
+        let seg_len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+        if seg_len > 1e-14 {
+            seg_loads.push((st.n0, st.n1, seg_len, st.tx, st.ty));
+        }
+    }
+    for (n0, n1, seg_len, tx, ty) in seg_loads {
+        let p0 = mesh.node_coords(n0);
+        let p1 = mesh.node_coords(n1);
+        let jac = 0.5 * seg_len * thickness;
+        for &(s, w) in gl2 {
+            let n_edge = [0.5 * (1.0 - s), 0.5 * (1.0 + s)];
+            let pos = [
+                n_edge[0] * p0[0] + n_edge[1] * p1[0],
+                n_edge[0] * p0[1] + n_edge[1] * p1[1],
+            ];
+            let h_pt = heaviside(crack.signed_distance(pos).0);
+            let wj = w * jac;
+            for (k, &nid) in [n0, n1].iter().enumerate() {
+                let nk = n_edge[k];
+                f_global[2 * nid] += wj * nk * tx;
+                f_global[2 * nid + 1] += wj * nk * ty;
+                if let Some(hdof) = dof_table.heaviside_dof[nid] {
+                    let sh = shifted_heaviside(h_pt, dof_table.node_h[nid]);
+                    f_global[hdof] += wj * nk * sh * tx;
+                    f_global[hdof + 1] += wj * nk * sh * ty;
+                }
+                if let Some((tip_idx, tdof)) = dof_table.tip_dof[nid] {
+                    let (f_pt, _) = eval_branch_at_point(pos, &enrichment.tips[tip_idx], None);
+                    let f_node = dof_table.node_branch[nid];
+                    for alpha in 0..4 {
+                        let sf = f_pt[alpha] - f_node[alpha];
+                        f_global[tdof + 2 * alpha] += wj * nk * sf * tx;
+                        f_global[tdof + 2 * alpha + 1] += wj * nk * sf * ty;
                     }
                 }
             }

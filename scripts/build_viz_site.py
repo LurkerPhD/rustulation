@@ -157,6 +157,7 @@ def build_scenes() -> list[dict[str, Any]]:
     d23 = load("ex23_xfem_fracture_propagation")
     d24 = load("ex24_xfem_3d_crack_propagation")
     d25 = load("ex25_xfem_wing_crack_contact")
+    d26 = load("ex26_xfem_unstructured_meshes")
 
     scenes: list[dict[str, Any]] = []
 
@@ -1452,6 +1453,241 @@ def build_scenes() -> list[dict[str, Any]]:
         ],
     })
 
+    # ---- 21. 2D Unstructured Tri3 Circular-Hole Plate Crack-Hole Attraction ----
+    u26 = d26["plot_data"]
+    sc26 = u26["sent_comparison"]
+    hp2 = u26["holed_plate_2d"]
+    hp2_all_vm = [v / 1e6 for fr in hp2["frames"] for v in fr["von_mises"]]
+    hp2_vm_cap = r4(float(np.percentile(hp2_all_vm, 98.0)))
+    hp2_all_u = [
+        math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6
+        for fr in hp2["frames"]
+        for u in fr["displacements"]
+    ]
+    hp2_umax = r4(max(hp2_all_u)) if hp2_all_u else 1.0
+    hp2_topo = []
+    for fr in hp2["frames"]:
+        vm_f = [r4(v / 1e6) for v in fr["von_mises"]]
+        um_f = [r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6) for u in fr["displacements"]]
+        hp2_topo.append({
+            "vertices": fr["vertices"],
+            "triangles": fr["triangles"],
+            "edges": fr["edges"],
+            "aux_edges": fr.get("aux_edges", []),
+            "displacements": [[float(f"{c:.6e}") for c in u] for u in fr["displacements"]],
+            "scalars": [vm_f, um_f],
+        })
+    hp2_last = hp2_topo[-1]
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_2d_unstructured_holed_plate.vtu",
+        hp2_last["vertices"],
+        hp2_last["triangles"],
+        point_scalars={"von_mises_MPa": hp2_last["scalars"][0], "u_mag_um": hp2_last["scalars"][1]},
+        point_vectors={"disp_m": hp2_last["displacements"]},
+    )
+    hp2_steps = [float(f["step"]) for f in hp2["frames"]]
+    hp2_tip_x = [r4(f["tip_pos"][0]) for f in hp2["frames"]]
+    hp2_tip_y = [r4(f["tip_pos"][1]) for f in hp2["frames"]]
+    hp2_ki = [r4(f["ki_mpa"]) for f in hp2["frames"]]
+    scenes.append({
+        "id": "xfem_2d_unstructured_holed_plate",
+        "title": f"Ex26A · 2D 非结构 Tri3 带圆孔板 XFEM：裂纹向圆孔偏转扩展 ({len(hp2_topo)}帧)",
+        "category": "XFEM",
+        "dimension": 2,
+        "is_transient": True,
+        "summary": {
+            "model": f"2D 含偏心圆孔非结构径向 Tri3 网格 ({hp2['num_elems']} 个三角形单元，零规则矩形网格限制)，左侧边裂纹在单轴拉伸 σ=1.0 MPa 下沿固定非结构网格零重划扩展。",
+            "computed": f"受偏心圆孔应力集中吸引，裂尖由 (0.240, 0.900) 向上弯曲至 ({hp2_tip_x[-1]:.3f}, {hp2_tip_y[-1]:.3f}) 并自动止裂于圆孔边界；无网格限制，支持任意 Tri3/Quad4 混合划分。",
+            "reference": f"同套非结构求解器在扰动 Tri3 (误差 {sc26[1]['rel_err_pct']:.2f}%) 与混合 Tri3+Quad4 (误差 {sc26[2]['rel_err_pct']:.2f}%) 上精确复现 Tada 解析解。",
+            "badge": f"2D 非结构 Tri3 圆孔板 · 混合误差 {sc26[2]['rel_err_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex26_xfem_unstructured_meshes",
+            "vtu_file": "xfem_2d_unstructured_holed_plate.vtu",
+        },
+        "mesh": {
+            "vertices": hp2_last["vertices"],
+            "triangles": hp2_last["triangles"],
+            "edges": hp2_last["edges"],
+            "aux_edges": hp2_last["aux_edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": hp2_vm_cap, "frames": [hp2_last["scalars"][0]]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": hp2_umax, "frames": [hp2_last["scalars"][1]]},
+            ],
+            "disp_frames": [hp2_last["displacements"]],
+            "topology_frames": hp2_topo,
+            "is_modal": False,
+            "frame_times": hp2_steps,
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "非结构圆孔板裂尖轨迹 y(x) 向上偏转趋向圆孔中心 (0.52, 1.10)",
+                "x_label": "裂尖坐标 x (m)",
+                "y_label": "裂尖坐标 y (m)",
+                "y_log": False,
+                "series": [
+                    {"name": "XFEM 非结构 Tri3 裂纹轨迹", "x": hp2_tip_x, "y": hp2_tip_y, "style": "line", "color": "#dc2626"},
+                ],
+                "frame_cursor_x": hp2_tip_x,
+            },
+            {
+                "title": "扩展步应力强度因子 K_I 演化",
+                "x_label": "扩展步 Step",
+                "y_label": "K_I (MPa√m)",
+                "y_log": False,
+                "series": [
+                    {"name": "K_I (MPa√m)", "x": hp2_steps, "y": hp2_ki, "style": "line", "color": "#1d4ed8"},
+                ],
+                "frame_cursor_x": hp2_steps,
+            },
+        ],
+    })
+
+    # ---- 22. 3D Unstructured Curved Tet4 Cylinder with 45-deg Compressive Frictional Crack ----
+    cyl = u26["tet4_cylinder_contact"]
+    cyl_v = [[r4(c) for c in v] for v in cyl["vertices"]]
+    cyl_d = [[float(f"{c:.6e}") for c in u] for u in cyl["displacements"]]
+    cyl_vm = [r4(v * 1e-6) for v in cyl["von_mises"]]
+    cyl_um = [r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e6) for u in cyl["displacements"]]
+    cyl_vm_cap = r4(max(float(np.percentile(cyl_vm, 96.0)), 0.1))
+    cyl_umax = r4(max(cyl_um) if cyl_um else 1.0)
+    cyl_ov_raw = cyl["crack_overlay"]
+    cyl_ov = {
+        "vertices": [[r4(c) for c in v] for v in cyl_ov_raw["vertices"]],
+        "triangles": cyl_ov_raw["triangles"],
+        "displacements": [[float(f"{c:.6e}") for c in u] for u in cyl_ov_raw["displacements"]],
+        "front_polyline": [[r4(c) for c in v] for v in cyl_ov_raw["front_polyline"]],
+        "front_displacements": [[float(f"{c:.6e}") for c in u] for u in cyl_ov_raw["front_displacements"]],
+    }
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_3d_unstructured_tet4_cylinder.vtu",
+        cyl_v,
+        cyl["triangles"],
+        point_scalars={"von_mises_MPa": cyl_vm, "u_mag_um": cyl_um},
+        point_vectors={"disp_m": cyl_d},
+    )
+    scenes.append({
+        "id": "xfem_3d_unstructured_tet4_cylinder",
+        "title": "Ex26B · 3D 非结构曲面 Tet4 圆柱体 XFEM：内部 45° 斜币形裂纹压剪摩擦接触 (透视)",
+        "category": "XFEM",
+        "dimension": 3,
+        "is_transient": False,
+        "summary": {
+            "model": f"3D 纯非结构四面体 Tet4 圆柱试样 ({cyl['num_elems']} 个 Tet4 单元，半径 0.5 m、高 1.6 m)，内部埋藏 45° 倾斜圆盘裂纹，受单轴竖向压缩 σ_c=1.0 MPa + 3D 库仑摩擦接触 (μ=0.3)。",
+            "computed": f"纯四面体曲面边界自动提取 + 3D Signorini/Coulomb 防穿透接触稳定收敛：最大穿透仅 {cyl['max_penetration']:.2e} m，活动滑移高斯点 {cyl['num_slip_pts']} 个；开启「透视实体」可见内部 45° 斜裂纹面。",
+            "reference": f"同套非结构 Tet4 求解器在 3D 扰动 Tet4 SENT 基准上复现 Tada 解析解误差 {u26['tet4_sent_3d']['rel_err_pct']:.2f}%。",
+            "badge": f"3D 非结构 Tet4 圆柱体 · 穿透 {cyl['max_penetration']:.1e}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex26_xfem_unstructured_meshes",
+            "vtu_file": "xfem_3d_unstructured_tet4_cylinder.vtu",
+        },
+        "mesh": {
+            "vertices": cyl_v,
+            "triangles": cyl["triangles"],
+            "edges": cyl["edges"],
+            "aux_edges": cyl["aux_edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": cyl_vm_cap, "frames": [cyl_vm]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": cyl_umax, "frames": [cyl_um]},
+            ],
+            "disp_frames": [cyl_d],
+            "crack_overlay_frames": [cyl_ov],
+            "is_modal": False,
+            "frame_times": [0.0],
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "非结构网格无关性验证：SENT K_I 对标 Tada 解析解 (2D Quad4/Tri3/混合 & 3D Tet4)",
+                "x_label": "网格方案编号 (1:Quad4, 2:Tri3, 3:混合, 4:3D Tet4)",
+                "y_label": "相对误差 (%)",
+                "y_log": False,
+                "series": [
+                    {
+                        "name": "K_I 相对误差 (%)",
+                        "x": [1.0, 2.0, 3.0, 4.0],
+                        "y": [
+                            r4(sc26[0]["rel_err_pct"]),
+                            r4(sc26[1]["rel_err_pct"]),
+                            r4(sc26[2]["rel_err_pct"]),
+                            r4(u26["tet4_sent_3d"]["rel_err_pct"]),
+                        ],
+                        "style": "dots",
+                        "color": "#dc2626",
+                    },
+                ],
+                "frame_cursor_x": [],
+            },
+        ],
+    })
+
+    # ---- 23. 3D Curved Holed Hex8 Solid Multi-Step Crack Deflection Toward Hole ----
+    hp3 = u26["holed_solid_3d"]
+    hp3_wrapped = [{"solid": fr, "crack_overlay": fr["crack_overlay"]} for fr in hp3["frames"]]
+    hp3_topo, hp3_ov, hp3_vm_cap, hp3_umax = build_3d_prop_frames(hp3_wrapped)
+    hp3_last = hp3_topo[-1]
+    write_vtu_tris(
+        VIZ_SCENES / "xfem_3d_unstructured_holed_solid.vtu",
+        hp3_last["vertices"],
+        hp3_last["triangles"],
+        point_scalars={"von_mises_MPa": hp3_last["scalars"][0], "u_mag_um": hp3_last["scalars"][1]},
+        point_vectors={"disp_m": hp3_last["displacements"]},
+    )
+    hp3_steps = [float(f["frame"]) for f in hp3["frames"]]
+    hp3_ki = [r4(f["ki_mpa"]) for f in hp3["frames"]]
+    hp3_area = [r4(f["crack_area"]) for f in hp3["frames"]]
+    scenes.append({
+        "id": "xfem_3d_unstructured_holed_solid",
+        "title": f"Ex26C · 3D 曲面非规则带圆孔 Hex8 实体 XFEM：3D 裂纹向通孔偏转 ({len(hp3_topo)}帧透视)",
+        "category": "XFEM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": f"3D 贴体径向曲面 Hex8 带通孔实体 ({hp3['num_elems']} 个一般畸变等参 Hex8 单元，通过 3D Newton 逆映射 + 一般雅可比求解)，初始边裂纹在固定曲面网格上分 5 步动态扩展。",
+            "computed": f"3D 裂纹前缘受通孔吸引稳定向上弯曲偏转，裂纹面积由 {hp3_area[0]:.4f} 增至 {hp3_area[-1]:.4f} m²，开启「透视实体」可清晰观察曲面通孔与内部 3D 裂纹面的空间演化。",
+            "reference": "彻底消除规则正交网格假设：一般扭曲/贴体 Hex8 与 Tet4 均支持 3D 显式曲面零重划裂纹扩展。",
+            "badge": f"3D 曲面带孔 Hex8 · {len(hp3_topo)}帧扩展",
+            "example_cmd": "cargo run --release -p benchmarks --example ex26_xfem_unstructured_meshes",
+            "vtu_file": "xfem_3d_unstructured_holed_solid.vtu",
+        },
+        "mesh": {
+            "vertices": hp3_last["vertices"],
+            "triangles": hp3_last["triangles"],
+            "edges": hp3_last["edges"],
+            "aux_edges": hp3_last["aux_edges"],
+            "scalar_fields": [
+                {"name": "Von Mises 应力 σ_vm", "unit": "MPa", "min": 0.0, "max": hp3_vm_cap, "frames": [hp3_last["scalars"][0]]},
+                {"name": "位移模 |u|", "unit": "μm", "min": 0.0, "max": hp3_umax, "frames": [hp3_last["scalars"][1]]},
+            ],
+            "disp_frames": [hp3_last["displacements"]],
+            "topology_frames": hp3_topo,
+            "crack_overlay_frames": hp3_ov,
+            "is_modal": False,
+            "frame_times": hp3_steps,
+            "time_unit": "step",
+        },
+        "curves": [
+            {
+                "title": "3D 曲面带孔实体裂纹面积增长",
+                "x_label": "扩展步 Step",
+                "y_label": "裂纹面积 (m²)",
+                "y_log": False,
+                "series": [
+                    {"name": "3D 裂纹面积", "x": hp3_steps, "y": hp3_area, "style": "line", "color": "#dc2626"},
+                ],
+                "frame_cursor_x": hp3_steps,
+            },
+            {
+                "title": "3D 裂纹前缘均值 K_I 随向通孔逼近持续攀升",
+                "x_label": "扩展步 Step",
+                "y_label": "K_I (MPa√m)",
+                "y_log": False,
+                "series": [
+                    {"name": "前缘均值 K_I", "x": hp3_steps, "y": hp3_ki, "style": "line", "color": "#1d4ed8"},
+                ],
+                "frame_cursor_x": hp3_steps,
+            },
+        ],
+    })
+
     # Write all scenes & manifest.json
     manifest_entries = []
     for sc in scenes:
@@ -1982,12 +2218,78 @@ def plot_3d_static_charts() -> None:
     fig.savefig(FIG_DIR / "25_xfem_wing_crack_contact.png", dpi=160)
     plt.close(fig)
 
+    # ---- Figure 26: Unstructured 2D (Tri3/Mixed/Holed) & 3D (Tet4 Cylinder/Holed Hex8) XFEM ----
+    d26 = load("ex26_xfem_unstructured_meshes")["plot_data"]
+    sc26 = d26["sent_comparison"]
+    hp2 = d26["holed_plate_2d"]
+    cyl = d26["tet4_cylinder_contact"]
+    fig = plt.figure(figsize=(15.0, 4.6), constrained_layout=True)
+
+    # Panel 1: 2D Non-convex Tri3 Holed Plate crack-hole attraction
+    ax0 = fig.add_subplot(1, 3, 1)
+    fr2 = hp2["frames"][-1]
+    v2 = np.array(fr2["vertices"])
+    d2 = np.array(fr2["displacements"])
+    v2_def = v2 + 1200.0 * d2
+    t2 = np.array(fr2["triangles"])
+    vm2 = np.array(fr2["von_mises"]) * 1e-6
+    tpc2 = ax0.tripcolor(v2_def[:, 0], v2_def[:, 1], t2, vm2, shading="gouraud", cmap="turbo", vmin=0.0, vmax=float(np.quantile(vm2, 0.96)))
+    for e in fr2["edges"]:
+        ax0.plot([v2_def[e[0], 0], v2_def[e[1], 0]], [v2_def[e[0], 1], v2_def[e[1], 1]], color="#0f172a", lw=0.25, alpha=0.45)
+    cp = np.array(hp2["final_crack_polyline"])
+    ax0.plot(cp[:, 0], cp[:, 1], color="#ffffff", lw=2.2, label="裂纹向圆孔弯曲轨迹")
+    ax0.set_aspect("equal")
+    ax0.set_xlim(-0.02, 1.02)
+    ax0.set_ylim(0.45, 1.60)
+    ax0.set_title("① 2D 非结构 Tri3 圆孔板：裂纹向孔偏转", fontsize=9.8, fontweight="bold")
+    ax0.set_xlabel("x (m)")
+    ax0.set_ylabel("y (m)")
+    fig.colorbar(tpc2, ax=ax0, fraction=0.045, pad=0.03, label="σ_vm (MPa)")
+
+    # Panel 2: 3D Curved Tet4 Cylinder + internal 45-deg compressive penny crack
+    ax1 = fig.add_subplot(1, 3, 2, projection="3d")
+    cv = np.array(cyl["vertices"])
+    ct = np.array(cyl["triangles"])
+    cpolys = [cv[t] for t in ct]
+    ax1.add_collection3d(Poly3DCollection(cpolys, facecolors="#94a3b8", edgecolors="#475569", linewidths=0.14, alpha=0.14))
+    cov = cyl["crack_overlay"]
+    nhc = len(cov["vertices"]) // 2
+    cv_up = np.array(cov["vertices"][:nhc])
+    ct_up = [t for t in cov["triangles"] if max(t) < nhc]
+    ax1.add_collection3d(Poly3DCollection([cv_up[t] for t in ct_up], facecolors="#ef4444", edgecolors="#7f1d1d", linewidths=0.35, alpha=0.92))
+    cfp = np.array(cov["front_polyline"])
+    ax1.plot(cfp[:, 0], cfp[:, 1], cfp[:, 2], color="#facc15", lw=2.4)
+    ax1.set_xlim(-0.55, 0.55)
+    ax1.set_ylim(0.0, 1.6)
+    ax1.set_zlim(-0.55, 0.55)
+    ax1.view_init(elev=18, azim=-48)
+    ax1.set_title(f"② 3D 非结构 Tet4 圆柱体压剪接触 ({cyl['num_elems']} Tet4)", fontsize=9.5, fontweight="bold")
+    ax1.set_xlabel("x", fontsize=8)
+    ax1.set_ylabel("y", fontsize=8)
+    ax1.set_zlabel("z", fontsize=8)
+
+    # Panel 3: Mesh-Independence Verification vs Tada Analytical K_I
+    ax2 = fig.add_subplot(1, 3, 3)
+    labels = ["2D 规则\nQuad4", "2D 非结构\nTri3", "2D 混合\nTri3+Quad4", "3D 非结构\nTet4"]
+    errs = [sc26[0]["rel_err_pct"], sc26[1]["rel_err_pct"], sc26[2]["rel_err_pct"], d26["tet4_sent_3d"]["rel_err_pct"]]
+    colors = ["#2563eb", "#dc2626", "#059669", "#7c3aed"]
+    bars = ax2.bar(labels, errs, color=colors, width=0.55, edgecolor="#0f172a", linewidth=0.8)
+    for b, val in zip(bars, errs):
+        ax2.text(b.get_x() + b.get_width() * 0.5, val + 0.18, f"{val:.2f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+    ax2.set_ylim(0, max(errs) * 1.32)
+    ax2.set_ylabel("K_I vs Tada 解析解相对误差 (%)")
+    ax2.set_title("③ 网格无关性对标 (任意 Tri3/Quad4/Tet4)", fontsize=9.8, fontweight="bold")
+    ax2.grid(axis="y", ls="--", alpha=0.35)
+
+    fig.savefig(FIG_DIR / "26_xfem_unstructured_meshes.png", dpi=160)
+    plt.close(fig)
+
 
 def main() -> int:
     scenes = build_scenes()
     plot_3d_static_charts()
     total_kb = sum(p.stat().st_size for p in VIZ_SCENES.glob("*")) / 1024.0
-    print(f"SUCCESS: Built {len(scenes)} real-solver 2D/3D/Transient WebGL scenes + ParaView VTU/VTP in {VIZ_SCENES} ({total_kb:.1f} KiB total) + static PNGs (19..23).")
+    print(f"SUCCESS: Built {len(scenes)} real-solver 2D/3D/Transient WebGL scenes + ParaView VTU/VTP in {VIZ_SCENES} ({total_kb:.1f} KiB total) + static PNGs (19..26).")
     return 0
 
 

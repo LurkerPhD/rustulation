@@ -14,14 +14,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
-  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-20%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-25%20Verified%20Examples-0969da.svg" alt="25 Benchmarks"></a>
+  <a href="https://lurkerphd.github.io/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-23%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
+  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Benchmarks-26%20Verified%20Examples-0969da.svg" alt="26 Benchmarks"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
   <a href="https://lurkerphd.github.io/rustulation/viz/"><strong>在线 2D/3D WebGL 可视化</strong></a> ·
-  <a href="docs/benchmarks/README.md"><strong>25 项黄金基准画廊</strong></a> ·
+  <a href="docs/benchmarks/README.md"><strong>26 项黄金基准画廊</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>插件与微算子索引表</strong></a> ·
   <a href="https://lurkerphd.github.io/rustulation/architecture-diagram.html"><strong>5 层架构蓝图</strong></a> ·
   <a href="#快速开始"><strong>快速开始</strong></a> ·
@@ -38,12 +38,13 @@
 
 ## 在线交互式 2D/3D WebGL 演示（GitHub Pages · 零后端纯静态）
 
-浏览器直接打开全部 **20 个真实求解器产出的 2D / 3D / 瞬态动画场景**，支持三维旋转缩放、XYZ 任意剖切、变形倍率滑块、透视实体 X-Ray 内部裂纹面、帧播放联动曲线，以及一键下载标准 **ParaView `.vtu` / `.vtp`** 文件：
+浏览器直接打开全部 **23 个真实求解器产出的 2D / 3D / 瞬态动画场景**，支持三维旋转缩放、XYZ 任意剖切、变形倍率滑块、透视实体 X-Ray 内部裂纹面、帧播放联动曲线，以及一键下载标准 **ParaView `.vtu` / `.vtp`** 文件：
 
-👉 **进入全部 20 个交互场景：** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *（本地文件：[`docs/viz/index.html`](docs/viz/index.html)）*
+👉 **进入全部 23 个交互场景：** **[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/)** *（本地文件：[`docs/viz/index.html`](docs/viz/index.html)）*
 
 | 领域分类 | 在线可交互 WebGL 场景直达 |
 | :--- | :--- |
+| **非结构 2D/3D XFEM** | [**2D 非结构 `Tri3` 带圆孔板 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [**3D 曲面 `Tet4` 圆柱体压剪接触 (透视)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [**3D 曲面带孔 `Hex8` 实体 (6帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
 | **XFEM 断裂与摩擦接触** | [**2D 压剪摩擦接触 S 形翼裂纹 (8帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [**3D 压剪摩擦接触翼裂纹 (6帧透视)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) · [**3D 增量加载 $K_{Ic}$ 起裂软化 (12帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [**3D 非平面 I+II+III 螺旋扭转 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) · [**3D 半椭圆弯曲前缘扩展 (7帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_semi_elliptical_growth) · [**2D 零重划动态扩展 (10帧)**](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 | **3D FEM 与非线性结构** | [**3D 悬臂梁瞬态振动 (`SOL 109`, 41帧)**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [**3D Scordelis-Lo 曲壳屋顶**](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [**Crisfield Riks 弧长翻转失稳**](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) |
 | **3D FVM / FDM / MPM** | [**3D 顶盖驱动立方腔流 + 矢量场**](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [**3D 瞬态热扩散 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [**3D MLS-MPM 圆柱沙柱坍塌 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [**3D Taylor 撞击杆 (25帧)**](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) |
@@ -103,7 +104,7 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. 直接运行任意独立基准算例（`EX01`–`EX25`）
+### 2. 直接运行任意独立基准算例（`EX01`–`EX26`）
 
 ```bash
 # 2D/3D 压剪摩擦接触 XFEM 与单轴受压翼裂纹 (Wing Crack) 扩展
@@ -170,42 +171,45 @@ cargo run --release -p mcp --bin rustulation-mcp
 
 > 以下所有三联图均由真实求解器 JSON 输出自动绘制（**① 模型 ｜ ② 计算结果 ｜ ③ 解析解/行业标准对标**）。完整 25 张高清图与详细参数请查看 **[全量 Markdown 画廊](docs/benchmarks/README.md)** 或 **[在线交互画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)**。
 
-### 1. 2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁与翼裂纹扩展 (`ex25`)
+### 1. 非结构 2D (`Tri3` 圆孔板) 与 3D (`Tet4` 圆柱体 / 带孔 `Hex8`) XFEM (`ex26`)
+![Ex26 Unstructured 2D/3D XFEM](docs/benchmarks/figures/26_xfem_unstructured_meshes.png)
+
+### 2. 2D/3D 压剪摩擦接触 XFEM：防穿透库仑滑移/自锁与翼裂纹扩展 (`ex25`)
 ![Ex25 2D/3D Compressive Wing Crack Contact](docs/benchmarks/figures/25_xfem_wing_crack_contact.png)
 
-### 2. 3D 显式曲面 XFEM：增量 $K_{Ic}$ 软化、I+II+III 螺旋扭转与半椭圆弯曲前缘 (`ex24`)
+### 3. 3D 显式曲面 XFEM：增量 $K_{Ic}$ 软化、I+II+III 螺旋扭转与半椭圆弯曲前缘 (`ex24`)
 ![Ex24 3D XFEM Crack Propagation](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png)
 
-### 3. 2D/3D 扩展有限元 XFEM：零重划 9 步裂纹扩展与 3D Hex8 穿透裂纹 (`ex23`)
+### 4. 2D/3D 扩展有限元 XFEM：零重划 9 步裂纹扩展与 3D Hex8 穿透裂纹 (`ex23`)
 ![Ex23 2D/3D XFEM](docs/benchmarks/figures/23_xfem_fracture_propagation.png)
 
-### 4. FEM 非线性屈曲后路径：Crisfield Riks 弧长法 (`ex08`)
+### 5. FEM 非线性屈曲后路径：Crisfield Riks 弧长法 (`ex08`)
 ![Ex08 Riks](docs/benchmarks/figures/08_fem_riks_arc_length.png)
 
-### 5. FEM 二阶曲壳：CQUAD8 Scordelis-Lo 筒壳屋顶与 CTRIA6 (`ex02`)
+### 6. FEM 二阶曲壳：CQUAD8 Scordelis-Lo 筒壳屋顶与 CTRIA6 (`ex02`)
 ![Ex02 Curved Shells](docs/benchmarks/figures/02_fem_curved_shells.png)
 
-### 6. FVM 对标 OpenFOAM：Ghia (1982) Re=100 顶盖驱动方腔流 (`ex12`)
+### 7. FVM 对标 OpenFOAM：Ghia (1982) Re=100 顶盖驱动方腔流 (`ex12`)
 ![Ex12 FVM Ghia](docs/benchmarks/figures/12_fvm_openfoam_cavity_poiseuille.png)
 
-### 7. FDM 对标 Clawpack：1D Sod 激波管 WENO5-JS 与 4 阶 Poisson (`ex13`)
+### 8. FDM 对标 Clawpack：1D Sod 激波管 WENO5-JS 与 4 阶 Poisson (`ex13`)
 ![Ex13 FDM Sod](docs/benchmarks/figures/13_fdm_sod_poisson_heat.png)
 
-### 8. MLS-MPM 对标 Anura3D：Bui (2008) 沙柱坍塌与 J2 Taylor 撞击杆 (`ex14`)
+### 9. MLS-MPM 对标 Anura3D：Bui (2008) 沙柱坍塌与 J2 Taylor 撞击杆 (`ex14`)
 ![Ex14 MPM Bui](docs/benchmarks/figures/14_mpm_bui_disks_taylor.png)
 
-### 9. L2 最优化与 L3 工业本构库：MBB SIMP 拓扑优化 (`ex15`) 与超弹/粘弹/蠕变 (`ex16`)
+### 10. L2 最优化与 L3 工业本构库：MBB SIMP 拓扑优化 (`ex15`) 与超弹/粘弹/蠕变 (`ex16`)
 ![Ex15 L2 Optim SIMP](docs/benchmarks/figures/15_l2_optim_simp_mma.png)
 ![Ex16 L3 Constitutive](docs/benchmarks/figures/16_l3_constitutive_curves.png)
 
-### 10. 103k-DOF RX 9070 Vulkan GPU 与 3 阶段分解复用加速 (`ex17`)
+### 11. 103k-DOF RX 9070 Vulkan GPU 与 3 阶段分解复用加速 (`ex17`)
 ![Ex17 GPU Scaling](docs/benchmarks/figures/17_gpu_mpi_solver_scaling.png)
 
 ---
 
-## 全量 25 项独立 Example 与黄金基准对标总表（`EX01`–`EX25`）
+## 全量 26 项独立 Example 与黄金基准对标总表（`EX01`–`EX26`）
 
-全部 25 个算例均可直接复现（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/ex18_python_multimethod_geo_mcp.py`）：
+全部 26 个算例均可直接复现（`cargo run --release -p benchmarks --example <name>` 或 `python3 examples/ex18_python_multimethod_geo_mcp.py`）：
 
 | 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 三联图 & 在线交互 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -234,6 +238,7 @@ cargo run --release -p mcp --bin rustulation-mcp
 | **EX23** | **2D/3D · XFEM 断裂** | [2D SENT 非协调裂纹、45° 混合型弯折、9 步零重划 & 3D Hex8 穿透裂纹](docs/benchmarks/xfem-fracture.md) | [`ex23_xfem_fracture_propagation.rs`](crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs) | **Tada 1.48% · 3D 0.62% · 0.34°** | [三联图](docs/benchmarks/figures/23_xfem_fracture_propagation.png) · [3D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_edge_crack) · [2D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_crack_propagation) |
 | **EX24** | **3D · XFEM 扩展** | [3D 显式曲面扩展：增量 $K_{Ic}$ 软化、I+II+III 扭转、半椭圆 & Sneddon](docs/benchmarks/xfem-fracture.md) | [`ex24_xfem_3d_crack_propagation.rs`](crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs) | **NR 0.92% · Sneddon 5.9% · 软化 -56%** | [三联图](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png) · [3D 软化](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [3D 扭转](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) |
 | **EX25** | **2D/3D · XFEM 接触** | [压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 2D/3D 单轴受压翼裂纹](docs/benchmarks/xfem-fracture.md) | [`ex25_xfem_wing_crack_contact.rs`](crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs) | **μ=0.3 误差 1.86% · 起裂 70.5°** | [三联图](docs/benchmarks/figures/25_xfem_wing_crack_contact.png) · [2D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [3D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) |
+| **EX26** | **2D/3D · 非结构 XFEM** | [任意非结构 `Tri3`/`Quad4`/`Tet4`/`Hex8`：圆孔板裂纹偏转、曲面 `Tet4` 圆柱压剪接触 & 3D 带孔实体](docs/benchmarks/xfem-fracture.md) | [`ex26_xfem_unstructured_meshes.rs`](crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs) | **混合 1.72% · Tet4 5.83% · 穿透 4.8e-10** | [三联图](docs/benchmarks/figures/26_xfem_unstructured_meshes.png) · [2D 圆孔](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [3D 圆柱](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [3D 带孔](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
 
 ### 专题基准报告直达
 1. [2D/3D 扩展有限元 XFEM 断裂、动态扩展与压剪摩擦接触 (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)

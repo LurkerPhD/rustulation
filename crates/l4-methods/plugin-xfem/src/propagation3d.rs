@@ -146,17 +146,17 @@ pub fn propagate_crack_3d(
             "PropagationConfig3D step_length must be positive",
         ));
     }
-    let h_char = (mesh.hx() * mesh.hy() * mesh.hz()).cbrt();
+    let h_char = mesh.h_char();
     let r_q = cfg.q_radius_factor * h_char;
     let half_len_q = cfg.q_half_len_factor * h_char;
     let margin = 1.05 * mesh.hx().min(mesh.hy());
     let domain_clamp = [
-        0.0,
-        mesh.lx - margin,
-        margin,
-        mesh.ly - margin,
-        0.0,
-        mesh.lz,
+        mesh.x_min,
+        mesh.x_max - margin,
+        mesh.y_min + margin,
+        mesh.y_max - margin,
+        mesh.z_min,
+        mesh.z_max,
     ];
 
     let mut surface = initial_surface.clone();

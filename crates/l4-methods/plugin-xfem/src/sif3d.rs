@@ -5,7 +5,6 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::quadrature::gauss_legendre_1d;
 use crate::sif::{auxiliary_mode1, auxiliary_mode2, erdogan_sih_kink_angle, AuxiliaryState2D};
 use crate::solver::{ElasticMaterial2D, PlaneMode};
 use crate::solver3d_general::{hex8_general_quadrature_3d, mat_vec_3, GeneralXfemSolution3D};
@@ -227,17 +226,15 @@ pub fn compute_front_sifs_3d(
     let e_prime = sol.material.e / (1.0 - sol.material.nu * sol.material.nu);
     let mu = sol.material.e / (2.0 * (1.0 + sol.material.nu));
     let mesh = &sol.mesh;
-    let hx = mesh.hx();
-    let hy = mesh.hy();
-    let hz = mesh.hz();
-    let gl2 = gauss_legendre_1d(2);
+    let h_max = mesh.hx().max(mesh.hy()).max(mesh.hz());
 
     (0..sol.surface.front.len())
         .into_par_iter()
         .map(|fi| {
             let fv = sol.surface.front[fi];
             let frame = [fv.normal_n, fv.binormal_b, fv.tangent_t];
-            let reach = r_q.hypot(half_len_q) + hx.max(hy).max(hz);
+            let h_loc = mesh.local_h_at(fv.pos).max(h_max);
+            let reach = r_q.hypot(half_len_q) + h_loc;
 
             // Smooth plateau-ramp weight function `q = q_r(ls.r_front) * q_s(s_along)`:
             // `ls.r_front` is perpendicular to the crack front, while `s_along = |ls.front_point - fv.pos|`
@@ -294,15 +291,14 @@ pub fn compute_front_sifs_3d(
                     ];
                     let cos_proj = dot3(n_seg, fv.normal_n).max(0.0);
                     let pe = sol.locate_elem([
-                        p_s[0].clamp(0.0, mesh.lx),
-                        p_s[1].clamp(0.0, mesh.ly),
-                        p_s[2].clamp(0.0, mesh.lz),
+                        p_s[0].clamp(mesh.x_min, mesh.x_max),
+                        p_s[1].clamp(mesh.y_min, mesh.y_max),
+                        p_s[2].clamp(mesh.z_min, mesh.z_max),
                     ]);
-                    let pnodes = mesh.elem_nodes(pe);
-                    let [xi, eta, zeta] = mesh.physical_to_ref(pe, p_s);
-                    let (n_val, _) = crate::xfem3d::hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
+                    let pnodes = mesh.elem_nodes_slice(pe);
+                    let (n_val, _, nn_p) = mesh.eval_shape_and_grad(pe, p_s);
                     let mut q_interp = 0.0_f64;
-                    for a in 0..8 {
+                    for a in 0..nn_p {
                         q_interp += n_val[a] * eval_q_node_idx(pnodes[a]);
                     }
                     a_q += q_interp * cos_proj * ds;
@@ -310,111 +306,82 @@ pub fn compute_front_sifs_3d(
             }
             let a_q = a_q.max(1e-12);
 
-            let ex_lo = (((fv.pos[0] - reach) / hx).floor() as isize).clamp(0, (mesh.nx - 1) as isize) as usize;
-            let ex_hi = (((fv.pos[0] + reach) / hx).floor() as isize).clamp(0, (mesh.nx - 1) as isize) as usize;
-            let ey_lo = (((fv.pos[1] - reach) / hy).floor() as isize).clamp(0, (mesh.ny - 1) as isize) as usize;
-            let ey_hi = (((fv.pos[1] + reach) / hy).floor() as isize).clamp(0, (mesh.ny - 1) as isize) as usize;
-            let ez_lo = (((fv.pos[2] - reach) / hz).floor() as isize).clamp(0, (mesh.nz - 1) as isize) as usize;
-            let ez_hi = (((fv.pos[2] + reach) / hz).floor() as isize).clamp(0, (mesh.nz - 1) as isize) as usize;
+            let cand_elems = mesh.query_elems_in_aabb(
+                [fv.pos[0] - reach, fv.pos[1] - reach, fv.pos[2] - reach],
+                [fv.pos[0] + reach, fv.pos[1] + reach, fv.pos[2] + reach],
+            );
 
             let mut m1_sum = 0.0_f64;
             let mut m2_sum = 0.0_f64;
             let mut m3_sum = 0.0_f64;
 
-            for ey in ey_lo..=ey_hi {
-                for ex in ex_lo..=ex_hi {
-                    for ez in ez_lo..=ez_hi {
-                        let e = mesh.elem_id(ex, ey, ez);
-                        let nodes = mesh.elem_nodes(e);
-                        // Nodal values of curved-front conforming plateau-ramp weight q
-                        let mut q_nod = [0.0_f64; 8];
-                        let mut q_min = f64::INFINITY;
-                        let mut q_max = f64::NEG_INFINITY;
-                        for a in 0..8 {
-                            let qv = eval_q_node_idx(nodes[a]);
-                            q_nod[a] = qv;
-                            q_min = q_min.min(qv);
-                            q_max = q_max.max(qv);
-                        }
-                        if q_max <= 1e-14 || (q_max - q_min) <= 1e-14 {
-                            continue;
-                        }
+            for e in cand_elems {
+                let nodes = mesh.elem_nodes_slice(e);
+                let nn_e = nodes.len();
+                let mut q_nod = [0.0_f64; 8];
+                let mut q_min = f64::INFINITY;
+                let mut q_max = f64::NEG_INFINITY;
+                for a in 0..nn_e {
+                    let qv = eval_q_node_idx(nodes[a]);
+                    q_nod[a] = qv;
+                    q_min = q_min.min(qv);
+                    q_max = q_max.max(qv);
+                }
+                if q_max <= 1e-14 || (q_max - q_min) <= 1e-14 {
+                    continue;
+                }
 
-                        let cat = sol.elem_category[e];
-                        let has_front = nodes.iter().any(|&nid| sol.front_dof[nid].is_some());
-                        let qpts = match cat {
-                            crate::level_set::ElementCategory::Standard => {
-                                // Use 2x2x2 Gauss for speed in outer ring
-                                let [x0, x1, y0, y1, z0, z1] = mesh.elem_bounds(e);
-                                let jac = 0.125 * (x1 - x0) * (y1 - y0) * (z1 - z0);
-                                let mut pts = Vec::with_capacity(8);
-                                for &(zeta, wz) in gl2 {
-                                    for &(eta, wy) in gl2 {
-                                        for &(xi, wx) in gl2 {
-                                            pts.push(crate::quadrature::GaussPoint3D {
-                                                x: x0 + 0.5 * (xi + 1.0) * (x1 - x0),
-                                                y: y0 + 0.5 * (eta + 1.0) * (y1 - y0),
-                                                z: z0 + 0.5 * (zeta + 1.0) * (z1 - z0),
-                                                weight: wx * wy * wz * jac,
-                                                side: 0,
-                                            });
-                                        }
-                                    }
-                                }
-                                pts
-                            }
-                            _ => hex8_general_quadrature_3d(mesh, e, cat, &sol.node_ls, has_front),
-                        };
+                let cat = sol.elem_category[e];
+                let has_front = nodes.iter().any(|&nid| sol.front_dof[nid].is_some());
+                let qpts = match cat {
+                    crate::level_set::ElementCategory::Standard => mesh.uncut_quadrature_3d(e, 2),
+                    _ => hex8_general_quadrature_3d(mesh, e, cat, &sol.node_ls, has_front),
+                };
 
-                        for gp in qpts {
-                            let pos = [gp.x, gp.y, gp.z];
-                            let [xi, eta, zeta] = mesh.physical_to_ref(e, pos);
-                            let (_, dn) = crate::xfem3d::hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
-                            let mut dq_glob = [0.0_f64; 3];
-                            for a in 0..8 {
-                                dq_glob[0] += dn[a][0] * q_nod[a];
-                                dq_glob[1] += dn[a][1] * q_nod[a];
-                                dq_glob[2] += dn[a][2] * q_nod[a];
-                            }
-                            if dot3(dq_glob, dq_glob) <= 1e-28 {
-                                continue;
-                            }
-                            // Constant virtual extension direction `frame` (zero div(e1) curvature bias!)
-                            // paired with exact curved-front polar coords `(ls_gp.r_front, ls_gp.theta)`.
-                            let ls_gp = sol.surface.eval_level_set(pos);
-                            let r_loc = ls_gp.r_front;
-                            if r_loc <= 1e-10 {
-                                continue;
-                            }
-                            let dq_loc = mat_vec_3(frame, dq_glob);
-
-                            let (grad_u_glob, stress_glob) =
-                                sol.eval_grad_u_and_stress_in_elem(e, pos, gp.side);
-                            let s1_loc = rotate_stress_to_local(stress_glob, frame);
-                            let g1_loc = rotate_grad_to_local(grad_u_glob, frame);
-
-                            let mut theta_loc = ls_gp.theta;
-                            if gp.side != 0 && ls_gp.psi < 0.0 && ls_gp.phi.abs() < 1e-9 * r_loc {
-                                theta_loc = if gp.side > 0 {
-                                    std::f64::consts::PI
-                                } else {
-                                    -std::f64::consts::PI
-                                };
-                            }
-
-                            let (i1, i2, i3) = interaction_integrand_3d_local(
-                                s1_loc,
-                                g1_loc,
-                                dq_loc,
-                                r_loc,
-                                theta_loc,
-                                sol.material,
-                            );
-                            m1_sum += i1 * gp.weight;
-                            m2_sum += i2 * gp.weight;
-                            m3_sum += i3 * gp.weight;
-                        }
+                for gp in qpts {
+                    let pos = [gp.x, gp.y, gp.z];
+                    let (_, dn, _) = mesh.eval_shape_and_grad(e, pos);
+                    let mut dq_glob = [0.0_f64; 3];
+                    for a in 0..nn_e {
+                        dq_glob[0] += dn[a][0] * q_nod[a];
+                        dq_glob[1] += dn[a][1] * q_nod[a];
+                        dq_glob[2] += dn[a][2] * q_nod[a];
                     }
+                    if dot3(dq_glob, dq_glob) <= 1e-28 {
+                        continue;
+                    }
+                    let ls_gp = sol.surface.eval_level_set(pos);
+                    let r_loc = ls_gp.r_front;
+                    if r_loc <= 1e-10 {
+                        continue;
+                    }
+                    let dq_loc = mat_vec_3(frame, dq_glob);
+
+                    let (grad_u_glob, stress_glob) =
+                        sol.eval_grad_u_and_stress_in_elem(e, pos, gp.side);
+                    let s1_loc = rotate_stress_to_local(stress_glob, frame);
+                    let g1_loc = rotate_grad_to_local(grad_u_glob, frame);
+
+                    let mut theta_loc = ls_gp.theta;
+                    if gp.side != 0 && ls_gp.psi < 0.0 && ls_gp.phi.abs() < 1e-9 * r_loc {
+                        theta_loc = if gp.side > 0 {
+                            std::f64::consts::PI
+                        } else {
+                            -std::f64::consts::PI
+                        };
+                    }
+
+                    let (i1, i2, i3) = interaction_integrand_3d_local(
+                        s1_loc,
+                        g1_loc,
+                        dq_loc,
+                        r_loc,
+                        theta_loc,
+                        sol.material,
+                    );
+                    m1_sum += i1 * gp.weight;
+                    m2_sum += i2 * gp.weight;
+                    m3_sum += i3 * gp.weight;
                 }
             }
 

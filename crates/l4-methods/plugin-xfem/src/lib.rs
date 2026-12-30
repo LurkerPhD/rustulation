@@ -16,6 +16,8 @@ pub mod contact2d;
 pub mod contact3d;
 pub mod enrichment;
 pub mod level_set;
+pub mod mesh2d;
+pub mod mesh3d;
 pub mod ops;
 pub mod propagation;
 pub mod propagation3d;
@@ -59,6 +61,10 @@ pub use level_set::{
     chain_lies_on_single_edge, classify_mesh_2d, clip_crack_to_box, clip_segment_to_box, Crack2D,
     CrackPlane3D, CrackTip2D, ElementCategory, EnrichmentMap, Mesh2D, NodeEnrichment,
 };
+pub use mesh2d::{
+    chain_lies_on_single_poly_edge, clip_crack_to_polygon, clip_segment_to_convex_poly,
+    is_edge_on_polygon_boundary, quad4_isoparametric_shape_grad, quad4_physical_to_ref, Elem2D,
+};
 pub use ops::{
     register_xfem_operators, XfemCrackCaseArtifact, XfemCrackResultArtifact,
     XfemPropagateCrackOperator, XfemPropagationCaseArtifact, XfemPropagationResultArtifact,
@@ -80,9 +86,12 @@ pub use sif::{
     SifResult2D,
 };
 pub use solver::{
-    quad4_shape_and_grad, solve_xfem_2d, BoundaryConditions2D, CodSample2D, DofTable2D,
-    EdgeSide, EdgeTraction, ElasticMaterial2D, NodalConstraint2D, PlaneMode, SplitSurfaceMesh,
-    XfemConfig2D, XfemSolution2D,
+    collect_edge_side_segments_2d, quad4_shape_and_grad, solve_xfem_2d, BoundaryConditions2D,
+    CodSample2D, DofTable2D, EdgeSide, EdgeTraction, ElasticMaterial2D, NodalConstraint2D,
+    PlaneMode, SegmentTraction2D, SplitSurfaceMesh, XfemConfig2D, XfemSolution2D,
+};
+pub use mesh3d::{
+    hex8_isoparametric_shape_grad, hex8_physical_to_ref, BoundaryFace3D, Elem3D, HEX8_KUHN_TETS,
 };
 pub use xfem3d::{
     solve_xfem_3d_block, CodSample3D, ElasticMaterial3D, Mesh3D, Xfem3DConfig, XfemSolution3D,
@@ -97,9 +106,10 @@ pub use sif3d::{
     sneddon_penny_crack_ki, FrontSif3D,
 };
 pub use solver3d_general::{
-    classify_mesh_3d, clip_tet_by_nodal_phi, hex8_general_quadrature_3d, solve_xfem_3d_general,
-    BoundaryConditions3D, CrackSurfaceOverlay3D, Face3D, FaceDisplacement3D, FaceTraction3D,
-    GeneralXfemSolution3D, NodalConstraint3D,
+    assemble_3d_tractions, classify_mesh_3d, clip_tet_by_nodal_phi, collect_face_nodes_3d,
+    hex8_general_quadrature_3d, solve_xfem_3d_general, BoundaryConditions3D, CrackSurfaceOverlay3D,
+    Face3D, FaceDisplacement3D, FaceTraction3D, GeneralXfemSolution3D, NodalConstraint3D,
+    SurfaceFaceTraction3D,
 };
 pub use surface3d::{CrackSurface3D, FrontVertex3D, LevelSet3DSample};
 

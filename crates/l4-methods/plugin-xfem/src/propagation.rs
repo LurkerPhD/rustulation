@@ -93,7 +93,6 @@ pub fn propagate_crack_2d(
 
     let mut crack = initial_crack.clone();
     let mut steps = Vec::with_capacity(cfg.num_steps + 1);
-    let q_radius = cfg.q_radius_factor * mesh.h_char();
     let margin = 1.5 * mesh.h_char();
 
     for step in 0..=cfg.num_steps {
@@ -101,6 +100,7 @@ pub fn propagate_crack_2d(
         // Advance the end tip (last entry in `tips`)
         let tip_idx = sol.enrichment.tips.len() - 1;
         let tip = sol.enrichment.tips[tip_idx];
+        let q_radius = cfg.q_radius_factor * mesh.local_h_at(tip.pos);
         let sif = compute_sif_2d(&sol, tip_idx, q_radius);
 
         let cod_samples = sol.crack_opening_profile(24);
@@ -147,8 +147,9 @@ pub fn propagate_crack_2d(
             tip.pos[1] + cfg.step_length * new_angle.sin(),
         ];
 
-        // Stop cleanly if crack approaches the outer boundary
-        if next_tip[0] >= mesh.x_max - margin
+        // Stop cleanly if crack reaches an outer boundary or breaks into an internal hole
+        if mesh.locate_elem(next_tip).is_none()
+            || next_tip[0] >= mesh.x_max - margin
             || next_tip[0] <= mesh.x_min + margin
             || next_tip[1] >= mesh.y_max - margin
             || next_tip[1] <= mesh.y_min + margin

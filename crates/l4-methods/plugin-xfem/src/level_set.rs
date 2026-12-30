@@ -4,174 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::mesh2d::{chain_lies_on_single_poly_edge, clip_crack_to_polygon};
+pub use crate::mesh2d::{Elem2D, Mesh2D};
 use crate::xfem_error;
 use kernel::telemetry::{ErrorCode, KernelResult};
-
-/// Structured regular 2D Quad4 background mesh on `[x_min, x_max] x [y_min, y_max]`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Mesh2D {
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_min: f64,
-    pub y_max: f64,
-    pub nx: usize,
-    pub ny: usize,
-}
-
-impl Mesh2D {
-    pub fn try_new(
-        x_min: f64,
-        x_max: f64,
-        y_min: f64,
-        y_max: f64,
-        nx: usize,
-        ny: usize,
-    ) -> KernelResult<Self> {
-        if nx == 0 || ny == 0 {
-            return Err(xfem_error(
-                ErrorCode::INVALID_ARGUMENT,
-                "Mesh2D requires nx >= 1 and ny >= 1",
-            ));
-        }
-        if !x_min.is_finite()
-            || !x_max.is_finite()
-            || !y_min.is_finite()
-            || !y_max.is_finite()
-            || x_max <= x_min
-            || y_max <= y_min
-        {
-            return Err(xfem_error(
-                ErrorCode::INVALID_ARGUMENT,
-                "Mesh2D requires finite bounds with x_max > x_min and y_max > y_min",
-            ));
-        }
-        Ok(Self {
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            nx,
-            ny,
-        })
-    }
-
-    pub fn width(&self) -> f64 {
-        self.x_max - self.x_min
-    }
-
-    pub fn height(&self) -> f64 {
-        self.y_max - self.y_min
-    }
-
-    pub fn hx(&self) -> f64 {
-        self.width() / (self.nx as f64)
-    }
-
-    pub fn hy(&self) -> f64 {
-        self.height() / (self.ny as f64)
-    }
-
-    pub fn h_char(&self) -> f64 {
-        (self.hx() * self.hy()).sqrt()
-    }
-
-    pub fn num_nodes_x(&self) -> usize {
-        self.nx + 1
-    }
-
-    pub fn num_nodes_y(&self) -> usize {
-        self.ny + 1
-    }
-
-    pub fn num_nodes(&self) -> usize {
-        (self.nx + 1) * (self.ny + 1)
-    }
-
-    pub fn num_elems(&self) -> usize {
-        self.nx * self.ny
-    }
-
-    #[inline]
-    pub fn node_id(&self, ix: usize, iy: usize) -> usize {
-        iy * (self.nx + 1) + ix
-    }
-
-    #[inline]
-    pub fn elem_id(&self, ex: usize, ey: usize) -> usize {
-        ey * self.nx + ex
-    }
-
-    #[inline]
-    pub fn elem_ij(&self, elem: usize) -> (usize, usize) {
-        (elem % self.nx, elem / self.nx)
-    }
-
-    #[inline]
-    pub fn node_coords(&self, node: usize) -> [f64; 2] {
-        let ix = node % (self.nx + 1);
-        let iy = node / (self.nx + 1);
-        [
-            self.x_min + (ix as f64) * self.hx(),
-            self.y_min + (iy as f64) * self.hy(),
-        ]
-    }
-
-    /// Counter-clockwise Quad4 node indices `[bl, br, tr, tl]`.
-    #[inline]
-    pub fn elem_nodes(&self, elem: usize) -> [usize; 4] {
-        let (ex, ey) = self.elem_ij(elem);
-        [
-            self.node_id(ex, ey),
-            self.node_id(ex + 1, ey),
-            self.node_id(ex + 1, ey + 1),
-            self.node_id(ex, ey + 1),
-        ]
-    }
-
-    /// Element bounding box `[x0, x1, y0, y1]`.
-    #[inline]
-    pub fn elem_bounds(&self, elem: usize) -> [f64; 4] {
-        let (ex, ey) = self.elem_ij(elem);
-        let x0 = self.x_min + (ex as f64) * self.hx();
-        let x1 = self.x_min + ((ex + 1) as f64) * self.hx();
-        let y0 = self.y_min + (ey as f64) * self.hy();
-        let y1 = self.y_min + ((ey + 1) as f64) * self.hy();
-        [x0, x1, y0, y1]
-    }
-
-    /// Counter-clockwise Quad4 corner coordinates `[bl, br, tr, tl]`.
-    #[inline]
-    pub fn elem_corners(&self, elem: usize) -> [[f64; 2]; 4] {
-        let [x0, x1, y0, y1] = self.elem_bounds(elem);
-        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-    }
-
-    /// Finds the element containing physical point `p`, if inside `[x_min, x_max] x [y_min, y_max]`.
-    pub fn locate_elem(&self, p: [f64; 2]) -> Option<usize> {
-        let eps = 1e-12 * self.h_char();
-        if p[0] < self.x_min - eps
-            || p[0] > self.x_max + eps
-            || p[1] < self.y_min - eps
-            || p[1] > self.y_max + eps
-        {
-            return None;
-        }
-        let ex = (((p[0] - self.x_min) / self.hx()).floor() as isize)
-            .clamp(0, (self.nx as isize) - 1) as usize;
-        let ey = (((p[1] - self.y_min) / self.hy()).floor() as isize)
-            .clamp(0, (self.ny as isize) - 1) as usize;
-        Some(self.elem_id(ex, ey))
-    }
-
-    /// Maps physical point `p` inside `elem` to reference coordinates `(xi, eta) in [-1, 1]^2`.
-    #[inline]
-    pub fn physical_to_ref(&self, elem: usize, p: [f64; 2]) -> [f64; 2] {
-        let [x0, x1, y0, y1] = self.elem_bounds(elem);
-        let xi = 2.0 * (p[0] - x0) / (x1 - x0) - 1.0;
-        let eta = 2.0 * (p[1] - y0) / (y1 - y0) - 1.0;
-        [xi, eta]
-    }
-}
 
 /// Local coordinate frame at a 2D crack tip.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -640,7 +476,7 @@ pub fn classify_mesh_2d(
     for (tip_idx, tip) in tips.iter().enumerate() {
         if let Some(tip_elem) = mesh.locate_elem(tip.pos) {
             elem_category[tip_elem] = ElementCategory::Tip(tip_idx);
-            for &nid in &mesh.elem_nodes(tip_elem) {
+            for &nid in mesh.elem_nodes_slice(tip_elem) {
                 node_enrichment[nid] = NodeEnrichment::Tip(tip_idx);
             }
         }
@@ -661,14 +497,15 @@ pub fn classify_mesh_2d(
     let mut elem_pos_area = vec![0.0_f64; n_elems];
     let mut elem_neg_area = vec![0.0_f64; n_elems];
 
-    let elem_area = mesh.hx() * mesh.hy();
     for e in 0..n_elems {
-        let bounds = mesh.elem_bounds(e);
-        let chain = clip_crack_to_box(crack, bounds);
-        let nodes = mesh.elem_nodes(e);
+        let (poly_arr, poly_len) = mesh.elem_polygon(e);
+        let poly = &poly_arr[..poly_len];
+        let chain = clip_crack_to_polygon(crack, poly);
+        let nodes = mesh.elem_nodes_slice(e);
+        let elem_area = mesh.elem_area(e);
+        let tol_edge = 1e-10 * elem_area.sqrt().max(1e-12);
 
         if matches!(elem_category[e], ElementCategory::Tip(_)) {
-            // Estimate +/- area in tip element for neighbor support checks.
             let sub = crate::quadrature::subdivide_element_2d(mesh, e, crack, elem_category[e]);
             for tri in &sub.tris {
                 let a = crate::quadrature::tri_area(tri.verts);
@@ -682,9 +519,9 @@ pub fn classify_mesh_2d(
         }
 
         if chain.len() >= 2 {
-            if !chain_lies_on_single_edge(&chain, bounds) {
+            if !chain_lies_on_single_poly_edge(&chain, poly, tol_edge) {
                 elem_category[e] = ElementCategory::Split;
-                for &nid in &nodes {
+                for &nid in nodes {
                     node_touches_crack[nid] = true;
                 }
                 let sub = crate::quadrature::subdivide_element_2d(mesh, e, crack, elem_category[e]);
@@ -699,10 +536,8 @@ pub fn classify_mesh_2d(
                 continue;
             } else {
                 // Crack runs directly along an element boundary edge.
-                let tol = 1e-10 * mesh.h_char();
-                for &nid in &nodes {
+                for &nid in nodes {
                     let p = mesh.node_coords(nid);
-                    // Only nodes on that edge touch the crack
                     let on_chain = chain.windows(2).any(|w| {
                         let dx = w[1][0] - w[0][0];
                         let dy = w[1][1] - w[0][1];
@@ -714,7 +549,7 @@ pub fn classify_mesh_2d(
                             .clamp(0.0, 1.0);
                         let qx = w[0][0] + u * dx;
                         let qy = w[0][1] + u * dy;
-                        ((p[0] - qx).powi(2) + (p[1] - qy).powi(2)).sqrt() <= tol
+                        ((p[0] - qx).powi(2) + (p[1] - qy).powi(2)).sqrt() <= tol_edge
                     });
                     if on_chain {
                         node_touches_crack[nid] = true;
@@ -724,9 +559,8 @@ pub fn classify_mesh_2d(
         }
 
         // Uncut element: entire area sits on one side determined by centroid phi.
-        let cx = 0.5 * (bounds[0] + bounds[1]);
-        let cy = 0.5 * (bounds[2] + bounds[3]);
-        let (phi_c, _) = crack.signed_distance([cx, cy]);
+        let c = mesh.elem_centroid(e);
+        let (phi_c, _) = crack.signed_distance(c);
         if phi_c >= 0.0 {
             elem_pos_area[e] = elem_area;
         } else {
@@ -738,7 +572,7 @@ pub fn classify_mesh_2d(
     let mut node_pos_area = vec![0.0_f64; n_nodes];
     let mut node_neg_area = vec![0.0_f64; n_nodes];
     for e in 0..n_elems {
-        for &nid in &mesh.elem_nodes(e) {
+        for &nid in mesh.elem_nodes_slice(e) {
             node_pos_area[nid] += elem_pos_area[e];
             node_neg_area[nid] += elem_neg_area[e];
         }
@@ -763,7 +597,7 @@ pub fn classify_mesh_2d(
     for e in 0..n_elems {
         if elem_category[e] == ElementCategory::Standard {
             let has_tip_node = mesh
-                .elem_nodes(e)
+                .elem_nodes_slice(e)
                 .iter()
                 .any(|&nid| matches!(node_enrichment[nid], NodeEnrichment::Tip(_)));
             if has_tip_node {

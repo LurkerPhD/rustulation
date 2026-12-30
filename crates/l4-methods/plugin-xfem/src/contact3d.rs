@@ -15,7 +15,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::enrichment::{branch_functions, heaviside, heaviside_side, shifted_heaviside};
-use crate::quadrature::gauss_legendre_1d;
 use crate::sif::{auxiliary_mode1, auxiliary_mode2};
 use crate::sif3d::{
     auxiliary_mode3_3d, compute_3d_front_extensions, compute_front_sifs_3d, richard_3d_criterion,
@@ -23,13 +22,13 @@ use crate::sif3d::{
 };
 use crate::solver::{solve_sparse_spd_with_fallback, ElasticMaterial2D, PlaneMode, SplitSurfaceMesh};
 use crate::solver3d_general::{
-    classify_mesh_3d, eval_branch_general_3d, hex8_general_quadrature_3d, BoundaryConditions3D,
-    CrackSurfaceOverlay3D, Face3D, GeneralXfemSolution3D,
+    assemble_3d_tractions, classify_mesh_3d, collect_face_nodes_3d, eval_branch_general_3d,
+    hex8_general_quadrature_3d, BoundaryConditions3D, CrackSurfaceOverlay3D, GeneralXfemSolution3D,
 };
 use crate::surface3d::{
     add3, cross3, dot3, norm3, normalize3, scale3, sub3, CrackSurface3D,
 };
-use crate::xfem3d::{hex8_shape_and_grad, ElasticMaterial3D, Mesh3D};
+use crate::xfem3d::{ElasticMaterial3D, Mesh3D};
 use crate::xfem_error;
 
 /// Configuration for 3D frictional contact XFEM (Augmented Lagrangian + isotropic Coulomb friction).
@@ -162,18 +161,12 @@ fn build_crack_face_kernels_3d(
                     l0 * st[0][1] + l1 * st[1][1] + l2 * st[2][1],
                     l0 * st[0][2] + l1 * st[1][2] + l2 * st[2][2],
                 ];
-                let ex = ((pos[0] / mesh.hx()).floor() as isize)
-                    .clamp(0, (mesh.nx - 1) as isize) as usize;
-                let ey = ((pos[1] / mesh.hy()).floor() as isize)
-                    .clamp(0, (mesh.ny - 1) as isize) as usize;
-                let ez = ((pos[2] / mesh.hz()).floor() as isize)
-                    .clamp(0, (mesh.nz - 1) as isize) as usize;
-                let elem = mesh.elem_id(ex, ey, ez);
-                let nodes = mesh.elem_nodes(elem);
-                let [xi, eta, zeta] = mesh.physical_to_ref(elem, pos);
-                let (n_val, _) =
-                    hex8_shape_and_grad(xi, eta, zeta, mesh.hx(), mesh.hy(), mesh.hz());
-                let eps_side = 1e-5 * h_min;
+                let Some(elem) = mesh.locate_elem(pos) else {
+                    continue;
+                };
+                let nodes = mesh.elem_nodes_slice(elem);
+                let (n_val, _, nn_e) = mesh.eval_shape_and_grad(elem, pos);
+                let eps_side = 1e-5 * mesh.local_h_at(pos);
                 let pos_p = add3(pos, scale3(n, eps_side));
                 let pos_m = sub3(pos, scale3(n, eps_side));
                 let lp = surface.eval_level_set(pos_p);
@@ -182,7 +175,7 @@ fn build_crack_face_kernels_3d(
                 let fm = branch_functions(lm.r_front.max(1e-12), lm.theta);
 
                 let mut jump_terms = Vec::with_capacity(12);
-                for k in 0..8 {
+                for k in 0..nn_e {
                     let nid = nodes[k];
                     let nk = n_val[k];
                     if nk.abs() <= 1e-14 {
@@ -262,19 +255,17 @@ pub fn solve_xfem_3d_contact(
     let total_dofs = next_dof;
 
     let d_mat = material.d_matrix();
-    let hx = mesh.hx();
-    let hy = mesh.hy();
-    let hz = mesh.hz();
+    let h_reg = mesh.hx().min(mesh.hy()).min(mesh.hz());
 
-    // 1. Parallel bulk stiffness assembly (constant across contact iterations)
+    // 1. Parallel bulk stiffness assembly (constant across contact iterations; Tet4 & Hex8)
     let elem_triplets: Vec<Vec<(usize, usize, f64)>> = (0..ne)
         .into_par_iter()
         .map(|e| {
-            let nodes = mesh.elem_nodes(e);
+            let nodes = mesh.elem_nodes_slice(e);
             let cat = elem_category[e];
             let mut edofs = Vec::with_capacity(64);
             let mut has_front_nodes = false;
-            for &nid in &nodes {
+            for &nid in nodes {
                 edofs.push(3 * nid);
                 edofs.push(3 * nid + 1);
                 edofs.push(3 * nid + 2);
@@ -297,8 +288,7 @@ pub fn solve_xfem_3d_contact(
 
             for gp in qpts {
                 let pos = [gp.x, gp.y, gp.z];
-                let [xi, eta, zeta] = mesh.physical_to_ref(e, pos);
-                let (n_val, dn) = hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
+                let (n_val, dn, nn_e) = mesh.eval_shape_and_grad(e, pos);
                 let h_pt = if gp.side != 0 {
                     heaviside_side(gp.side)
                 } else {
@@ -307,7 +297,7 @@ pub fn solve_xfem_3d_contact(
                 let mut cached_branch: Option<([f64; 4], [[f64; 3]; 4])> = None;
                 b_cols.clear();
 
-                for a in 0..8 {
+                for a in 0..nn_e {
                     let nid = nodes[a];
                     let na = n_val[a];
                     let [dnx, dny, dnz] = dn[a];
@@ -383,48 +373,14 @@ pub fn solve_xfem_3d_contact(
     for v in elem_triplets {
         bulk_triplets.extend(v);
     }
-    let reg = 1e-10 * material.e * hx.min(hy).min(hz);
+    let reg = 1e-10 * material.e * h_reg;
     for d in (3 * nn)..total_dofs {
         bulk_triplets.push((d, d, reg));
     }
 
-    // 2. Assemble external face tractions
+    // 2. Assemble external face tractions (structured & unstructured Tet4/Hex8)
     let mut f_ext = vec![0.0_f64; total_dofs];
-    let gl2 = gauss_legendre_1d(2);
-    let x_mid = 0.5 * mesh.lx;
-    let z_mid = 0.5 * mesh.lz;
-    for trac in &bc.tractions {
-        for (fnodes, jac) in collect_face_quads_3d(mesh, trac.face) {
-            let fcoords: [[f64; 3]; 4] = std::array::from_fn(|a| mesh.node_coords(fnodes[a]));
-            for &(eta, wy) in gl2 {
-                for &(xi, wx) in gl2 {
-                    let nf = [
-                        0.25 * (1.0 - xi) * (1.0 - eta),
-                        0.25 * (1.0 + xi) * (1.0 - eta),
-                        0.25 * (1.0 + xi) * (1.0 + eta),
-                        0.25 * (1.0 - xi) * (1.0 + eta),
-                    ];
-                    let mut p = [0.0; 3];
-                    for a in 0..4 {
-                        for k in 0..3 {
-                            p[k] += nf[a] * fcoords[a][k];
-                        }
-                    }
-                    let tv = [
-                        trac.base[0] + trac.grad_x[0] * (p[0] - x_mid) + trac.grad_z[0] * (p[2] - z_mid),
-                        trac.base[1] + trac.grad_x[1] * (p[0] - x_mid) + trac.grad_z[1] * (p[2] - z_mid),
-                        trac.base[2] + trac.grad_x[2] * (p[0] - x_mid) + trac.grad_z[2] * (p[2] - z_mid),
-                    ];
-                    let wj = wx * wy * jac;
-                    for a in 0..4 {
-                        for comp in 0..3 {
-                            f_ext[3 * fnodes[a] + comp] += wj * nf[a] * tv[comp];
-                        }
-                    }
-                }
-            }
-        }
-    }
+    assemble_3d_tractions(mesh, bc, &mut f_ext);
 
     // 3. Prescribed Dirichlet DOFs
     let mut prescribed: BTreeMap<usize, f64> = BTreeMap::new();
@@ -474,7 +430,7 @@ pub fn solve_xfem_3d_contact(
     // 4. Crack-face contact Gauss kernels
     let kernels = build_crack_face_kernels_3d(mesh, surface, &heaviside_dof, &front_dof);
     let n_gp = kernels.len();
-    let h_char = (hx * hy * hz).cbrt();
+    let h_char = mesh.h_char();
     let eps_n = cfg.penalty_factor * material.e / h_char;
     let eps_t = 0.5 * eps_n;
 
@@ -868,14 +824,13 @@ pub fn compute_front_sifs_3d_contact(
                 let n_seg = add3(scale3(f0.normal_n, 1.0 - frac), scale3(f1.normal_n, frac));
                 let cos_proj = dot3(n_seg, fv.normal_n).max(0.0);
                 let pe = base.locate_elem([
-                    p_s[0].clamp(0.0, mesh.lx),
-                    p_s[1].clamp(0.0, mesh.ly),
-                    p_s[2].clamp(0.0, mesh.lz),
+                    p_s[0].clamp(mesh.x_min, mesh.x_max),
+                    p_s[1].clamp(mesh.y_min, mesh.y_max),
+                    p_s[2].clamp(mesh.z_min, mesh.z_max),
                 ]);
-                let pnodes = mesh.elem_nodes(pe);
-                let [xi, eta, zeta] = mesh.physical_to_ref(pe, p_s);
-                let (n_val, _) = hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
-                let q_i: f64 = (0..8).map(|a| n_val[a] * eval_q_node_idx(pnodes[a])).sum();
+                let pnodes = mesh.elem_nodes_slice(pe);
+                let (n_val, _, nn_p) = mesh.eval_shape_and_grad(pe, p_s);
+                let q_i: f64 = (0..nn_p).map(|a| n_val[a] * eval_q_node_idx(pnodes[a])).sum();
                 a_q += q_i * cos_proj * ds;
             }
         }
@@ -897,10 +852,9 @@ pub fn compute_front_sifs_3d_contact(
             if norm3(sub3(cp.pos, fv.pos)) > reach {
                 continue;
             }
-            let pnodes = mesh.elem_nodes(cp.elem);
-            let [xi, eta, zeta] = mesh.physical_to_ref(cp.elem, cp.pos);
-            let (n_val, _) = hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
-            let q_val: f64 = (0..8).map(|a| n_val[a] * eval_q_node_idx(pnodes[a])).sum();
+            let pnodes = mesh.elem_nodes_slice(cp.elem);
+            let (n_val, _, nn_p) = mesh.eval_shape_and_grad(cp.elem, cp.pos);
+            let q_val: f64 = (0..nn_p).map(|a| n_val[a] * eval_q_node_idx(pnodes[a])).sum();
             if q_val <= 1e-12 {
                 continue;
             }
@@ -1021,11 +975,18 @@ pub fn propagate_wing_crack_3d(
     bc: &BoundaryConditions3D,
     cfg: WingCrackConfig3D,
 ) -> KernelResult<WingCrackResult3D> {
-    let h_char = (mesh.hx() * mesh.hy() * mesh.hz()).cbrt();
+    let h_char = mesh.h_char();
     let r_q = cfg.q_radius_factor * h_char;
     let half_len_q = cfg.q_half_len_factor * h_char;
     let margin = 1.15 * mesh.hx().min(mesh.hy());
-    let domain_clamp = [0.0, mesh.lx - margin, margin, mesh.ly - margin, 0.0, mesh.lz];
+    let domain_clamp = [
+        mesh.x_min,
+        mesh.x_max - margin,
+        mesh.y_min + margin,
+        mesh.y_max - margin,
+        mesh.z_min,
+        mesh.z_max,
+    ];
 
     let mut surface = initial_surface.clone();
     let mut steps = Vec::with_capacity(cfg.num_steps + 1);
@@ -1091,113 +1052,6 @@ pub fn propagate_wing_crack_3d(
         final_surface: surface,
         steps,
     })
-}
-
-fn collect_face_nodes_3d(mesh: &Mesh3D, face: Face3D) -> Vec<usize> {
-    let mut nodes = Vec::new();
-    match face {
-        Face3D::XMin => {
-            for iy in 0..=mesh.ny {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(0, iy, iz));
-                }
-            }
-        }
-        Face3D::XMax => {
-            for iy in 0..=mesh.ny {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(mesh.nx, iy, iz));
-                }
-            }
-        }
-        Face3D::YMin => {
-            for ix in 0..=mesh.nx {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(ix, 0, iz));
-                }
-            }
-        }
-        Face3D::YMax => {
-            for ix in 0..=mesh.nx {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(ix, mesh.ny, iz));
-                }
-            }
-        }
-        Face3D::ZMin => {
-            for ix in 0..=mesh.nx {
-                for iy in 0..=mesh.ny {
-                    nodes.push(mesh.node_id(ix, iy, 0));
-                }
-            }
-        }
-        Face3D::ZMax => {
-            for ix in 0..=mesh.nx {
-                for iy in 0..=mesh.ny {
-                    nodes.push(mesh.node_id(ix, iy, mesh.nz));
-                }
-            }
-        }
-    }
-    nodes
-}
-
-fn collect_face_quads_3d(mesh: &Mesh3D, face: Face3D) -> Vec<([usize; 4], f64)> {
-    let mut out = Vec::new();
-    match face {
-        Face3D::YMin | Face3D::YMax => {
-            let iy = if face == Face3D::YMin { 0 } else { mesh.ny };
-            let jac = 0.25 * mesh.hx() * mesh.hz();
-            for ex in 0..mesh.nx {
-                for ez in 0..mesh.nz {
-                    out.push((
-                        [
-                            mesh.node_id(ex, iy, ez),
-                            mesh.node_id(ex + 1, iy, ez),
-                            mesh.node_id(ex + 1, iy, ez + 1),
-                            mesh.node_id(ex, iy, ez + 1),
-                        ],
-                        jac,
-                    ));
-                }
-            }
-        }
-        Face3D::XMin | Face3D::XMax => {
-            let ix = if face == Face3D::XMin { 0 } else { mesh.nx };
-            let jac = 0.25 * mesh.hy() * mesh.hz();
-            for ey in 0..mesh.ny {
-                for ez in 0..mesh.nz {
-                    out.push((
-                        [
-                            mesh.node_id(ix, ey, ez),
-                            mesh.node_id(ix, ey + 1, ez),
-                            mesh.node_id(ix, ey + 1, ez + 1),
-                            mesh.node_id(ix, ey, ez + 1),
-                        ],
-                        jac,
-                    ));
-                }
-            }
-        }
-        Face3D::ZMin | Face3D::ZMax => {
-            let iz = if face == Face3D::ZMin { 0 } else { mesh.nz };
-            let jac = 0.25 * mesh.hx() * mesh.hy();
-            for ex in 0..mesh.nx {
-                for ey in 0..mesh.ny {
-                    out.push((
-                        [
-                            mesh.node_id(ex, ey, iz),
-                            mesh.node_id(ex + 1, ey, iz),
-                            mesh.node_id(ex + 1, ey + 1, iz),
-                            mesh.node_id(ex, ey + 1, iz),
-                        ],
-                        jac,
-                    ));
-                }
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -301,6 +301,51 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 6
+    },
+    {
+      "id": "xfem_2d_unstructured_holed_plate",
+      "title": "Ex26A · 2D 非结构 Tri3 带圆孔板 XFEM：裂纹向圆孔偏转扩展 (7帧)",
+      "category": "XFEM",
+      "dimension": 2,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "2D 非结构 Tri3 圆孔板 · 混合误差 1.72%",
+      "file": "xfem_2d_unstructured_holed_plate.json",
+      "vtu_file": "xfem_2d_unstructured_holed_plate.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 7
+    },
+    {
+      "id": "xfem_3d_unstructured_tet4_cylinder",
+      "title": "Ex26B · 3D 非结构曲面 Tet4 圆柱体 XFEM：内部 45° 斜币形裂纹压剪摩擦接触 (透视)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": false,
+      "is_modal": false,
+      "badge": "3D 非结构 Tet4 圆柱体 · 穿透 4.8e-10",
+      "file": "xfem_3d_unstructured_tet4_cylinder.json",
+      "vtu_file": "xfem_3d_unstructured_tet4_cylinder.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 1
+    },
+    {
+      "id": "xfem_3d_unstructured_holed_solid",
+      "title": "Ex26C · 3D 曲面非规则带圆孔 Hex8 实体 XFEM：3D 裂纹向通孔偏转 (6帧透视)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "3D 曲面带孔 Hex8 · 6帧扩展",
+      "file": "xfem_3d_unstructured_holed_solid.json",
+      "vtu_file": "xfem_3d_unstructured_holed_solid.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 6
     }
   ]
 }

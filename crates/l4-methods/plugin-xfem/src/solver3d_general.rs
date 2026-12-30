@@ -19,12 +19,13 @@ use crate::enrichment::{
     branch_functions, branch_gradients_local, heaviside, heaviside_side, shifted_heaviside,
 };
 use crate::level_set::ElementCategory;
+use crate::mesh3d::BoundaryFace3D;
 use crate::quadrature::{
     gauss_legendre_1d, tet_gauss_11, tet_gauss_4, tet_volume, GaussPoint3D, SubTet3D,
 };
 use crate::solver::{solve_sparse_spd_with_fallback, SplitSurfaceMesh};
-use crate::surface3d::{add3, dot3, scale3, sub3, CrackSurface3D, LevelSet3DSample};
-use crate::xfem3d::{hex8_shape_and_grad, ElasticMaterial3D, Mesh3D};
+use crate::surface3d::{add3, cross3, dot3, norm3, scale3, sub3, CrackSurface3D, LevelSet3DSample};
+use crate::xfem3d::{ElasticMaterial3D, Mesh3D};
 use crate::xfem_error;
 
 /// Face identifier on the rectangular 3D domain `[0, lx] x [0, ly] x [0, lz]`.
@@ -75,11 +76,21 @@ pub struct NodalConstraint3D {
     pub value: f64,
 }
 
+/// Uniform traction `[tx, ty, tz]` applied directly to an arbitrary boundary face (`Tri3` or `Quad4`)
+/// on an unstructured 3D mesh (curved surfaces, holes, oblique facets).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceFaceTraction3D {
+    pub face: BoundaryFace3D,
+    pub traction: [f64; 3],
+}
+
 /// Complete 3D boundary conditions supporting traction control, displacement control,
-/// and mixed Mode I + II + III shear/torsion loading.
+/// and mixed Mode I + II + III shear/torsion loading on structured or unstructured 3D meshes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoundaryConditions3D {
     pub tractions: Vec<FaceTraction3D>,
+    #[serde(default)]
+    pub surface_tractions: Vec<SurfaceFaceTraction3D>,
     pub face_displacements: Vec<FaceDisplacement3D>,
     pub nodal_constraints: Vec<NodalConstraint3D>,
     /// Face whose total nodal reaction force `[Rx, Ry, Rz]` is reported in `GeneralXfemSolution3D`.
@@ -88,41 +99,72 @@ pub struct BoundaryConditions3D {
 
 impl BoundaryConditions3D {
     /// Self-equilibrating uniform uniaxial tension `sigma` on `YMax` (`+sigma`) and `YMin` (`-sigma`)
-    /// with minimal 6-DOF rigid-body-mode elimination on the uncracked `XMax` face.
+    /// with minimal 6-DOF rigid-body-mode elimination (works on structured blocks AND arbitrary
+    /// unstructured `Tet4` / `Hex8` / curved cylindrical / holed 3D solids!).
     pub fn uniaxial_tension_y(mesh: &Mesh3D, sigma: f64) -> Self {
         let mut nodal_constraints = Vec::new();
-        for &iz in &[0, mesh.nz] {
-            let br = mesh.node_id(mesh.nx, 0, iz);
-            let tr = mesh.node_id(mesh.nx, mesh.ny, iz);
+        if mesh.is_structured() {
+            for &iz in &[0, mesh.nz] {
+                let br = mesh.node_id(mesh.nx, 0, iz);
+                let tr = mesh.node_id(mesh.nx, mesh.ny, iz);
+                nodal_constraints.push(NodalConstraint3D {
+                    node: br,
+                    comp: 0,
+                    value: 0.0,
+                });
+                nodal_constraints.push(NodalConstraint3D {
+                    node: br,
+                    comp: 1,
+                    value: 0.0,
+                });
+                nodal_constraints.push(NodalConstraint3D {
+                    node: tr,
+                    comp: 0,
+                    value: 0.0,
+                });
+            }
+            let z_mid = mesh.nz / 2;
+            let anchor = mesh.node_id(mesh.nx, 0, z_mid);
             nodal_constraints.push(NodalConstraint3D {
-                node: br,
+                node: anchor,
+                comp: 2,
+                value: 0.0,
+            });
+        } else {
+            let x_mid = 0.5 * (mesh.x_min + mesh.x_max);
+            let z_mid = 0.5 * (mesh.z_min + mesh.z_max);
+            let p0 = mesh.nearest_node([mesh.x_max, mesh.y_min, z_mid]);
+            let p1 = mesh.nearest_node([mesh.x_max, mesh.y_max, z_mid]);
+            let p2 = mesh.nearest_node([x_mid, mesh.y_min, mesh.z_max]);
+            for comp in 0..3 {
+                nodal_constraints.push(NodalConstraint3D {
+                    node: p0,
+                    comp,
+                    value: 0.0,
+                });
+            }
+            nodal_constraints.push(NodalConstraint3D {
+                node: p1,
                 comp: 0,
                 value: 0.0,
             });
             nodal_constraints.push(NodalConstraint3D {
-                node: br,
-                comp: 1,
+                node: p1,
+                comp: 2,
                 value: 0.0,
             });
             nodal_constraints.push(NodalConstraint3D {
-                node: tr,
+                node: p2,
                 comp: 0,
                 value: 0.0,
             });
         }
-        // Single z-anchor at mid-thickness right corner to remove rigid z translation
-        let z_mid = mesh.nz / 2;
-        let anchor = mesh.node_id(mesh.nx, 0, z_mid);
-        nodal_constraints.push(NodalConstraint3D {
-            node: anchor,
-            comp: 2,
-            value: 0.0,
-        });
         Self {
             tractions: vec![
                 FaceTraction3D::uniform(Face3D::YMax, [0.0, sigma, 0.0]),
                 FaceTraction3D::uniform(Face3D::YMin, [0.0, -sigma, 0.0]),
             ],
+            surface_tractions: Vec::new(),
             face_displacements: Vec::new(),
             nodal_constraints,
             reaction_face: Some(Face3D::YMax),
@@ -130,30 +172,52 @@ impl BoundaryConditions3D {
     }
 
     /// Displacement-controlled uniaxial tension: `YMin` has `uy = 0`, `YMax` has `uy = u_y_top`,
-    /// with minimal in-plane & z rigid-body anchors on the uncracked `XMax` face (zero lateral pinching!).
+    /// with minimal in-plane & z rigid-body anchors (zero lateral pinching; works on structured
+    /// and unstructured 3D meshes).
     pub fn displacement_tension_y(mesh: &Mesh3D, u_y_top: f64) -> Self {
         let mut nodal_constraints = Vec::new();
-        let br0 = mesh.node_id(mesh.nx, 0, 0);
-        let br1 = mesh.node_id(mesh.nx, 0, mesh.nz);
-        // Prevent rigid x translation and rotation around y
-        nodal_constraints.push(NodalConstraint3D {
-            node: br0,
-            comp: 0,
-            value: 0.0,
-        });
-        nodal_constraints.push(NodalConstraint3D {
-            node: br1,
-            comp: 0,
-            value: 0.0,
-        });
-        // Prevent rigid z translation
-        nodal_constraints.push(NodalConstraint3D {
-            node: mesh.node_id(mesh.nx, 0, mesh.nz / 2),
-            comp: 2,
-            value: 0.0,
-        });
+        if mesh.is_structured() {
+            let br0 = mesh.node_id(mesh.nx, 0, 0);
+            let br1 = mesh.node_id(mesh.nx, 0, mesh.nz);
+            nodal_constraints.push(NodalConstraint3D {
+                node: br0,
+                comp: 0,
+                value: 0.0,
+            });
+            nodal_constraints.push(NodalConstraint3D {
+                node: br1,
+                comp: 0,
+                value: 0.0,
+            });
+            nodal_constraints.push(NodalConstraint3D {
+                node: mesh.node_id(mesh.nx, 0, mesh.nz / 2),
+                comp: 2,
+                value: 0.0,
+            });
+        } else {
+            let x_mid = 0.5 * (mesh.x_min + mesh.x_max);
+            let z_mid = 0.5 * (mesh.z_min + mesh.z_max);
+            let p0 = mesh.nearest_node([mesh.x_max, mesh.y_min, z_mid]);
+            let p2 = mesh.nearest_node([x_mid, mesh.y_min, mesh.z_max]);
+            nodal_constraints.push(NodalConstraint3D {
+                node: p0,
+                comp: 0,
+                value: 0.0,
+            });
+            nodal_constraints.push(NodalConstraint3D {
+                node: p0,
+                comp: 2,
+                value: 0.0,
+            });
+            nodal_constraints.push(NodalConstraint3D {
+                node: p2,
+                comp: 0,
+                value: 0.0,
+            });
+        }
         Self {
             tractions: Vec::new(),
+            surface_tractions: Vec::new(),
             face_displacements: vec![
                 FaceDisplacement3D {
                     face: Face3D::YMin,
@@ -180,6 +244,7 @@ impl BoundaryConditions3D {
     ) -> Self {
         Self {
             tractions: Vec::new(),
+            surface_tractions: Vec::new(),
             face_displacements: vec![
                 FaceDisplacement3D {
                     face: Face3D::YMin,
@@ -227,16 +292,6 @@ pub struct GeneralXfemSolution3D {
     pub backward_error: f64,
     pub solver_id: String,
 }
-
-/// 6 conforming Kuhn tetrahedra decomposing a reference Hex8 `[0..8]`.
-const KUHN_TETS: [[usize; 4]; 6] = [
-    [0, 1, 2, 6],
-    [0, 2, 3, 6],
-    [0, 3, 7, 6],
-    [0, 7, 4, 6],
-    [0, 4, 5, 6],
-    [0, 5, 1, 6],
-];
 
 /// Clips a 3D tetrahedron by nodal scalar values `phi[0..4]` (marching tetrahedra),
 /// returning exact volume-conserving sub-tetrahedra tagged with `side = +1` or `-1`.
@@ -322,8 +377,8 @@ pub fn clip_tet_by_nodal_phi(verts: [[f64; 3]; 4], phi: [f64; 4]) -> Vec<SubTet3
     out
 }
 
-/// Generates conforming 3D Gauss quadrature points inside a `Hex8` element for an arbitrary
-/// `CrackSurface3D` using marching-tetrahedra clipping of 6 Kuhn tets.
+/// Generates conforming 3D Gauss quadrature points inside any `Tet4` or `Hex8` element for an
+/// arbitrary `CrackSurface3D` using marching-tetrahedra clipping.
 pub fn hex8_general_quadrature_3d(
     mesh: &Mesh3D,
     elem: usize,
@@ -331,70 +386,29 @@ pub fn hex8_general_quadrature_3d(
     node_ls: &[LevelSet3DSample],
     has_front_nodes: bool,
 ) -> Vec<GaussPoint3D> {
-    let [x0, x1, y0, y1, z0, z1] = mesh.elem_bounds(elem);
-    let hx = x1 - x0;
-    let hy = y1 - y0;
-    let hz = z1 - z0;
-    let jac = 0.125 * hx * hy * hz;
-
     match cat {
-        ElementCategory::Standard => {
-            let gl = gauss_legendre_1d(2);
-            let mut pts = Vec::with_capacity(8);
-            for &(zeta, wz) in gl {
-                for &(eta, wy) in gl {
-                    for &(xi, wx) in gl {
-                        pts.push(GaussPoint3D {
-                            x: x0 + 0.5 * (xi + 1.0) * hx,
-                            y: y0 + 0.5 * (eta + 1.0) * hy,
-                            z: z0 + 0.5 * (zeta + 1.0) * hz,
-                            weight: wx * wy * wz * jac,
-                            side: 0,
-                        });
-                    }
-                }
-            }
-            pts
-        }
+        ElementCategory::Standard => mesh.uncut_quadrature_3d(elem, 2),
         ElementCategory::Blending => {
             let order = if has_front_nodes { 3 } else { 2 };
-            let gl = gauss_legendre_1d(order);
-            let mut pts = Vec::with_capacity(order * order * order);
-            for &(zeta, wz) in gl {
-                for &(eta, wy) in gl {
-                    for &(xi, wx) in gl {
-                        pts.push(GaussPoint3D {
-                            x: x0 + 0.5 * (xi + 1.0) * hx,
-                            y: y0 + 0.5 * (eta + 1.0) * hy,
-                            z: z0 + 0.5 * (zeta + 1.0) * hz,
-                            weight: wx * wy * wz * jac,
-                            side: 0,
-                        });
-                    }
-                }
-            }
-            pts
+            mesh.uncut_quadrature_3d(elem, order)
         }
         ElementCategory::Split | ElementCategory::Tip(_) => {
-            let nodes = mesh.elem_nodes(elem);
-            let corners: [[f64; 3]; 8] = std::array::from_fn(|k| mesh.node_coords(nodes[k]));
-            let corner_phi: [f64; 8] = std::array::from_fn(|k| node_ls[nodes[k]].phi);
             let is_tip = matches!(cat, ElementCategory::Tip(_));
             let rule = if is_tip { tet_gauss_11() } else { tet_gauss_4() };
-
-            let mut pts = Vec::with_capacity(if is_tip { 160 } else { 72 });
-            for kt in KUHN_TETS {
+            let tets = mesh.elem_tet_node_indices(elem);
+            let mut pts = Vec::with_capacity(tets.len() * rule.len() * 2);
+            for tn in tets {
                 let tv = [
-                    corners[kt[0]],
-                    corners[kt[1]],
-                    corners[kt[2]],
-                    corners[kt[3]],
+                    mesh.node_coords(tn[0]),
+                    mesh.node_coords(tn[1]),
+                    mesh.node_coords(tn[2]),
+                    mesh.node_coords(tn[3]),
                 ];
                 let tp = [
-                    corner_phi[kt[0]],
-                    corner_phi[kt[1]],
-                    corner_phi[kt[2]],
-                    corner_phi[kt[3]],
+                    node_ls[tn[0]].phi,
+                    node_ls[tn[1]].phi,
+                    node_ls[tn[2]].phi,
+                    node_ls[tn[3]].phi,
                 ];
                 for st in clip_tet_by_nodal_phi(tv, tp) {
                     let vol = tet_volume(st.verts);
@@ -477,12 +491,12 @@ pub fn classify_mesh_3d(
     let mut is_split_elem = vec![false; ne];
 
     for e in 0..ne {
-        let nodes = mesh.elem_nodes(e);
+        let nodes = mesh.elem_nodes_slice(e);
         let mut phi_min = f64::INFINITY;
         let mut phi_max = f64::NEG_INFINITY;
         let mut psi_min = f64::INFINITY;
         let mut psi_max = f64::NEG_INFINITY;
-        for &nid in &nodes {
+        for &nid in nodes {
             let ls = node_ls[nid];
             phi_min = phi_min.min(ls.phi);
             phi_max = phi_max.max(ls.phi);
@@ -498,24 +512,21 @@ pub fn classify_mesh_3d(
             is_split_elem[e] = true;
         } else if psi_min <= tol && psi_max >= -tol {
             elem_category[e] = ElementCategory::Tip(0);
-            for &nid in &nodes {
+            for &nid in nodes {
                 is_front_node[nid] = true;
             }
         }
     }
 
-    // Also include elements containing any active front point strictly in their bounding box
-    // (handles cases where a curved front grazes near a corner)
+    // Also include elements containing any active front point strictly inside them
     for fv in &surface.front {
-        let ex = ((fv.pos[0] / mesh.hx()).floor() as isize).clamp(0, (mesh.nx - 1) as isize) as usize;
-        let ey = ((fv.pos[1] / mesh.hy()).floor() as isize).clamp(0, (mesh.ny - 1) as isize) as usize;
-        let ez = ((fv.pos[2] / mesh.hz()).floor() as isize).clamp(0, (mesh.nz - 1) as isize) as usize;
-        let e = mesh.elem_id(ex, ey, ez);
-        if !matches!(elem_category[e], ElementCategory::Tip(_)) {
-            elem_category[e] = ElementCategory::Tip(0);
-            is_split_elem[e] = false;
-            for &nid in &mesh.elem_nodes(e) {
-                is_front_node[nid] = true;
+        if let Some(e) = mesh.locate_elem(fv.pos) {
+            if !matches!(elem_category[e], ElementCategory::Tip(_)) {
+                elem_category[e] = ElementCategory::Tip(0);
+                is_split_elem[e] = false;
+                for &nid in mesh.elem_nodes_slice(e) {
+                    is_front_node[nid] = true;
+                }
             }
         }
     }
@@ -526,27 +537,25 @@ pub fn classify_mesh_3d(
     let mut node_has_split = vec![false; nn];
 
     for e in 0..ne {
-        let nodes = mesh.elem_nodes(e);
+        let nodes = mesh.elem_nodes_slice(e);
         if is_split_elem[e] {
-            for &nid in &nodes {
+            for &nid in nodes {
                 node_has_split[nid] = true;
             }
-            let corners: [[f64; 3]; 8] = std::array::from_fn(|k| mesh.node_coords(nodes[k]));
-            let corner_phi: [f64; 8] = std::array::from_fn(|k| node_ls[nodes[k]].phi);
             let mut vp = 0.0_f64;
             let mut vn = 0.0_f64;
-            for kt in KUHN_TETS {
+            for tn in mesh.elem_tet_node_indices(e) {
                 let tv = [
-                    corners[kt[0]],
-                    corners[kt[1]],
-                    corners[kt[2]],
-                    corners[kt[3]],
+                    mesh.node_coords(tn[0]),
+                    mesh.node_coords(tn[1]),
+                    mesh.node_coords(tn[2]),
+                    mesh.node_coords(tn[3]),
                 ];
                 let tp = [
-                    corner_phi[kt[0]],
-                    corner_phi[kt[1]],
-                    corner_phi[kt[2]],
-                    corner_phi[kt[3]],
+                    node_ls[tn[0]].phi,
+                    node_ls[tn[1]].phi,
+                    node_ls[tn[2]].phi,
+                    node_ls[tn[3]].phi,
                 ];
                 for st in clip_tet_by_nodal_phi(tv, tp) {
                     let v = tet_volume(st.verts);
@@ -557,14 +566,15 @@ pub fn classify_mesh_3d(
                     }
                 }
             }
-            for &nid in &nodes {
+            for &nid in nodes {
                 node_vol_pos[nid] += vp;
                 node_vol_neg[nid] += vn;
             }
         } else {
-            let vol = mesh.hx() * mesh.hy() * mesh.hz();
-            let avg_phi: f64 = nodes.iter().map(|&nid| node_ls[nid].phi).sum::<f64>() * 0.125;
-            for &nid in &nodes {
+            let vol = mesh.elem_volume(e);
+            let avg_phi: f64 = nodes.iter().map(|&nid| node_ls[nid].phi).sum::<f64>()
+                / (nodes.len() as f64);
+            for &nid in nodes {
                 if avg_phi >= 0.0 {
                     node_vol_pos[nid] += vol;
                 } else {
@@ -598,7 +608,7 @@ pub fn classify_mesh_3d(
     }
     for e in 0..ne {
         if elem_category[e] == ElementCategory::Standard {
-            let nodes = mesh.elem_nodes(e);
+            let nodes = mesh.elem_nodes_slice(e);
             if nodes.iter().any(|&nid| is_enriched[nid]) {
                 elem_category[e] = ElementCategory::Blending;
             }
@@ -640,19 +650,17 @@ pub fn solve_xfem_3d_general(
     let total_dofs = next_dof;
 
     let d_mat = material.d_matrix();
-    let hx = mesh.hx();
-    let hy = mesh.hy();
-    let hz = mesh.hz();
+    let h_reg = mesh.hx().min(mesh.hy()).min(mesh.hz());
 
-    // 1. Rayon-parallel element stiffness assembly
+    // 1. Rayon-parallel element stiffness assembly (supports Tet4 and Hex8 seamlessly)
     let elem_triplets: Vec<Vec<(usize, usize, f64)>> = (0..ne)
         .into_par_iter()
         .map(|e| {
-            let nodes = mesh.elem_nodes(e);
+            let nodes = mesh.elem_nodes_slice(e);
             let cat = elem_category[e];
             let mut edofs = Vec::with_capacity(64);
             let mut has_front_nodes = false;
-            for &nid in &nodes {
+            for &nid in nodes {
                 edofs.push(3 * nid);
                 edofs.push(3 * nid + 1);
                 edofs.push(3 * nid + 2);
@@ -676,8 +684,7 @@ pub fn solve_xfem_3d_general(
 
             for gp in qpts {
                 let pos = [gp.x, gp.y, gp.z];
-                let [xi, eta, zeta] = mesh.physical_to_ref(e, pos);
-                let (n_val, dn) = hex8_shape_and_grad(xi, eta, zeta, hx, hy, hz);
+                let (n_val, dn, nn_e) = mesh.eval_shape_and_grad(e, pos);
                 let h_pt = if gp.side != 0 {
                     heaviside_side(gp.side)
                 } else {
@@ -687,7 +694,7 @@ pub fn solve_xfem_3d_general(
                 let mut cached_branch: Option<([f64; 4], [[f64; 3]; 4])> = None;
                 b_cols.clear();
 
-                for a in 0..8 {
+                for a in 0..nn_e {
                     let nid = nodes[a];
                     let na = n_val[a];
                     let [dnx, dny, dnz] = dn[a];
@@ -770,60 +777,19 @@ pub fn solve_xfem_3d_general(
     for v in elem_triplets {
         triplets.extend(v);
     }
-    let reg = 1e-10 * material.e * hx.min(hy).min(hz);
+    let reg = 1e-10 * material.e * h_reg;
     for d in (3 * nn)..total_dofs {
         triplets.push((d, d, reg));
     }
 
-    // 2. Assemble face traction loads
+    // 2. Assemble face traction loads (structured & unstructured Tet4/Hex8 faces)
     let mut f_global = vec![0.0_f64; total_dofs];
-    let gl2 = gauss_legendre_1d(2);
-    let x_mid = 0.5 * mesh.lx;
-    let z_mid = 0.5 * mesh.lz;
-    for trac in &bc.tractions {
-        let face_quads = collect_face_quads(mesh, trac.face);
-        for (fnodes, jac) in face_quads {
-            let fcoords: [[f64; 3]; 4] = std::array::from_fn(|a| mesh.node_coords(fnodes[a]));
-            for &(eta, wy) in gl2 {
-                for &(xi, wx) in gl2 {
-                    let nf = [
-                        0.25 * (1.0 - xi) * (1.0 - eta),
-                        0.25 * (1.0 + xi) * (1.0 - eta),
-                        0.25 * (1.0 + xi) * (1.0 + eta),
-                        0.25 * (1.0 - xi) * (1.0 + eta),
-                    ];
-                    let mut p = [0.0; 3];
-                    for a in 0..4 {
-                        for k in 0..3 {
-                            p[k] += nf[a] * fcoords[a][k];
-                        }
-                    }
-                    let t_vec = [
-                        trac.base[0]
-                            + trac.grad_x[0] * (p[0] - x_mid)
-                            + trac.grad_z[0] * (p[2] - z_mid),
-                        trac.base[1]
-                            + trac.grad_x[1] * (p[0] - x_mid)
-                            + trac.grad_z[1] * (p[2] - z_mid),
-                        trac.base[2]
-                            + trac.grad_x[2] * (p[0] - x_mid)
-                            + trac.grad_z[2] * (p[2] - z_mid),
-                    ];
-                    let wj = wx * wy * jac;
-                    for a in 0..4 {
-                        for comp in 0..3 {
-                            f_global[3 * fnodes[a] + comp] += wj * nf[a] * t_vec[comp];
-                        }
-                    }
-                }
-            }
-        }
-    }
+    assemble_3d_tractions(mesh, bc, &mut f_global);
 
     // 3. Collect all prescribed Dirichlet DOFs (face_displacements + nodal_constraints)
     let mut prescribed: BTreeMap<usize, f64> = BTreeMap::new();
     for fd in &bc.face_displacements {
-        for nid in collect_face_nodes(mesh, fd.face) {
+        for nid in collect_face_nodes_3d(mesh, fd.face) {
             for comp in 0..3 {
                 if let Some(val) = fd.values[comp] {
                     prescribed.insert(3 * nid + comp, val);
@@ -895,7 +861,7 @@ pub fn solve_xfem_3d_general(
     // 4. Compute exact nodal reaction force on `bc.reaction_face` from uncondensed K*u - f_global
     let mut reaction_force = [0.0_f64; 3];
     if let Some(rface) = bc.reaction_face {
-        let face_node_set: BTreeSet<usize> = collect_face_nodes(mesh, rface).into_iter().collect();
+        let face_node_set: BTreeSet<usize> = collect_face_nodes_3d(mesh, rface).into_iter().collect();
         let mut ku = vec![0.0_f64; total_dofs];
         for &(r, c, v) in &triplets {
             ku[r] += v * u[c];
@@ -930,139 +896,227 @@ pub fn solve_xfem_3d_general(
     })
 }
 
-fn collect_face_nodes(mesh: &Mesh3D, face: Face3D) -> Vec<usize> {
+/// Collects all unique node IDs lying on bounding face `face` of any structured or unstructured 3D mesh.
+pub fn collect_face_nodes_3d(mesh: &Mesh3D, face: Face3D) -> Vec<usize> {
+    if mesh.is_structured() {
+        let mut nodes = Vec::new();
+        match face {
+            Face3D::XMin => {
+                for iy in 0..=mesh.ny {
+                    for iz in 0..=mesh.nz {
+                        nodes.push(mesh.node_id(0, iy, iz));
+                    }
+                }
+            }
+            Face3D::XMax => {
+                for iy in 0..=mesh.ny {
+                    for iz in 0..=mesh.nz {
+                        nodes.push(mesh.node_id(mesh.nx, iy, iz));
+                    }
+                }
+            }
+            Face3D::YMin => {
+                for ix in 0..=mesh.nx {
+                    for iz in 0..=mesh.nz {
+                        nodes.push(mesh.node_id(ix, 0, iz));
+                    }
+                }
+            }
+            Face3D::YMax => {
+                for ix in 0..=mesh.nx {
+                    for iz in 0..=mesh.nz {
+                        nodes.push(mesh.node_id(ix, mesh.ny, iz));
+                    }
+                }
+            }
+            Face3D::ZMin => {
+                for ix in 0..=mesh.nx {
+                    for iy in 0..=mesh.ny {
+                        nodes.push(mesh.node_id(ix, iy, 0));
+                    }
+                }
+            }
+            Face3D::ZMax => {
+                for ix in 0..=mesh.nx {
+                    for iy in 0..=mesh.ny {
+                        nodes.push(mesh.node_id(ix, iy, mesh.nz));
+                    }
+                }
+            }
+        }
+        return nodes;
+    }
+
+    let tol = 1e-6 * mesh.h_char().max(1e-12);
     let mut nodes = Vec::new();
-    match face {
-        Face3D::XMin => {
-            for iy in 0..=mesh.ny {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(0, iy, iz));
-                }
-            }
-        }
-        Face3D::XMax => {
-            for iy in 0..=mesh.ny {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(mesh.nx, iy, iz));
-                }
-            }
-        }
-        Face3D::YMin => {
-            for ix in 0..=mesh.nx {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(ix, 0, iz));
-                }
-            }
-        }
-        Face3D::YMax => {
-            for ix in 0..=mesh.nx {
-                for iz in 0..=mesh.nz {
-                    nodes.push(mesh.node_id(ix, mesh.ny, iz));
-                }
-            }
-        }
-        Face3D::ZMin => {
-            for ix in 0..=mesh.nx {
-                for iy in 0..=mesh.ny {
-                    nodes.push(mesh.node_id(ix, iy, 0));
-                }
-            }
-        }
-        Face3D::ZMax => {
-            for ix in 0..=mesh.nx {
-                for iy in 0..=mesh.ny {
-                    nodes.push(mesh.node_id(ix, iy, mesh.nz));
-                }
-            }
+    for (nid, &p) in mesh.nodes.iter().enumerate() {
+        let on_face = match face {
+            Face3D::XMin => (p[0] - mesh.x_min).abs() <= tol,
+            Face3D::XMax => (p[0] - mesh.x_max).abs() <= tol,
+            Face3D::YMin => (p[1] - mesh.y_min).abs() <= tol,
+            Face3D::YMax => (p[1] - mesh.y_max).abs() <= tol,
+            Face3D::ZMin => (p[2] - mesh.z_min).abs() <= tol,
+            Face3D::ZMax => (p[2] - mesh.z_max).abs() <= tol,
+        };
+        if on_face {
+            nodes.push(nid);
         }
     }
     nodes
 }
 
-fn collect_face_quads(mesh: &Mesh3D, face: Face3D) -> Vec<([usize; 4], f64)> {
-    let mut out = Vec::new();
-    match face {
-        Face3D::YMin | Face3D::YMax => {
-            let iy = if face == Face3D::YMin { 0 } else { mesh.ny };
-            let jac = 0.25 * mesh.hx() * mesh.hz();
-            for ex in 0..mesh.nx {
-                for ez in 0..mesh.nz {
-                    out.push((
-                        [
-                            mesh.node_id(ex, iy, ez),
-                            mesh.node_id(ex + 1, iy, ez),
-                            mesh.node_id(ex + 1, iy, ez + 1),
-                            mesh.node_id(ex, iy, ez + 1),
-                        ],
-                        jac,
-                    ));
+fn face_lies_on_side_3d(mesh: &Mesh3D, bface: BoundaryFace3D, side: Face3D, tol: f64) -> bool {
+    bface.nodes().iter().all(|&nid| {
+        let p = mesh.node_coords(nid);
+        match side {
+            Face3D::XMin => (p[0] - mesh.x_min).abs() <= tol,
+            Face3D::XMax => (p[0] - mesh.x_max).abs() <= tol,
+            Face3D::YMin => (p[1] - mesh.y_min).abs() <= tol,
+            Face3D::YMax => (p[1] - mesh.y_max).abs() <= tol,
+            Face3D::ZMin => (p[2] - mesh.z_min).abs() <= tol,
+            Face3D::ZMax => (p[2] - mesh.z_max).abs() <= tol,
+        }
+    })
+}
+
+/// Integrates a traction field `t_fn(pos)` over a `Tri3` or `Quad4` 3D boundary face into `f_global`.
+fn integrate_boundary_face_traction<F>(
+    mesh: &Mesh3D,
+    bface: BoundaryFace3D,
+    t_fn: F,
+    f_global: &mut [f64],
+) where
+    F: Fn([f64; 3]) -> [f64; 3],
+{
+    match bface {
+        BoundaryFace3D::Tri3([n0, n1, n2]) => {
+            const TRI3_RULE: [(f64, f64, f64, f64); 3] = [
+                (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 3.0),
+                (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0, 1.0 / 3.0),
+                (1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0, 1.0 / 3.0),
+            ];
+            let p0 = mesh.node_coords(n0);
+            let p1 = mesh.node_coords(n1);
+            let p2 = mesh.node_coords(n2);
+            let area = 0.5 * norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
+            if area <= 1e-18 {
+                return;
+            }
+            let fnodes = [n0, n1, n2];
+            for &(l0, l1, l2, w) in &TRI3_RULE {
+                let p = [
+                    l0 * p0[0] + l1 * p1[0] + l2 * p2[0],
+                    l0 * p0[1] + l1 * p1[1] + l2 * p2[1],
+                    l0 * p0[2] + l1 * p1[2] + l2 * p2[2],
+                ];
+                let tv = t_fn(p);
+                let l = [l0, l1, l2];
+                let wa = w * area;
+                for a in 0..3 {
+                    for comp in 0..3 {
+                        f_global[3 * fnodes[a] + comp] += wa * l[a] * tv[comp];
+                    }
                 }
             }
         }
-        Face3D::XMin | Face3D::XMax => {
-            let ix = if face == Face3D::XMin { 0 } else { mesh.nx };
-            let jac = 0.25 * mesh.hy() * mesh.hz();
-            for ey in 0..mesh.ny {
-                for ez in 0..mesh.nz {
-                    out.push((
-                        [
-                            mesh.node_id(ix, ey, ez),
-                            mesh.node_id(ix, ey + 1, ez),
-                            mesh.node_id(ix, ey + 1, ez + 1),
-                            mesh.node_id(ix, ey, ez + 1),
-                        ],
-                        jac,
-                    ));
-                }
-            }
-        }
-        Face3D::ZMin | Face3D::ZMax => {
-            let iz = if face == Face3D::ZMin { 0 } else { mesh.nz };
-            let jac = 0.25 * mesh.hx() * mesh.hy();
-            for ex in 0..mesh.nx {
-                for ey in 0..mesh.ny {
-                    out.push((
-                        [
-                            mesh.node_id(ex, ey, iz),
-                            mesh.node_id(ex + 1, ey, iz),
-                            mesh.node_id(ex + 1, ey + 1, iz),
-                            mesh.node_id(ex, ey + 1, iz),
-                        ],
-                        jac,
-                    ));
+        BoundaryFace3D::Quad4(fnodes) => {
+            let gl2 = gauss_legendre_1d(2);
+            let fc: [[f64; 3]; 4] = std::array::from_fn(|a| mesh.node_coords(fnodes[a]));
+            for &(eta, wy) in gl2 {
+                for &(xi, wx) in gl2 {
+                    let nf = [
+                        0.25 * (1.0 - xi) * (1.0 - eta),
+                        0.25 * (1.0 + xi) * (1.0 - eta),
+                        0.25 * (1.0 + xi) * (1.0 + eta),
+                        0.25 * (1.0 - xi) * (1.0 + eta),
+                    ];
+                    let dn_dxi = [
+                        -0.25 * (1.0 - eta),
+                        0.25 * (1.0 - eta),
+                        0.25 * (1.0 + eta),
+                        -0.25 * (1.0 + eta),
+                    ];
+                    let dn_deta = [
+                        -0.25 * (1.0 - xi),
+                        -0.25 * (1.0 + xi),
+                        0.25 * (1.0 + xi),
+                        0.25 * (1.0 - xi),
+                    ];
+                    let mut p = [0.0; 3];
+                    let mut dp_dxi = [0.0; 3];
+                    let mut dp_deta = [0.0; 3];
+                    for a in 0..4 {
+                        for k in 0..3 {
+                            p[k] += nf[a] * fc[a][k];
+                            dp_dxi[k] += dn_dxi[a] * fc[a][k];
+                            dp_deta[k] += dn_deta[a] * fc[a][k];
+                        }
+                    }
+                    let jac = norm3(cross3(dp_dxi, dp_deta));
+                    let tv = t_fn(p);
+                    let wj = wx * wy * jac;
+                    for a in 0..4 {
+                        for comp in 0..3 {
+                            f_global[3 * fnodes[a] + comp] += wj * nf[a] * tv[comp];
+                        }
+                    }
                 }
             }
         }
     }
-    out
+}
+
+/// Assembles all 3D boundary face tractions (`bc.tractions` + `bc.surface_tractions`) into `f_global`
+/// on any structured or unstructured `Tet4` / `Hex8` mesh.
+pub fn assemble_3d_tractions(mesh: &Mesh3D, bc: &BoundaryConditions3D, f_global: &mut [f64]) {
+    let x_mid = 0.5 * (mesh.x_min + mesh.x_max);
+    let z_mid = 0.5 * (mesh.z_min + mesh.z_max);
+    if !bc.tractions.is_empty() {
+        let tol = 1e-6 * mesh.h_char().max(1e-12);
+        let bfaces = mesh.boundary_faces();
+        for trac in &bc.tractions {
+            for &(bface, _) in &bfaces {
+                if face_lies_on_side_3d(mesh, bface, trac.face, tol) {
+                    integrate_boundary_face_traction(
+                        mesh,
+                        bface,
+                        |p| {
+                            [
+                                trac.base[0]
+                                    + trac.grad_x[0] * (p[0] - x_mid)
+                                    + trac.grad_z[0] * (p[2] - z_mid),
+                                trac.base[1]
+                                    + trac.grad_x[1] * (p[0] - x_mid)
+                                    + trac.grad_z[1] * (p[2] - z_mid),
+                                trac.base[2]
+                                    + trac.grad_x[2] * (p[0] - x_mid)
+                                    + trac.grad_z[2] * (p[2] - z_mid),
+                            ]
+                        },
+                        f_global,
+                    );
+                }
+            }
+        }
+    }
+    for st in &bc.surface_tractions {
+        integrate_boundary_face_traction(mesh, st.face, |_| st.traction, f_global);
+    }
 }
 
 impl GeneralXfemSolution3D {
-    /// Finds the containing Hex8 element index for a physical 3D point `pos`.
+    /// Finds the containing 3D element index (`Tet4` or `Hex8`) for a physical point `pos`
+    /// (falling back to the nearest element if `pos` sits on/slightly outside a curved boundary).
     #[inline]
     pub fn locate_elem(&self, pos: [f64; 3]) -> usize {
-        let ex = ((pos[0] / self.mesh.hx()).floor() as isize).clamp(0, (self.mesh.nx - 1) as isize)
-            as usize;
-        let ey = ((pos[1] / self.mesh.hy()).floor() as isize).clamp(0, (self.mesh.ny - 1) as isize)
-            as usize;
-        let ez = ((pos[2] / self.mesh.hz()).floor() as isize).clamp(0, (self.mesh.nz - 1) as isize)
-            as usize;
-        self.mesh.elem_id(ex, ey, ez)
+        self.mesh.locate_elem_nearest(pos)
     }
 
     /// Evaluates the exact 3D XFEM displacement `[ux, uy, uz]` at `pos` inside `elem`
     /// with optional crack-side disambiguation (`side = +1` or `-1`).
     pub fn eval_displacement_in_elem(&self, elem: usize, pos: [f64; 3], side: i8) -> [f64; 3] {
-        let nodes = self.mesh.elem_nodes(elem);
-        let [xi, eta, zeta] = self.mesh.physical_to_ref(elem, pos);
-        let (n_val, _) = hex8_shape_and_grad(
-            xi,
-            eta,
-            zeta,
-            self.mesh.hx(),
-            self.mesh.hy(),
-            self.mesh.hz(),
-        );
+        let nodes = self.mesh.elem_nodes_slice(elem);
+        let (n_val, _, nn_e) = self.mesh.eval_shape_and_grad(elem, pos);
         let h_pt = if side != 0 {
             heaviside_side(side)
         } else {
@@ -1071,7 +1125,7 @@ impl GeneralXfemSolution3D {
         let mut cached_f: Option<[f64; 4]> = None;
         let mut disp = [0.0_f64; 3];
 
-        for a in 0..8 {
+        for a in 0..nn_e {
             let nid = nodes[a];
             let na = n_val[a];
             disp[0] += na * self.u[3 * nid];
@@ -1109,16 +1163,8 @@ impl GeneralXfemSolution3D {
         pos: [f64; 3],
         side: i8,
     ) -> ([[f64; 3]; 3], [f64; 6]) {
-        let nodes = self.mesh.elem_nodes(elem);
-        let [xi, eta, zeta] = self.mesh.physical_to_ref(elem, pos);
-        let (n_val, dn) = hex8_shape_and_grad(
-            xi,
-            eta,
-            zeta,
-            self.mesh.hx(),
-            self.mesh.hy(),
-            self.mesh.hz(),
-        );
+        let nodes = self.mesh.elem_nodes_slice(elem);
+        let (n_val, dn, nn_e) = self.mesh.eval_shape_and_grad(elem, pos);
         let h_pt = if side != 0 {
             heaviside_side(side)
         } else {
@@ -1127,7 +1173,7 @@ impl GeneralXfemSolution3D {
         let mut cached_branch: Option<([f64; 4], [[f64; 3]; 4])> = None;
         let mut grad_u = [[0.0_f64; 3]; 3];
 
-        for a in 0..8 {
+        for a in 0..nn_e {
             let nid = nodes[a];
             let na = n_val[a];
             let d = dn[a];
@@ -1284,15 +1330,20 @@ impl GeneralXfemSolution3D {
             }
         };
 
-        let is_hex_edge = |p: [f64; 3], q: [f64; 3], ob: [f64; 6]| -> bool {
-            let [ox0, ox1, oy0, oy1, oz0, oz1] = ob;
-            let on_x = ((p[0] - ox0).abs() <= tol && (q[0] - ox0).abs() <= tol)
-                || ((p[0] - ox1).abs() <= tol && (q[0] - ox1).abs() <= tol);
-            let on_y = ((p[1] - oy0).abs() <= tol && (q[1] - oy0).abs() <= tol)
-                || ((p[1] - oy1).abs() <= tol && (q[1] - oy1).abs() <= tol);
-            let on_z = ((p[2] - oz0).abs() <= tol && (q[2] - oz0).abs() <= tol)
-                || ((p[2] - oz1).abs() <= tol && (q[2] - oz1).abs() <= tol);
-            ((on_x as u8) + (on_y as u8) + (on_z as u8)) >= 2
+        let is_on_face_perimeter = |p: [f64; 3], q: [f64; 3], face_verts: &[[f64; 3]]| -> bool {
+            let m = face_verts.len();
+            for k in 0..m {
+                let a = face_verts[k];
+                let b = face_verts[(k + 1) % m];
+                let e = sub3(b, a);
+                let elen = norm3(e).max(1e-15);
+                let dp = norm3(cross3(sub3(p, a), e)) / elen;
+                let dq = norm3(cross3(sub3(q, a), e)) / elen;
+                if dp <= tol && dq <= tol {
+                    return true;
+                }
+            }
+            false
         };
 
         let is_crack_edge = |p: [f64; 3], q: [f64; 3]| -> bool {
@@ -1307,40 +1358,68 @@ impl GeneralXfemSolution3D {
                 && lm.psi <= tol
         };
 
-        // Helper: emit a boundary quad, clipping its 2 triangles along phi=0 when cut by the crack!
-        let mut emit_boundary_quad = |elem: usize, ob: [f64; 6], q: [[f64; 3]; 4]| {
-            let q_ls: [LevelSet3DSample; 4] =
-                std::array::from_fn(|k| self.surface.eval_level_set(q[k]));
-            let phi_min = q_ls.iter().map(|s| s.phi).fold(f64::INFINITY, f64::min);
-            let phi_max = q_ls.iter().map(|s| s.phi).fold(f64::NEG_INFINITY, f64::max);
-            let psi_min = q_ls.iter().map(|s| s.psi).fold(f64::INFINITY, f64::min);
+        // Helper: emit any exterior Tri3 or Quad4 boundary face, clipping along phi=0 when cut!
+        let mut emit_boundary_face = |elem: usize, face_verts: &[[f64; 3]]| {
+            let m = face_verts.len();
+            let mut f_ls = Vec::with_capacity(m);
+            let mut phi_min = f64::INFINITY;
+            let mut phi_max = f64::NEG_INFINITY;
+            let mut psi_min = f64::INFINITY;
+            let mut phi_sum = 0.0;
+            for &v in face_verts {
+                let ls = self.surface.eval_level_set(v);
+                phi_min = phi_min.min(ls.phi);
+                phi_max = phi_max.max(ls.phi);
+                psi_min = psi_min.min(ls.psi);
+                phi_sum += ls.phi;
+                f_ls.push(ls);
+            }
             let is_cut = phi_min < -tol && phi_max > tol && psi_min < tol;
 
             if !is_cut {
-                let side = if 0.25 * q_ls.iter().map(|s| s.phi).sum::<f64>() >= 0.0 {
-                    1
-                } else {
-                    -1
-                };
-                let c = scale3(add3(add3(q[0], q[1]), add3(q[2], q[3])), 0.25);
+                let side = if phi_sum >= 0.0 { 1 } else { -1 };
+                let mut c = [0.0; 3];
+                for &v in face_verts {
+                    c[0] += v[0];
+                    c[1] += v[1];
+                    c[2] += v[2];
+                }
+                let inv_m = 1.0 / (m as f64);
+                c = [c[0] * inv_m, c[1] * inv_m, c[2] * inv_m];
                 let (_, stress) = self.eval_grad_u_and_stress_in_elem(elem, c, side);
                 let vm = ElasticMaterial3D::von_mises(stress);
-                let ids: [usize; 4] = std::array::from_fn(|k| get_or_insert(elem, q[k], side, vm));
-                triangles.push([ids[0], ids[1], ids[2]]);
-                triangles.push([ids[0], ids[2], ids[3]]);
-                for &(a, b) in &[
-                    (ids[0], ids[1]),
-                    (ids[1], ids[2]),
-                    (ids[2], ids[3]),
-                    (ids[3], ids[0]),
-                ] {
+                let ids: Vec<usize> = face_verts
+                    .iter()
+                    .map(|&v| get_or_insert(elem, v, side, vm))
+                    .collect();
+                if m == 3 {
+                    triangles.push([ids[0], ids[1], ids[2]]);
+                } else {
+                    triangles.push([ids[0], ids[1], ids[2]]);
+                    triangles.push([ids[0], ids[2], ids[3]]);
+                }
+                for k in 0..m {
+                    let a = ids[k];
+                    let b = ids[(k + 1) % m];
                     edge_set.insert(if a < b { [a, b] } else { [b, a] });
                 }
             } else {
-                // Clip each of the 2 triangles along phi=0 so exterior crack trace opens cleanly!
-                for tri_idx in [[0usize, 1, 2], [0, 2, 3]] {
-                    let tv = [q[tri_idx[0]], q[tri_idx[1]], q[tri_idx[2]]];
-                    let tp = [q_ls[tri_idx[0]].phi, q_ls[tri_idx[1]].phi, q_ls[tri_idx[2]].phi];
+                let tri_list: Vec<[usize; 3]> = if m == 3 {
+                    vec![[0, 1, 2]]
+                } else {
+                    vec![[0, 1, 2], [0, 2, 3]]
+                };
+                for tri_idx in tri_list {
+                    let tv = [
+                        face_verts[tri_idx[0]],
+                        face_verts[tri_idx[1]],
+                        face_verts[tri_idx[2]],
+                    ];
+                    let tp = [
+                        f_ls[tri_idx[0]].phi,
+                        f_ls[tri_idx[1]].phi,
+                        f_ls[tri_idx[2]].phi,
+                    ];
                     for (sub_tv, side) in clip_tri_3d_by_phi(tv, tp) {
                         let c = scale3(add3(add3(sub_tv[0], sub_tv[1]), sub_tv[2]), 1.0 / 3.0);
                         let (_, stress) = self.eval_grad_u_and_stress_in_elem(elem, c, side);
@@ -1354,7 +1433,9 @@ impl GeneralXfemSolution3D {
                         for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
                             let (a, b) = (ids[i], ids[j]);
                             let key = if a < b { [a, b] } else { [b, a] };
-                            if is_hex_edge(sub_tv[i], sub_tv[j], ob) || is_crack_edge(sub_tv[i], sub_tv[j]) {
+                            if is_on_face_perimeter(sub_tv[i], sub_tv[j], face_verts)
+                                || is_crack_edge(sub_tv[i], sub_tv[j])
+                            {
                                 edge_set.insert(key);
                             } else {
                                 aux_edge_set.insert(key);
@@ -1365,28 +1446,25 @@ impl GeneralXfemSolution3D {
             }
         };
 
-        for e in 0..self.mesh.num_elems() {
-            let (ex, ey, ez) = self.mesh.elem_ijk(e);
-            let ob = self.mesh.elem_bounds(e);
-            let [x0, x1, y0, y1, z0, z1] = ob;
-
-            if ez == 0 {
-                emit_boundary_quad(e, ob, [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]);
-            }
-            if ez + 1 == self.mesh.nz {
-                emit_boundary_quad(e, ob, [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]);
-            }
-            if ex == 0 {
-                emit_boundary_quad(e, ob, [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]);
-            }
-            if ex + 1 == self.mesh.nx {
-                emit_boundary_quad(e, ob, [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]);
-            }
-            if ey == 0 {
-                emit_boundary_quad(e, ob, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]);
-            }
-            if ey + 1 == self.mesh.ny {
-                emit_boundary_quad(e, ob, [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]);
+        for (bface, e) in self.mesh.boundary_faces() {
+            match bface {
+                BoundaryFace3D::Tri3([a, b, c]) => {
+                    let verts = [
+                        self.mesh.node_coords(a),
+                        self.mesh.node_coords(b),
+                        self.mesh.node_coords(c),
+                    ];
+                    emit_boundary_face(e, &verts);
+                }
+                BoundaryFace3D::Quad4([a, b, c, d]) => {
+                    let verts = [
+                        self.mesh.node_coords(a),
+                        self.mesh.node_coords(b),
+                        self.mesh.node_coords(c),
+                        self.mesh.node_coords(d),
+                    ];
+                    emit_boundary_face(e, &verts);
+                }
             }
         }
 

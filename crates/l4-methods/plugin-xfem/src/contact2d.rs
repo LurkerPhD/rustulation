@@ -18,8 +18,9 @@ use crate::enrichment::{
     branch_functions, eval_branch_at_point, heaviside, heaviside_side, shifted_heaviside,
 };
 use crate::level_set::{
-    classify_mesh_2d, clip_crack_to_box, Crack2D, CrackTip2D, ElementCategory, Mesh2D,
+    classify_mesh_2d, Crack2D, CrackTip2D, ElementCategory, Mesh2D,
 };
+use crate::mesh2d::clip_crack_to_polygon;
 use crate::quadrature::{
     append_duffy_triangle_points, dunavant_tri_13, element_quadrature_2d, gauss_legendre_1d,
     subdivide_element_2d, tri_area, GaussPoint2D,
@@ -29,8 +30,8 @@ use crate::sif::{
     SifResult2D,
 };
 use crate::solver::{
-    quad4_shape_and_grad, solve_sparse_spd_with_fallback, BoundaryConditions2D, DofTable2D,
-    ElasticMaterial2D, SplitSurfaceMesh, XfemConfig2D, XfemSolution2D,
+    collect_edge_side_segments_2d, solve_sparse_spd_with_fallback, BoundaryConditions2D,
+    DofTable2D, ElasticMaterial2D, SplitSurfaceMesh, XfemConfig2D, XfemSolution2D,
 };
 use crate::xfem_error;
 
@@ -163,12 +164,12 @@ fn build_crack_face_gauss_points(
         ) {
             continue;
         }
-        let bounds = mesh.elem_bounds(e);
-        let chain = clip_crack_to_box(crack, bounds);
+        let (poly_arr, poly_len) = mesh.elem_polygon(e);
+        let chain = clip_crack_to_polygon(crack, &poly_arr[..poly_len]);
         if chain.len() < 2 {
             continue;
         }
-        let nodes = mesh.elem_nodes(e);
+        let nodes = mesh.elem_nodes_slice(e);
 
         for seg in 0..(chain.len() - 1) {
             let p0 = chain[seg];
@@ -186,14 +187,13 @@ fn build_crack_face_gauss_points(
             for &(xi_s, w_s) in gl2 {
                 let frac = 0.5 * (xi_s + 1.0);
                 let pos = [p0[0] + frac * dx, p0[1] + frac * dy];
-                let [xi, eta] = mesh.physical_to_ref(e, pos);
-                let (n_val, _) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
+                let (n_val, _, nn_e) = mesh.eval_shape_and_grad(e, pos);
 
                 let mut jump_terms = Vec::with_capacity(12);
                 let eps_side = 1e-6 * mesh.h_char();
                 let pos_p = [pos[0] + eps_side * normal[0], pos[1] + eps_side * normal[1]];
                 let pos_m = [pos[0] - eps_side * normal[0], pos[1] - eps_side * normal[1]];
-                for a in 0..4 {
+                for a in 0..nn_e {
                     let nid = nodes[a];
                     let na = n_val[a];
                     if let Some(hdof) = dof_table.heaviside_dof[nid] {
@@ -297,11 +297,11 @@ pub fn solve_xfem_2d_contact(
     let mut b_cols: Vec<[f64; 3]> = Vec::with_capacity(48);
 
     for e in 0..mesh.num_elems() {
-        let nodes = mesh.elem_nodes(e);
+        let nodes = mesh.elem_nodes_slice(e);
         let cat = enrichment.elem_category[e];
         edofs.clear();
         let mut has_tip_nodes = false;
-        for &nid in &nodes {
+        for &nid in nodes {
             edofs.push(2 * nid);
             edofs.push(2 * nid + 1);
             if let Some(hdof) = dof_table.heaviside_dof[nid] {
@@ -321,8 +321,7 @@ pub fn solve_xfem_2d_contact(
 
         for gp in qpts {
             let pos = [gp.x, gp.y];
-            let [xi, eta] = mesh.physical_to_ref(e, pos);
-            let (n_val, dn) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
+            let (n_val, dn, nn_e) = mesh.eval_shape_and_grad(e, pos);
             let h_pt = if gp.side != 0 {
                 heaviside_side(gp.side)
             } else {
@@ -331,7 +330,7 @@ pub fn solve_xfem_2d_contact(
             let mut cached_branch: [Option<([f64; 4], [[f64; 2]; 4])>; 2] = [None, None];
             b_cols.clear();
 
-            for a in 0..4 {
+            for a in 0..nn_e {
                 let nid = nodes[a];
                 let na = n_val[a];
                 let dnx = dn[a][0];
@@ -396,63 +395,51 @@ pub fn solve_xfem_2d_contact(
     // 2. Assemble external traction load vector `f_ext`
     let mut f_ext = vec![0.0_f64; total_dofs];
     let gl2 = gauss_legendre_1d(2);
+    let mut seg_loads: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
     for trac in &bc.tractions {
         if trac.tx == 0.0 && trac.ty == 0.0 {
             continue;
         }
-        use crate::solver::EdgeSide;
-        let segs: Vec<(usize, usize, f64)> = match trac.edge {
-            EdgeSide::Bottom => (0..mesh.nx)
-                .map(|ix| (mesh.node_id(ix, 0), mesh.node_id(ix + 1, 0), mesh.hx()))
-                .collect(),
-            EdgeSide::Top => (0..mesh.nx)
-                .map(|ix| {
-                    (
-                        mesh.node_id(ix, mesh.ny),
-                        mesh.node_id(ix + 1, mesh.ny),
-                        mesh.hx(),
-                    )
-                })
-                .collect(),
-            EdgeSide::Left => (0..mesh.ny)
-                .map(|iy| (mesh.node_id(0, iy), mesh.node_id(0, iy + 1), mesh.hy()))
-                .collect(),
-            EdgeSide::Right => (0..mesh.ny)
-                .map(|iy| {
-                    (
-                        mesh.node_id(mesh.nx, iy),
-                        mesh.node_id(mesh.nx, iy + 1),
-                        mesh.hy(),
-                    )
-                })
-                .collect(),
-        };
-        for (n0, n1, len) in segs {
-            let p0 = mesh.node_coords(n0);
-            let p1 = mesh.node_coords(n1);
-            for &(xi_s, w_s) in gl2 {
-                let n_s0 = 0.5 * (1.0 - xi_s);
-                let n_s1 = 0.5 * (1.0 + xi_s);
-                let pos = [n_s0 * p0[0] + n_s1 * p1[0], n_s0 * p0[1] + n_s1 * p1[1]];
-                let wt = 0.5 * len * w_s * thickness;
-                let h_pt = heaviside(crack.signed_distance(pos).0);
-                for (nid, na) in [(n0, n_s0), (n1, n_s1)] {
-                    f_ext[2 * nid] += wt * na * trac.tx;
-                    f_ext[2 * nid + 1] += wt * na * trac.ty;
-                    if let Some(hdof) = dof_table.heaviside_dof[nid] {
-                        let sh = shifted_heaviside(h_pt, dof_table.node_h[nid]);
-                        f_ext[hdof] += wt * na * sh * trac.tx;
-                        f_ext[hdof + 1] += wt * na * sh * trac.ty;
-                    }
-                    if let Some((tip_idx, tdof)) = dof_table.tip_dof[nid] {
-                        let (r, theta, _, _) = enrichment.tips[tip_idx].local_polar(pos);
-                        let f_pt = branch_functions(r, theta);
-                        let f_node = dof_table.node_branch[nid];
-                        for alpha in 0..4 {
-                            let sf = f_pt[alpha] - f_node[alpha];
-                            f_ext[tdof + 2 * alpha] += wt * na * sf * trac.tx;
-                            f_ext[tdof + 2 * alpha + 1] += wt * na * sf * trac.ty;
-                        }
+        for (n0, n1, len) in collect_edge_side_segments_2d(mesh, trac.edge) {
+            seg_loads.push((n0, n1, len, trac.tx, trac.ty));
+        }
+    }
+    for st in &bc.segment_tractions {
+        if st.tx == 0.0 && st.ty == 0.0 {
+            continue;
+        }
+        let p0 = mesh.node_coords(st.n0);
+        let p1 = mesh.node_coords(st.n1);
+        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+        if len > 1e-14 {
+            seg_loads.push((st.n0, st.n1, len, st.tx, st.ty));
+        }
+    }
+    for (n0, n1, len, tx, ty) in seg_loads {
+        let p0 = mesh.node_coords(n0);
+        let p1 = mesh.node_coords(n1);
+        for &(xi_s, w_s) in gl2 {
+            let n_s0 = 0.5 * (1.0 - xi_s);
+            let n_s1 = 0.5 * (1.0 + xi_s);
+            let pos = [n_s0 * p0[0] + n_s1 * p1[0], n_s0 * p0[1] + n_s1 * p1[1]];
+            let wt = 0.5 * len * w_s * thickness;
+            let h_pt = heaviside(crack.signed_distance(pos).0);
+            for (nid, na) in [(n0, n_s0), (n1, n_s1)] {
+                f_ext[2 * nid] += wt * na * tx;
+                f_ext[2 * nid + 1] += wt * na * ty;
+                if let Some(hdof) = dof_table.heaviside_dof[nid] {
+                    let sh = shifted_heaviside(h_pt, dof_table.node_h[nid]);
+                    f_ext[hdof] += wt * na * sh * tx;
+                    f_ext[hdof + 1] += wt * na * sh * ty;
+                }
+                if let Some((tip_idx, tdof)) = dof_table.tip_dof[nid] {
+                    let (r, theta, _, _) = enrichment.tips[tip_idx].local_polar(pos);
+                    let f_pt = branch_functions(r, theta);
+                    let f_node = dof_table.node_branch[nid];
+                    for alpha in 0..4 {
+                        let sf = f_pt[alpha] - f_node[alpha];
+                        f_ext[tdof + 2 * alpha] += wt * na * sf * tx;
+                        f_ext[tdof + 2 * alpha + 1] += wt * na * sf * ty;
                     }
                 }
             }
@@ -807,7 +794,8 @@ pub fn compute_sif_2d_contact(
     let base = &sol.base;
     let mesh = &base.mesh;
     let tip = base.enrichment.tips[tip_idx];
-    let r_q = q_radius.max(1.5 * mesh.h_char());
+    let h_tip = mesh.local_h_at(tip.pos);
+    let r_q = q_radius.max(1.5 * h_tip);
     let r_q2 = r_q * r_q;
 
     let mut q_nodal = vec![0.0_f64; mesh.num_nodes()];
@@ -824,38 +812,22 @@ pub fn compute_sif_2d_contact(
 
     // 1. Standard domain interaction integral over the q-transition ring
     for e in 0..mesh.num_elems() {
-        let nodes = mesh.elem_nodes(e);
-        let q_elem = [
-            q_nodal[nodes[0]],
-            q_nodal[nodes[1]],
-            q_nodal[nodes[2]],
-            q_nodal[nodes[3]],
-        ];
-        let q_sum = q_elem[0] + q_elem[1] + q_elem[2] + q_elem[3];
-        if q_sum <= 0.0 || q_sum >= 4.0 {
+        let nodes = mesh.elem_nodes_slice(e);
+        let nn_e = nodes.len();
+        let mut q_elem = [0.0_f64; 4];
+        let mut q_sum = 0.0;
+        for a in 0..nn_e {
+            q_elem[a] = q_nodal[nodes[a]];
+            q_sum += q_elem[a];
+        }
+        if q_sum <= 0.0 || q_sum >= (nn_e as f64) {
             continue;
         }
 
         let cat = base.enrichment.elem_category[e];
         let qpts: Vec<GaussPoint2D> = match cat {
             ElementCategory::Standard | ElementCategory::Blending => {
-                let [x0, x1, y0, y1] = mesh.elem_bounds(e);
-                let jac = 0.25 * (x1 - x0) * (y1 - y0);
-                let gl = gauss_legendre_1d(5);
-                let mut pts = Vec::with_capacity(25);
-                for &(eta, wy) in gl {
-                    let y = 0.5 * ((1.0 - eta) * y0 + (1.0 + eta) * y1);
-                    for &(xi, wx) in gl {
-                        let x = 0.5 * ((1.0 - xi) * x0 + (1.0 + xi) * x1);
-                        pts.push(GaussPoint2D {
-                            x,
-                            y,
-                            weight: wx * wy * jac,
-                            side: 0,
-                        });
-                    }
-                }
-                pts
+                mesh.uncut_quadrature_2d(e, 5)
             }
             ElementCategory::Split => {
                 let sub = subdivide_element_2d(mesh, e, &base.crack, cat);
@@ -890,11 +862,10 @@ pub fn compute_sif_2d_contact(
 
         for gp in qpts {
             let pos = [gp.x, gp.y];
-            let [xi, eta] = mesh.physical_to_ref(e, pos);
-            let (_, dn) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
+            let (_, dn, _) = mesh.eval_shape_and_grad(e, pos);
             let mut dq_dx = 0.0;
             let mut dq_dy = 0.0;
-            for a in 0..4 {
+            for a in 0..nn_e {
                 dq_dx += dn[a][0] * q_elem[a];
                 dq_dy += dn[a][1] * q_elem[a];
             }
@@ -943,18 +914,17 @@ pub fn compute_sif_2d_contact(
         if cps.iter().all(|c| c.state == 0) {
             continue;
         }
-        let nodes = mesh.elem_nodes(e);
-        let q_elem = [
-            q_nodal[nodes[0]],
-            q_nodal[nodes[1]],
-            q_nodal[nodes[2]],
-            q_nodal[nodes[3]],
-        ];
-        if q_elem.iter().copied().fold(0.0_f64, f64::max) <= 1e-12 {
+        let nodes = mesh.elem_nodes_slice(e);
+        let nn_e = nodes.len();
+        let mut q_elem = [0.0_f64; 4];
+        for a in 0..nn_e {
+            q_elem[a] = q_nodal[nodes[a]];
+        }
+        if q_elem[..nn_e].iter().copied().fold(0.0_f64, f64::max) <= 1e-12 {
             continue;
         }
-        let bounds = mesh.elem_bounds(e);
-        let chain = clip_crack_to_box(&base.crack, bounds);
+        let (poly_arr, poly_len) = mesh.elem_polygon(e);
+        let chain = clip_crack_to_polygon(&base.crack, &poly_arr[..poly_len]);
         if chain.len() < 2 {
             continue;
         }
@@ -1023,9 +993,8 @@ pub fn compute_sif_2d_contact(
                     (u, 0.5 * seg_len * w_u)
                 };
                 let pos = [p0[0] + frac * dx, p0[1] + frac * dy];
-                let [xi, eta] = mesh.physical_to_ref(e, pos);
-                let (n_val, _) = quad4_shape_and_grad(xi, eta, mesh.hx(), mesh.hy());
-                let q_val: f64 = (0..4).map(|a| n_val[a] * q_elem[a]).sum();
+                let (n_val, _, nn_e_loc) = mesh.eval_shape_and_grad(e, pos);
+                let q_val: f64 = (0..nn_e_loc).map(|a| n_val[a] * q_elem[a]).sum();
                 if q_val <= 1e-12 {
                     continue;
                 }
