@@ -122,7 +122,7 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. 直接运行任意独立基准算例（`EX01`–`EX26`）
+### 2. 直接运行任意独立基准算例（`EX01`–`EX28`）
 
 ```bash
 # 2D/3D 压剪摩擦接触 XFEM 与单轴受压翼裂纹 (Wing Crack) 扩展
@@ -225,7 +225,7 @@ cargo run --release -p mcp --bin rustulation-mcp
 
 ---
 
-## 正确性验证与解析解标准案例（`EX01`–`EX26`）
+## 正确性验证与解析解标准案例（`EX01`–`EX28`）
 
 上述[大规模开源工业模型](#大规模开源真实工业模型优先展示功能展示--非率定)负责展示工程规模与端到端能力，下面 26 项小型与解析解标准案例则作为仿真锈的**数学正确性验证套件**（对标弹性/断裂闭式解析解、NAFEMS、OpenFOAM、Clawpack、Anura3D）：
 
@@ -257,6 +257,7 @@ cargo run --release -p mcp --bin rustulation-mcp
 | **EX24** | **3D · XFEM 扩展** | [3D 显式曲面扩展：增量 $K_{Ic}$ 软化、I+II+III 扭转、半椭圆 & Sneddon](docs/benchmarks/xfem-fracture.md) | [`ex24_xfem_3d_crack_propagation.rs`](crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs) | **NR 0.92% · Sneddon 5.9% · 软化 -56%** | [三联图](docs/benchmarks/figures/24_xfem_3d_crack_propagation.png) · [3D 软化](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_incremental_kic) · [3D 扭转](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_twisting_mixed_mode) |
 | **EX25** | **2D/3D · XFEM 接触** | [压剪摩擦接触 XFEM：防穿透库仑滑移/自锁 & 2D/3D 单轴受压翼裂纹](docs/benchmarks/xfem-fracture.md) | [`ex25_xfem_wing_crack_contact.rs`](crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs) | **μ=0.3 误差 1.86% · 起裂 70.5°** | [三联图](docs/benchmarks/figures/25_xfem_wing_crack_contact.png) · [2D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_wing_crack_contact) · [3D](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_wing_crack_contact) |
 | **EX26** | **2D/3D · 非结构 XFEM** | [任意非结构 `Tri3`/`Quad4`/`Tet4`/`Hex8`：圆孔板裂纹偏转、曲面 `Tet4` 圆柱压剪接触 & 3D 带孔实体](docs/benchmarks/xfem-fracture.md) | [`ex26_xfem_unstructured_meshes.rs`](crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs) | **混合 1.72% · Tet4 5.83% · 穿透 4.8e-10** | [三联图](docs/benchmarks/figures/26_xfem_unstructured_meshes.png) · [2D 圆孔](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [3D 圆柱](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [3D 带孔](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
+| **EX28** | **3D · `NLGEOM` 大变形三支柱** | **解耦大变形三大支柱**：`SO(3)` 共旋 3D 壳/梁 360° 卷圆（Euler 弹性杆）、柱面薄壳 Riks 弧长屈曲跳变（Sabir–Lock）& 3D 乘法分解有限应变 J2 塑性颈缩（`F = Fᵉ·Fᵖ`，Simo 1992）+ 全族 `Wedge6`/`Wedge15`/`Pyramid5` 实体 | [`ex28_large_deformation_nlgeom.rs`](crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs) | **360° 闭合误差 0.000% · 临界载荷 2.23 kN · det(Fᵖ)=1.000** | [三联图](docs/benchmarks/figures/28_large_deformation_nlgeom.png) · [360° 卷圆动画](https://lurkerphd.github.io/rustulation/viz/?case=ex28_shell_rollup_360) · [柱壳跳变 Riks](https://lurkerphd.github.io/rustulation/viz/?case=ex28_shell_snap_through_riks) · [3D 有限应变 J2](https://lurkerphd.github.io/rustulation/viz/?case=ex28_finite_j2_necking_bar) |
 
 ### 专题基准报告直达
 1. [2D/3D 扩展有限元 XFEM 断裂、动态扩展与压剪摩擦接触 (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)

@@ -682,8 +682,6 @@ pub fn finite_j2_3d_return_point(
 
     let mu = j2.shear_modulus();
     let lambda = j2.lame_lambda();
-    let sigma_y0 = j2.yield_stress();
-    let h = j2.hardening_modulus();
 
     let svd = svd_3x3(f_trial)?;
     let lam0 = svd.sigma[0].max(MIN_STRETCH_3D);
@@ -691,45 +689,17 @@ pub fn finite_j2_3d_return_point(
     let lam2 = svd.sigma[2].max(MIN_STRETCH_3D);
     let eps_tr = [lam0.ln(), lam1.ln(), lam2.ln()];
 
-    let eps_v = eps_tr[0] + eps_tr[1] + eps_tr[2];
-    let mean_e = eps_v / 3.0;
-    let dev_tr = [
-        eps_tr[0] - mean_e,
-        eps_tr[1] - mean_e,
-        eps_tr[2] - mean_e,
-    ];
-
-    let dev_norm = (dev_tr[0] * dev_tr[0] + dev_tr[1] * dev_tr[1] + dev_tr[2] * dev_tr[2]).sqrt();
-    let q_tr = (6.0_f64).sqrt() * mu * dev_norm;
-
-    let sy_n = sigma_y0 + h * kappa_n;
-    let f_tr = q_tr - sy_n;
-
-    let (eps_e, kappa_new, delta_dissipation, yielded) =
-        if f_tr <= 1e-14 * sigma_y0 || q_tr <= 1e-30 {
-            (eps_tr, kappa_n, 0.0, false)
-        } else {
-            let dgamma = f_tr / (3.0 * mu + h);
-            let scale = (1.0 - (3.0 * mu * dgamma) / q_tr).max(0.0);
-            let eps_new = [
-                scale * dev_tr[0] + mean_e,
-                scale * dev_tr[1] + mean_e,
-                scale * dev_tr[2] + mean_e,
-            ];
-            let kappa_new = kappa_n + dgamma;
-            let q_new = sigma_y0 + h * kappa_new;
-            let diss = q_new * dgamma;
-            (eps_new, kappa_new, diss, true)
-        };
+    // Reuse single L3 Simo (1992) principal-space multiplicative J2 radial return kernel
+    let ret = j2.finite_principal_return(eps_tr, kappa_n);
+    let eps_e = ret.eps_e;
+    let eps_v = eps_e[0] + eps_e[1] + eps_e[2];
+    let kappa_new = ret.kappa;
+    let delta_dissipation = ret.delta_dissipation;
+    let yielded = ret.yielded;
+    let tau_p = ret.tau_p;
 
     let l_e = [eps_e[0].exp(), eps_e[1].exp(), eps_e[2].exp()];
     let f_elastic = reconstruct_svd_3x3(svd.u, l_e, svd.v);
-
-    let tau_p = [
-        2.0 * mu * eps_e[0] + lambda * eps_v,
-        2.0 * mu * eps_e[1] + lambda * eps_v,
-        2.0 * mu * eps_e[2] + lambda * eps_v,
-    ];
     let kirchhoff_stress = reconstruct_sym_3x3(svd.u, tau_p);
     let je = l_e[0] * l_e[1] * l_e[2];
     let inv_je = 1.0 / je;

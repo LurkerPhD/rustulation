@@ -38,7 +38,7 @@ use crate::beam::{
 };
 use crate::constraints::assemble_constraint_matrices;
 use crate::contact::{assemble_contact_contributions, ContactAssemblyOutput, ContactState};
-use crate::nlgeom::assemble_total_lagrangian_into;
+use crate::nlgeom::assemble_total_lagrangian_stateful_into;
 use crate::prestressed::ElementActivityMask;
 use crate::discrete::{
     bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,
@@ -1018,6 +1018,7 @@ impl FemAssembler {
     pub fn initial_material_state(&self, case: &CaseIR) -> KernelResult<FemMaterialState> {
         case.validate()?;
         let mut blocks = Vec::with_capacity(case.mesh.blocks.len());
+        let use_nlgeom = self.nlgeom || case.nlgeom;
         for (block_index, block) in case.mesh.blocks.iter().enumerate() {
             let prop = case.properties.get(&block.property_id).ok_or_else(|| {
                 domain_error(
@@ -1027,7 +1028,16 @@ impl FemAssembler {
                 )
             })?;
             let num_gp = block.num_elems() * gauss_points_per_cell(block.cell_type);
-            let num_vars = if block.kernel_id.is_some() || prop.section.is_1d() {
+            let num_vars = if use_nlgeom {
+                if prop.section.analysis_mode().is_some() {
+                    self.finite_materials
+                        .get(&prop.material_id)
+                        .map(|m| m.finite_state_layout().num_vars())
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            } else if block.kernel_id.is_some() || prop.section.is_1d() {
                 0
             } else {
                 self.resolve_material(prop.material_id)?
@@ -1657,24 +1667,17 @@ impl FemAssembler {
         let use_nlgeom = self.nlgeom || case.nlgeom;
 
         if use_nlgeom {
-            let (nl_blocks, _, _) = assemble_total_lagrangian_into(
+            let (nl_blocks, _, _, nl_trial_states) = assemble_total_lagrangian_stateful_into(
                 case,
                 &physical.dof_layout,
                 u_trial,
                 &self.finite_materials,
+                Some(&committed_state.blocks),
                 &mut builder,
                 &mut f_int,
             )?;
-            for (block_index, blk) in nl_blocks.into_iter().enumerate() {
-                let num_gp = blk.stresses.len();
-                recovered_blocks.push(blk);
-                trial_blocks.push(BlockMaterialState {
-                    block_index,
-                    num_gp,
-                    num_vars: 0,
-                    data: Vec::new(),
-                });
-            }
+            recovered_blocks.extend(nl_blocks);
+            trial_blocks.extend(nl_trial_states);
         } else {
             for (block_index, block) in case.mesh.blocks.iter().enumerate() {
                 let committed_block = &committed_state.blocks[block_index];

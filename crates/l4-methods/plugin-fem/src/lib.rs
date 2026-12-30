@@ -6,6 +6,7 @@ pub mod beam;
 pub mod cms;
 pub mod constraints;
 pub mod contact;
+pub mod corotational;
 pub mod discrete;
 pub mod element_kernel;
 pub mod geom_stiff;
@@ -93,9 +94,15 @@ pub use contact::{
     assemble_contact_contributions, ContactAssemblyOutput, ContactPairState, ContactPointState,
     ContactState,
 };
+pub use corotational::{
+    basis_rows_to_rotation_matrix, eval_corotational_element, local_deformation_to_initial_global,
+    rotate_global_stiffness_to_local, so3_exp, so3_log, CorotationalEvalResult,
+    CorotationalFrameKind,
+};
 pub use nlgeom::{
-    assemble_total_lagrangian, assemble_total_lagrangian_into, deformed_node_coords,
-    validate_nlgeom_supported_case, TotalLagrangianResult,
+    assemble_total_lagrangian, assemble_total_lagrangian_into,
+    assemble_total_lagrangian_stateful_into, deformed_node_coords, validate_nlgeom_supported_case,
+    TotalLagrangianResult,
 };
 pub use discrete::{
     bushing_active_dof_flags, bushing_kinematic_rows, point_mass_gravity_load,

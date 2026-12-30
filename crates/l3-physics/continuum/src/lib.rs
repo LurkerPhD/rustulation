@@ -1128,10 +1128,42 @@ pub trait FiniteStrainConstitutiveModel: Send + Sync {
         mode: AnalysisMode,
     ) -> KernelResult<(Vec<Stress>, Vec<[f64; 36]>)>;
 
+    /// Returns the per-material-point SoA history state layout for stateful finite-strain
+    /// constitutive models (e.g. multiplicative finite-strain J2 plasticity).
+    /// Stateless hyperelastic models return `MaterialStateLayout::stateless()`.
+    fn finite_state_layout(&self) -> MaterialStateLayout {
+        MaterialStateLayout::stateless()
+    }
+
+    /// Evaluates a contiguous SoA batch of deformation gradients `f_batch` starting strictly
+    /// from read-only `committed_state` and writing fresh updated history into `trial_state`
+    /// without mutating `committed_state`.
+    ///
+    /// Default implementation ignores state buffers and delegates to `evaluate_finite_batch`.
+    fn evaluate_finite_batch_stateful(
+        &self,
+        f_batch: &[DeformationGradient],
+        mode: AnalysisMode,
+        _committed_state: Option<&[f64]>,
+        _trial_state: Option<&mut [f64]>,
+    ) -> KernelResult<(Vec<Stress>, Vec<[f64; 36]>)> {
+        self.evaluate_finite_batch(f_batch, mode)
+    }
+
     /// Returns the out-of-plane stretch `F_33` satisfying `S_33 = 0` under `AnalysisMode::PlaneStress`
     /// so Cauchy stress push-forward uses the true deformed thickness ratio.
     fn plane_stress_f33(&self, f: DeformationGradient) -> KernelResult<f64> {
         Ok(f.0[8])
+    }
+
+    /// Stateful counterpart to `plane_stress_f33` receiving the committed state variables
+    /// for a single Gauss point (length `finite_state_layout().num_vars()`).
+    fn plane_stress_f33_stateful(
+        &self,
+        f: DeformationGradient,
+        _committed_pt_state: Option<&[f64]>,
+    ) -> KernelResult<f64> {
+        self.plane_stress_f33(f)
     }
 }
 

@@ -25,8 +25,8 @@ use plugin_fem::{
 };
 use plugin_materials::{
     finite_strain_model_from_spec, DruckerPrager, J2Plastic, DRUCKER_PRAGER_NUM_STATE_VARS,
-    DRUCKER_PRAGER_PLUGIN_ID, J2_PLASTIC_NUM_STATE_VARS, J2_PLASTIC_PLUGIN_ALIAS,
-    J2_PLASTIC_PLUGIN_ID,
+    DRUCKER_PRAGER_PLUGIN_ID, FINITE_J2_NUM_STATE_VARS, J2_PLASTIC_NUM_STATE_VARS,
+    J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
 };
 use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
@@ -385,6 +385,16 @@ impl FemNonlinearEvaluator {
         .with_bbar(use_bbar)
         .with_nlgeom(effective_nlgeom);
 
+        // Track which materials are referenced by solid blocks requiring a FiniteStrainConstitutiveModel.
+        let mut solid_mat_ids = std::collections::BTreeSet::new();
+        for blk in &case.mesh.blocks {
+            if let Some(prop) = case.properties.get(&blk.property_id) {
+                if prop.section.analysis_mode().is_some() {
+                    solid_mat_ids.insert(prop.material_id);
+                }
+            }
+        }
+
         for (&mat_id, spec) in &case.materials {
             let model: Arc<dyn ConstitutiveModel> = if let Some(custom) = custom_materials.get(&mat_id) {
                 Arc::clone(custom)
@@ -399,8 +409,12 @@ impl FemNonlinearEvaluator {
             };
             assembler.register_material(mat_id, model);
             if effective_nlgeom {
-                let finite_model = finite_strain_model_from_spec(spec)?;
-                assembler.register_finite_material(mat_id, finite_model);
+                if solid_mat_ids.contains(&mat_id) {
+                    let finite_model = finite_strain_model_from_spec(spec)?;
+                    assembler.register_finite_material(mat_id, finite_model);
+                } else if let Ok(finite_model) = finite_strain_model_from_spec(spec) {
+                    assembler.register_finite_material(mat_id, finite_model);
+                }
             }
         }
 
@@ -765,6 +779,13 @@ impl FemNonlinearEvaluator {
                 || blk_state.num_vars == J2_PLASTIC_NUM_STATE_VARS
             {
                 let offset = 18 * blk_state.num_gp;
+                for gp in 0..blk_state.num_gp {
+                    let k = blk_state.data[offset + gp];
+                    max_kappa = max_kappa.max(k);
+                    kappa_flat.push(k);
+                }
+            } else if blk_state.num_vars == FINITE_J2_NUM_STATE_VARS {
+                let offset = 6 * blk_state.num_gp;
                 for gp in 0..blk_state.num_gp {
                     let k = blk_state.data[offset + gp];
                     max_kappa = max_kappa.max(k);

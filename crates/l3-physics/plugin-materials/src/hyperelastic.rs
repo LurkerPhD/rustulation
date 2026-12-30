@@ -2106,11 +2106,14 @@ pub fn finite_strain_model_from_spec(
         }
         YEOH_PLUGIN_ID | YEOH_PLUGIN_ALIAS => Ok(Arc::new(Yeoh::from_spec(spec)?)),
         OGDEN_PLUGIN_ID | OGDEN_PLUGIN_ALIAS => Ok(Arc::new(Ogden::from_spec(spec)?)),
+        crate::j2_plastic::J2_PLASTIC_PLUGIN_ID | crate::j2_plastic::J2_PLASTIC_PLUGIN_ALIAS => {
+            Ok(Arc::new(crate::j2_plastic::J2Plastic::from_spec(spec)?))
+        }
         other => Err(domain_error(
             DOMAIN_MATERIALS,
             DomainErrorCode::InvalidMaterialParams,
             format!(
-                "Material '{}' (plugin '{other}') does not implement FiniteStrainConstitutiveModel for NLGEOM (supported: mat.elastic, material.svk, material.neo_hookean, material.mooney_rivlin, material.yeoh, material.ogden)",
+                "Material '{}' (plugin '{other}') does not implement FiniteStrainConstitutiveModel for NLGEOM (supported: mat.elastic, material.svk, material.neo_hookean, material.mooney_rivlin, material.yeoh, material.ogden, material.j2_plastic)",
                 spec.name
             ),
         )),

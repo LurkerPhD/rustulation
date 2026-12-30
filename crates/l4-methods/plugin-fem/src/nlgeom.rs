@@ -20,15 +20,32 @@ use continuum::{
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
 use fem_ir::{CaseIR, CellType, DofKind, DofLayout, ElementBlock, MaterialId, NodeId};
 
-use crate::assembly::{BlockGaussRecovery, SparseMatrixBuilder};
+use crate::assembly::{BlockGaussRecovery, BlockMaterialState, SparseMatrixBuilder};
+use crate::beam::{
+    beam_geometry, beam_global_stiffness, beam_recover_with_thermal, BeamMaterial, BeamProperties,
+};
+use crate::corotational::{
+    basis_rows_to_rotation_matrix, eval_corotational_element, local_deformation_to_initial_global,
+    rotate_global_stiffness_to_local, CorotationalFrameKind,
+};
 use crate::hex20::{hex20_gauss_points, hex20_gauss_rule};
 use crate::hex8::{hex8_gauss_points, HEX8_GAUSS_WEIGHTS};
+use crate::pyramid5::{pyramid5_gauss_points, PYRAMID5_GAUSS_WEIGHTS};
 use crate::quad4::{extract_in_plane_tangent_3x3, quad4_gauss_points, QUAD4_GAUSS_WEIGHTS};
 use crate::quad8::{quad8_gauss_points, QUAD8_GAUSS_WEIGHTS};
+use crate::shell::{
+    quad4_shell_geometry, quad4_shell_recover_with_thermal, quad4_shell_stiffness,
+    quad8_shell_geometry, quad8_shell_recover_with_thermal, quad8_shell_stiffness,
+    shell_element_theta_rad, tri3_shell_geometry, tri3_shell_recover_with_thermal,
+    tri3_shell_stiffness, tri6_shell_geometry, tri6_shell_recover_with_thermal,
+    tri6_shell_stiffness, ShellConstitutive,
+};
 use crate::tet10::{tet10_gauss_points, TET10_GAUSS_WEIGHTS};
 use crate::tet4::{tet4_gauss_point, TET4_GAUSS_WEIGHT};
 use crate::tri3::{tri3_gauss_point, TRI3_GAUSS_WEIGHT};
 use crate::tri6::{tri6_gauss_points, TRI6_GAUSS_WEIGHTS};
+use crate::wedge15::{wedge15_gauss_points, wedge15_gauss_rule};
+use crate::wedge6::{wedge6_gauss_points, WEDGE6_GAUSS_WEIGHTS};
 
 /// Output of Total Lagrangian finite-strain assembly across all solid element blocks.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,8 +112,7 @@ pub fn assemble_total_lagrangian(
 }
 
 /// Appends Total Lagrangian solid element tangents and internal forces into an existing
-/// `SparseMatrixBuilder` and `f_int` accumulator (used by `FemAssembler` to combine NLGEOM
-/// solids with discrete springs/bushings and contact mechanics).
+/// `SparseMatrixBuilder` and `f_int` accumulator (stateless compatibility wrapper).
 #[allow(clippy::type_complexity)]
 pub fn assemble_total_lagrangian_into(
     case: &CaseIR,
@@ -110,9 +126,41 @@ pub fn assemble_total_lagrangian_into(
     Vec<Vec<Stress>>,
     Vec<Vec<DeformationGradient>>,
 )> {
+    let (blocks, pk2, fs, _) = assemble_total_lagrangian_stateful_into(
+        case,
+        dof_layout,
+        u_trial,
+        finite_models,
+        None,
+        builder,
+        f_int,
+    )?;
+    Ok((blocks, pk2, fs))
+}
+
+/// Stateful Total Lagrangian assembly across all 2D/3D solids (`Tri3/6, Quad4/8, Tet4/10,
+/// Hex8/20, Wedge6/15, Pyramid5`) and 1D finite-strain `Rod` trusses, threading read-only
+/// `committed_blocks` history into stateful `FiniteStrainConstitutiveModel` plugins (e.g.
+/// multiplicative finite-strain J2 plasticity) and returning fresh `trial_blocks`.
+#[allow(clippy::type_complexity)]
+pub fn assemble_total_lagrangian_stateful_into(
+    case: &CaseIR,
+    dof_layout: &DofLayout,
+    u_trial: &[f64],
+    finite_models: &BTreeMap<MaterialId, Arc<dyn FiniteStrainConstitutiveModel>>,
+    committed_blocks: Option<&[BlockMaterialState]>,
+    builder: &mut SparseMatrixBuilder,
+    f_int: &mut [f64],
+) -> KernelResult<(
+    Vec<BlockGaussRecovery>,
+    Vec<Vec<Stress>>,
+    Vec<Vec<DeformationGradient>>,
+    Vec<BlockMaterialState>,
+)> {
     let mut blocks = Vec::with_capacity(case.mesh.blocks.len());
     let mut pk2_all = Vec::with_capacity(case.mesh.blocks.len());
     let mut f_all = Vec::with_capacity(case.mesh.blocks.len());
+    let mut trial_states = Vec::with_capacity(case.mesh.blocks.len());
 
     for (block_index, block) in case.mesh.blocks.iter().enumerate() {
         let prop = case.properties.get(&block.property_id).ok_or_else(|| {
@@ -146,11 +194,75 @@ pub fn assemble_total_lagrangian_into(
                     builder,
                     f_int,
                 )?;
+                let num_gp = rec.stresses.len();
                 blocks.push(rec);
                 pk2_all.push(pk2);
                 f_all.push(fs);
+                trial_states.push(BlockMaterialState {
+                    block_index,
+                    num_gp,
+                    num_vars: 0,
+                    data: Vec::new(),
+                });
                 continue;
             }
+        }
+
+        // Element-Independent Co-Rotational 3D Beam (`CellType::Line2` + `SectionSpec::Beam`)
+        if matches!(prop.section, fem_ir::SectionSpec::Beam { .. })
+            && block.cell_type == CellType::Line2
+        {
+            let (rec, pk2, fs) = eval_corotational_beam_block(
+                case,
+                block_index,
+                block,
+                prop,
+                dof_layout,
+                u_trial,
+                builder,
+                f_int,
+            )?;
+            let num_gp = rec.stresses.len();
+            blocks.push(rec);
+            pk2_all.push(pk2);
+            f_all.push(fs);
+            trial_states.push(BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars: 0,
+                data: Vec::new(),
+            });
+            continue;
+        }
+
+        // Element-Independent Co-Rotational 3D Shell (`Tri3`, `Quad4`, `Tri6`, `Quad8`)
+        if matches!(
+            prop.section,
+            fem_ir::SectionSpec::Shell { .. } | fem_ir::SectionSpec::CompositeShell { .. }
+        ) && matches!(
+            block.cell_type,
+            CellType::Tri3 | CellType::Quad4 | CellType::Tri6 | CellType::Quad8
+        ) {
+            let (rec, pk2, fs) = eval_corotational_shell_block(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                u_trial,
+                builder,
+                f_int,
+            )?;
+            let num_gp = rec.stresses.len();
+            blocks.push(rec);
+            pk2_all.push(pk2);
+            f_all.push(fs);
+            trial_states.push(BlockMaterialState {
+                block_index,
+                num_gp,
+                num_vars: 0,
+                data: Vec::new(),
+            });
+            continue;
         }
 
         let mode = prop.section.analysis_mode().ok_or_else(|| {
@@ -158,7 +270,7 @@ pub fn assemble_total_lagrangian_into(
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "Section {:?} on block {block_index} is unsupported under NLGEOM (Total Lagrangian supports 2D/3D solids and 1D Rod trusses)",
+                    "Section {:?} on block {block_index} is unsupported under NLGEOM",
                     prop.section
                 ),
             )
@@ -173,9 +285,10 @@ pub fn assemble_total_lagrangian_into(
                 ),
             )
         })?;
+        let committed_block = committed_blocks.and_then(|bs| bs.get(block_index));
         let thickness_2d = prop.section.solid2d_thickness().unwrap_or(1.0);
 
-        let (rec, pk2, fs) = match block.cell_type {
+        let (rec, pk2, fs, trial_st) = match block.cell_type {
             CellType::Tri3 | CellType::Tri6 | CellType::Quad4 | CellType::Quad8 => eval_tl_2d_block(
                 case,
                 block_index,
@@ -186,29 +299,35 @@ pub fn assemble_total_lagrangian_into(
                 dof_layout,
                 u_trial,
                 model.as_ref(),
+                committed_block,
                 builder,
                 f_int,
             )?,
-            CellType::Tet4 | CellType::Tet10 | CellType::Hex8 | CellType::Hex20 => {
-                eval_tl_3d_block(
-                    case,
-                    block_index,
-                    block,
-                    prop.material_id,
-                    mode,
-                    dof_layout,
-                    u_trial,
-                    model.as_ref(),
-                    builder,
-                    f_int,
-                )?
-            }
+            CellType::Tet4
+            | CellType::Tet10
+            | CellType::Hex8
+            | CellType::Hex20
+            | CellType::Wedge6
+            | CellType::Wedge15
+            | CellType::Pyramid5 => eval_tl_3d_block(
+                case,
+                block_index,
+                block,
+                prop.material_id,
+                mode,
+                dof_layout,
+                u_trial,
+                model.as_ref(),
+                committed_block,
+                builder,
+                f_int,
+            )?,
             other => {
                 return Err(domain_error(
                     DOMAIN_FEM,
                     DomainErrorCode::UnsupportedElement,
                     format!(
-                        "CellType {:?} is unsupported under NLGEOM Total Lagrangian (supported: Line2 Rod, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
+                        "CellType {:?} is unsupported under NLGEOM Total Lagrangian (supported: Line2 Rod, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20, Wedge6, Wedge15, Pyramid5)",
                         other
                     ),
                 ));
@@ -218,9 +337,10 @@ pub fn assemble_total_lagrangian_into(
         blocks.push(rec);
         pk2_all.push(pk2);
         f_all.push(fs);
+        trial_states.push(trial_st);
     }
 
-    Ok((blocks, pk2_all, f_all))
+    Ok((blocks, pk2_all, f_all, trial_states))
 }
 
 struct Gp2D {
@@ -238,7 +358,7 @@ struct Gp3D {
     dn_dz: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn eval_tl_2d_block(
     case: &CaseIR,
     block_index: usize,
@@ -249,9 +369,15 @@ fn eval_tl_2d_block(
     dof_layout: &DofLayout,
     u_trial: &[f64],
     model: &dyn FiniteStrainConstitutiveModel,
+    committed_block: Option<&BlockMaterialState>,
     builder: &mut SparseMatrixBuilder,
     f_int: &mut [f64],
-) -> KernelResult<(BlockGaussRecovery, Vec<Stress>, Vec<DeformationGradient>)> {
+) -> KernelResult<(
+    BlockGaussRecovery,
+    Vec<Stress>,
+    Vec<DeformationGradient>,
+    BlockMaterialState,
+)> {
     let n_nodes = block.cell_type.num_nodes();
     let n_elem = block.num_elems();
     let n_gp_per_elem = match block.cell_type {
@@ -419,7 +545,33 @@ fn eval_tl_2d_block(
     }
 
     // Single contiguous SoA constitutive batch call for the entire block!
-    let (pk2_batch, d_batch) = model.evaluate_finite_batch(&f_batch, mode)?;
+    let num_vars = model.finite_state_layout().num_vars();
+    let committed_slice: Option<&[f64]> = if num_vars > 0 {
+        committed_block.and_then(|cb| {
+            if cb.num_vars == num_vars && cb.data.len() == num_vars * total_gp {
+                Some(cb.data.as_slice())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let mut trial_data = if num_vars > 0 {
+        vec![0.0; num_vars * total_gp]
+    } else {
+        Vec::new()
+    };
+    let (pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
+        &f_batch,
+        mode,
+        committed_slice,
+        if num_vars > 0 {
+            Some(trial_data.as_mut_slice())
+        } else {
+            None
+        },
+    )?;
 
     let mut cauchy_stresses = Vec::with_capacity(total_gp);
     let mut bl = vec![0.0_f64; 3 * ndof_e];
@@ -499,7 +651,15 @@ fn eval_tl_2d_block(
 
             // Push PK2 forward to physical Cauchy stress σ = (1/J) F S F^T
             let f_push = if matches!(mode, AnalysisMode::PlaneStress { .. }) {
-                let f33 = model.plane_stress_f33(f)?;
+                let f33 = if let Some(cs) = committed_slice {
+                    let mut pt_st = vec![0.0; num_vars];
+                    for v in 0..num_vars {
+                        pt_st[v] = cs[v * total_gp + idx];
+                    }
+                    model.plane_stress_f33_stateful(f, Some(&pt_st))?
+                } else {
+                    model.plane_stress_f33(f)?
+                };
                 DeformationGradient([f00, f01, 0.0, f10, f11, 0.0, 0.0, 0.0, f33])
             } else {
                 f
@@ -529,10 +689,16 @@ fn eval_tl_2d_block(
         strains,
         stresses: cauchy_stresses,
     };
-    Ok((rec, pk2_batch, f_batch))
+    let trial_state = BlockMaterialState {
+        block_index,
+        num_gp: total_gp,
+        num_vars,
+        data: trial_data,
+    };
+    Ok((rec, pk2_batch, f_batch, trial_state))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn eval_tl_3d_block(
     case: &CaseIR,
     block_index: usize,
@@ -542,9 +708,15 @@ fn eval_tl_3d_block(
     dof_layout: &DofLayout,
     u_trial: &[f64],
     model: &dyn FiniteStrainConstitutiveModel,
+    committed_block: Option<&BlockMaterialState>,
     builder: &mut SparseMatrixBuilder,
     f_int: &mut [f64],
-) -> KernelResult<(BlockGaussRecovery, Vec<Stress>, Vec<DeformationGradient>)> {
+) -> KernelResult<(
+    BlockGaussRecovery,
+    Vec<Stress>,
+    Vec<DeformationGradient>,
+    BlockMaterialState,
+)> {
     let n_nodes = block.cell_type.num_nodes();
     let n_elem = block.num_elems();
     let n_gp_per_elem = match block.cell_type {
@@ -552,6 +724,9 @@ fn eval_tl_3d_block(
         CellType::Tet10 => 4,
         CellType::Hex8 => 8,
         CellType::Hex20 => 27,
+        CellType::Wedge6 => 6,
+        CellType::Wedge15 => 21,
+        CellType::Pyramid5 => 8,
         _ => unreachable!(),
     };
     let total_gp = n_elem * n_gp_per_elem;
@@ -565,6 +740,11 @@ fn eval_tl_3d_block(
     let mut external_elem_ids: Vec<Option<i64>> = Vec::with_capacity(n_elem);
     let hex20_weights = if block.cell_type == CellType::Hex20 {
         Some(hex20_gauss_rule().1)
+    } else {
+        None
+    };
+    let wedge15_rule = if block.cell_type == CellType::Wedge15 {
+        Some(wedge15_gauss_rule())
     } else {
         None
     };
@@ -661,6 +841,58 @@ fn eval_tl_3d_block(
                     })
                     .collect()
             }
+            CellType::Wedge6 => {
+                let mut xyz = [[0.0; 3]; 6];
+                for a in 0..6 {
+                    xyz[a] = case.mesh.coords[conn[a].0];
+                }
+                let gs = wedge6_gauss_points(&xyz, Some(elem_id), ext_id)?;
+                gs.iter()
+                    .zip(WEDGE6_GAUSS_WEIGHTS.iter())
+                    .map(|(g, &w)| Gp3D {
+                        coords: g.coords,
+                        dv0: g.det_j * w,
+                        dn_dx: g.dn_dx.to_vec(),
+                        dn_dy: g.dn_dy.to_vec(),
+                        dn_dz: g.dn_dz.to_vec(),
+                    })
+                    .collect()
+            }
+            CellType::Wedge15 => {
+                let mut xyz = [[0.0; 3]; 15];
+                for a in 0..15 {
+                    xyz[a] = case.mesh.coords[conn[a].0];
+                }
+                let gs = wedge15_gauss_points(&xyz, Some(elem_id), ext_id)?;
+                let rule = wedge15_rule.as_ref().unwrap();
+                gs.iter()
+                    .zip(rule.iter())
+                    .map(|(g, &(_, w))| Gp3D {
+                        coords: g.coords,
+                        dv0: g.det_j * w,
+                        dn_dx: g.dn_dx.to_vec(),
+                        dn_dy: g.dn_dy.to_vec(),
+                        dn_dz: g.dn_dz.to_vec(),
+                    })
+                    .collect()
+            }
+            CellType::Pyramid5 => {
+                let mut xyz = [[0.0; 3]; 5];
+                for a in 0..5 {
+                    xyz[a] = case.mesh.coords[conn[a].0];
+                }
+                let gs = pyramid5_gauss_points(&xyz, Some(elem_id), ext_id)?;
+                gs.iter()
+                    .zip(PYRAMID5_GAUSS_WEIGHTS.iter())
+                    .map(|(g, &w)| Gp3D {
+                        coords: g.coords,
+                        dv0: g.det_j * w,
+                        dn_dx: g.dn_dx.to_vec(),
+                        dn_dy: g.dn_dy.to_vec(),
+                        dn_dz: g.dn_dz.to_vec(),
+                    })
+                    .collect()
+            }
             _ => unreachable!(),
         };
 
@@ -708,7 +940,33 @@ fn eval_tl_3d_block(
     }
 
     // Single contiguous SoA constitutive batch call for the entire 3D block!
-    let (pk2_batch, d_batch) = model.evaluate_finite_batch(&f_batch, mode)?;
+    let num_vars = model.finite_state_layout().num_vars();
+    let committed_slice: Option<&[f64]> = if num_vars > 0 {
+        committed_block.and_then(|cb| {
+            if cb.num_vars == num_vars && cb.data.len() == num_vars * total_gp {
+                Some(cb.data.as_slice())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let mut trial_data = if num_vars > 0 {
+        vec![0.0; num_vars * total_gp]
+    } else {
+        Vec::new()
+    };
+    let (pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
+        &f_batch,
+        mode,
+        committed_slice,
+        if num_vars > 0 {
+            Some(trial_data.as_mut_slice())
+        } else {
+            None
+        },
+    )?;
 
     let mut cauchy_stresses = Vec::with_capacity(total_gp);
     let mut bl = vec![0.0_f64; 6 * ndof_e];
@@ -822,7 +1080,13 @@ fn eval_tl_3d_block(
         strains,
         stresses: cauchy_stresses,
     };
-    Ok((rec, pk2_batch, f_batch))
+    let trial_state = BlockMaterialState {
+        block_index,
+        num_gp: total_gp,
+        num_vars,
+        data: trial_data,
+    };
+    Ok((rec, pk2_batch, f_batch, trial_state))
 }
 
 /// Total Lagrangian finite-strain 3D truss/rod block (`CellType::Line2` + `SectionSpec::Rod`).
@@ -947,7 +1211,714 @@ fn eval_tl_rod_block(
     Ok((rec, pk2_batch, f_batch))
 }
 
-/// Helper to register default finite-strain models on a `BTreeMap` if callers already know the model.
+/// Resolves 1D elastic moduli `(E, G)` directly from `CaseIR.materials`.
+fn resolve_nlgeom_beam_material(case: &CaseIR, mat_id: MaterialId) -> KernelResult<BeamMaterial> {
+    let spec = case.materials.get(&mat_id).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidMaterialParams,
+            format!("Missing MaterialSpec for {:?} in NLGEOM beam", mat_id),
+        )
+    })?;
+    let e_param = spec
+        .params
+        .get("E")
+        .or_else(|| spec.params.get("e"))
+        .or_else(|| spec.params.get("youngs_modulus"))
+        .copied();
+    let g_param = spec
+        .params
+        .get("G")
+        .or_else(|| spec.params.get("g"))
+        .or_else(|| spec.params.get("shear_modulus"))
+        .copied();
+    let nu_param = spec
+        .params
+        .get("nu")
+        .or_else(|| spec.params.get("poissons_ratio"))
+        .copied();
+    let (e, g) = match (e_param, g_param, nu_param) {
+        (Some(e), Some(g), _) => (e, g),
+        (Some(e), None, Some(nu)) => (e, e / (2.0 * (1.0 + nu))),
+        (Some(e), None, None) => (e, 0.0),
+        (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), g),
+        (None, Some(g), None) => (0.0, g),
+        (None, None, _) => {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("NLGEOM beam material {:?} missing E/G parameters", mat_id),
+            ));
+        }
+    };
+    Ok(BeamMaterial { e, g })
+}
+
+/// Resolves 2D plane-stress 3×3 stiffness `C` directly from a `MaterialSpec` (isotropic or MAT8 orthotropic).
+fn resolve_nlgeom_plane_stress_3x3(
+    case: &CaseIR,
+    mat_id: MaterialId,
+) -> KernelResult<([[f64; 3]; 3], f64)> {
+    let spec = case.materials.get(&mat_id).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidMaterialParams,
+            format!("Missing MaterialSpec for {:?} in NLGEOM shell", mat_id),
+        )
+    })?;
+    if let (Some(&e1), Some(&e2), Some(&nu12), Some(&g12)) = (
+        spec.params.get("E1"),
+        spec.params.get("E2"),
+        spec.params.get("nu12"),
+        spec.params.get("G12"),
+    ) {
+        let nu21 = nu12 * (e2 / e1);
+        let denom = 1.0 - nu12 * nu21;
+        let c = [
+            [e1 / denom, nu12 * e2 / denom, 0.0],
+            [nu12 * e2 / denom, e2 / denom, 0.0],
+            [0.0, 0.0, g12],
+        ];
+        return Ok((c, g12));
+    }
+    let e = spec
+        .params
+        .get("E")
+        .or_else(|| spec.params.get("e"))
+        .copied()
+        .ok_or_else(|| {
+            domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("NLGEOM shell material {:?} missing E or E1/E2", mat_id),
+            )
+        })?;
+    let nu = spec
+        .params
+        .get("nu")
+        .or_else(|| spec.params.get("poissons_ratio"))
+        .copied()
+        .unwrap_or(0.3);
+    let g = spec
+        .params
+        .get("G")
+        .copied()
+        .unwrap_or_else(|| e / (2.0 * (1.0 + nu)));
+    let scale = e / (1.0 - nu * nu);
+    let c = [
+        [scale, scale * nu, 0.0],
+        [scale * nu, scale, 0.0],
+        [0.0, 0.0, g],
+    ];
+    Ok((c, g))
+}
+
+/// Resolves 2×2 transverse shear stiffness `G_s` directly from `CaseIR.materials`.
+fn resolve_nlgeom_transverse_shear_2x2(
+    case: &CaseIR,
+    mat_id: MaterialId,
+) -> KernelResult<[[f64; 2]; 2]> {
+    let spec = case.materials.get(&mat_id).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidMaterialParams,
+            format!("Missing MaterialSpec for {:?} in NLGEOM shell shear", mat_id),
+        )
+    })?;
+    if let (Some(&g1z), Some(&g2z)) = (spec.params.get("G1Z"), spec.params.get("G2Z")) {
+        return Ok([[g1z, 0.0], [0.0, g2z]]);
+    }
+    let (_, g) = resolve_nlgeom_plane_stress_3x3(case, mat_id)?;
+    Ok([[g, 0.0], [0.0, g]])
+}
+
+/// Resolves `ShellConstitutive` directly from `CaseIR` for both `PSHELL` and `PCOMP` under NLGEOM.
+fn resolve_nlgeom_shell_constitutive(
+    case: &CaseIR,
+    block: &ElementBlock,
+) -> KernelResult<(ShellConstitutive, MaterialId)> {
+    let prop = case.properties.get(&block.property_id).ok_or_else(|| {
+        domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::InvalidTopology,
+            format!("Missing PropertyId {:?} for NLGEOM shell", block.property_id),
+        )
+    })?;
+    match &prop.section {
+        fem_ir::SectionSpec::Shell {
+            thickness,
+            membrane_material_id,
+            bending_material_id,
+            bending_inertia_ratio,
+            shear_material_id,
+            shear_thickness_ratio,
+            coupling_material_id,
+            z1,
+            z2,
+            k6rot,
+            z_offset,
+            ..
+        } => {
+            let t = *thickness;
+            let eff_mem_mid = membrane_material_id.or_else(|| {
+                if bending_material_id.is_none() {
+                    Some(prop.material_id)
+                } else {
+                    None
+                }
+            });
+            let has_membrane = eff_mem_mid.is_some();
+            let has_bending = bending_material_id.is_some() && *bending_inertia_ratio > 0.0;
+            let (c_m, g_m) = match eff_mem_mid {
+                Some(mid1) => resolve_nlgeom_plane_stress_3x3(case, mid1)?,
+                None => ([[0.0; 3]; 3], 0.0),
+            };
+            let mut d_m = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    d_m[i][j] = t * c_m[i][j];
+                }
+            }
+            let (c_b, g_b) = match bending_material_id {
+                Some(mid2) => resolve_nlgeom_plane_stress_3x3(case, *mid2)?,
+                None => ([[0.0; 3]; 3], 0.0),
+            };
+            let b_scale = *bending_inertia_ratio * (t * t * t) / 12.0;
+            let mut d_b = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    d_b[i][j] = b_scale * c_b[i][j];
+                }
+            }
+            let mut d_mb = [[0.0; 3]; 3];
+            let mut has_coupling = false;
+            if let Some(mid4) = coupling_material_id {
+                let (c4, _) = resolve_nlgeom_plane_stress_3x3(case, *mid4)?;
+                let t2 = t * t;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        d_mb[i][j] = -t2 * c4[i][j];
+                        if d_mb[i][j].abs() > 0.0 {
+                            has_coupling = true;
+                        }
+                    }
+                }
+            }
+            let d_s = match shear_material_id {
+                Some(mid3) if *shear_thickness_ratio > 0.0 => {
+                    let gs = resolve_nlgeom_transverse_shear_2x2(case, *mid3)?;
+                    let s = *shear_thickness_ratio * t;
+                    let ds = [[s * gs[0][0], s * gs[0][1]], [s * gs[1][0], s * gs[1][1]]];
+                    let det = ds[0][0] * ds[1][1] - ds[0][1] * ds[1][0];
+                    (det > 1e-30).then_some(ds)
+                }
+                _ => None,
+            };
+            let g_ref = if g_m > 0.0 { g_m } else { g_b };
+            let rep_mid = eff_mem_mid.or(*bending_material_id).unwrap_or(prop.material_id);
+            Ok((
+                ShellConstitutive {
+                    thickness: t,
+                    has_membrane,
+                    has_bending,
+                    has_coupling,
+                    is_composite: false,
+                    c_m,
+                    d_m,
+                    c_b,
+                    d_b,
+                    d_mb,
+                    d_s,
+                    a_alpha: [0.0; 3],
+                    b_alpha: [0.0; 3],
+                    d_alpha: [0.0; 3],
+                    n_th_tref_offset: [0.0; 3],
+                    m_th_tref_offset: [0.0; 3],
+                    alpha_m: [0.0; 3],
+                    alpha_b: [0.0; 3],
+                    tref_m: 0.0,
+                    tref_b: 0.0,
+                    g_ref,
+                    k6rot: *k6rot,
+                    z1: z1.unwrap_or(-0.5 * t),
+                    z2: z2.unwrap_or(0.5 * t),
+                    z_offset: *z_offset,
+                    quad4_formulation: block.quad4_formulation,
+                },
+                rep_mid,
+            ))
+        }
+        fem_ir::SectionSpec::CompositeShell {
+            plies,
+            z0,
+            k6rot,
+            z_offset,
+            ..
+        } => {
+            let total_t: f64 = plies.iter().map(|p| p.thickness).sum();
+            let z_start = z0.unwrap_or(-0.5 * total_t);
+            let mut d_m = [[0.0; 3]; 3];
+            let mut d_mb = [[0.0; 3]; 3];
+            let mut d_b = [[0.0; 3]; 3];
+            let mut d_s_acc = [[0.0; 2]; 2];
+            let mut g_ref = 0.0_f64;
+            let mut z_cur = z_start;
+            for ply in plies {
+                let (c_ply, g_ply) = resolve_nlgeom_plane_stress_3x3(case, ply.material_id)?;
+                let q_bar = continuum::rotate_stiffness_2d(&c_ply, ply.theta_deg.to_radians());
+                let z_next = z_cur + ply.thickness;
+                let dz1 = z_next - z_cur;
+                let dz2 = 0.5 * (z_next * z_next - z_cur * z_cur);
+                let dz3 = (z_next.powi(3) - z_cur.powi(3)) / 3.0;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        d_m[i][j] += q_bar[i][j] * dz1;
+                        d_mb[i][j] += q_bar[i][j] * dz2;
+                        d_b[i][j] += q_bar[i][j] * dz3;
+                    }
+                }
+                let gs = resolve_nlgeom_transverse_shear_2x2(case, ply.material_id)?;
+                let gs_rot = continuum::rotate_shear_2x2(&gs, ply.theta_deg.to_radians());
+                for i in 0..2 {
+                    for j in 0..2 {
+                        d_s_acc[i][j] += (5.0 / 6.0) * gs_rot[i][j] * dz1;
+                    }
+                }
+                g_ref = g_ref.max(g_ply);
+                z_cur = z_next;
+            }
+            let mut c_m = [[0.0; 3]; 3];
+            let mut c_b = [[0.0; 3]; 3];
+            let mut has_coupling = false;
+            for i in 0..3 {
+                for j in 0..3 {
+                    c_m[i][j] = d_m[i][j] / total_t;
+                    c_b[i][j] = 12.0 * d_b[i][j] / total_t.powi(3);
+                    if d_mb[i][j].abs() > 1e-12 * d_m[0][0].abs().max(1.0) * total_t {
+                        has_coupling = true;
+                    }
+                }
+            }
+            let det_s = d_s_acc[0][0] * d_s_acc[1][1] - d_s_acc[0][1] * d_s_acc[1][0];
+            let rep_mid = plies.first().map(|p| p.material_id).unwrap_or(prop.material_id);
+            Ok((
+                ShellConstitutive {
+                    thickness: total_t,
+                    has_membrane: true,
+                    has_bending: true,
+                    has_coupling,
+                    is_composite: true,
+                    c_m,
+                    d_m,
+                    c_b,
+                    d_b,
+                    d_mb,
+                    d_s: (det_s > 1e-30).then_some(d_s_acc),
+                    a_alpha: [0.0; 3],
+                    b_alpha: [0.0; 3],
+                    d_alpha: [0.0; 3],
+                    n_th_tref_offset: [0.0; 3],
+                    m_th_tref_offset: [0.0; 3],
+                    alpha_m: [0.0; 3],
+                    alpha_b: [0.0; 3],
+                    tref_m: 0.0,
+                    tref_b: 0.0,
+                    g_ref,
+                    k6rot: *k6rot,
+                    z1: z_start,
+                    z2: z_start + total_t,
+                    z_offset: *z_offset,
+                    quad4_formulation: block.quad4_formulation,
+                },
+                rep_mid,
+            ))
+        }
+        other => Err(domain_error(
+            DOMAIN_FEM,
+            DomainErrorCode::UnsupportedElement,
+            format!("Expected Shell or CompositeShell section in NLGEOM shell block, got {:?}", other),
+        )),
+    }
+}
+
+fn gather_6dof_node_dofs(dof_layout: &DofLayout, nodes: &[NodeId]) -> KernelResult<Vec<usize>> {
+    const KINDS: [DofKind; 6] = [
+        DofKind::Tx,
+        DofKind::Ty,
+        DofKind::Tz,
+        DofKind::Rx,
+        DofKind::Ry,
+        DofKind::Rz,
+    ];
+    let mut dofs = Vec::with_capacity(6 * nodes.len());
+    for &nid in nodes {
+        for dk in KINDS {
+            let d = dof_layout.node_dof(nid, dk).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_FEM,
+                    DomainErrorCode::InvalidTopology,
+                    format!("Missing {:?} DOF for {:?} in co-rotational NLGEOM block", dk, nid),
+                )
+            })?;
+            dofs.push(d);
+        }
+    }
+    Ok(dofs)
+}
+
+/// Element-Independent Co-Rotational (EICR) 3D Beam assembly (`Line2` + `SectionSpec::Beam`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn eval_corotational_beam_block(
+    case: &CaseIR,
+    block_index: usize,
+    block: &ElementBlock,
+    prop: &fem_ir::PropertySpec,
+    dof_layout: &DofLayout,
+    u_trial: &[f64],
+    builder: &mut SparseMatrixBuilder,
+    f_int: &mut [f64],
+) -> KernelResult<(BlockGaussRecovery, Vec<Stress>, Vec<DeformationGradient>)> {
+    let fem_ir::SectionSpec::Beam {
+        area,
+        iy,
+        iz,
+        j,
+        i12,
+        k1,
+        k2,
+        nsm,
+        neutral_axis_offset_a,
+        neutral_axis_offset_b,
+    } = prop.section
+    else {
+        unreachable!()
+    };
+    let mat = resolve_nlgeom_beam_material(case, prop.material_id)?;
+    let props = BeamProperties {
+        area,
+        i1: iy,
+        i2: iz,
+        j,
+        i12,
+        k1,
+        k2,
+        nsm,
+        neutral_axis_offset_a,
+        neutral_axis_offset_b,
+    };
+
+    let n_elem = block.num_elems();
+    let mut gauss_coords = Vec::with_capacity(n_elem);
+    let mut strains = Vec::with_capacity(n_elem);
+    let mut stresses = Vec::with_capacity(n_elem);
+    let mut pk2_batch = Vec::with_capacity(n_elem);
+    let mut f_batch = Vec::with_capacity(n_elem);
+    let mut external_elem_ids = Vec::with_capacity(n_elem);
+
+    for e in 0..n_elem {
+        let conn = block.nodes_of(e);
+        let eid = block.elem_ids[e];
+        let ext_id = case.mesh.external_ids.external_elem_id(eid);
+        external_elem_ids.push(ext_id);
+
+        let dofs = gather_6dof_node_dofs(dof_layout, conn)?;
+        let coords = [case.mesh.coords[conn[0].0], case.mesh.coords[conn[1].0]];
+        let aux = block.line2_aux_of(e).copied().unwrap_or_default();
+        let geom = beam_geometry(
+            &coords,
+            aux.v_orient,
+            aux.wa,
+            aux.wb,
+            aux.pa,
+            aux.pb,
+            Some(eid),
+            ext_id,
+        )?;
+        let kg0 = beam_global_stiffness(&geom, mat, props);
+        let kg0_flat: Vec<f64> = kg0.iter().flat_map(|r| r.iter().copied()).collect();
+        let r0 = basis_rows_to_rotation_matrix([geom.e1, geom.e2, geom.e3]);
+        let k_loc = rotate_global_stiffness_to_local(&kg0_flat, 2, r0);
+
+        let u_e: Vec<f64> = dofs.iter().map(|&d| u_trial[d]).collect();
+        let cr = eval_corotational_element(
+            CorotationalFrameKind::BeamLine2,
+            &coords,
+            r0,
+            &k_loc,
+            &u_e,
+        )?;
+
+        for i in 0..12 {
+            f_int[dofs[i]] += cr.f_int[i];
+            let row = i * 12;
+            for j_col in 0..12 {
+                builder.add_entry(dofs[i], dofs[j_col], cr.k_tangent[row + j_col]);
+            }
+        }
+
+        let u_eff_vec = local_deformation_to_initial_global(&cr.d_local, 2, r0);
+        let mut u_eff = [0.0; 12];
+        u_eff.copy_from_slice(&u_eff_vec);
+        let (_, eps, sig) = beam_recover_with_thermal(&geom, mat, props, &u_eff, 0.0, 0.0);
+        gauss_coords.push(geom.midpoint);
+        strains.push(eps);
+        stresses.push(sig);
+        pk2_batch.push(sig);
+        f_batch.push(DeformationGradient::from_rows(cr.r_current));
+    }
+
+    let rec = BlockGaussRecovery {
+        block_index,
+        cell_type: block.cell_type,
+        property_id: block.property_id,
+        material_id: prop.material_id,
+        gauss_points_per_elem: 1,
+        elem_ids: block.elem_ids.clone(),
+        external_elem_ids,
+        gauss_coords,
+        strains,
+        stresses,
+    };
+    Ok((rec, pk2_batch, f_batch))
+}
+
+/// Element-Independent Co-Rotational (EICR) 3D Shell assembly (`Tri3`, `Quad4`, `Tri6`, `Quad8`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn eval_corotational_shell_block(
+    case: &CaseIR,
+    block_index: usize,
+    block: &ElementBlock,
+    dof_layout: &DofLayout,
+    u_trial: &[f64],
+    builder: &mut SparseMatrixBuilder,
+    f_int: &mut [f64],
+) -> KernelResult<(BlockGaussRecovery, Vec<Stress>, Vec<DeformationGradient>)> {
+    let (base_mat, rep_mid) = resolve_nlgeom_shell_constitutive(case, block)?;
+    let n_elem = block.num_elems();
+    let n_nodes = block.cell_type.num_nodes();
+    let ndof = 6 * n_nodes;
+    let n_gp_per_elem = match block.cell_type {
+        CellType::Tri3 => 1,
+        CellType::Quad4 => 4,
+        CellType::Tri6 => 3,
+        CellType::Quad8 => 9,
+        _ => unreachable!(),
+    };
+    let kind = match block.cell_type {
+        CellType::Tri3 | CellType::Tri6 => CorotationalFrameKind::ShellTri,
+        CellType::Quad4 | CellType::Quad8 => CorotationalFrameKind::ShellQuad,
+        _ => unreachable!(),
+    };
+
+    let mut gauss_coords = Vec::with_capacity(n_elem * n_gp_per_elem);
+    let mut strains = Vec::with_capacity(n_elem * n_gp_per_elem);
+    let mut stresses = Vec::with_capacity(n_elem * n_gp_per_elem);
+    let mut pk2_batch = Vec::with_capacity(n_elem * n_gp_per_elem);
+    let mut f_batch = Vec::with_capacity(n_elem * n_gp_per_elem);
+    let mut external_elem_ids = Vec::with_capacity(n_elem);
+
+    for e in 0..n_elem {
+        let conn = block.nodes_of(e);
+        let eid = block.elem_ids[e];
+        let ext_id = case.mesh.external_ids.external_elem_id(eid);
+        external_elem_ids.push(ext_id);
+
+        let dofs = gather_6dof_node_dofs(dof_layout, conn)?;
+        let coords: Vec<[f64; 3]> = conn.iter().map(|nid| case.mesh.coords[nid.0]).collect();
+        let u_e: Vec<f64> = dofs.iter().map(|&d| u_trial[d]).collect();
+
+        match block.cell_type {
+            CellType::Tri3 => {
+                let c3 = [coords[0], coords[1], coords[2]];
+                let geom = tri3_shell_geometry(&c3, Some(eid), ext_id)?;
+                let edge01 = [
+                    geom.local_xy[1][0] - geom.local_xy[0][0],
+                    geom.local_xy[1][1] - geom.local_xy[0][1],
+                ];
+                let theta = shell_element_theta_rad(
+                    &geom.frame,
+                    edge01,
+                    block.shell_orient_of(e),
+                    &case.mesh.frames,
+                )?;
+                let emat = base_mat.rotated(theta);
+                let kg0: Vec<f64> = tri3_shell_stiffness(&geom, &emat)
+                    .iter()
+                    .flat_map(|r| r.iter().copied())
+                    .collect();
+                let r0 = basis_rows_to_rotation_matrix(geom.frame.basis);
+                let k_loc = rotate_global_stiffness_to_local(&kg0, 3, r0);
+                let cr = eval_corotational_element(kind, &coords, r0, &k_loc, &u_e)?;
+                for i in 0..ndof {
+                    f_int[dofs[i]] += cr.f_int[i];
+                    let row = i * ndof;
+                    for j in 0..ndof {
+                        builder.add_entry(dofs[i], dofs[j], cr.k_tangent[row + j]);
+                    }
+                }
+                let u_eff_v = local_deformation_to_initial_global(&cr.d_local, 3, r0);
+                let mut u_eff = [0.0; 18];
+                u_eff.copy_from_slice(&u_eff_v);
+                let (_, gc, eps, sig) = tri3_shell_recover_with_thermal(&geom, &emat, &u_eff, None);
+                gauss_coords.push(gc);
+                strains.push(eps);
+                stresses.push(sig);
+                pk2_batch.push(sig);
+                f_batch.push(DeformationGradient::from_rows(cr.r_current));
+            }
+            CellType::Quad4 => {
+                let c4 = [coords[0], coords[1], coords[2], coords[3]];
+                let geom = quad4_shell_geometry(&c4, Some(eid), ext_id)?;
+                let edge01 = [
+                    geom.local_xy[1][0] - geom.local_xy[0][0],
+                    geom.local_xy[1][1] - geom.local_xy[0][1],
+                ];
+                let theta = shell_element_theta_rad(
+                    &geom.frame,
+                    edge01,
+                    block.shell_orient_of(e),
+                    &case.mesh.frames,
+                )?;
+                let emat = base_mat.rotated(theta);
+                let kg0: Vec<f64> = quad4_shell_stiffness(&geom, &emat)
+                    .iter()
+                    .flat_map(|r| r.iter().copied())
+                    .collect();
+                let r0 = basis_rows_to_rotation_matrix(geom.frame.basis);
+                let k_loc = rotate_global_stiffness_to_local(&kg0, 4, r0);
+                let cr = eval_corotational_element(kind, &coords, r0, &k_loc, &u_e)?;
+                for i in 0..ndof {
+                    f_int[dofs[i]] += cr.f_int[i];
+                    let row = i * ndof;
+                    for j in 0..ndof {
+                        builder.add_entry(dofs[i], dofs[j], cr.k_tangent[row + j]);
+                    }
+                }
+                let u_eff_v = local_deformation_to_initial_global(&cr.d_local, 4, r0);
+                let mut u_eff = [0.0; 24];
+                u_eff.copy_from_slice(&u_eff_v);
+                let (_, gcs, eps4, sig4) =
+                    quad4_shell_recover_with_thermal(&geom, &emat, &u_eff, None);
+                let r_f = DeformationGradient::from_rows(cr.r_current);
+                for g in 0..4 {
+                    gauss_coords.push(gcs[g]);
+                    strains.push(eps4[g]);
+                    stresses.push(sig4[g]);
+                    pk2_batch.push(sig4[g]);
+                    f_batch.push(r_f);
+                }
+            }
+            CellType::Tri6 => {
+                let c6 = [
+                    coords[0], coords[1], coords[2], coords[3], coords[4], coords[5],
+                ];
+                let geom = tri6_shell_geometry(&c6, Some(eid), ext_id)?;
+                let edge01 = [
+                    geom.local_xy[1][0] - geom.local_xy[0][0],
+                    geom.local_xy[1][1] - geom.local_xy[0][1],
+                ];
+                let theta = shell_element_theta_rad(
+                    &geom.frame,
+                    edge01,
+                    block.shell_orient_of(e),
+                    &case.mesh.frames,
+                )?;
+                let emat = base_mat.rotated(theta);
+                let kg0: Vec<f64> = tri6_shell_stiffness(&geom, &emat)
+                    .iter()
+                    .flat_map(|r| r.iter().copied())
+                    .collect();
+                let r0 = basis_rows_to_rotation_matrix(geom.frame.basis);
+                let k_loc = rotate_global_stiffness_to_local(&kg0, 6, r0);
+                let cr = eval_corotational_element(kind, &coords, r0, &k_loc, &u_e)?;
+                for i in 0..ndof {
+                    f_int[dofs[i]] += cr.f_int[i];
+                    let row = i * ndof;
+                    for j in 0..ndof {
+                        builder.add_entry(dofs[i], dofs[j], cr.k_tangent[row + j]);
+                    }
+                }
+                let u_eff_v = local_deformation_to_initial_global(&cr.d_local, 6, r0);
+                let mut u_eff = [0.0; 36];
+                u_eff.copy_from_slice(&u_eff_v);
+                let (_, gcs, eps3, sig3) =
+                    tri6_shell_recover_with_thermal(&geom, &emat, &u_eff, None);
+                let r_f = DeformationGradient::from_rows(cr.r_current);
+                for g in 0..3 {
+                    gauss_coords.push(gcs[g]);
+                    strains.push(eps3[g]);
+                    stresses.push(sig3[g]);
+                    pk2_batch.push(sig3[g]);
+                    f_batch.push(r_f);
+                }
+            }
+            CellType::Quad8 => {
+                let c8 = [
+                    coords[0], coords[1], coords[2], coords[3], coords[4], coords[5], coords[6],
+                    coords[7],
+                ];
+                let mut geom = quad8_shell_geometry(&c8, Some(eid), ext_id)?;
+                geom.formulation = block.quad8_formulation;
+                let edge01 = [
+                    geom.local_xy[1][0] - geom.local_xy[0][0],
+                    geom.local_xy[1][1] - geom.local_xy[0][1],
+                ];
+                let theta = shell_element_theta_rad(
+                    &geom.frame,
+                    edge01,
+                    block.shell_orient_of(e),
+                    &case.mesh.frames,
+                )?;
+                let emat = base_mat.rotated(theta);
+                let kg0: Vec<f64> = quad8_shell_stiffness(&geom, &emat)
+                    .iter()
+                    .flat_map(|r| r.iter().copied())
+                    .collect();
+                let r0 = basis_rows_to_rotation_matrix(geom.frame.basis);
+                let k_loc = rotate_global_stiffness_to_local(&kg0, 8, r0);
+                let cr = eval_corotational_element(kind, &coords, r0, &k_loc, &u_e)?;
+                for i in 0..ndof {
+                    f_int[dofs[i]] += cr.f_int[i];
+                    let row = i * ndof;
+                    for j in 0..ndof {
+                        builder.add_entry(dofs[i], dofs[j], cr.k_tangent[row + j]);
+                    }
+                }
+                let u_eff_v = local_deformation_to_initial_global(&cr.d_local, 8, r0);
+                let mut u_eff = [0.0; 48];
+                u_eff.copy_from_slice(&u_eff_v);
+                let (_, gcs, eps9, sig9) =
+                    quad8_shell_recover_with_thermal(&geom, &emat, &u_eff, None);
+                let r_f = DeformationGradient::from_rows(cr.r_current);
+                for g in 0..9 {
+                    gauss_coords.push(gcs[g]);
+                    strains.push(eps9[g]);
+                    stresses.push(sig9[g]);
+                    pk2_batch.push(sig9[g]);
+                    f_batch.push(r_f);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let rec = BlockGaussRecovery {
+        block_index,
+        cell_type: block.cell_type,
+        property_id: block.property_id,
+        material_id: rep_mid,
+        gauss_points_per_elem: n_gp_per_elem,
+        elem_ids: block.elem_ids.clone(),
+        external_elem_ids,
+        gauss_coords,
+        strains,
+        stresses,
+    };
+    Ok((rec, pk2_batch, f_batch))
+}
+
+/// Helper to validate that every element block in a `CaseIR` is supported under `NLGEOM`
+/// (Total Lagrangian 2D/3D solids & rods + Element-Independent Co-Rotational 3D beams & shells).
 pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
     for (block_index, block) in case.mesh.blocks.iter().enumerate() {
         let prop = case.properties.get(&block.property_id).ok_or_else(|| {
@@ -957,7 +1928,20 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
                 format!("Missing PropertyId {:?} on block {block_index}", block.property_id),
             )
         })?;
-        if matches!(prop.section, fem_ir::SectionSpec::Rod { .. }) && block.cell_type == CellType::Line2 {
+        if matches!(
+            prop.section,
+            fem_ir::SectionSpec::Rod { .. } | fem_ir::SectionSpec::Beam { .. }
+        ) && block.cell_type == CellType::Line2
+        {
+            continue;
+        }
+        if matches!(
+            prop.section,
+            fem_ir::SectionSpec::Shell { .. } | fem_ir::SectionSpec::CompositeShell { .. }
+        ) && matches!(
+            block.cell_type,
+            CellType::Tri3 | CellType::Quad4 | CellType::Tri6 | CellType::Quad8
+        ) {
             continue;
         }
         if prop.section.analysis_mode().is_none() {
@@ -965,8 +1949,8 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "NLGEOM does not support section {:?} (only 2D/3D solid sections and 1D Rod trusses are supported)",
-                    prop.section
+                    "NLGEOM does not support section {:?} on CellType {:?}",
+                    prop.section, block.cell_type
                 ),
             ));
         }
@@ -980,12 +1964,15 @@ pub fn validate_nlgeom_supported_case(case: &CaseIR) -> KernelResult<()> {
                 | CellType::Tet10
                 | CellType::Hex8
                 | CellType::Hex20
+                | CellType::Wedge6
+                | CellType::Wedge15
+                | CellType::Pyramid5
         ) {
             return Err(domain_error(
                 DOMAIN_FEM,
                 DomainErrorCode::UnsupportedElement,
                 format!(
-                    "NLGEOM does not support CellType {:?} (supported: Line2 Rod, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20)",
+                    "NLGEOM does not support CellType {:?} (supported: Line2 Rod/Beam, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Hex20, Wedge6, Wedge15, Pyramid5)",
                     block.cell_type
                 ),
             ));

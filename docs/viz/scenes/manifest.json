@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (30 实测场景 · 7 大型工程优先)",
+  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (33 实测场景 · 7 大型工程 + NLGEOM 大变形)",
   "scenes": [
     {
       "id": "ind_01_nasa_ucrm9_wingbox",
@@ -106,6 +106,48 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 1
+    },
+    {
+      "id": "ex28_shell_rollup_360",
+      "title": "EX28A · Co-Rotational 3D Shell 360° Euler Elastica Roll-Up (SO(3) NLGEOM)",
+      "category": "NLGEOM · Co-Rotational Shell",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "360° SO(3) ROLL-UP PASS",
+      "file": "ex28_shell_rollup_360.json",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 21
+    },
+    {
+      "id": "ex28_shell_snap_through_riks",
+      "title": "EX28B · Hinged Cylindrical Shell Roof Snap-Through (Crisfield Riks + SO(3) Shell)",
+      "category": "NLGEOM · Shell Buckling & Riks",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "RIKS SNAP-THROUGH PASS",
+      "file": "ex28_shell_snap_through_riks.json",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 30
+    },
+    {
+      "id": "ex28_finite_j2_necking_bar",
+      "title": "EX28C · 3D Finite-Strain Multiplicative J2 Plasticity (F = F^e F^p Necking Bar)",
+      "category": "NLGEOM · Finite-Strain Plasticity",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "F = Fe·Fp J2 PASS",
+      "file": "ex28_finite_j2_necking_bar.json",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 11
     },
     {
       "id": "fem_3d_transient_beam",

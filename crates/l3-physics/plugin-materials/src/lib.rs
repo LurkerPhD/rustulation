@@ -43,8 +43,9 @@ pub use hyperelastic::{
     OGDEN_PLUGIN_ID, SVK_PLUGIN_ALIAS, SVK_PLUGIN_ID, YEOH_PLUGIN_ALIAS, YEOH_PLUGIN_ID,
 };
 pub use j2_plastic::{
-    j2_plastic_plugin_descriptor, J2Plastic, J2PointResult, J2PointState,
-    J2_PLASTIC_NUM_STATE_VARS, J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
+    j2_plastic_plugin_descriptor, FiniteJ2PointResult, FiniteJ2PointState, FiniteJ2PrincipalReturn,
+    J2Plastic, J2PointResult, J2PointState, FINITE_J2_NUM_STATE_VARS, J2_PLASTIC_NUM_STATE_VARS,
+    J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
 };
 pub use viscoelastic::{
     prony_viscoelastic_plugin_descriptor, PronyBranch, PronyPointResult, PronyPointState,

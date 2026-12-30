@@ -237,6 +237,8 @@ impl ArcLengthSolver {
         let mut limit_points_crossed = 0usize;
         let mut max_rel_res = 0.0_f64;
         let mut versions = VersionChain::new();
+        let mut cached_pattern: Option<kernel::data_plane::SparsityPattern> = None;
+        let mut cached_symbolic: Option<Box<dyn kits::algebra::SymbolicFactor>> = None;
 
         for step_idx in 1..=cfg.max_steps {
             let mut cutbacks = 0usize;
@@ -245,9 +247,19 @@ impl ArcLengthSolver {
             // Evaluate tangent once at converged state (u_n, λ_n) for predictor.
             let (kt_base_full, _) = evaluator.evaluate(&u_full)?;
             let kt_base = extract_free_submatrix(&kt_base_full, &full_to_free, nf)?;
-            versions = versions.bump_numeric();
-            let sym_base = solver.analyze(&kt_base.pattern(), versions.pattern)?;
-            let fac_base = solver.factorize(sym_base.as_ref(), &kt_base, versions.numeric)?;
+            let pat_base = kt_base.pattern();
+            if cached_pattern.as_ref() != Some(&pat_base) || cached_symbolic.is_none() {
+                versions = versions.bump_pattern();
+                cached_symbolic = Some(solver.analyze(&pat_base, versions.pattern)?);
+                cached_pattern = Some(pat_base);
+            } else {
+                versions = versions.bump_numeric();
+            }
+            let fac_base = solver.factorize(
+                cached_symbolic.as_deref().unwrap(),
+                &kt_base,
+                versions.numeric,
+            )?;
 
             let mut du_t0 = vec![0.0; nf];
             fac_base.solve(&f_ref, &mut du_t0)?;
@@ -308,9 +320,19 @@ impl ArcLengthSolver {
 
                     // Factorize consistent tangent K_t(u_trial) and solve two RHSs: -r and f_ref.
                     let kt_free = extract_free_submatrix(&kt_full, &full_to_free, nf)?;
-                    versions = versions.bump_numeric();
-                    let sym = solver.analyze(&kt_free.pattern(), versions.pattern)?;
-                    let fac = match solver.factorize(sym.as_ref(), &kt_free, versions.numeric) {
+                    let pat = kt_free.pattern();
+                    if cached_pattern.as_ref() != Some(&pat) || cached_symbolic.is_none() {
+                        versions = versions.bump_pattern();
+                        cached_symbolic = Some(solver.analyze(&pat, versions.pattern)?);
+                        cached_pattern = Some(pat);
+                    } else {
+                        versions = versions.bump_numeric();
+                    }
+                    let fac = match solver.factorize(
+                        cached_symbolic.as_deref().unwrap(),
+                        &kt_free,
+                        versions.numeric,
+                    ) {
                         Ok(f) => f,
                         Err(_) => break,
                     };
