@@ -284,7 +284,7 @@ pub struct XfemSolution3D {
 
 /// Hex8 trilinear shape functions `N_a` and physical gradients `[dN/dx, dN/dy, dN/dz]`.
 #[inline]
-fn hex8_shape_and_grad(
+pub(crate) fn hex8_shape_and_grad(
     xi: f64,
     eta: f64,
     zeta: f64,

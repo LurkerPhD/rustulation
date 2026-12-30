@@ -119,6 +119,7 @@
     showWireframe: true,
     showAxes: true,
     showVectors: true,
+    xraySolid: false,
     clipPct: [100, 100, 100],
     // Animation / modal state
     frameIndex: 0,
@@ -155,6 +156,7 @@
 
     btnWireframe: document.getElementById("btn-wireframe"),
     btnAxes: document.getElementById("btn-axes"),
+    btnXray: document.getElementById("btn-xray"),
     btnVectors: document.getElementById("btn-vectors"),
 
     cbHud: document.getElementById("colorbar-hud"),
@@ -240,6 +242,8 @@
   let meshObject = null;
   let meshWireframe = null;
   let meshAuxWireframe = null;
+  let crackSurfaceMesh = null;
+  let crackFrontLine = null;
   let particlePoints = null;
   let particleBox = null;
   let vectorGroup = null;
@@ -790,6 +794,54 @@
       meshAuxWireframe.visible = state.showWireframe && auxEdges.length > 0;
       contentGroup.add(meshAuxWireframe);
     }
+
+    // Optional glowing 3D internal crack surface + front polyline overlay (for 3D XFEM propagation!)
+    const hasCrackOverlay = Boolean(
+      (mesh.crack_overlay_frames && mesh.crack_overlay_frames.length > 0) || mesh.crack_overlay
+    );
+    if (hasCrackOverlay) {
+      const cGeom = new THREE.BufferGeometry();
+      cGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(9), 3));
+      const cMat = new THREE.MeshPhongMaterial({
+        color: 0xf43f5e,
+        emissive: 0x9f1239,
+        emissiveIntensity: 0.45,
+        shininess: 48,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        clippingPlanes: clipPlanes,
+      });
+      crackSurfaceMesh = new THREE.Mesh(cGeom, cMat);
+      crackSurfaceMesh.renderOrder = 2;
+      contentGroup.add(crackSurfaceMesh);
+
+      const fGeom = new THREE.BufferGeometry();
+      fGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+      const fMat = new THREE.LineBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.98,
+        clippingPlanes: clipPlanes,
+      });
+      crackFrontLine = new THREE.Line(fGeom, fMat);
+      crackFrontLine.renderOrder = 3;
+      contentGroup.add(crackFrontLine);
+    }
+  }
+
+  function applyXrayMaterialState() {
+    if (!meshObject || !meshObject.material) return;
+    if (state.xraySolid) {
+      meshObject.material.transparent = true;
+      meshObject.material.opacity = 0.34;
+      meshObject.material.depthWrite = false;
+    } else {
+      meshObject.material.transparent = false;
+      meshObject.material.opacity = 1.0;
+      meshObject.material.depthWrite = true;
+    }
+    meshObject.material.needsUpdate = true;
   }
 
   function buildParticleObjects(particles) {
@@ -1152,6 +1204,68 @@
           aArr[6 * e + 5] = posArr[3 * ib + 2];
         }
         aAttr.needsUpdate = true;
+      }
+
+      // Sync 3D internal crack surface + active front polyline overlay
+      if (crackSurfaceMesh && (mesh.crack_overlay_frames || mesh.crack_overlay)) {
+        const ovList = mesh.crack_overlay_frames;
+        const ov =
+          ovList && ovList.length > 0
+            ? ovList[Math.min(state.frameIndex, ovList.length - 1)]
+            : mesh.crack_overlay;
+        if (ov && ov.vertices && ov.triangles) {
+          const ncv = ov.vertices.length;
+          const cPos = new Float32Array(ncv * 3);
+          const cDisp = ov.displacements || [];
+          for (let i = 0; i < ncv; i++) {
+            const v = ov.vertices[i];
+            const d = cDisp[i];
+            if (d) {
+              cPos[3 * i] = v[0] + d[0] * warpMult;
+              cPos[3 * i + 1] = v[1] + d[1] * warpMult;
+              cPos[3 * i + 2] = v[2] + d[2] * warpMult;
+            } else {
+              cPos[3 * i] = v[0];
+              cPos[3 * i + 1] = v[1];
+              cPos[3 * i + 2] = v[2];
+            }
+          }
+          const newCGeom = new THREE.BufferGeometry();
+          newCGeom.setAttribute("position", new THREE.BufferAttribute(cPos, 3));
+          const cIdx = new Uint32Array(ov.triangles.length * 3);
+          for (let t = 0; t < ov.triangles.length; t++) {
+            cIdx[3 * t] = ov.triangles[t][0];
+            cIdx[3 * t + 1] = ov.triangles[t][1];
+            cIdx[3 * t + 2] = ov.triangles[t][2];
+          }
+          newCGeom.setIndex(new THREE.BufferAttribute(cIdx, 1));
+          newCGeom.computeVertexNormals();
+          if (crackSurfaceMesh.geometry) crackSurfaceMesh.geometry.dispose();
+          crackSurfaceMesh.geometry = newCGeom;
+
+          if (crackFrontLine && ov.front_polyline && ov.front_polyline.length > 1) {
+            const nfp = ov.front_polyline.length;
+            const fPos = new Float32Array(nfp * 3);
+            const fDisp = ov.front_displacements || [];
+            for (let i = 0; i < nfp; i++) {
+              const p = ov.front_polyline[i];
+              const d = fDisp[i];
+              if (d) {
+                fPos[3 * i] = p[0] + d[0] * warpMult;
+                fPos[3 * i + 1] = p[1] + d[1] * warpMult;
+                fPos[3 * i + 2] = p[2] + d[2] * warpMult;
+              } else {
+                fPos[3 * i] = p[0];
+                fPos[3 * i + 1] = p[1];
+                fPos[3 * i + 2] = p[2];
+              }
+            }
+            const newFGeom = new THREE.BufferGeometry();
+            newFGeom.setAttribute("position", new THREE.BufferAttribute(fPos, 3));
+            if (crackFrontLine.geometry) crackFrontLine.geometry.dispose();
+            crackFrontLine.geometry = newFGeom;
+          }
+        }
       }
 
       // Colorize vertices from active scalar field
@@ -1624,6 +1738,8 @@
     meshObject = null;
     meshWireframe = null;
     meshAuxWireframe = null;
+    crackSurfaceMesh = null;
+    crackFrontLine = null;
     particlePoints = null;
     particleBox = null;
     vectorGroup = null;
@@ -1707,9 +1823,20 @@
       dom.modeCtrl.style.display = "none";
     }
 
-    // Vectors toggle button visibility
+    // Vectors & X-ray toggle button visibility
     dom.btnVectors.style.display = scene.vectors ? "inline-flex" : "none";
     dom.btnWireframe.style.display = scene.mesh ? "inline-flex" : "none";
+    const hasCrackOv = Boolean(
+      scene.mesh &&
+        ((scene.mesh.crack_overlay_frames && scene.mesh.crack_overlay_frames.length > 0) ||
+          scene.mesh.crack_overlay)
+    );
+    if (dom.btnXray) {
+      dom.btnXray.style.display = hasCrackOv ? "inline-flex" : "none";
+      state.xraySolid = hasCrackOv;
+      dom.btnXray.classList.toggle("active", state.xraySolid);
+      applyXrayMaterialState();
+    }
 
     // Animation bar visibility
     const showAnim = Boolean(scene.is_transient || state.frameCount > 1 || isModal);
@@ -2015,6 +2142,14 @@
       dom.btnAxes.classList.toggle("active", state.showAxes);
       if (helperGroup) helperGroup.visible = state.showAxes;
     });
+
+    if (dom.btnXray) {
+      dom.btnXray.addEventListener("click", () => {
+        state.xraySolid = !state.xraySolid;
+        dom.btnXray.classList.toggle("active", state.xraySolid);
+        applyXrayMaterialState();
+      });
+    }
 
     dom.btnVectors.addEventListener("click", () => {
       state.showVectors = !state.showVectors;

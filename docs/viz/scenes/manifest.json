@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (15 实测场景)",
+  "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (18 实测场景)",
   "scenes": [
     {
       "id": "fem_3d_transient_beam",
@@ -226,6 +226,51 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 1
+    },
+    {
+      "id": "xfem_3d_incremental_kic",
+      "title": "Ex24A · 3D XFEM 增量加载 K_Ic 起裂与 P-δ 软化扩展 (12帧 · 透视内部裂纹面)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "3D 增量起裂 · P:675→295kN",
+      "file": "xfem_3d_incremental_kic.json",
+      "vtu_file": "xfem_3d_incremental_kic.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 12
+    },
+    {
+      "id": "xfem_3d_twisting_mixed_mode",
+      "title": "Ex24B · 3D XFEM 非平面 I+II+III 混合型螺旋扭转裂纹扩展 (7帧 · 显式3D曲面)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "3D 非平面扭转 · 跨度 0.32m",
+      "file": "xfem_3d_twisting_mixed_mode.json",
+      "vtu_file": "xfem_3d_twisting_mixed_mode.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 7
+    },
+    {
+      "id": "xfem_3d_semi_elliptical_growth",
+      "title": "Ex24C · 3D XFEM 半椭圆表面裂纹非均匀弯曲前缘扩展 (Newman-Raju & Sneddon · 7帧)",
+      "category": "XFEM",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "3D 弯曲前缘 · NR 0.7% / Sneddon 5.9%",
+      "file": "xfem_3d_semi_elliptical_growth.json",
+      "vtu_file": "xfem_3d_semi_elliptical_growth.vtu",
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 7
     }
   ]
 }

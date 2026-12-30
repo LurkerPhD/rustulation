@@ -16,9 +16,13 @@ pub mod enrichment;
 pub mod level_set;
 pub mod ops;
 pub mod propagation;
+pub mod propagation3d;
 pub mod quadrature;
 pub mod sif;
+pub mod sif3d;
 pub mod solver;
+pub mod solver3d_general;
+pub mod surface3d;
 pub mod xfem3d;
 
 use kernel::telemetry::DiagnosticError;
@@ -71,6 +75,21 @@ pub use solver::{
 pub use xfem3d::{
     solve_xfem_3d_block, CodSample3D, ElasticMaterial3D, Mesh3D, Xfem3DConfig, XfemSolution3D,
 };
+pub use propagation3d::{
+    propagate_crack_3d, LoadingProtocol3D, PropagationConfig3D, PropagationResult3D,
+    PropagationStepRecord3D,
+};
+pub use sif3d::{
+    auxiliary_mode3_3d, compute_3d_front_extensions, compute_front_sifs_3d,
+    interaction_integrand_3d_local, newman_raju_semi_elliptical_ki, richard_3d_criterion,
+    sneddon_penny_crack_ki, FrontSif3D,
+};
+pub use solver3d_general::{
+    classify_mesh_3d, clip_tet_by_nodal_phi, hex8_general_quadrature_3d, solve_xfem_3d_general,
+    BoundaryConditions3D, CrackSurfaceOverlay3D, Face3D, FaceDisplacement3D, FaceTraction3D,
+    GeneralXfemSolution3D, NodalConstraint3D,
+};
+pub use surface3d::{CrackSurface3D, FrontVertex3D, LevelSet3DSample};
 
 #[cfg(test)]
 mod tests {

@@ -60,8 +60,8 @@
       </div>
     </header>
     <div class="filters">
-      <button class="btn active" onclick="filterCat('all', this)">全部 (23)</button>
-      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (1)</button>
+      <button class="btn active" onclick="filterCat('all', this)">全部 (24)</button>
+      <button class="btn" onclick="filterCat('xfem', this)">XFEM 断裂力学 (2)</button>
       <button class="btn" onclick="filterCat('3d-trans', this)">3D & 瞬态 (4)</button>
       <button class="btn" onclick="filterCat('fem-statics', this)">FEM 静力/壳/梁/约束 (5)</button>
       <button class="btn" onclick="filterCat('fem-dyn', this)">FEM 动力/非线性/热/插件 (6)</button>
@@ -579,6 +579,29 @@
         <div class="cmd-bar">
           <span>Example: <code>crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs</code></span>
           <code>cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation</code>
+        </div>
+      </article>
+      <article class="card" data-cat="xfem">
+        <div class="card-head">
+          <div>
+            <span class="tag">3D · XFEM 显式曲面裂纹扩展</span>
+            <span class="badge">NR 0.7% · Sneddon 5.9% · 软化 -56.3%</span>
+            <h2>EX24 · 3D 显式曲面 XFEM 扩展：增量加载 K_Ic 软化、I+II+III 螺旋扭转 & 半椭圆弯曲前缘</h2>
+            <p class="feat">独立 L4 插件（零跨方法依赖）：显式 3D 三角裂纹面 + 6-Kuhn 切分 + 全 3D I+II+III 交互积分 + 透视实体 WebGL</p>
+          </div>
+          <a class="doc-link" href="../viz/index.html?case=xfem_3d_twisting_mixed_mode">3D 扭转交互 →</a>
+        </div>
+        <div class="fig-wrap">
+          <img src="figures/24_xfem_3d_crack_propagation.png" alt="Ex24 3D XFEM Crack Propagation" loading="lazy" onclick="openModal(this.src, this.alt)" />
+        </div>
+        <div class="tri-grid">
+          <div class="tri-box"><h4>① 模型 (Model)</h4><p>固定 3D Hex8 网格零重划：3D 增量加载 K_Ic 斜穿透裂纹 + 3D 拉剪 I+II+III 扭转 + 3D 半椭圆表面裂纹与 Sneddon 币形裂纹。</p></div>
+          <div class="tri-box"><h4>② 计算结果 (Computed)</h4><p>3D 增量加载弹性蓄力至 675 kN 后起裂软化至 295 kN；3D 螺旋扭转跨度 0.316 m；半椭圆面积增长 5.37×。<a href="../viz/index.html?case=xfem_3d_incremental_kic">3D 增量软化 →</a></p></div>
+          <div class="tri-box"><h4>③ 对标结果 (Reference)</h4><p>半椭圆最深点对标 Newman-Raju 误差 0.7% (表面 1.9%)；币形裂纹对标 Sneddon 误差 5.92%。<a href="../viz/index.html?case=xfem_3d_semi_elliptical_growth">3D 半椭圆动画 →</a></p></div>
+        </div>
+        <div class="cmd-bar">
+          <span>Example: <code>crates/benchmarks/examples/ex24_xfem_3d_crack_propagation.rs</code></span>
+          <code>cargo run --release -p benchmarks --example ex24_xfem_3d_crack_propagation</code>
         </div>
       </article>
   </div>

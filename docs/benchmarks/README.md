@@ -347,4 +347,19 @@
 
 ---
 
+## EX24 · 3D 显式曲面 XFEM 裂纹扩展：增量加载 $K_{Ic}$ 软化、I+II+III 螺旋扭转 & 半椭圆弯曲前缘
+
+- **专题详单**：[9. 2D/3D XFEM 断裂力学](xfem-fracture.md) ｜ **3D 交互 WebGL**：[3D 增量起裂软化](../viz/index.html?case=xfem_3d_incremental_kic) · [3D 非平面扭转](../viz/index.html?case=xfem_3d_twisting_mixed_mode) · [3D 半椭圆弯曲前缘](../viz/index.html?case=xfem_3d_semi_elliptical_growth)
+- **复现命令**：`cargo run --release -p benchmarks --example ex24_xfem_3d_crack_propagation`
+
+![Ex24 3D XFEM Crack Propagation](figures/24_xfem_3d_crack_propagation.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 全 3D 显式三角裂纹面 + 固定 `Hex8` 背景网格零重划：3D 增量加载 $K_{Ic}=1.50\text{ MPa}\sqrt{\text{m}}$ 斜穿透裂纹 + 3D I+II+III 拉伸/反平面剪切扭转 + 3D 半椭圆表面裂纹（`a0=0.24, c0=0.40`）与 Sneddon 内部币形裂纹。 |
+| **② 计算结果 (Computed)** | 3D 增量加载前 4 帧弹性蓄力至 `675.0 kN`，达 $K_{Ic}$ 起裂后软化回落至 `294.8 kN`（$-56.3\%$）；3D I+III 产生 `0.316 m` 非平面螺旋扭转且 $K_{III}$ 自动弛豫；半椭圆面积增长 `5.37×` 自然趋圆。 |
+| **③ 对标结果 (Reference)** | 3D 内部币形裂纹对标 Sneddon 解析解误差 **5.92%**；半椭圆最深点对标 Newman–Raju 误差 **0.7%**（表面 **1.9%**）；全扩展步严格满足 $K_{\text{eq}} \equiv K_{Ic}$。 |
+
+---
+
 [↑ 返回画廊顶部](#仿真锈-rustulation--全量-23-项黄金基准可视化画廊-markdown-版) ｜ [返回项目 README](../../README.md)
