@@ -1,12 +1,14 @@
 # 仿真锈（Rustulation）
 
-**白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust 16 Crate + PyTorch 风格 Python 前端，Apache-2.0）。
+**白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust **17 Crate** + PyTorch 风格 Python 前端，Apache-2.0）。
 
-- **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [本地交互式 SVG/HTML (`docs/architecture-diagram.html`)](docs/architecture-diagram.html)
-- **架构与硬门禁设计书**：[docs/architecture.md](docs/architecture.md)
-- **18 项黄金基准全量可视化画廊**：[GitHub/Gitee 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [本地交互式 HTML 版 (`docs/benchmarks/index.html`)](docs/benchmarks/index.html)
-- **求解器插件注册与接入指南**：[docs/solver-plugins.md](docs/solver-plugins.md)
-- **7 大差异化场景现场脚本**：[`demos/run_all.py`](demos/run_all.py)（3 阶段因子缓存、自适应 `solver.auto`、Vulkan FP64 GPU、零全局矩阵 MPI、FVM×FEM 同进程耦合、AI MCP 只读自愈、Opt-in 自 Profile）
+### 在线交互体验（GitHub Pages · 纯静态零后端，支持 2D/3D WebGL 旋转/剖切/变形/瞬态动画）
+- **交互式 2D/3D WebGL 后处理可视化器（`plugin-viz`）**：[https://lurkerphd.github.io/rustulation/viz/](https://lurkerphd.github.io/rustulation/viz/) ｜ 本地文件：[docs/viz/index.html](docs/viz/index.html)
+  - 直达 3D/瞬态场景：[3D FEM 悬臂梁瞬态振动 (`SOL 109`, 41帧)](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) · [3D Scordelis-Lo 曲壳](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_scordelis_shell) · [3D FVM 立方腔流 + 矢量场](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) · [3D FDM 瞬态热扩散 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) · [3D MLS-MPM 圆柱沙柱坍塌 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) · [3D Taylor 撞击杆 (25帧)](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_taylor_anvil) · [Riks 弧长翻转联动](https://lurkerphd.github.io/rustulation/viz/?case=fem_2d_riks_snapthrough) · [SIMP 拓扑优化](https://lurkerphd.github.io/rustulation/viz/?case=l2_2d_mbb_simp_topology)
+  - 每个 3D/2D 场景均附带标准 **ParaView `.vtu` / `.vtp`** 一键下载。
+- **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [在线交互蓝图](https://lurkerphd.github.io/rustulation/architecture-diagram.html) ｜ [设计书 (`docs/architecture.md`)](docs/architecture.md)
+- **22 项黄金基准可视化画廊**：[GitHub 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [3D 与瞬态专题 (`docs/benchmarks/3d-transient-showcase.md`)](docs/benchmarks/3d-transient-showcase.md) ｜ [在线画廊](https://lurkerphd.github.io/rustulation/benchmarks/index.html)
+- **求解器插件指南 & 7 大差异化现场脚本**：[docs/solver-plugins.md](docs/solver-plugins.md) ｜ [`demos/run_all.py`](demos/run_all.py)
 
 ---
 
@@ -14,9 +16,9 @@
 
 ![仿真锈 5 层微算子架构与硬门禁全景图](docs/architecture-diagram.png)
 
-| 物理层级 | 目录 | Crate 列表（共 16 个） | 独立硬门禁 |
+| 物理层级 | 目录 | Crate 列表（共 17 个） | 独立硬门禁 |
 |---|---|---|---|
-| **L5 应用与交互层** | `crates/l5-apps/` | `py-sdk`、`mcp`、`plugin-tui` | [`crates/l5-apps/gate.py`](crates/l5-apps/gate.py)（`mcp` 禁碰 `plugin_*`、`tui` 仅 `kernel`、Python DAG 无环） |
+| **L5 应用与交互层** | `crates/l5-apps/` | `py-sdk`、`mcp`、`plugin-tui`、**`plugin-viz`** | [`crates/l5-apps/gate.py`](crates/l5-apps/gate.py)（`mcp` 禁碰 `plugin_*`、`tui`/`viz` 仅 `kernel`、Python DAG 无环） |
 | **L4 数值方法与编排层** | `crates/l4-methods/` | `fem-ir`、`plugin-fem`、`plugin-fvm`、`plugin-fdm`、`plugin-mpm`、`deck`、`plugin-io`、`control` | [`crates/l4-methods/gate.py`](crates/l4-methods/gate.py)（**FEM / FVM / FDM / MPM 严格水平零互引**） |
 | **L3 物理与连续介质层** | `crates/l3-physics/` | `continuum`、`plugin-materials` | [`crates/l3-physics/gate.py`](crates/l3-physics/gate.py)（零网格、零 `fem-ir`） |
 | **L2 纯数学算法与求解器层** | `crates/l2-math/` | `kits`、`plugin-solvers` | [`crates/l2-math/gate.py`](crates/l2-math/gate.py)（零物理、零 `continuum`/`fem-ir`、`--no-default-features` 清洁） |
@@ -48,15 +50,20 @@
 | **EX16** | L2 最优化 & L3 工业本构 | [L3 本构库：Mooney-Rivlin / Yeoh / Ogden / Prony 粘弹 / Norton-Bailey 蠕变](docs/benchmarks/l2-optim-l3-constitutive.md) | [`ex16_l3_constitutive_curves.rs`](crates/benchmarks/examples/ex16_l3_constitutive_curves.rs) | **解析误差 1e-15** | [三联图](docs/benchmarks/figures/16_l3_constitutive_curves.png) |
 | **EX17** | GPU / MPI / 多物理 / AI 控制面 | [103k-DOF RX 9070 Vulkan GPU (Poly/混合精度) & 3阶段缓存 & solver.auto](docs/benchmarks/gpu-mpi-multiphysics.md) | [`ex17_gpu_mpi_solver_scaling.rs`](crates/benchmarks/examples/ex17_gpu_mpi_solver_scaling.rs) | **GPU 9.4x / 复用 8.2x** | [三联图](docs/benchmarks/figures/17_gpu_mpi_solver_scaling.png) |
 | **EX18** | GPU / MPI / 多物理 / AI 控制面 | [Python SDK 全链路：FVM×FEM 耦合 + rl.geo 圈选积分 + rl.optim/mpm/fdm + 自 Profile](docs/benchmarks/gpu-mpi-multiphysics.md) | [`ex18_python_multimethod_geo_mcp.py`](examples/ex18_python_multimethod_geo_mcp.py) | **耦合 0.93% / 积分 0.0** | [三联图](docs/benchmarks/figures/18_multiphysics_geo_mcp_profiler.png) |
+| **EX19** | **3D & 瞬态 · FEM** | [3D Hex8 悬臂梁瞬态振动 (`SOL 109/112`)、3D 模态 (`SOL 103`) & 3D 瞬态热冷却 (`SOL 159`)](docs/benchmarks/3d-transient-showcase.md) | [`ex19_fem_3d_solid_transient_modal.rs`](crates/benchmarks/examples/ex19_fem_3d_solid_transient_modal.rs) | **109/112 0.0024% · 热 0.65%** | [三联图](docs/benchmarks/figures/19_fem_3d_transient_modal.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=fem_3d_transient_beam) |
+| **EX20** | **3D & 瞬态 · FVM** | [3D 顶盖驱动立方腔 (`12³ SIMPLE+Rhie-Chow`)、3D Poiseuille & 瞬态 `PISO` 30帧](docs/benchmarks/3d-transient-showcase.md) | [`ex20_fvm_3d_cavity_pipe.rs`](crates/benchmarks/examples/ex20_fvm_3d_cavity_pipe.rs) | **连续 8.6e-9 · PISO 0.22%** | [三联图](docs/benchmarks/figures/20_fvm_3d_cavity_piso.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=fvm_3d_cubic_cavity) |
+| **EX21** | **3D & 瞬态 · FDM** | [3D 瞬态热扩散 (`StructuredGrid3D` Crank-Nicolson 25帧) & 3D Poisson 收敛](docs/benchmarks/3d-transient-showcase.md) | [`ex21_fdm_3d_heat_poisson.rs`](crates/benchmarks/examples/ex21_fdm_3d_heat_poisson.rs) | **CN 0.28% · 3D 收敛阶 2.01** | [三联图](docs/benchmarks/figures/21_fdm_3d_heat_poisson.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=fdm_3d_transient_heat) |
+| **EX22** | **3D & 瞬态 · MPM** | [原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 弹性双球对撞](docs/benchmarks/3d-transient-showcase.md) | [`ex22_mpm_3d_spheres_collapse.rs`](crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs) | **R/R0=1.78 (对称 4.4e-15)** | [三联图](docs/benchmarks/figures/22_mpm_3d_collapse_taylor.png) · [3D 交互](https://lurkerphd.github.io/rustulation/viz/?case=mpm_3d_granular_collapse) |
 
 ### 专题基准报告直达（每份均含完整模型参数、计算结果、参考解与高清三联图）
-1. **[FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)**
-2. **[FEM 模态/屈曲/CMS、频响瞬态、Riks 弧长、Mortar 接触/预紧/生死、热-力耦合与 Rust `ElementKernel` (`ex06`–`ex11`)](docs/benchmarks/fem-dynamics-nonlinear.md)**
-3. **[FVM 不可压缩流对标 OpenFOAM：Ghia Re=100 方腔、Poiseuille、TVD (`ex12`)](docs/benchmarks/fvm-openfoam.md)**
-4. **[FDM 激波与高阶差分对标 Clawpack / PETSc DMDA：Sod WENO5、4阶 Poisson、热传导 CN、Burgers (`ex13`)](docs/benchmarks/fdm-clawpack.md)**
-5. **[MLS-MPM 对标 Anura3D / Taichi：Bui (2008) 沙柱坍塌、双盘碰撞、J2 Taylor 杆 (`ex14`)](docs/benchmarks/mpm-anura.md)**
-6. **[L2 纯数学最优化 (L-BFGS-B / MMA / SIMP / 无梯度) & L3 工业本构库 (`ex15`–`ex16`)](docs/benchmarks/l2-optim-l3-constitutive.md)**
-7. **[GPU / MPI / 多物理耦合 / Python SDK & 7 大差异化场景 (`ex17`–`ex18` + `demos/`)](docs/benchmarks/gpu-mpi-multiphysics.md)**
+1. **[3D 与瞬态多方法专题 (`ex19`–`ex22` · 四大方法全 3D + 交互 WebGL)](docs/benchmarks/3d-transient-showcase.md)**
+2. **[FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)**
+3. **[FEM 模态/屈曲/CMS、频响瞬态、Riks 弧长、Mortar 接触/预紧/生死、热-力耦合与 Rust `ElementKernel` (`ex06`–`ex11`)](docs/benchmarks/fem-dynamics-nonlinear.md)**
+4. **[FVM 不可压缩流对标 OpenFOAM：Ghia Re=100 方腔、Poiseuille、TVD (`ex12`)](docs/benchmarks/fvm-openfoam.md)**
+5. **[FDM 激波与高阶差分对标 Clawpack / PETSc DMDA：Sod WENO5、4阶 Poisson、热传导 CN、Burgers (`ex13`)](docs/benchmarks/fdm-clawpack.md)**
+6. **[MLS-MPM 对标 Anura3D / Taichi：Bui (2008) 沙柱坍塌、双盘碰撞、J2 Taylor 杆 (`ex14`)](docs/benchmarks/mpm-anura.md)**
+7. **[L2 纯数学最优化 (L-BFGS-B / MMA / SIMP / 无梯度) & L3 工业本构库 (`ex15`–`ex16`)](docs/benchmarks/l2-optim-l3-constitutive.md)**
+8. **[GPU / MPI / 多物理耦合 / Python SDK & 7 大差异化场景 (`ex17`–`ex18` + `demos/`)](docs/benchmarks/gpu-mpi-multiphysics.md)**
 
 ---
 

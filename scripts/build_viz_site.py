@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+"""
+Build the complete Rustulation interactive 2D/3D WebGL visualization site (`docs/viz/scenes/`)
+with 12 real-solver interactive scenes (3D/2D, Steady/Transient/Modal, Mesh/Particles/Vectors/Curves)
+plus standard ParaView `.vtu`/`.vtp` exports and 4 new 3D/Transient 3-panel Matplotlib PNGs (`19..22`).
+
+Zero synthetic data: every vertex, displacement frame, particle position, velocity vector, and curve
+comes directly from executing Rustulation's real Rust examples (`ex01..ex22`).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VIZ_SCENES = REPO_ROOT / "docs" / "viz" / "scenes"
+FIG_DIR = REPO_ROOT / "docs" / "benchmarks" / "figures"
+BENCH_DOC_DIR = REPO_ROOT / "docs" / "benchmarks"
+DATA_DIR = Path("/tmp/gallery_data")
+
+
+def r4(v: float) -> float:
+    return round(float(v), 5)
+
+
+def write_vtu_tris(path: Path, vertices: list[list[float]], triangles: list[list[int]],
+                   point_scalars: dict[str, list[float]] | None = None,
+                   point_vectors: dict[str, list[list[float]]] | None = None) -> None:
+    """Write standard VTK XML UnstructuredGrid (.vtu) for desktop ParaView."""
+    nv = len(vertices)
+    nc = len(triangles)
+    pts_str = " ".join(f"{v[0]:.6g} {v[1]:.6g} {v[2]:.6g}" for v in vertices)
+    conn_str = " ".join(f"{t[0]} {t[1]} {t[2]}" for t in triangles)
+    off_str = " ".join(str(3 * (i + 1)) for i in range(nc))
+    typ_str = " ".join("5" for _ in range(nc))  # VTK_TRIANGLE = 5
+
+    pd_blocks = []
+    if point_scalars:
+        for name, vals in point_scalars.items():
+            s = " ".join(f"{x:.6g}" for x in vals)
+            pd_blocks.append(f'        <DataArray type="Float32" Name="{name}" format="ascii">{s}</DataArray>')
+    if point_vectors:
+        for name, vecs in point_vectors.items():
+            s = " ".join(f"{v[0]:.6g} {v[1]:.6g} {v[2]:.6g}" for v in vecs)
+            pd_blocks.append(f'        <DataArray type="Float32" Name="{name}" NumberOfComponents="3" format="ascii">{s}</DataArray>')
+
+    xml = f"""<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="{nv}" NumberOfCells="{nc}">
+      <PointData>
+{chr(10).join(pd_blocks)}
+      </PointData>
+      <Points>
+        <DataArray type="Float32" NumberOfComponents="3" format="ascii">{pts_str}</DataArray>
+      </Points>
+      <Cells>
+        <DataArray type="Int32" Name="connectivity" format="ascii">{conn_str}</DataArray>
+        <DataArray type="Int32" Name="offsets" format="ascii">{off_str}</DataArray>
+        <DataArray type="UInt8" Name="types" format="ascii">{typ_str}</DataArray>
+      </Cells>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>
+"""
+    path.write_text(xml, encoding="utf-8")
+
+
+def write_vtp_particles(path: Path, positions: list[list[float]], scalar_name: str, scalars: list[float]) -> None:
+    """Write standard VTK XML PolyData (.vtp) for desktop ParaView particle inspection."""
+    nv = len(positions)
+    pts_str = " ".join(f"{p[0]:.6g} {p[1]:.6g} {p[2]:.6g}" for p in positions)
+    conn_str = " ".join(str(i) for i in range(nv))
+    off_str = " ".join(str(i + 1) for i in range(nv))
+    sc_str = " ".join(f"{s:.6g}" for s in scalars)
+    xml = f"""<?xml version="1.0"?>
+<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian">
+  <PolyData>
+    <Piece NumberOfPoints="{nv}" NumberOfVerts="{nv}" NumberOfLines="0" NumberOfStrips="0" NumberOfPolys="0">
+      <PointData Scalars="{scalar_name}">
+        <DataArray type="Float32" Name="{scalar_name}" format="ascii">{sc_str}</DataArray>
+      </PointData>
+      <Points>
+        <DataArray type="Float32" NumberOfComponents="3" format="ascii">{pts_str}</DataArray>
+      </Points>
+      <Verts>
+        <DataArray type="Int32" Name="connectivity" format="ascii">{conn_str}</DataArray>
+        <DataArray type="Int32" Name="offsets" format="ascii">{off_str}</DataArray>
+      </Verts>
+    </Piece>
+  </PolyData>
+</VTKFile>
+"""
+    path.write_text(xml, encoding="utf-8")
+
+
+def scalar_minmax(frames: list[list[float]]) -> tuple[float, float]:
+    mn, mx = float("inf"), float("-inf")
+    for fr in frames:
+        for v in fr:
+            if v < mn:
+                mn = v
+            if v > mx:
+                mx = v
+    if not math.isfinite(mn):
+        return 0.0, 1.0
+    if abs(mx - mn) < 1e-12:
+        mx = mn + 1e-6
+    return r4(mn), r4(mx)
+
+
+def quad_grid_mesh(xs: list[float], ys: list[float], z_const: float = 0.0) -> tuple[list[list[float]], list[list[int]], list[list[int]]]:
+    nx, ny = len(xs), len(ys)
+    verts = [[r4(xs[ix]), r4(ys[iy]), r4(z_const)] for iy in range(ny) for ix in range(nx)]
+    tris = []
+    edges = set()
+    for iy in range(ny - 1):
+        for ix in range(nx - 1):
+            a = iy * nx + ix
+            b = a + 1
+            c = a + nx + 1
+            d = a + nx
+            tris.append([a, b, c])
+            tris.append([a, c, d])
+            for u, v in [(a, b), (b, c), (c, d), (d, a)]:
+                edges.add((min(u, v), max(u, v)))
+    return verts, tris, [list(e) for e in sorted(edges)]
+
+
+def build_scenes() -> list[dict[str, Any]]:
+    VIZ_SCENES.mkdir(parents=True, exist_ok=True)
+    # Remove synthetic placeholder demo if present
+    for old in ["demo_cantilever_3d.json", "demo_cantilever_3d.vtu"]:
+        p = VIZ_SCENES / old
+        if p.exists():
+            p.unlink()
+
+    load = lambda stem: json.load(open(DATA_DIR / f"{stem}.json", encoding="utf-8"))
+    d01 = load("ex01_fem_lame_kirsch")
+    d02 = load("ex02_fem_curved_shells")
+    d08 = load("ex08_fem_riks_arc_length")
+    d12 = load("ex12_fvm_openfoam_cavity_poiseuille")
+    d15 = load("ex15_l2_optim_simp_mma")
+    d19 = load("ex19_fem_3d_solid_transient_modal")
+    d20 = load("ex20_fvm_3d_cavity_pipe")
+    d21 = load("ex21_fdm_3d_heat_poisson")
+    d22 = load("ex22_mpm_3d_spheres_collapse")
+
+    scenes: list[dict[str, Any]] = []
+
+    # ---- 1. 3D FEM Transient Dynamics (SOL 109 vs SOL 112, 41 frames) ----
+    cm19 = d19["plot_data"]["cantilever_mesh"]
+    td19 = d19["plot_data"]["transient_dynamics"]
+    verts19 = [[r4(c) for c in v] for v in cm19["nodes"]]
+    tris19 = cm19["surface_tris"]
+    edges19 = cm19["surface_edges"]
+    disp_frames19 = [[[r4(c) for c in u] for u in fr] for fr in td19["frames_displacements"]]
+    umag_frames19 = [[r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) * 1e3) for u in fr] for fr in td19["frames_displacements"]]
+    uz_frames19 = [[r4(u[2] * 1e3) for u in fr] for fr in td19["frames_displacements"]]
+    mn_m, mx_m = scalar_minmax(umag_frames19)
+    mn_z, mx_z = scalar_minmax(uz_frames19)
+    write_vtu_tris(VIZ_SCENES / "fem_3d_transient_beam.vtu", verts19, tris19,
+                   point_scalars={"u_mag_mm_peak": umag_frames19[len(umag_frames19)//4]},
+                   point_vectors={"disp_peak": disp_frames19[len(disp_frames19)//4]})
+    scenes.append({
+        "id": "fem_3d_transient_beam",
+        "title": "Ex19A · 3D Hex8 悬臂梁瞬态振动 (SOL 109 vs SOL 112 · 41帧)",
+        "category": "FEM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": "3D 12×2×2 Hex8 悬臂实体梁 (117节点, 351 DOF)，端部施加阶跃竖向荷载，单次分解求解 41 帧 Newmark 瞬态。",
+            "computed": "端部最大动态挠度 -1.878 mm，实测基频周期 T1=0.07579s，与 SOL 103 偏差仅 0.12%。",
+            "reference": "SOL 109 直接瞬态 vs SOL 112 模态瞬态 (24阶) 全时程相对偏差 0.0024%，Euler-Bernoulli 周期误差 1.06%。",
+            "badge": "3D 瞬态 · 误差 0.0024%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal",
+            "vtu_file": "fem_3d_transient_beam.vtu",
+        },
+        "mesh": {
+            "vertices": verts19, "triangles": tris19, "edges": edges19,
+            "scalar_fields": [
+                {"name": "位移模 |u|", "unit": "mm", "min": mn_m, "max": mx_m, "frames": umag_frames19},
+                {"name": "竖向位移 uz", "unit": "mm", "min": mn_z, "max": mx_z, "frames": uz_frames19},
+            ],
+            "disp_frames": disp_frames19,
+            "is_modal": False,
+            "frame_times": [r4(t * 1e3) for t in td19["times"]],
+            "time_unit": "ms",
+        },
+        "curves": [{
+            "title": "端部竖向位移时程: SOL 109 vs SOL 112",
+            "x_label": "时间 t (ms)", "y_label": "端部 uz (mm)", "y_log": False,
+            "series": [
+                {"name": "SOL 109 直接瞬态", "x": [r4(t*1e3) for t in td19["times"]], "y": [r4(v*1e3) for v in td19["tip_uz_109"]], "style": "line", "color": "#1d4ed8"},
+                {"name": "SOL 112 模态瞬态", "x": [r4(t*1e3) for t in td19["times"]], "y": [r4(v*1e3) for v in td19["tip_uz_112"]], "style": "dots", "color": "#dc2626"},
+                {"name": "EB 单模态解析参考", "x": [r4(t*1e3) for t in td19["times"]], "y": [r4(v*1e3) for v in td19["tip_uz_eb_1mode"]], "style": "dashed", "color": "#059669"},
+            ],
+            "frame_cursor_x": [r4(t*1e3) for t in td19["times"]],
+        }],
+    })
+
+    # ---- 2. 3D FEM Modal Oscillation (SOL 103) ----
+    modes19 = d19["plot_data"]["normal_modes"]["modes"]
+    m0 = modes19[0]
+    m0_disp = [[r4(c * 0.12) for c in u] for u in m0["displacements"]]
+    m0_mag = [r4(math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2])) for u in m0["displacements"]]
+    mn_mo, mx_mo = scalar_minmax([m0_mag])
+    write_vtu_tris(VIZ_SCENES / "fem_3d_modal_cantilever.vtu", verts19, tris19,
+                   point_scalars={"mode1_amp": m0_mag}, point_vectors={"mode1_vec": m0_disp})
+    scenes.append({
+        "id": "fem_3d_modal_cantilever",
+        "title": "Ex19B · 3D Hex8 悬臂梁固有模态振型动画 (SOL 103)",
+        "category": "FEM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": "3D 12×2×2 Hex8 悬臂实体梁，Shift-Invert 块 Lanczos / 子空间迭代求解前 4 阶 3D 固有振型。",
+            "computed": f"前 4 阶频率 f1..f4 = {[round(m['frequency_hz'], 2) for m in modes19]} Hz，支持连续正弦振型播放与变形缩放。",
+            "reference": f"1阶弯曲频率 {m0['frequency_hz']:.2f} Hz vs Euler-Bernoulli 解析 {d19['plot_data']['normal_modes']['eb_reference_hz']['f1_z_bending']:.2f} Hz，后向残差 <1e-13。",
+            "badge": f"3D 模态 · f1={m0['frequency_hz']:.2f}Hz",
+            "example_cmd": "cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal",
+            "vtu_file": "fem_3d_modal_cantilever.vtu",
+        },
+        "mesh": {
+            "vertices": verts19, "triangles": tris19, "edges": edges19,
+            "scalar_fields": [{"name": "1阶归一化模态幅值", "unit": "-", "min": mn_mo, "max": mx_mo, "frames": [m0_mag]}],
+            "disp_frames": [m0_disp],
+            "is_modal": True,
+            "frame_times": [0.0],
+            "time_unit": "rad",
+        },
+        "curves": [{
+            "title": "前 4 阶固有频率 (Hz)",
+            "x_label": "模态阶次", "y_label": "频率 (Hz)", "y_log": False,
+            "series": [
+                {"name": "SOL 103 计算频率", "x": [1.0, 2.0, 3.0, 4.0], "y": [r4(m["frequency_hz"]) for m in modes19], "style": "line", "color": "#1d4ed8"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 3. 3D FEM Transient Thermal Cube (SOL 159, 25 frames) ----
+    th19 = d19["plot_data"]["thermal_3d"]
+    th_verts = [[r4(c) for c in v] for v in th19["nodes"]]
+    th_tris = th19["surface_tris"]
+    th_edges = th19["surface_edges"]
+    th_frames = [[r4(v) for v in fr] for fr in th19["frames_temperatures"]]
+    mn_t, mx_t = scalar_minmax(th_frames)
+    write_vtu_tris(VIZ_SCENES / "fem_3d_thermal_cooling.vtu", th_verts, th_tris,
+                   point_scalars={"T_init_C": th_frames[0], "T_final_C": th_frames[-1]})
+    scenes.append({
+        "id": "fem_3d_thermal_cooling",
+        "title": "Ex19C · 3D Hex8 实体块瞬态热冷却 (SOL 159 Crank-Nicolson · 25帧)",
+        "category": "FEM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": "3D 6×6×6 Hex8 单位立方体 (343 节点)，初温 T0=100·sin(πx)sin(πy)sin(πz)，6面零温边界，Crank-Nicolson 瞬态冷却。",
+            "computed": f"中心温度由 100°C 指数冷却至 {th19['center_computed'][-1]:.2f}°C，可用 XYZ 剖切滑块切开观察内部温度梯度。",
+            "reference": f"对比 3D 分离变量精确解析解，全时程相对 L2 误差仅 {th19['frame_l2_rel_pct'][-1]:.3f}% (<1%)。",
+            "badge": f"3D 瞬态热 · 误差 {th19['frame_l2_rel_pct'][-1]:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal",
+            "vtu_file": "fem_3d_thermal_cooling.vtu",
+        },
+        "mesh": {
+            "vertices": th_verts, "triangles": th_tris, "edges": th_edges,
+            "scalar_fields": [{"name": "温度 T", "unit": "°C", "min": mn_t, "max": mx_t, "frames": th_frames}],
+            "disp_frames": [],
+            "is_modal": False,
+            "frame_times": [r4(t) for t in th19["times"]],
+            "time_unit": "s",
+        },
+        "curves": [{
+            "title": "立方体中心点冷却温度 vs 3D 解析解",
+            "x_label": "时间 t (s)", "y_label": "中心温度 T (°C)", "y_log": False,
+            "series": [
+                {"name": "3D 分离变量解析解", "x": [r4(t) for t in th19["times"]], "y": [r4(v) for v in th19["center_exact"]], "style": "line", "color": "#334155"},
+                {"name": "SOL 159 CN 计算", "x": [r4(t) for t in th19["times"]], "y": [r4(v) for v in th19["center_computed"]], "style": "dots", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [r4(t) for t in th19["times"]],
+        }],
+    })
+
+    # ---- 4. 3D FEM Curved Shell Scordelis-Lo Barrel Vault (CQUAD8) ----
+    sc02 = d02["plot_data"]["scordelis_lo"]
+    sc_verts = [[r4(c) for c in v] for v in sc02["nodes_undeformed"]]
+    sc_tris = []
+    sc_edges = set()
+    for q in sc02["quads"]:
+        if len(q) >= 8:
+            c0, c1, c2, c3, m01, m12, m23, m30 = q[:8]
+            for tri in [(c0, m01, m30), (m01, c1, m12), (m12, c2, m23), (m23, c3, m30), (m01, m12, m23), (m01, m23, m30)]:
+                sc_tris.append(list(tri))
+            for u, v in [(c0, m01), (m01, c1), (c1, m12), (m12, c2), (c2, m23), (m23, c3), (c3, m30), (m30, c0)]:
+                sc_edges.add((min(u, v), max(u, v)))
+        else:
+            c0, c1, c2, c3 = q[:4]
+            sc_tris.extend([[c0, c1, c2], [c0, c2, c3]])
+            for u, v in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]:
+                sc_edges.add((min(u, v), max(u, v)))
+    sc_disp = [[r4(c) for c in u] for u in sc02["displacements"]]
+    sc_w = [r4(abs(w)) for w in sc02["w_nodal"]]
+    mn_w, mx_w = scalar_minmax([sc_w])
+    write_vtu_tris(VIZ_SCENES / "fem_3d_scordelis_shell.vtu", sc_verts, sc_tris,
+                   point_scalars={"deflection_w": sc_w}, point_vectors={"disp": sc_disp})
+    scenes.append({
+        "id": "fem_3d_scordelis_shell",
+        "title": "Ex02 · 3D 二阶曲壳 Scordelis-Lo 筒壳屋顶 (CQUAD8 / S8R)",
+        "category": "FEM",
+        "dimension": 3,
+        "is_transient": False,
+        "summary": {
+            "model": "MacNeal-Harder / NAFEMS 经典 1/4 筒壳屋顶 (R=25, L/2=25, φ=40°, 8×8 CQUAD8, 1,350 DOF)，自重载荷，支持拖动变形放大滑块。",
+            "computed": f"自由边中点竖向挠度 w={sc02['w_free_edge_mid_computed']:.6f}，退化连续体曲壳无剪切闭锁。",
+            "reference": f"经典参考基准 w_ref=0.3024，相对误差仅 {d02['metrics']['vault_rel_err']*100:.3f}%。",
+            "badge": f"3D 曲壳 · 误差 {d02['metrics']['vault_rel_err']*100:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex02_fem_curved_shells",
+            "vtu_file": "fem_3d_scordelis_shell.vtu",
+        },
+        "mesh": {
+            "vertices": sc_verts, "triangles": sc_tris, "edges": [list(e) for e in sorted(sc_edges)],
+            "scalar_fields": [{"name": "竖向挠度 |w|", "unit": "in", "min": mn_w, "max": mx_w, "frames": [sc_w]}],
+            "disp_frames": [sc_disp],
+            "is_modal": False,
+            "frame_times": [0.0],
+            "time_unit": "step",
+        },
+        "curves": [{
+            "title": "自由边挠度分布 |w(y)| vs 基准 0.3024",
+            "x_label": "筒壳轴向位置 y", "y_label": "自由边挠度 |w|", "y_log": False,
+            "series": [
+                {"name": "CQUAD8 计算 |w(y)|", "x": [r4(y) for y in sc02["free_edge_y"]], "y": [r4(abs(w)) for w in sc02["free_edge_w_computed"]], "style": "line", "color": "#1d4ed8"},
+                {"name": "MacNeal-Harder 基准 0.3024", "x": [0.0, 25.0], "y": [0.3024, 0.3024], "style": "dashed", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 5. 2D FEM Kirsch Plate with Circular Hole (Kt=3.0) ----
+    k01 = d01["plot_data"]["kirsch"]
+    k_verts = [[r4(n[0]), r4(n[1]), 0.0] for n in k01["nodes"]]
+    k_tris, k_edges = [], set()
+    # Average element sigma_xx to nodal scalar for smooth WebGL vertex colors
+    nod_sum = np.zeros(len(k_verts))
+    nod_cnt = np.zeros(len(k_verts))
+    for qi, q in enumerate(k01["quads"]):
+        sval = k01["elem_sigma_xx"][qi] / k01["sigma0"]
+        for nid in q:
+            nod_sum[nid] += sval
+            nod_cnt[nid] += 1.0
+        if len(q) >= 8:
+            c0, c1, c2, c3, m01, m12, m23, m30 = q[:8]
+            for tri in [(c0, m01, m30), (m01, c1, m12), (m12, c2, m23), (m23, c3, m30), (m01, m12, m23), (m01, m23, m30)]:
+                k_tris.append(list(tri))
+            for u, v in [(c0, m01), (m01, c1), (c1, m12), (m12, c2), (c2, m23), (m23, c3), (c3, m30), (m30, c0)]:
+                k_edges.add((min(u, v), max(u, v)))
+        else:
+            c0, c1, c2, c3 = q[:4]
+            k_tris.extend([[c0, c1, c2], [c0, c2, c3]])
+            for u, v in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]:
+                k_edges.add((min(u, v), max(u, v)))
+    k_sc = [r4(nod_sum[i] / max(nod_cnt[i], 1.0)) for i in range(len(k_verts))]
+    mn_k, mx_k = scalar_minmax([k_sc])
+    write_vtu_tris(VIZ_SCENES / "fem_2d_kirsch_hole.vtu", k_verts, k_tris, point_scalars={"sigma_xx_over_sigma0": k_sc})
+    scenes.append({
+        "id": "fem_2d_kirsch_hole",
+        "title": "Ex01 · 2D Kirsch 圆孔板应力集中 (Quad8 · Kt=3.0049)",
+        "category": "FEM",
+        "dimension": 2,
+        "is_transient": False,
+        "summary": {
+            "model": "1/4 无限大圆孔板 (a=1, r_out=12, 400 Quad8, 2,562 DOFs)，远场单轴拉伸 σ0=100。",
+            "computed": f"孔顶最大应力集中系数 Kt={k01['kt_top_computed']:.5f}，孔侧压应力集中 {k01['kt_side_computed']:.5f}。",
+            "reference": f"Kirsch 精确解析解 Kt=3.0 / -1.0，相对误差仅 {d01['metrics']['kirsch_kt_top_rel_err']*100:.3f}%。",
+            "badge": f"2D FEM · Kt误差 {d01['metrics']['kirsch_kt_top_rel_err']*100:.3f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex01_fem_lame_kirsch",
+            "vtu_file": "fem_2d_kirsch_hole.vtu",
+        },
+        "mesh": {
+            "vertices": k_verts, "triangles": k_tris, "edges": [list(e) for e in sorted(k_edges)],
+            "scalar_fields": [{"name": "无量纲应力 σ_xx/σ_0", "unit": "-", "min": mn_k, "max": mx_k, "frames": [k_sc]}],
+            "disp_frames": [],
+            "is_modal": False,
+            "frame_times": [0.0],
+            "time_unit": "step",
+        },
+        "curves": [{
+            "title": "孔边环向应力 σ_θ/σ_0 vs Kirsch 解析解",
+            "x_label": "角度 θ (deg)", "y_label": "σ_θ / σ_0", "y_log": False,
+            "series": [
+                {"name": "Kirsch 解析 1-2cos(2θ)", "x": [r4(x) for x in k01["theta_deg"]], "y": [r4(y) for y in k01["sigma_theta_over_sigma0_exact"]], "style": "line", "color": "#334155"},
+                {"name": "Quad8 计算", "x": [r4(x) for x in k01["theta_deg"]], "y": [r4(y) for y in k01["sigma_theta_over_sigma0_computed"]], "style": "dots", "color": "#1d4ed8"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 6. 2D FEM Crisfield Riks Arc-Length Snap-Through (30 frames) ----
+    r08 = d08["plot_data"]
+    sup = r08["geometry"]["supports"]
+    # Build two thick ribbon bars (4 verts per bar -> 2 tris per bar) so 3D/2D WebGL renders crisp deformed truss!
+    def truss_ribbon(apex_y: float, thick: float = 0.14) -> tuple[list[list[float]], list[list[int]], list[list[int]]]:
+        pts = [[sup[0][0], sup[0][1], 0.0], [0.0, apex_y, 0.0], [sup[1][0], sup[1][1], 0.0]]
+        verts, tris, edges = [], [], []
+        for a, b in [(pts[0], pts[1]), (pts[1], pts[2])]:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(dx, dy)
+            nx, ny = -dy / L * thick, dx / L * thick
+            base = len(verts)
+            verts.extend([
+                [r4(a[0] + nx), r4(a[1] + ny), 0.0],
+                [r4(a[0] - nx), r4(a[1] - ny), 0.0],
+                [r4(b[0] - nx), r4(b[1] - ny), 0.0],
+                [r4(b[0] + nx), r4(b[1] + ny), 0.0],
+            ])
+            tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
+            edges.extend([[base, base + 1], [base + 1, base + 2], [base + 2, base + 3], [base + 3, base]])
+        return verts, tris, edges
+
+    v0_tr, tr_tris, tr_edges = truss_ribbon(r08["geometry"]["H"])
+    tr_disp_frames, tr_p_frames = [], []
+    for delt, pval in zip(r08["delta"], r08["P_computed"]):
+        vy, _, _ = truss_ribbon(r08["geometry"]["H"] - delt)
+        tr_disp_frames.append([[r4(vy[i][0] - v0_tr[i][0]), r4(vy[i][1] - v0_tr[i][1]), 0.0] for i in range(len(v0_tr))])
+        tr_p_frames.append([r4(pval)] * len(v0_tr))
+    mn_p, mx_p = scalar_minmax(tr_p_frames)
+    scenes.append({
+        "id": "fem_2d_riks_snapthrough",
+        "title": "Ex08 · Crisfield Riks 弧长法：Von Mises 浅桁架跳跃翻转 (30步联动)",
+        "category": "FEM",
+        "dimension": 2,
+        "is_transient": True,
+        "summary": {
+            "model": "Von Mises 浅双杆桁架 (L=20, H=1.0, Total Lagrangian)，拖动时间步滑块同步观察桁架跳跃翻转与右侧 P(δ) 极值点轨迹。",
+            "computed": "29 步弧长延续自动越过上极值点、不稳定软化段与下极值点进入第二稳定平衡支。",
+            "reference": f"全路径对标精确解析曲线 P(δ) 最大相对误差仅 {d08['metrics']['max_p_rel_err']:.2e}。",
+            "badge": f"Riks 弧长 · 误差 {d08['metrics']['max_p_rel_err']:.1e}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex08_fem_riks_arc_length",
+            "vtu_file": None,
+        },
+        "mesh": {
+            "vertices": v0_tr, "triangles": tr_tris, "edges": tr_edges,
+            "scalar_fields": [{"name": "外载荷 P", "unit": "N", "min": mn_p, "max": mx_p, "frames": tr_p_frames}],
+            "disp_frames": tr_disp_frames,
+            "is_modal": False,
+            "frame_times": [r4(x) for x in r08["delta"]],
+            "time_unit": "δ",
+        },
+        "curves": [{
+            "title": "载荷-位移屈曲后路径 P(δ) (红线随步数同步移动)",
+            "x_label": "顶点位移 δ", "y_label": "外载荷 P (N)", "y_log": False,
+            "series": [
+                {"name": "精确解析曲线 P(δ)", "x": [r4(x) for x in r08["delta_exact_curve"]], "y": [r4(y) for y in r08["P_exact_curve"]], "style": "line", "color": "#334155"},
+                {"name": "Riks 弧长平衡点", "x": [r4(x) for x in r08["delta"]], "y": [r4(y) for y in r08["P_computed"]], "style": "dots", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [r4(x) for x in r08["delta"]],
+        }],
+    })
+
+    # ---- 7. 3D FVM Cubic Lid-Driven Cavity (12x12x12 SIMPLE + Rhie-Chow + 3D Velocity Vectors) ----
+    c20 = d20["plot_data"]["cavity_3d"]
+    nx, ny, nz = c20["nx"], c20["ny"], c20["nz"]
+    xa, ya, za = c20["x_axis"], c20["y_axis"], c20["z_axis"]
+    # Build 3 orthogonal internal slice planes (z=mid, x=mid, y=mid) as crisp 3D surface mesh + 3D velocity arrows!
+    verts_c3d, tris_c3d, edges_c3d, speed_c3d, pres_c3d = [], [], [], [], []
+    # Map (ix, iy, iz) -> cell index in cell_centers
+    def cell_idx_3d(ix: int, iy: int, iz: int) -> int:
+        return (iz * ny + iy) * nx + ix
+
+    # Check ordering from actual cell_centers
+    cc = np.array(c20["cell_centers"])
+    # Build lookup by nearest axis indices
+    idx_map = {}
+    for ci, (cx, cy, cz) in enumerate(cc):
+        ix = int(np.argmin(np.abs(np.array(xa) - cx)))
+        iy = int(np.argmin(np.abs(np.array(ya) - cy)))
+        iz = int(np.argmin(np.abs(np.array(za) - cz)))
+        idx_map[(ix, iy, iz)] = ci
+
+    def add_slice_plane(pts_2d: list[list[float]], s_vals: list[float], p_vals: list[float], nu: int, nv: int) -> None:
+        base = len(verts_c3d)
+        verts_c3d.extend(pts_2d)
+        speed_c3d.extend(s_vals)
+        pres_c3d.extend(p_vals)
+        for j in range(nv - 1):
+            for i in range(nu - 1):
+                a = base + j * nu + i
+                b = a + 1
+                c = a + nu + 1
+                d = a + nu
+                tris_c3d.extend([[a, b, c], [a, c, d]])
+                if i == 0 or j == 0 or i == nu - 2 or j == nv - 2:
+                    edges_c3d.extend([[a, b], [b, c], [c, d], [d, a]])
+
+    # Z-mid slice (XY plane at z=0.5)
+    iz_m = nz // 2
+    pts_xy, sp_xy, pr_xy = [], [], []
+    for iy in range(ny):
+        for ix in range(nx):
+            ci = idx_map[(ix, iy, iz_m)]
+            pts_xy.append([r4(xa[ix]), r4(ya[iy]), r4(za[iz_m])])
+            sp_xy.append(r4(c20["speed"][ci]))
+            pr_xy.append(r4(c20["pressure"][ci]))
+    add_slice_plane(pts_xy, sp_xy, pr_xy, nx, ny)
+
+    # X-mid slice (YZ plane at x=0.5)
+    ix_m = nx // 2
+    pts_yz, sp_yz, pr_yz = [], [], []
+    for iy in range(ny):
+        for iz in range(nz):
+            ci = idx_map[(ix_m, iy, iz)]
+            pts_yz.append([r4(xa[ix_m]), r4(ya[iy]), r4(za[iz])])
+            sp_yz.append(r4(c20["speed"][ci]))
+            pr_yz.append(r4(c20["pressure"][ci]))
+    add_slice_plane(pts_yz, sp_yz, pr_yz, nz, ny)
+
+    # Subsampled 3D velocity arrows across the cube (stride 2 -> 6x6x6 = 216 arrows)
+    vec_orig, vec_dir, vec_mag = [], [], []
+    for iz in range(1, nz, 2):
+        for iy in range(1, ny, 2):
+            for ix in range(1, nx, 2):
+                ci = idx_map[(ix, iy, iz)]
+                u, v, w = c20["velocity"][ci]
+                mag = math.sqrt(u*u + v*v + w*w)
+                vec_orig.append([r4(xa[ix]), r4(ya[iy]), r4(za[iz])])
+                vec_mag.append(r4(mag))
+                if mag > 1e-10:
+                    vec_dir.append([r4(u/mag), r4(v/mag), r4(w/mag)])
+                else:
+                    vec_dir.append([0.0, 0.0, 0.0])
+
+    mn_s3, mx_s3 = scalar_minmax([speed_c3d])
+    mn_p3, mx_p3 = scalar_minmax([pres_c3d])
+    write_vtu_tris(VIZ_SCENES / "fvm_3d_cubic_cavity.vtu", verts_c3d, tris_c3d,
+                   point_scalars={"speed": speed_c3d, "pressure": pres_c3d})
+    scenes.append({
+        "id": "fvm_3d_cubic_cavity",
+        "title": "Ex20 · 3D 顶盖驱动立方腔流 (12×12×12 SIMPLE+Rhie-Chow · 3D矢量场)",
+        "category": "FVM",
+        "dimension": 3,
+        "is_transient": False,
+        "summary": {
+            "model": "3D 12×12×12 (1,728 单元) 顶盖驱动立方腔 (Re=100)，顶面 u=1，其余5面无滑移壁面，展示正交中面切片与 216 支 3D 速度矢量箭头。",
+            "computed": f"86 步收敛，连续性残差 {c20['continuity_residual']:.2e}，展向 z 对称性误差 {c20['max_z_symmetry_err']:.2e}，3D 侧壁阻尼使回流峰值降至 {c20['u_min_centerline']:.4f}。",
+            "reference": "对比 2D Ghia (1982) 回流峰值 -0.2109，精准呈现 3D 侧壁端面效应；同期 3D Poiseuille 误差 0.535%。",
+            "badge": f"3D FVM · 连续残差 {c20['continuity_residual']:.1e}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex20_fvm_3d_cavity_pipe",
+            "vtu_file": "fvm_3d_cubic_cavity.vtu",
+        },
+        "mesh": {
+            "vertices": verts_c3d, "triangles": tris_c3d, "edges": edges_c3d,
+            "scalar_fields": [
+                {"name": "速度模 |U|", "unit": "m/s", "min": mn_s3, "max": mx_s3, "frames": [speed_c3d]},
+                {"name": "压力 p", "unit": "Pa", "min": mn_p3, "max": mx_p3, "frames": [pres_c3d]},
+            ],
+            "disp_frames": [], "is_modal": False, "frame_times": [0.0], "time_unit": "iter",
+        },
+        "vectors": {"name": "3D 速度场 U", "unit": "m/s", "origins": vec_orig, "dirs": vec_dir, "magnitudes": vec_mag, "scale": 0.22},
+        "curves": [{
+            "title": "中心线 u(0.5, y, 0.5): 3D 立方腔 vs 2D Ghia",
+            "x_label": "水平速度 u", "y_label": "高度 y", "y_log": False,
+            "series": [
+                {"name": "3D 立方腔 (12³) z=0.5", "x": [r4(u) for u in c20["u_centerline"]], "y": [r4(y) for y in c20["y_centerline"]], "style": "line", "color": "#1d4ed8"},
+                {"name": "2D Ghia (1982) 参考", "x": [r4(u) for u in c20["ghia_2d_ref"]["u"]], "y": [r4(y) for y in c20["ghia_2d_ref"]["y"]], "style": "dots", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 8. 2D FVM Ghia Re=100 Cavity (OpenFOAM Benchmark) ----
+    cav12 = d12["plot_data"]["cavity"]
+    v_g2, t_g2, e_g2 = quad_grid_mesh(cav12["x_grid"], cav12["y_grid"], 0.0)
+    ug2, vg2, pg2 = np.array(cav12["u_grid"]), np.array(cav12["v_grid"]), np.array(cav12["p_grid"])
+    sp_g2 = [r4(math.hypot(ug2[iy, ix], vg2[iy, ix])) for iy in range(cav12["ny"]) for ix in range(cav12["nx"])]
+    pr_g2 = [r4(pg2[iy, ix]) for iy in range(cav12["ny"]) for ix in range(cav12["nx"])]
+    vo2, vd2, vm2 = [], [], []
+    for iy in range(1, cav12["ny"], 2):
+        for ix in range(1, cav12["nx"], 2):
+            u, v = float(ug2[iy, ix]), float(vg2[iy, ix])
+            mag = math.hypot(u, v)
+            vo2.append([r4(cav12["x_grid"][ix]), r4(cav12["y_grid"][iy]), 0.01])
+            vm2.append(r4(mag))
+            vd2.append([r4(u/mag), r4(v/mag), 0.0] if mag > 1e-10 else [0.0, 0.0, 0.0])
+    mn_sg2, mx_sg2 = scalar_minmax([sp_g2])
+    mn_pg2, mx_pg2 = scalar_minmax([pr_g2])
+    write_vtu_tris(VIZ_SCENES / "fvm_2d_ghia_cavity.vtu", v_g2, t_g2, point_scalars={"speed": sp_g2, "pressure": pr_g2})
+    scenes.append({
+        "id": "fvm_2d_ghia_cavity",
+        "title": "Ex12 · 2D FVM 对标 OpenFOAM：Ghia Re=100 方腔流 (SIMPLE+Rhie-Chow)",
+        "category": "FVM",
+        "dimension": 2,
+        "is_transient": False,
+        "summary": {
+            "model": "2D 32×32 顶盖驱动方腔 (Re=100)，同位网格 SIMPLE + Rhie-Chow 动量插值，叠加 256 支速度矢量箭头。",
+            "computed": f"连续性残差 {cav12['continuity_residual']:.2e}，零压力棋盘格振荡，主涡与角涡清晰。",
+            "reference": f"Ghia (1982) 17点表：u(0.5,y) L2 误差 {cav12['u_l2_rel_pct']:.3f}%，v(x,0.5) L2 误差 {cav12['v_l2_rel_pct']:.3f}%。",
+            "badge": f"2D FVM · Ghia u {cav12['u_l2_rel_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex12_fvm_openfoam_cavity_poiseuille",
+            "vtu_file": "fvm_2d_ghia_cavity.vtu",
+        },
+        "mesh": {
+            "vertices": v_g2, "triangles": t_g2, "edges": e_g2,
+            "scalar_fields": [
+                {"name": "速度模 |U|", "unit": "m/s", "min": mn_sg2, "max": mx_sg2, "frames": [sp_g2]},
+                {"name": "压力 p", "unit": "Pa", "min": mn_pg2, "max": mx_pg2, "frames": [pr_g2]},
+            ],
+            "disp_frames": [], "is_modal": False, "frame_times": [0.0], "time_unit": "iter",
+        },
+        "vectors": {"name": "速度矢量 U", "unit": "m/s", "origins": vo2, "dirs": vd2, "magnitudes": vm2, "scale": 0.11},
+        "curves": [{
+            "title": "Ghia (1982) 17点垂直中心线速度 u(0.5, y)",
+            "x_label": "速度 u", "y_label": "高度 y", "y_log": False,
+            "series": [
+                {"name": "Rustulation SIMPLE", "x": [r4(u) for u in cav12["u_centerline"]], "y": [r4(y) for y in cav12["y_centerline"]], "style": "line", "color": "#1d4ed8"},
+                {"name": "Ghia (1982) 基准", "x": [r4(u) for u in cav12["u_ghia"]], "y": [r4(y) for y in cav12["y_ghia"]], "style": "dots", "color": "#dc2626"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # ---- 9. 3D FDM Transient Heat Diffusion (StructuredGrid3D, 25 frames, 3 orthogonal slices) ----
+    h21 = d21["plot_data"]["heat_3d"]
+    n_f = h21["nx"]
+    xf, yf, zf = h21["x_axis"], h21["y_axis"], h21["z_axis"]
+    mid = n_f // 2
+    # Build 3 intersecting orthogonal slice planes (z=0.5, y=0.5, x=0.5) so internal 3D heat core is immediately visible!
+    vf3, tf3, ef3 = [], [], []
+    slice_coords = []
+    # Plane 1: XY at z=mid
+    base1 = len(vf3)
+    for iy in range(n_f):
+        for ix in range(n_f):
+            vf3.append([r4(xf[ix]), r4(yf[iy]), r4(zf[mid])])
+            slice_coords.append((ix, iy, mid))
+    for iy in range(n_f - 1):
+        for ix in range(n_f - 1):
+            a = base1 + iy * n_f + ix
+            tf3.extend([[a, a+1, a+n_f+1], [a, a+n_f+1, a+n_f]])
+            if ix == 0 or iy == 0 or ix == n_f - 2 or iy == n_f - 2:
+                ef3.extend([[a, a+1], [a+1, a+n_f+1], [a+n_f+1, a+n_f], [a+n_f, a]])
+    # Plane 2: XZ at y=mid
+    base2 = len(vf3)
+    for iz in range(n_f):
+        for ix in range(n_f):
+            vf3.append([r4(xf[ix]), r4(yf[mid]), r4(zf[iz])])
+            slice_coords.append((ix, mid, iz))
+    for iz in range(n_f - 1):
+        for ix in range(n_f - 1):
+            a = base2 + iz * n_f + ix
+            tf3.extend([[a, a+1, a+n_f+1], [a, a+n_f+1, a+n_f]])
+            if ix == 0 or iz == 0 or ix == n_f - 2 or iz == n_f - 2:
+                ef3.extend([[a, a+1], [a+1, a+n_f+1], [a+n_f+1, a+n_f], [a+n_f, a]])
+    # Plane 3: YZ at x=mid
+    base3 = len(vf3)
+    for iz in range(n_f):
+        for iy in range(n_f):
+            vf3.append([r4(xf[mid]), r4(yf[iy]), r4(zf[iz])])
+            slice_coords.append((mid, iy, iz))
+    for iz in range(n_f - 1):
+        for iy in range(n_f - 1):
+            a = base3 + iz * n_f + iy
+            tf3.extend([[a, a+1, a+n_f+1], [a, a+n_f+1, a+n_f]])
+            if iy == 0 or iz == 0 or iy == n_f - 2 or iz == n_f - 2:
+                ef3.extend([[a, a+1], [a+1, a+n_f+1], [a+n_f+1, a+n_f], [a+n_f, a]])
+
+    # Extract 25 real 3D temperature frames onto these 3 orthogonal slices
+    h21_frames = []
+    for fr3d in h21["frames_3d"]:
+        arr = np.array(fr3d)
+        if arr.ndim == 1:
+            arr = arr.reshape((n_f, n_f, n_f))
+        h21_frames.append([r4(float(arr[ix, iy, iz])) for (ix, iy, iz) in slice_coords])
+    mn_h3, mx_h3 = scalar_minmax(h21_frames)
+    write_vtu_tris(VIZ_SCENES / "fdm_3d_transient_heat.vtu", vf3, tf3,
+                   point_scalars={"u_t0": h21_frames[0], "u_final": h21_frames[-1]})
+    scenes.append({
+        "id": "fdm_3d_transient_heat",
+        "title": "Ex21 · 3D FDM 瞬态热扩散 (StructuredGrid3D · Crank-Nicolson 25帧)",
+        "category": "FDM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": "3D 15×15×15 (3,375 未知数) 瞬态热扩散，单次 L2 faer_llt 因子分解复用全部 24 步，正交三切片展示三维核心散热演化。",
+            "computed": f"中心温度由 1.000 衰减至 {h21['center_computed'][-1]:.5f}，最大后向误差 {h21['max_backward_error']:.2e}。",
+            "reference": f"精确 3D 解析解 exp(-3π²αt)sin(πx)sin(πy)sin(πz)，终态 L2 误差仅 {h21['final_l2_rel_pct']:.3f}%；3D Poisson 收敛阶 2.006。",
+            "badge": f"3D 瞬态 FDM · 误差 {h21['final_l2_rel_pct']:.2f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex21_fdm_3d_heat_poisson",
+            "vtu_file": "fdm_3d_transient_heat.vtu",
+        },
+        "mesh": {
+            "vertices": vf3, "triangles": tf3, "edges": ef3,
+            "scalar_fields": [{"name": "温度场 u(x,y,z,t)", "unit": "-", "min": mn_h3, "max": mx_h3, "frames": h21_frames}],
+            "disp_frames": [], "is_modal": False,
+            "frame_times": [r4(t) for t in h21["times"]],
+            "time_unit": "s",
+        },
+        "curves": [{
+            "title": "3D 中心点衰减曲线 vs 解析解 exp(-3π²αt)",
+            "x_label": "时间 t (s)", "y_label": "中心温度 u", "y_log": False,
+            "series": [
+                {"name": "3D 精确解析解", "x": [r4(t) for t in h21["times"]], "y": [r4(v) for v in h21["center_exact"]], "style": "line", "color": "#334155"},
+                {"name": "Crank-Nicolson 计算", "x": [r4(t) for t in h21["times"]], "y": [r4(v) for v in h21["center_computed"]], "style": "dots", "color": "#1d4ed8"},
+            ],
+            "frame_cursor_x": [r4(t) for t in h21["times"]],
+        }],
+    })
+
+    # ---- 10. 3D MLS-MPM Cylindrical Granular Column Collapse (25 frames, 2,400 particles) ----
+    g22 = d22["plot_data"]["granular_3d"]
+    write_vtp_particles(VIZ_SCENES / "mpm_3d_granular_collapse.vtp",
+                        g22["frames"][-1]["positions"], "plastic_strain_kappa", g22["frames"][-1]["scalars"])
+    scenes.append({
+        "id": "mpm_3d_granular_collapse",
+        "title": "Ex22A · 3D MLS-MPM 圆柱沙柱坍塌 (Drucker-Prager φ=19.8° · 25帧粒子动画)",
+        "category": "MPM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": f"3D Hu-2018 MLS-MPM ({g22['num_particles']} 粒子, 渲染 {g22['rendered_particles']} 粒子)，27节点二次 B 样条，无黏聚干沙 (φ=19.8°) 重力坍塌。",
+            "computed": f"终态径向扩散比 R_avg/R0={g22['r_avg_over_r0']:.3f}，高度比 H∞/H0={g22['h_inf_over_h0']:.3f}，终态动能降至峰值 {g22['ke_final_over_peak_pct']:.4f}%。",
+            "reference": f"3D 轴对称精度 |Rx-Rz|/R_avg={g22['sym_err']:.2e}，质量严格守恒 (误差 0.0)，命中三维颗粒柱坍塌实验包络 [1.35, 2.3]。",
+            "badge": f"3D 瞬态 MPM · R/R0={g22['r_avg_over_r0']:.2f}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex22_mpm_3d_spheres_collapse",
+            "vtu_file": "mpm_3d_granular_collapse.vtp",
+        },
+        "particles": {
+            "radius": 0.0085,
+            "frame_times": g22["frame_times"],
+            "time_unit": "s",
+            "frames": g22["frames"],
+            "scalar_name": "等效塑性应变 κ",
+            "scalar_unit": "-",
+            "scalar_min": 0.0,
+            "scalar_max": 2.5,
+            "bounds": g22["bounds"],
+        },
+        "curves": [{
+            "title": "3D 沙柱归一化扩散半径 R(t)/R0 演化",
+            "x_label": "时间 t (s)", "y_label": "R(t) / R0", "y_log": False,
+            "series": [
+                {"name": "3D MLS-MPM 扩散半径", "x": g22["frame_times"], "y": g22["history_r_norm"], "style": "line", "color": "#1d4ed8"},
+                {"name": "实验下界 1.35", "x": [0.0, g22["frame_times"][-1]], "y": [1.35, 1.35], "style": "dashed", "color": "#059669"},
+                {"name": "实验上界 2.30", "x": [0.0, g22["frame_times"][-1]], "y": [2.30, 2.30], "style": "dashed", "color": "#059669"},
+            ],
+            "frame_cursor_x": g22["frame_times"],
+        }],
+    })
+
+    # ---- 11. 3D MLS-MPM J2 Taylor Anvil Impact (25 frames, 2,400 particles) ----
+    t22 = d22["plot_data"]["taylor_3d"]
+    write_vtp_particles(VIZ_SCENES / "mpm_3d_taylor_anvil.vtp",
+                        t22["frames"][-1]["positions"], "plastic_strain_kappa", t22["frames"][-1]["scalars"])
+    scenes.append({
+        "id": "mpm_3d_taylor_anvil",
+        "title": "Ex22B · 3D MLS-MPM 铜柱高速 Taylor 撞击 (J2 有限变形 · 25帧动画)",
+        "category": "MPM",
+        "dimension": 3,
+        "is_transient": True,
+        "summary": {
+            "model": f"3D 铜圆柱杆 ({t22['num_particles']} 粒子, v0=-227 m/s) 高速撞击刚性底面，Simo 乘性 J2 径向回映保证 det(Fp)=1。",
+            "computed": f"轴向永久缩短 Lf/L0={t22['l_f_over_l0']:.3f}，径向蘑菇头敦粗 Rf/R0={t22['r_f_over_r0']:.3f}，塑性耗散占初能 {t22['diss_over_e0']*100:.1f}%。",
+            "reference": f"3D 径向对称误差 |Rx-Rz|/Rf={t22['sym_err']:.2e}，机械能全程严格单调递减 (零非物理跳升)。",
+            "badge": f"3D Taylor 撞击 · Rf/R0={t22['r_f_over_r0']:.2f}",
+            "example_cmd": "cargo run --release -p benchmarks --example ex22_mpm_3d_spheres_collapse",
+            "vtu_file": "mpm_3d_taylor_anvil.vtp",
+        },
+        "particles": {
+            "radius": 0.65,
+            "frame_times": t22["frame_times_us"],
+            "time_unit": "μs",
+            "frames": t22["frames"],
+            "scalar_name": "等效塑性应变 κ",
+            "scalar_unit": "-",
+            "scalar_min": 0.0,
+            "scalar_max": 1.8,
+            "bounds": t22["bounds"],
+        },
+        "curves": [{
+            "title": "机械能衰减与塑性耗散演化 (归一化 E/E0)",
+            "x_label": "时间 t (μs)", "y_label": "归一化能量 E/E0", "y_log": False,
+            "series": [
+                {"name": "剩余机械能 E/E0", "x": t22["frame_times_us"], "y": t22["history_e_norm"], "style": "line", "color": "#dc2626"},
+                {"name": "累计塑性耗散 Wp/E0", "x": t22["frame_times_us"], "y": t22["history_diss_norm"], "style": "line", "color": "#059669"},
+            ],
+            "frame_cursor_x": t22["frame_times_us"],
+        }],
+    })
+
+    # ---- 12. 2D L2 SIMP Topology Optimization (Svanberg MMA, MBB Beam) ----
+    mbb15 = d15["plot_data"]["mbb_simp"]
+    rho = np.array(mbb15["rho_grid"])
+    full_rho = np.hstack([rho[:, ::-1], rho])  # (10, 60)
+    ny_s, nx_s = full_rho.shape
+    # Build per-cell quad vertices so element density renders sharp crisp 0/1 bricks!
+    v_s, t_s, e_s, sc_s = [], [], [], []
+    for iy in range(ny_s):
+        for ix in range(nx_s):
+            base = len(v_s)
+            v_s.extend([[float(ix), float(iy), 0.0], [float(ix+1), float(iy), 0.0],
+                        [float(ix+1), float(iy+1), 0.0], [float(ix), float(iy+1), 0.0]])
+            t_s.extend([[base, base+1, base+2], [base, base+2, base+3]])
+            e_s.extend([[base, base+1], [base+1, base+2], [base+2, base+3], [base+3, base]])
+            val = r4(float(full_rho[iy, ix]))
+            sc_s.extend([val, val, val, val])
+    write_vtu_tris(VIZ_SCENES / "l2_2d_mbb_simp_topology.vtu", v_s, t_s, point_scalars={"density_rho": sc_s})
+    scenes.append({
+        "id": "l2_2d_mbb_simp_topology",
+        "title": "Ex15 · L2 Svanberg MMA 拓扑优化：2D MBB 梁 SIMP 仿生桁架",
+        "category": "L2-Optim",
+        "dimension": 2,
+        "is_transient": False,
+        "summary": {
+            "model": "2D MBB 梁 (30×10 对称展开 60×10 Quad4)，体积分数约束 V≤0.50，惩罚 p=3，串联 L4 FEM + L2 faer_llt 符号复用 + L2 MMA。",
+            "computed": f"57 步自动长出清晰 0/1 传力桁架，结构柔度 {mbb15['initial_compliance']:.1f} → {mbb15['final_compliance']:.1f} (-{mbb15['reduction_pct']:.1f}%)。",
+            "reference": f"终态体积分数 {mbb15['final_volfrac']:.6f} 精确满足 0.50 约束；同期 Svanberg (1987) 5杆梁误差 6.27e-11。",
+            "badge": f"SIMP 柔度 -{mbb15['reduction_pct']:.1f}%",
+            "example_cmd": "cargo run --release -p benchmarks --example ex15_l2_optim_simp_mma",
+            "vtu_file": "l2_2d_mbb_simp_topology.vtu",
+        },
+        "mesh": {
+            "vertices": v_s, "triangles": t_s, "edges": e_s,
+            "scalar_fields": [{"name": "单元密度 ρ_e", "unit": "-", "min": 0.0, "max": 1.0, "frames": [sc_s]}],
+            "disp_frames": [], "is_modal": False, "frame_times": [0.0], "time_unit": "iter",
+        },
+        "curves": [{
+            "title": "SIMP 柔度收敛曲线 (57 步 MMA)",
+            "x_label": "MMA 迭代步", "y_label": "柔度 c = F^T u", "y_log": False,
+            "series": [
+                {"name": "结构柔度 c", "x": [float(i) for i in mbb15["iter_indices"]], "y": [r4(c) for c in mbb15["compliance_history"]], "style": "line", "color": "#1d4ed8"},
+            ],
+            "frame_cursor_x": [],
+        }],
+    })
+
+    # Write all scenes & manifest.json
+    manifest_entries = []
+    for sc in scenes:
+        fn = f"{sc['id']}.json"
+        (VIZ_SCENES / fn).write_text(json.dumps(sc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        fc = 1
+        if "mesh" in sc and sc["mesh"]:
+            fc = max(fc, len(sc["mesh"].get("disp_frames", [])), len(sc["mesh"].get("frame_times", [])))
+            for sf in sc["mesh"].get("scalar_fields", []):
+                fc = max(fc, len(sf.get("frames", [])))
+        if "particles" in sc and sc["particles"]:
+            fc = max(fc, len(sc["particles"].get("frames", [])))
+        manifest_entries.append({
+            "id": sc["id"],
+            "title": sc["title"],
+            "category": sc["category"],
+            "dimension": sc["dimension"],
+            "is_transient": sc["is_transient"] or fc > 1,
+            "is_modal": bool(sc.get("mesh", {}).get("is_modal", False)) if sc.get("mesh") else False,
+            "badge": sc["summary"]["badge"],
+            "file": fn,
+            "vtu_file": sc["summary"].get("vtu_file"),
+            "has_mesh": "mesh" in sc and sc["mesh"] is not None,
+            "has_particles": "particles" in sc and sc["particles"] is not None,
+            "has_vectors": "vectors" in sc and sc["vectors"] is not None,
+            "frame_count": fc,
+        })
+
+    manifest = {
+        "version": "1.0",
+        "title": "仿真锈 (Rustulation) 2D/3D 与瞬态实时 WebGL 交互式画廊 (12 实测场景)",
+        "scenes": manifest_entries,
+    }
+    (VIZ_SCENES / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return scenes
+
+
+def setup_fonts() -> None:
+    for p in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]:
+        if os.path.exists(p):
+            font_manager.fontManager.addfont(p)
+            prop = font_manager.FontProperties(fname=p)
+            plt.rcParams.update({
+                "font.family": "sans-serif",
+                "font.sans-serif": [prop.get_name(), "DejaVu Sans", "sans-serif"],
+                "axes.unicode_minus": False,
+                "figure.facecolor": "#ffffff",
+                "axes.facecolor": "#fafcff",
+                "axes.edgecolor": "#cbd5e1",
+                "grid.color": "#e2e8f0",
+                "grid.linestyle": "--",
+                "axes.grid": True,
+            })
+            break
+
+
+def plot_3d_static_charts() -> None:
+    """Also render 4 static 3-panel PNGs for ex19..ex22 and write docs/benchmarks/3d-transient-showcase.md."""
+    setup_fonts()
+    load = lambda stem: json.load(open(DATA_DIR / f"{stem}.json", encoding="utf-8"))
+    d19 = load("ex19_fem_3d_solid_transient_modal")["plot_data"]
+    d20 = load("ex20_fvm_3d_cavity_pipe")["plot_data"]
+    d21 = load("ex21_fdm_3d_heat_poisson")["plot_data"]
+    d22 = load("ex22_mpm_3d_spheres_collapse")["plot_data"]
+
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    # Ex19 static 3-panel
+    fig = plt.figure(figsize=(15.6, 4.75), dpi=160)
+    fig.subplots_adjust(left=0.04, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(0.04, 0.935, "Ex19 · 3D FEM 瞬态动力学 (SOL 109/112) & 3D 固有模态 & 3D 瞬态热冷却 (SOL 159)", fontsize=12.4, fontweight="bold")
+    fig.text(0.04, 0.885, "3D Hex8 悬臂梁 SOL 109 vs 112 偏差 0.0024% · 4阶 3D 模态 · 3D 立方体瞬态热冷却 L2 误差 0.653%", fontsize=9.2, color="#475569")
+    cm = d19["cantilever_mesh"]
+    td = d19["transient_dynamics"]
+    ax0 = fig.add_subplot(1, 3, 1, projection="3d")
+    nodes = np.array(cm["nodes"])
+    u_pk = np.array(td["frames_displacements"][len(td["frames_displacements"]) // 4])
+    def_nodes = nodes + u_pk * 150.0
+    polys = [def_nodes[q] for q in cm["surface_quads"]]
+    uz = np.array([np.mean(u_pk[q, 2]) * 1e3 for q in cm["surface_quads"]])
+    norm = plt.Normalize(uz.min(), uz.max())
+    ax0.add_collection3d(Poly3DCollection(polys, facecolors=plt.cm.coolwarm(norm(uz)), edgecolors="#334155", linewidths=0.35))
+    ax0.set_xlim(0, 1.05); ax0.set_ylim(-0.05, 0.20); ax0.set_zlim(-0.35, 0.15)
+    ax0.view_init(elev=22, azim=-55)
+    ax0.set_title("① 3D Hex8 悬臂梁瞬态变形峰值 (150×)", fontsize=10, fontweight="bold")
+    ax1 = fig.add_subplot(1, 3, 2)
+    t_ms = np.array(td["times"]) * 1e3
+    ax1.plot(t_ms, np.array(td["tip_uz_109"]) * 1e3, "-", color="#1d4ed8", lw=2.0, label="SOL 109 直接瞬态")
+    ax1.plot(t_ms[::2], np.array(td["tip_uz_112"])[::2] * 1e3, "o", color="#dc2626", ms=3.8, label="SOL 112 模态瞬态")
+    ax1.plot(t_ms, np.array(td["tip_uz_eb_1mode"]) * 1e3, "--", color="#059669", lw=1.4, label="EB 单模态解析")
+    ax1.set_title("② 3D 瞬态时程: SOL 109 vs SOL 112 (0.0024%)", fontsize=10, fontweight="bold")
+    ax1.set_xlabel("时间 t (ms)"); ax1.set_ylabel("端部 uz (mm)"); ax1.legend(fontsize=7.6)
+    ax2 = fig.add_subplot(1, 3, 3)
+    th = d19["thermal_3d"]
+    ax2.plot(th["times"], th["center_exact"], "-", color="#334155", lw=2.2, label="3D 解析解")
+    ax2.plot(th["times"][::2], th["center_computed"][::2], "o", color="#dc2626", ms=4.5, label=f"SOL 159 CN ({th['frame_l2_rel_pct'][-1]:.2f}%)")
+    ax2.set_title("③ 3D 实体立方体瞬态热冷却 (SOL 159)", fontsize=10, fontweight="bold")
+    ax2.set_xlabel("时间 t (s)"); ax2.set_ylabel("中心温度 T (°C)"); ax2.legend(fontsize=7.8)
+    fig.savefig(FIG_DIR / "19_fem_3d_transient_modal.png", dpi=160); plt.close(fig)
+
+    # Ex20 static 3-panel
+    c3 = d20["cavity_3d"]
+    fig, (ax0, ax1, ax2) = plt.subplots(1, 3, figsize=(15.6, 4.75), dpi=160)
+    fig.subplots_adjust(left=0.055, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(0.055, 0.935, "Ex20 · 3D FVM 顶盖驱动立方腔 (12³ SIMPLE+Rhie-Chow) & 3D Poiseuille & 瞬态 PISO", fontsize=12.4, fontweight="bold")
+    fig.text(0.055, 0.885, f"3D 连续残差 {c3['continuity_residual']:.2e} · z对称误差 {c3['max_z_symmetry_err']:.2e} · 3D Poiseuille 0.535% · 瞬态 PISO 0.222%", fontsize=9.2, color="#475569")
+    sl = c3["slice_z_mid"]
+    u_m, v_m = np.array(sl["u"]), np.array(sl["v"])
+    spd = np.hypot(u_m, v_m)
+    cf = ax0.contourf(c3["x_axis"], c3["y_axis"], spd, levels=20, cmap="viridis")
+    ax0.quiver(c3["x_axis"], c3["y_axis"], u_m, v_m, color="#ffffff", scale=6.0)
+    fig.colorbar(cf, ax=ax0, fraction=0.046, pad=0.03)
+    ax0.set_aspect("equal"); ax0.set_title("① 3D 立方腔 z=0.5 中面速度切片与矢量", fontsize=10, fontweight="bold")
+    ax1.plot(c3["u_centerline"], c3["y_centerline"], "o-", color="#1d4ed8", lw=2.0, ms=4, label="3D 立方腔 z=0.5")
+    ax1.plot(c3["ghia_2d_ref"]["u"], c3["ghia_2d_ref"]["y"], "s", color="#dc2626", ms=4.5, label="2D Ghia (1982)")
+    ax1.set_title("② 3D 侧壁阻尼效应 vs 2D Ghia 基准", fontsize=10, fontweight="bold"); ax1.set_xlabel("u"); ax1.set_ylabel("y"); ax1.legend(fontsize=7.8)
+    ps = d20["piso_startup"]
+    ax2.plot(ps["u_exact_steady"], ps["y_profile"], "-", color="#334155", lw=2.2, label="稳态解析抛物线")
+    for idx_f, col, lbl in [(2, "#d97706", "早期瞬态"), (len(ps["u_profiles"])//3, "#059669", "中期发展"), (-1, "#1d4ed8", "PISO 终态 (0.22%)")]:
+        ax2.plot(ps["u_profiles"][idx_f], ps["y_profile"], "--" if idx_f != -1 else "o-", color=col, ms=3.5, label=lbl)
+    ax2.set_title("③ 瞬态 PISO 槽道启动 30帧演化", fontsize=10, fontweight="bold"); ax2.set_xlabel("u (m/s)"); ax2.set_ylabel("y (m)"); ax2.legend(fontsize=7.5)
+    fig.savefig(FIG_DIR / "20_fvm_3d_cavity_piso.png", dpi=160); plt.close(fig)
+
+    # Ex21 static 3-panel
+    h3 = d21["heat_3d"]
+    p3 = d21["poisson_3d"]
+    fig, (ax0, ax1, ax2) = plt.subplots(1, 3, figsize=(15.6, 4.75), dpi=160)
+    fig.subplots_adjust(left=0.055, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(0.055, 0.935, "Ex21 · 3D FDM 瞬态热扩散 (StructuredGrid3D · Crank-Nicolson) & 3D Poisson", fontsize=12.4, fontweight="bold")
+    fig.text(0.055, 0.885, f"15³ 瞬态 CN 终态 L2 误差 {h3['final_l2_rel_pct']:.3f}% (单次因子复用 24 步) · 3D Poisson PCG+SA-AMG 收敛率 {p3['rate_l2_13_to_17']:.3f}", fontsize=9.2, color="#475569")
+    cf = ax0.contourf(h3["x_axis"], h3["y_axis"], np.array(h3["midplane_z_frames"][-1]), levels=20, cmap="inferno")
+    fig.colorbar(cf, ax=ax0, fraction=0.046, pad=0.03)
+    ax0.set_aspect("equal"); ax0.set_title("① 3D 热扩散 z=0.5 终态切片云图", fontsize=10, fontweight="bold")
+    ax1.plot(h3["times"], h3["center_exact"], "-", color="#334155", lw=2.2, label="3D 解析解 exp(-3π²αt)")
+    ax1.plot(h3["times"][::2], h3["center_computed"][::2], "o", color="#1d4ed8", ms=4.5, label=f"CN 计算 ({h3['final_l2_rel_pct']:.2f}%)")
+    ax1.set_title("② 3D 中心点瞬态衰减对标", fontsize=10, fontweight="bold"); ax1.set_xlabel("时间 t (s)"); ax1.set_ylabel("u(0.5,0.5,0.5)"); ax1.legend(fontsize=7.8)
+    ax2.loglog(p3["h"], p3["l2_errors"], "o-", color="#059669", lw=2.0, ms=6, label=f"3D Poisson L2 (斜率 {p3['rate_l2_13_to_17']:.2f})")
+    ax2.loglog(p3["h"], p3["linf_errors"], "s--", color="#d97706", lw=1.8, ms=5.5, label=f"3D Poisson L∞ (斜率 {p3['rate_linf_13_to_17']:.2f})")
+    ax2.set_title("③ 3D Poisson (PCG+SA-AMG) 网格收敛率", fontsize=10, fontweight="bold"); ax2.set_xlabel("h (log)"); ax2.set_ylabel("误差 (log)"); ax2.legend(fontsize=7.6)
+    fig.savefig(FIG_DIR / "21_fdm_3d_heat_poisson.png", dpi=160); plt.close(fig)
+
+    # Ex22 static 3-panel
+    g3, t3, s3 = d22["granular_3d"], d22["taylor_3d"], d22["spheres_3d"]
+    fig = plt.figure(figsize=(15.6, 4.75), dpi=160)
+    fig.subplots_adjust(left=0.04, right=0.975, top=0.80, bottom=0.14, wspace=0.28)
+    fig.text(0.04, 0.935, "Ex22 · 原生 3D MLS-MPM：3D 圆柱沙柱坍塌 & 3D J2 Taylor 撞击杆 & 3D 弹性双球对撞", fontsize=12.4, fontweight="bold")
+    fig.text(0.04, 0.885, f"3D 沙柱 R/R0={g3['r_avg_over_r0']:.3f} (对称误差 {g3['sym_err']:.2e}) · 3D Taylor Rf/R0={t3['r_f_over_r0']:.3f} · 3D 双球动量误差 {s3['max_mom_err']:.2e}", fontsize=9.2, color="#475569")
+    ax0 = fig.add_subplot(1, 3, 1, projection="3d")
+    gp = np.array(g3["frames"][-1]["positions"])
+    gk = np.array(g3["frames"][-1]["scalars"])
+    ax0.scatter(gp[:, 0], gp[:, 2], gp[:, 1], c=gk, s=3.5, cmap="inferno", vmin=0, vmax=2.5)
+    ax0.view_init(elev=24, azim=40); ax0.set_title("① 3D 圆柱沙柱终态坍塌 (6,292 粒子)", fontsize=10, fontweight="bold")
+    ax1 = fig.add_subplot(1, 3, 2, projection="3d")
+    tp = np.array(t3["frames"][-1]["positions"])
+    tk = np.array(t3["frames"][-1]["scalars"])
+    ax1.scatter(tp[:, 0], tp[:, 2], tp[:, 1], c=tk, s=4.0, cmap="turbo", vmin=0, vmax=1.8)
+    ax1.view_init(elev=20, azim=38); ax1.set_title("② 3D J2 Taylor 撞击蘑菇头 (Rf/R0=2.22)", fontsize=10, fontweight="bold")
+    ax2 = fig.add_subplot(1, 3, 3)
+    ax2.plot(g3["frame_times"], g3["history_r_norm"], "-", color="#1d4ed8", lw=2.2, label=f"3D 沙柱 R/R0 ({g3['r_avg_over_r0']:.2f})")
+    ax2.axhspan(1.35, 2.30, color="#dcfce7", alpha=0.8, label="3D 坍塌实验区间 [1.35, 2.3]")
+    ax2.set_title("③ 对标结果：3D 扩散半径命中包络 + 双球能量", fontsize=10, fontweight="bold"); ax2.set_xlabel("时间 t (s)"); ax2.set_ylabel("R(t)/R0"); ax2.legend(fontsize=7.4)
+    ins = ax2.inset_axes([0.46, 0.14, 0.50, 0.36])
+    ins.plot(s3["history_t"], s3["history_te_norm"], "-", color="#334155", lw=1.4)
+    ins.plot(s3["history_t"], s3["history_ke_norm"], "--", color="#dc2626", lw=1.1)
+    ins.plot(s3["history_t"], s3["history_se_norm"], ":", color="#059669", lw=1.2)
+    ins.set_title("3D 双球能量守恒", fontsize=7.1); ins.tick_params(labelsize=6.0)
+    fig.savefig(FIG_DIR / "22_mpm_3d_collapse_taylor.png", dpi=160); plt.close(fig)
+
+    # Write dedicated Markdown report for the 4 new 3D & Transient showcases
+    md = f"""# 3D 与瞬态多方法黄金基准专题报告 (`ex19`–`ex22`)
+
+> 覆盖全部四大数值方法（FEM / FVM / FDM / MPM）的**真 3D 空间建模 + 多帧瞬态动画**，并全部接入 [交互式 2D/3D WebGL 可视化插件 (`docs/viz/index.html`)](../viz/index.html) 与 ParaView `.vtu`/`.vtp` 下载。
+> 导航：[返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 3D WebGL 画廊](../viz/index.html)
+
+---
+
+## EX19 · 3D Hex8 悬臂梁瞬态动力学 (SOL 109/112)、3D 模态 (SOL 103) & 3D 瞬态热冷却 (SOL 159)
+- **独立 Example**：[`crates/benchmarks/examples/ex19_fem_3d_solid_transient_modal.rs`](../../crates/benchmarks/examples/ex19_fem_3d_solid_transient_modal.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex19_fem_3d_solid_transient_modal`
+- **3D 交互场景**：[3D 瞬态振动](../viz/index.html?case=fem_3d_transient_beam) ｜ [3D 模态振型](../viz/index.html?case=fem_3d_modal_cantilever) ｜ [3D 瞬态热冷却](../viz/index.html?case=fem_3d_thermal_cooling)
+
+![Ex19 3D FEM Transient](figures/19_fem_3d_transient_modal.png)
+
+---
+
+## EX20 · 3D 顶盖驱动立方腔 (SIMPLE+Rhie-Chow)、3D Poiseuille & 瞬态 PISO 启动
+- **独立 Example**：[`crates/benchmarks/examples/ex20_fvm_3d_cavity_pipe.rs`](../../crates/benchmarks/examples/ex20_fvm_3d_cavity_pipe.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex20_fvm_3d_cavity_pipe`
+- **3D 交互场景**：[3D 顶盖驱动立方腔 + 3D 矢量场](../viz/index.html?case=fvm_3d_cubic_cavity)
+
+![Ex20 3D FVM Cavity](figures/20_fvm_3d_cavity_piso.png)
+
+---
+
+## EX21 · 3D FDM 瞬态热扩散 (StructuredGrid3D Crank-Nicolson) & 3D Poisson 收敛
+- **独立 Example**：[`crates/benchmarks/examples/ex21_fdm_3d_heat_poisson.rs`](../../crates/benchmarks/examples/ex21_fdm_3d_heat_poisson.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex21_fdm_3d_heat_poisson`
+- **3D 交互场景**：[3D 正交切片瞬态热扩散](../viz/index.html?case=fdm_3d_transient_heat)
+
+![Ex21 3D FDM Heat](figures/21_fdm_3d_heat_poisson.png)
+
+---
+
+## EX22 · 原生 3D MLS-MPM：3D 圆柱沙柱坍塌、3D J2 Taylor 撞击杆 & 3D 弹性双球对撞
+- **独立 Example**：[`crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs`](../../crates/benchmarks/examples/ex22_mpm_3d_spheres_collapse.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex22_mpm_3d_spheres_collapse`
+- **3D 交互场景**：[3D 沙柱坍塌动画](../viz/index.html?case=mpm_3d_granular_collapse) ｜ [3D Taylor 撞击动画](../viz/index.html?case=mpm_3d_taylor_anvil)
+
+![Ex22 3D MLS-MPM](figures/22_mpm_3d_collapse_taylor.png)
+"""
+    (BENCH_DOC_DIR / "3d-transient-showcase.md").write_text(md, encoding="utf-8")
+
+
+def main() -> int:
+    scenes = build_scenes()
+    plot_3d_static_charts()
+    total_kb = sum(p.stat().st_size for p in VIZ_SCENES.glob("*")) / 1024.0
+    print(f"SUCCESS: Built {len(scenes)} real-solver 2D/3D/Transient WebGL scenes + ParaView VTU/VTP in {VIZ_SCENES} ({total_kb:.1f} KiB total) + 4 static 3D PNGs (19..22).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

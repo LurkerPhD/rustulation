@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>仿真锈 (Rustulation) — 在线交互可视化与架构门户</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      padding: 28px; background: #0b1120; color: #f1f5f9;
+      font-family: "Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+    }
+    .shell { max-width: 980px; width: 100%; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    .sub { margin: 0 0 26px; color: #94a3b8; font-size: 14.5px; line-height: 1.6; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }
+    a.card {
+      display: block; text-decoration: none; color: inherit;
+      background: #111827; border: 1px solid #334155; border-radius: 14px; padding: 20px;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    a.card:hover { transform: translateY(-2px); border-color: #60a5fa; }
+    .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: #1e3a8a; color: #bfdbfe; margin-bottom: 10px; }
+    .badge.green { background: #064e3b; color: #a7f3d0; }
+    .badge.violet { background: #4c1d95; color: #ddd6fe; }
+    h2 { margin: 0 0 8px; font-size: 17px; color: #f8fafc; }
+    p { margin: 0; font-size: 13px; color: #cbd5e1; line-height: 1.55; }
+    footer { margin-top: 24px; font-size: 12.5px; color: #64748b; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    footer a { color: #60a5fa; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <h1>仿真锈 (Rustulation) — 在线可视化门户</h1>
+    <p class="sub">5 层物理隔离 · 17 个 Rust Crate · FEM / FVM / FDM / MPM / L2 最优化 / L3 工业本构 · 全部场景均由真实求解器现场计算导出。</p>
+    <div class="grid">
+      <a class="card" href="viz/index.html">
+        <span class="badge green">WebGL 2D / 3D + 瞬态动画</span>
+        <h2>交互式 2D/3D 可视化器 →</h2>
+        <p>12 项实测场景（3D FEM 瞬态振动/模态/热冷却/曲壳、3D FVM 立方腔矢量场、3D FDM 热切片、3D MLS-MPM 沙柱坍塌/Taylor 撞击、Riks、SIMP），支持旋转/剖切/变形放大与 ParaView .vtu/.vtp 下载。</p>
+      </a>
+      <a class="card" href="benchmarks/index.html">
+        <span class="badge">22 项黄金基准</span>
+        <h2>黄金基准三联图画廊 →</h2>
+        <p>按领域筛选全部模型、计算结果与行业参考解（NAFEMS、Ghia 1982、Sod 黎曼解、Bui 2008、Svanberg MMA、Ogden/Prony/Creep）对比卡片。</p>
+      </a>
+      <a class="card" href="architecture-diagram.html">
+        <span class="badge violet">5 层硬门禁拓扑</span>
+        <h2>5 层微算子架构蓝图 →</h2>
+        <p>查看 L1–L5 物理分层依赖防火墙、L4 四大数值方法水平零互引隔离墙、每层独立 AGENTS.md + gate.py 与实测加速比。</p>
+      </a>
+    </div>
+    <footer>
+      <span>Apache-2.0 · Rust + PyTorch 风格 Python SDK</span>
+      <a href="https://github.com/LurkerPhD/rustulation">GitHub 源码仓库 →</a>
+    </footer>
+  </main>
+</body>
+</html>

@@ -312,7 +312,7 @@
     }
 
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
     } catch (err) {
       showOverlay(
         "WebGL 不可用",
