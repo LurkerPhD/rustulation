@@ -1,7 +1,7 @@
 # FEM 静力、曲壳、偏置梁、惯性释放与绑定基准报告
 
 > 覆盖 `ex01`–`ex05`：对标 Nastran SOL 101 / Abaqus `*TIE`/`*COUPLING` / NAFEMS 经典静力与曲壳考题。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：← 已是第一专题 ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：2. FEM 动力/非线性/热/插件 →](fem-dynamics-nonlinear.md)
 
 ---
 
@@ -84,3 +84,7 @@
 | **③ 对标结果 (Reference)** | 常应力片试验精确解 σ=100.0：2D 应力误差 3.41e-15，3D 误差 2.98e-15；`*COUPLING` 误差 1.73e-16。 |
 
 ---
+
+---
+
+**继续浏览**：← 已是第一专题 ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：2. FEM 动力/非线性/热/插件 →](fem-dynamics-nonlinear.md)

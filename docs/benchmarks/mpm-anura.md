@@ -1,7 +1,7 @@
 # MLS-MPM 大变形弹塑性对标 Anura3D / Taichi 基准报告
 
 > 覆盖 `ex14`：Hu-2018 MLS-MPM + Drucker-Prager 颗粒柱坍塌 (Bui 2008) + 双盘碰撞 + J2 Taylor 撞击杆。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：4. FDM · Clawpack](fdm-clawpack.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：6. L2 最优化 & L3 本构 →](l2-optim-l3-constitutive.md)
 
 ---
 
@@ -20,3 +20,7 @@
 | **③ 对标结果 (Reference)** | Bui (2008) 实验区间 L∞/L0∈[2.0, 2.9]，实测 2.159 (质量误差 0.0)；双盘动量守恒误差 2.27e-13。 |
 
 ---
+
+---
+
+**继续浏览**：[← 上一专题：4. FDM · Clawpack](fdm-clawpack.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：6. L2 最优化 & L3 本构 →](l2-optim-l3-constitutive.md)

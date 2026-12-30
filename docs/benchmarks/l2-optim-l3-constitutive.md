@@ -1,7 +1,7 @@
 # L2 纯数学最优化与 L3 工业本构模型库基准报告
 
 > 覆盖 `ex15`–`ex16`：L-BFGS-B / Svanberg MMA (MBB SIMP 拓扑优化) / 无梯度优化 + 5 大超弹/粘弹/蠕变本构解析与切线校验。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：5. MPM · Anura3D](mpm-anura.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：7. GPU / MPI / 多物理 →](gpu-mpi-multiphysics.md)
 
 ---
 
@@ -36,3 +36,7 @@
 | **③ 对标结果 (Reference)** | 超弹闭式解析误差 ≤2.2e-15；Prony G(t) 误差 3.73e-16；蠕变误差 3.89e-13；5 模型 FD 切线误差均 ≤1.9e-8。 |
 
 ---
+
+---
+
+**继续浏览**：[← 上一专题：5. MPM · Anura3D](mpm-anura.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：7. GPU / MPI / 多物理 →](gpu-mpi-multiphysics.md)

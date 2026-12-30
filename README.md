@@ -2,15 +2,17 @@
 
 **白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust 16 Crate + PyTorch 风格 Python 前端，Apache-2.0）。
 
-- **5 层架构蓝图（手写 SVG/HTML）**：[docs/architecture-diagram.html](docs/architecture-diagram.html)
+- **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [本地交互式 SVG/HTML (`docs/architecture-diagram.html`)](docs/architecture-diagram.html)
 - **架构与硬门禁设计书**：[docs/architecture.md](docs/architecture.md)
-- **18 项黄金基准交互式可视化画廊**：[docs/benchmarks/index.html](docs/benchmarks/index.html)
+- **18 项黄金基准全量可视化画廊**：[GitHub/Gitee 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [本地交互式 HTML 版 (`docs/benchmarks/index.html`)](docs/benchmarks/index.html)
 - **求解器插件注册与接入指南**：[docs/solver-plugins.md](docs/solver-plugins.md)
 - **7 大差异化场景现场脚本**：[`demos/run_all.py`](demos/run_all.py)（3 阶段因子缓存、自适应 `solver.auto`、Vulkan FP64 GPU、零全局矩阵 MPI、FVM×FEM 同进程耦合、AI MCP 只读自愈、Opt-in 自 Profile）
 
 ---
 
-## 一、5 层物理目录与硬门禁概览
+## 一、5 层物理目录与硬门禁全景
+
+![仿真锈 5 层微算子架构与硬门禁全景图](docs/architecture-diagram.png)
 
 | 物理层级 | 目录 | Crate 列表（共 16 个） | 独立硬门禁 |
 |---|---|---|---|

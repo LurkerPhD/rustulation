@@ -1,7 +1,7 @@
 # FDM 激波捕捉与高阶差分对标 Clawpack / PETSc DMDA 基准报告
 
 > 覆盖 `ex13`：独立 L4 `plugin-fdm`（WENO5-JS + HLL + SSPRK3 + 4阶中心差分 + Crank-Nicolson）黄金考题。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：3. FVM · OpenFOAM](fvm-openfoam.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：5. MPM · Anura3D →](mpm-anura.md)
 
 ---
 
@@ -20,3 +20,7 @@
 | **③ 对标结果 (Reference)** | 精确黎曼解相对 L1 密度误差 0.496%；Poisson 实测收敛阶 3.90 (理论 4.0) vs 2.00；Burgers L2=8.65e-05。 |
 
 ---
+
+---
+
+**继续浏览**：[← 上一专题：3. FVM · OpenFOAM](fvm-openfoam.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：5. MPM · Anura3D →](mpm-anura.md)

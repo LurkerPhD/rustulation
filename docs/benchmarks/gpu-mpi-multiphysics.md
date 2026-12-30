@@ -1,7 +1,7 @@
 # GPU / MPI / 多物理耦合 / Python SDK 与 7 大差异化场景报告
 
 > 覆盖 `ex17`–`ex18` + `demos/showcase_01..07` + `scripts/run_mpi_verify.sh` 真实硬件与跨方法闭环实测。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：6. L2 最优化 & L3 本构](l2-optim-l3-constitutive.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ 已是最后一专题 →
 
 ---
 
@@ -48,3 +48,7 @@
 | 5. 同进程 FVM×FEM 传场耦合 | [`demos/showcase_05_fvm_fem_coupling.py`](../../demos/showcase_05_fvm_fem_coupling.py) | 零跨插件依赖，误差 **0.925%**（2.6 ms） |
 | 6. AI MCP 只读试算自愈 | [`demos/showcase_06_ai_mcp_loop.py`](../../demos/showcase_06_ai_mcp_loop.py) | 13 工具，2/2 试算自愈 + 0.15ms 回滚 |
 | 7. Opt-in 自 Profile | [`demos/showcase_07_self_profiler.py`](../../demos/showcase_07_self_profiler.py) | 默认关闭单原子读，开启开销 **+0.6%**，导出 Perfetto/火焰图 |
+
+---
+
+**继续浏览**：[← 上一专题：6. L2 最优化 & L3 本构](l2-optim-l3-constitutive.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ 已是最后一专题 →

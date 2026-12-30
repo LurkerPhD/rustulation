@@ -1,7 +1,7 @@
 # FEM 动力学、非线性接触、热-力耦合与自定义单元核基准报告
 
 > 覆盖 `ex06`–`ex11`：对标 Nastran SOL 103/105/108/109/111/112/153/159、Craig-Bampton CMS、Abaqus Riks/Mortar/预紧/生死单元与开放 Rust `ElementKernel`。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：1. FEM 静力与壳/梁/约束](fem-statics-shells.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：3. FVM · OpenFOAM →](fvm-openfoam.md)
 
 ---
 
@@ -100,3 +100,7 @@
 | **③ 对标结果 (Reference)** | 线性段误差 1.16e-16；全 20 步非线性位移对标精确 Cardano 解析根最大误差 3.61e-14。 |
 
 ---
+
+---
+
+**继续浏览**：[← 上一专题：1. FEM 静力与壳/梁/约束](fem-statics-shells.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：3. FVM · OpenFOAM →](fvm-openfoam.md)

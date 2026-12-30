@@ -1219,23 +1219,36 @@ def write_markdown_reports(items: list[dict[str, Any]]) -> None:
     for it in items:
         by_doc.setdefault(it["doc"], []).append(it)
 
-    doc_titles = {
-        "fem-statics-shells.md": ("FEM 静力、曲壳、偏置梁、惯性释放与绑定基准报告", "覆盖 `ex01`–`ex05`：对标 Nastran SOL 101 / Abaqus `*TIE`/`*COUPLING` / NAFEMS 经典静力与曲壳考题。"),
-        "fem-dynamics-nonlinear.md": ("FEM 动力学、非线性接触、热-力耦合与自定义单元核基准报告", "覆盖 `ex06`–`ex11`：对标 Nastran SOL 103/105/108/109/111/112/153/159、Craig-Bampton CMS、Abaqus Riks/Mortar/预紧/生死单元与开放 Rust `ElementKernel`。"),
-        "fvm-openfoam.md": ("FVM 不可压缩流与 OpenFOAM 对标基准报告", "覆盖 `ex12`：对标 OpenFOAM `simpleFoam`/`pisoFoam`、Ghia (1982) 方腔流、Poiseuille 槽道与 TVD 限制器。"),
-        "fdm-clawpack.md": ("FDM 激波捕捉与高阶差分对标 Clawpack / PETSc DMDA 基准报告", "覆盖 `ex13`：独立 L4 `plugin-fdm`（WENO5-JS + HLL + SSPRK3 + 4阶中心差分 + Crank-Nicolson）黄金考题。"),
-        "mpm-anura.md": ("MLS-MPM 大变形弹塑性对标 Anura3D / Taichi 基准报告", "覆盖 `ex14`：Hu-2018 MLS-MPM + Drucker-Prager 颗粒柱坍塌 (Bui 2008) + 双盘碰撞 + J2 Taylor 撞击杆。"),
-        "l2-optim-l3-constitutive.md": ("L2 纯数学最优化与 L3 工业本构模型库基准报告", "覆盖 `ex15`–`ex16`：L-BFGS-B / Svanberg MMA (MBB SIMP 拓扑优化) / 无梯度优化 + 5 大超弹/粘弹/蠕变本构解析与切线校验。"),
-        "gpu-mpi-multiphysics.md": ("GPU / MPI / 多物理耦合 / Python SDK 与 7 大差异化场景报告", "覆盖 `ex17`–`ex18` + `demos/showcase_01..07` + `scripts/run_mpi_verify.sh` 真实硬件与跨方法闭环实测。"),
+    ordered_docs = [
+        ("fem-statics-shells.md", "FEM 静力、曲壳、偏置梁、惯性释放与绑定基准报告", "覆盖 `ex01`–`ex05`：对标 Nastran SOL 101 / Abaqus `*TIE`/`*COUPLING` / NAFEMS 经典静力与曲壳考题。"),
+        ("fem-dynamics-nonlinear.md", "FEM 动力学、非线性接触、热-力耦合与自定义单元核基准报告", "覆盖 `ex06`–`ex11`：对标 Nastran SOL 103/105/108/109/111/112/153/159、Craig-Bampton CMS、Abaqus Riks/Mortar/预紧/生死单元与开放 Rust `ElementKernel`。"),
+        ("fvm-openfoam.md", "FVM 不可压缩流与 OpenFOAM 对标基准报告", "覆盖 `ex12`：对标 OpenFOAM `simpleFoam`/`pisoFoam`、Ghia (1982) 方腔流、Poiseuille 槽道与 TVD 限制器。"),
+        ("fdm-clawpack.md", "FDM 激波捕捉与高阶差分对标 Clawpack / PETSc DMDA 基准报告", "覆盖 `ex13`：独立 L4 `plugin-fdm`（WENO5-JS + HLL + SSPRK3 + 4阶中心差分 + Crank-Nicolson）黄金考题。"),
+        ("mpm-anura.md", "MLS-MPM 大变形弹塑性对标 Anura3D / Taichi 基准报告", "覆盖 `ex14`：Hu-2018 MLS-MPM + Drucker-Prager 颗粒柱坍塌 (Bui 2008) + 双盘碰撞 + J2 Taylor 撞击杆。"),
+        ("l2-optim-l3-constitutive.md", "L2 纯数学最优化与 L3 工业本构模型库基准报告", "覆盖 `ex15`–`ex16`：L-BFGS-B / Svanberg MMA (MBB SIMP 拓扑优化) / 无梯度优化 + 5 大超弹/粘弹/蠕变本构解析与切线校验。"),
+        ("gpu-mpi-multiphysics.md", "GPU / MPI / 多物理耦合 / Python SDK 与 7 大差异化场景报告", "覆盖 `ex17`–`ex18` + `demos/showcase_01..07` + `scripts/run_mpi_verify.sh` 真实硬件与跨方法闭环实测。"),
+    ]
+    short_labels = {
+        "fem-statics-shells.md": "1. FEM 静力与壳/梁/约束",
+        "fem-dynamics-nonlinear.md": "2. FEM 动力/非线性/热/插件",
+        "fvm-openfoam.md": "3. FVM · OpenFOAM",
+        "fdm-clawpack.md": "4. FDM · Clawpack",
+        "mpm-anura.md": "5. MPM · Anura3D",
+        "l2-optim-l3-constitutive.md": "6. L2 最优化 & L3 本构",
+        "gpu-mpi-multiphysics.md": "7. GPU / MPI / 多物理",
     }
 
-    for doc_name, group in by_doc.items():
-        title, desc = doc_titles[doc_name]
+    for idx, (doc_name, title, desc) in enumerate(ordered_docs):
+        group = by_doc[doc_name]
+        prev_link = f"[← 上一专题：{short_labels[ordered_docs[idx-1][0]]}]({ordered_docs[idx-1][0]})" if idx > 0 else "← 已是第一专题"
+        next_link = f"[下一专题：{short_labels[ordered_docs[idx+1][0]]} →]({ordered_docs[idx+1][0]})" if idx + 1 < len(ordered_docs) else "已是最后一专题 →"
+        nav_bar = f"{prev_link} ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ {next_link}"
+
         lines = [
             f"# {title}",
             "",
             f"> {desc}",
-            f"> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)",
+            f"> 导航：{nav_bar}",
             "",
             "---",
             "",
@@ -1274,7 +1287,48 @@ def write_markdown_reports(items: list[dict[str, Any]]) -> None:
                 "| 7. Opt-in 自 Profile | [`demos/showcase_07_self_profiler.py`](../../demos/showcase_07_self_profiler.py) | 默认关闭单原子读，开启开销 **+0.6%**，导出 Perfetto/火焰图 |",
                 "",
             ])
+        lines.extend([
+            "---",
+            "",
+            f"**继续浏览**：{nav_bar}",
+            "",
+        ])
         (BENCH_DOC_DIR / doc_name).write_text("\n".join(lines), encoding="utf-8")
+
+    # Pure-Markdown full 18-case gallery (renders natively on GitHub & Gitee web!)
+    gal = [
+        "# 仿真锈 (Rustulation) — 全量 18 项黄金基准可视化画廊 (Markdown 版)",
+        "",
+        "> 本页专为 **GitHub / Gitee 网页端与本地 Markdown 阅读器** 设计，单页完整展示全部 18 个算例的 **① 模型 ｜ ② 计算结果 ｜ ③ 对标结果** 高清三联图、实测指标与独立 Example 复现命令。",
+        "> 返回总览：[README.md](../../README.md) ｜ [本地交互式 HTML 画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.png)",
+        "",
+        "### 按专题快速跳转",
+        " · ".join(f"[{short_labels[d]}]({d})" for d, _, _ in ordered_docs),
+        "",
+        "---",
+        "",
+    ]
+    for it in items:
+        gal.extend([
+            f"## {it['id'].upper()} · {it['title']}（{it['cat_label']} · `{it['badge']}`）",
+            "",
+            f"- **功能点**：{it['feature']}",
+            f"- **专题详单**：[{short_labels[it['doc']]}]({it['doc']}) ｜ **独立 Example**：[`{it['example']}`](../../{it['example']})",
+            f"- **复现命令**：`{it['cmd']}`",
+            "",
+            f"![{it['title']}](figures/{it['fig']})",
+            "",
+            "| 维度 | 实测详情 |",
+            "|---|---|",
+            f"| **① 模型 (Model)** | {it['model']} |",
+            f"| **② 计算结果 (Computed)** | {it['computed']} |",
+            f"| **③ 对标结果 (Reference)** | {it['reference']} |",
+            "",
+            "---",
+            "",
+        ])
+    gal.append("[↑ 返回画廊顶部](#仿真锈-rustulation--全量-18-项黄金基准可视化画廊-markdown-版) ｜ [返回项目 README](../../README.md)")
+    (BENCH_DOC_DIR / "README.md").write_text("\n".join(gal) + "\n", encoding="utf-8")
 
 
 def write_interactive_html_gallery(items: list[dict[str, Any]]) -> None:
@@ -1413,15 +1467,17 @@ def write_readme(items: list[dict[str, Any]]) -> None:
 
 **白盒、5 层物理隔离、微算子化、AI-Agent 亲和**的现代多方法 CAE 数值计算框架（Rust 16 Crate + PyTorch 风格 Python 前端，Apache-2.0）。
 
-- **5 层架构蓝图（手写 SVG/HTML）**：[docs/architecture-diagram.html](docs/architecture-diagram.html)
+- **5 层架构蓝图**：[静态高清图 (`docs/architecture-diagram.png`)](docs/architecture-diagram.png) ｜ [本地交互式 SVG/HTML (`docs/architecture-diagram.html`)](docs/architecture-diagram.html)
 - **架构与硬门禁设计书**：[docs/architecture.md](docs/architecture.md)
-- **18 项黄金基准交互式可视化画廊**：[docs/benchmarks/index.html](docs/benchmarks/index.html)
+- **18 项黄金基准全量可视化画廊**：[GitHub/Gitee 原生 Markdown 版 (`docs/benchmarks/README.md`)](docs/benchmarks/README.md) ｜ [本地交互式 HTML 版 (`docs/benchmarks/index.html`)](docs/benchmarks/index.html)
 - **求解器插件注册与接入指南**：[docs/solver-plugins.md](docs/solver-plugins.md)
 - **7 大差异化场景现场脚本**：[`demos/run_all.py`](demos/run_all.py)（3 阶段因子缓存、自适应 `solver.auto`、Vulkan FP64 GPU、零全局矩阵 MPI、FVM×FEM 同进程耦合、AI MCP 只读自愈、Opt-in 自 Profile）
 
 ---
 
-## 一、5 层物理目录与硬门禁概览
+## 一、5 层物理目录与硬门禁全景
+
+![仿真锈 5 层微算子架构与硬门禁全景图](docs/architecture-diagram.png)
 
 | 物理层级 | 目录 | Crate 列表（共 16 个） | 独立硬门禁 |
 |---|---|---|---|

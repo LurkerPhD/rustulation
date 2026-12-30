@@ -1,7 +1,7 @@
 # FVM 不可压缩流与 OpenFOAM 对标基准报告
 
 > 覆盖 `ex12`：对标 OpenFOAM `simpleFoam`/`pisoFoam`、Ghia (1982) 方腔流、Poiseuille 槽道与 TVD 限制器。
-> 返回总览：[README.md](../../README.md) ｜ [交互式可视化画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.html)
+> 导航：[← 上一专题：2. FEM 动力/非线性/热/插件](fem-dynamics-nonlinear.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：4. FDM · Clawpack →](fdm-clawpack.md)
 
 ---
 
@@ -20,3 +20,7 @@
 | **③ 对标结果 (Reference)** | Ghia, Ghia & Shin (1982) 17点表：u(0.5,y) L2=0.345%，v(x,0.5) L2=3.035%；Poiseuille 解析速度误差 0.237%。 |
 
 ---
+
+---
+
+**继续浏览**：[← 上一专题：2. FEM 动力/非线性/热/插件](fem-dynamics-nonlinear.md) ｜ [返回 README](../../README.md) ｜ [全量 Markdown 画廊](README.md) ｜ [交互式 HTML 画廊](index.html) ｜ [下一专题：4. FDM · Clawpack →](fdm-clawpack.md)
