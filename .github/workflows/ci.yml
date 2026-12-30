@@ -14,9 +14,17 @@ jobs:
         with:
           python-version: '3.12'
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
       - run: python -m pip install numpy pytest
-      - run: cargo check --locked -p plugin-solvers --no-default-features
-      - run: cargo test --locked --workspace --no-fail-fast
-      - run: cargo build --locked --release --bin rustulation --bin rdeck
-      - run: PYO3_PYTHON="$(command -v python)" cargo build --locked --manifest-path crates/py-sdk/Cargo.toml
-      - run: python -m pytest -q crates/py-sdk/tests scripts/test_bdf_gate.py
+      - name: 5-Layer Architecture Invariants & PLUGIN_INDEX Sync
+        run: python3 scripts/check_arch_invariants.py
+      - name: Zero-Third-Party-Solver Cleanliness
+        run: RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-features
+      - name: Full Rust Workspace Regression Suite
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Build Release Binaries (rustulation, rdeck, rustulation-mcp)
+        run: cargo build --locked --release --bin rustulation --bin rdeck --bin rustulation-mcp
+      - name: Build PyO3 Native Python SDK
+        run: PYO3_PYTHON="$(command -v python)" cargo build --locked --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
+      - name: Python SDK & BDF Gate Tests
+        run: python -m pytest -q crates/l5-apps/py-sdk/tests scripts/test_bdf_gate.py

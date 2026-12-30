@@ -67,18 +67,16 @@ fn golden_path(rel: &str) -> PathBuf {
 /// Builds the workspace `rustulation` CLI binary once and returns its executable path.
 fn rustulation_cli_bin() -> &'static PathBuf {
     RUSTULATION_BIN.get_or_init(|| {
-        // Test binary lives at `<target_dir>/<profile>/deps/<test_bin>`.
-        // Its grandparent is `<target_dir>/<profile>`, where `cargo build --bin rustulation` writes.
-        let current = std::env::current_exe().expect("locate current test executable");
-        let profile_dir = current
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
-            .expect("resolve cargo profile dir");
-        let is_release = profile_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s == "release")
-            .unwrap_or(false);
+            .expect("workspace root");
+        // Detect release vs debug across both classic (`target/<profile>/deps/<bin>`) and
+        // Cargo 1.94+ build-dir (`target/<profile>/build/<pkg>/<hash>/out/<bin>`) layouts.
+        let current = std::env::current_exe().expect("locate current test executable");
+        let is_release = current
+            .components()
+            .any(|c| c.as_os_str() == "release");
 
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "--quiet", "--bin", "rustulation"]);
@@ -86,18 +84,17 @@ fn rustulation_cli_bin() -> &'static PathBuf {
             cmd.arg("--release");
         }
         let status = cmd
-            .current_dir(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .and_then(Path::parent)
-                    .expect("workspace root"),
-            )
+            .current_dir(workspace_root)
             .status()
             .expect("invoke cargo build --bin rustulation");
         assert!(status.success(), "cargo build --bin rustulation failed");
 
         let exe_name = format!("rustulation{}", std::env::consts::EXE_SUFFIX);
-        let bin_path = profile_dir.join(exe_name);
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let profile_name = if is_release { "release" } else { "debug" };
+        let bin_path = target_dir.join(profile_name).join(&exe_name);
         assert!(
             bin_path.is_file(),
             "expected rustulation CLI binary at {}",

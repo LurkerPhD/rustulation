@@ -55,3 +55,11 @@ deck = { path = "crates/l4-methods/deck" }
 control = { path = "crates/l4-methods/control" }
 plugin-tui = { path = "crates/l5-apps/plugin-tui" }
 plugin-viz = { path = "crates/l5-apps/plugin-viz" }
+
+# Keep debug_assertions enabled while optimizing heavy numerical kernels (faer/XFEM/MPM)
+# so `cargo test --workspace` completes in seconds instead of minutes.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 2
