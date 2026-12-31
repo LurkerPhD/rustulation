@@ -11,6 +11,7 @@
 use continuum::{
     eval_signorini_coulomb_3d, uzawa_normal_pressure_update, ContactRegime, SignoriniCoulombInput,
 };
+use rayon::prelude::*;
 use kernel::telemetry::KernelResult;
 use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_FEM};
 use fem_ir::{
@@ -241,9 +242,22 @@ pub fn assemble_contact_contributions(
         let mu = spec.friction_coeff;
 
         let comm_pair = committed_contact.pairs.get(pair_index);
-        let mut trial_points = Vec::with_capacity(spec.slave_nodes.len());
+        let need_tangent = builder_opt.is_some();
 
-        for (s_idx, &slave_nid) in spec.slave_nodes.iter().enumerate() {
+        struct SlaveEvalPacket {
+            point: ContactPointState,
+            active_inc: usize,
+            stick_inc: usize,
+            slip_inc: usize,
+            pen: f64,
+            fn_inc: f64,
+            ft_inc: f64,
+            symmetric: bool,
+            f_contribs: Vec<(usize, f64, bool)>,
+            k_triplets: Vec<(usize, usize, f64)>,
+        }
+
+        let eval_one_slave = |(s_idx, &slave_nid): (usize, &NodeId)| -> SlaveEvalPacket {
             let area = spec.slave_areas.get(s_idx).copied().unwrap_or(1.0);
             let eps_n = spec.normal_penalty * area;
             let eps_t = spec.tangential_penalty.unwrap_or(eps_n);
@@ -262,18 +276,27 @@ pub fn assemble_contact_contributions(
                 None => project_slave_onto_master(xs, slave_nid, &resolved_master, &x_curr),
             };
             let Some(hit) = projection else {
-                trial_points.push(ContactPointState {
-                    lambda_n,
-                    t_tangential: [0.0; 3],
-                    active: false,
-                    slipping: false,
-                    gap_n: f64::INFINITY,
-                    normal_force: 0.0,
-                });
-                continue;
+                return SlaveEvalPacket {
+                    point: ContactPointState {
+                        lambda_n,
+                        t_tangential: [0.0; 3],
+                        active: false,
+                        slipping: false,
+                        gap_n: f64::INFINITY,
+                        normal_force: 0.0,
+                    },
+                    active_inc: 0,
+                    stick_inc: 0,
+                    slip_inc: 0,
+                    pen: 0.0,
+                    fn_inc: 0.0,
+                    ft_inc: 0.0,
+                    symmetric: true,
+                    f_contribs: Vec::new(),
+                    k_triplets: Vec::new(),
+                };
             };
 
-            // Nodes & weights: slave (+1.0), master facet nodes (-N_a)
             let mut nodes_w: Vec<(NodeId, f64)> = Vec::with_capacity(1 + hit.master_nodes.len());
             nodes_w.push((slave_nid, 1.0));
             for &(mn, na) in &hit.master_nodes {
@@ -290,7 +313,6 @@ pub fn assemble_contact_contributions(
                 }
             }
 
-            // Delegate pointwise Signorini + Coulomb return mapping & consistent tangent to L3 `continuum::interface`
             let eval = eval_signorini_coulomb_3d(&SignoriniCoulombInput {
                 gap_n: hit.gap_n,
                 normal: hit.normal,
@@ -305,53 +327,64 @@ pub fn assemble_contact_contributions(
                 project_prev_to_tangent_plane: true,
             });
             if !eval.active {
-                trial_points.push(ContactPointState {
-                    lambda_n,
-                    t_tangential: [0.0; 3],
-                    active: false,
-                    slipping: false,
-                    gap_n: hit.gap_n,
-                    normal_force: 0.0,
-                });
-                continue;
+                return SlaveEvalPacket {
+                    point: ContactPointState {
+                        lambda_n,
+                        t_tangential: [0.0; 3],
+                        active: false,
+                        slipping: false,
+                        gap_n: hit.gap_n,
+                        normal_force: 0.0,
+                    },
+                    active_inc: 0,
+                    stick_inc: 0,
+                    slip_inc: 0,
+                    pen: 0.0,
+                    fn_inc: 0.0,
+                    ft_inc: 0.0,
+                    symmetric: true,
+                    f_contribs: Vec::new(),
+                    k_triplets: Vec::new(),
+                };
             }
 
             let p_n = eval.normal_pressure;
-            if eval.has_positive_pressure {
-                active_count += 1;
-                max_penetration = max_penetration.max((-hit.gap_n).max(0.0));
-                total_normal_force += p_n;
-            }
+            let (active_inc, pen, fn_inc) = if eval.has_positive_pressure {
+                (1, (-hit.gap_n).max(0.0), p_n)
+            } else {
+                (0, 0.0, 0.0)
+            };
             let slipping = eval.regime == ContactRegime::Slip;
-            if mu > 0.0 {
-                if slipping {
-                    slip_count += 1;
-                } else {
-                    stick_count += 1;
-                }
+            let (stick_inc, slip_inc, ft_inc) = if mu > 0.0 {
                 let tt_mag = (eval.traction_t[0] * eval.traction_t[0]
                     + eval.traction_t[1] * eval.traction_t[1]
                     + eval.traction_t[2] * eval.traction_t[2])
                     .sqrt();
-                total_tangential_force += tt_mag;
-            }
-            is_symmetric &= eval.is_symmetric;
+                if slipping {
+                    (0, 1, tt_mag)
+                } else {
+                    (1, 0, tt_mag)
+                }
+            } else {
+                (0, 0, 0.0)
+            };
 
-            // Assemble total contact internal force f_{c,I}^{int} = w_I * (-p_n * n + t_t)
+            let mut f_contribs = Vec::with_capacity(nodes_w.len() * dim);
             for &(nid, w) in &nodes_w {
                 for k in 0..dim {
                     if let Some(d) = dof_layout.node_dof(nid, dof_for_axis(k)) {
-                        let contrib = w * eval.total_traction[k];
-                        f_int[d] += contrib;
-                        if is_rigid_master && nid == slave_nid {
-                            rigid_contact_reactions[d] -= contrib;
-                        }
+                        f_contribs.push((
+                            d,
+                            w * eval.total_traction[k],
+                            is_rigid_master && nid == slave_nid,
+                        ));
                     }
                 }
             }
 
-            // Scatter exact 3x3 consistent contact tangent K_{c,IJ} = w_I * w_J * C_loc
-            if let Some(ref mut b) = builder_opt {
+            let mut k_triplets = Vec::new();
+            if need_tangent {
+                k_triplets.reserve(nodes_w.len() * nodes_w.len() * dim * dim);
                 for &(ni, wi) in &nodes_w {
                     for &(nj, wj) in &nodes_w {
                         let wij = wi * wj;
@@ -361,7 +394,7 @@ pub fn assemble_contact_contributions(
                                     if let Some(dc) = dof_layout.node_dof(nj, dof_for_axis(c)) {
                                         let val = wij * eval.tangent[r][c];
                                         if val != 0.0 {
-                                            b.add_entry(dr, dc, val);
+                                            k_triplets.push((dr, dc, val));
                                         }
                                     }
                                 }
@@ -371,14 +404,62 @@ pub fn assemble_contact_contributions(
                 }
             }
 
-            trial_points.push(ContactPointState {
-                lambda_n,
-                t_tangential: eval.traction_t,
-                active: true,
-                slipping,
-                gap_n: hit.gap_n,
-                normal_force: p_n,
-            });
+            SlaveEvalPacket {
+                point: ContactPointState {
+                    lambda_n,
+                    t_tangential: eval.traction_t,
+                    active: true,
+                    slipping,
+                    gap_n: hit.gap_n,
+                    normal_force: p_n,
+                },
+                active_inc,
+                stick_inc,
+                slip_inc,
+                pen,
+                fn_inc,
+                ft_inc,
+                symmetric: eval.is_symmetric,
+                f_contribs,
+                k_triplets,
+            }
+        };
+
+        let packets: Vec<SlaveEvalPacket> = if spec.slave_nodes.len() >= 32 {
+            spec.slave_nodes
+                .par_iter()
+                .enumerate()
+                .map(eval_one_slave)
+                .collect()
+        } else {
+            spec.slave_nodes
+                .iter()
+                .enumerate()
+                .map(eval_one_slave)
+                .collect()
+        };
+
+        let mut trial_points = Vec::with_capacity(packets.len());
+        for pkt in packets {
+            active_count += pkt.active_inc;
+            stick_count += pkt.stick_inc;
+            slip_count += pkt.slip_inc;
+            max_penetration = max_penetration.max(pkt.pen);
+            total_normal_force += pkt.fn_inc;
+            total_tangential_force += pkt.ft_inc;
+            is_symmetric &= pkt.symmetric;
+            for (d, contrib, is_rigid_slave) in pkt.f_contribs {
+                f_int[d] += contrib;
+                if is_rigid_slave {
+                    rigid_contact_reactions[d] -= contrib;
+                }
+            }
+            if let Some(ref mut b) = builder_opt {
+                for (dr, dc, val) in pkt.k_triplets {
+                    b.add_entry(dr, dc, val);
+                }
+            }
+            trial_points.push(pkt.point);
         }
 
         trial_pairs.push(ContactPairState {

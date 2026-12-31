@@ -729,6 +729,9 @@ fn build_case_ir(
     let mut raw_bctables: BTreeMap<i64, Vec<RawBcTablePair>> = BTreeMap::new();
     let mut raw_bsurfs_faces: BTreeMap<i64, Vec<(i64, [i64; 3])>> = BTreeMap::new();
     let mut raw_bctsets: BTreeMap<i64, Vec<RawBctSetPair>> = BTreeMap::new();
+    let mut raw_bgsets: BTreeMap<i64, Vec<RawBctSetPair>> = BTreeMap::new();
+    let mut raw_bctadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut raw_bgadds: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     let mut raw_bctpara_tied: BTreeMap<i64, bool> = BTreeMap::new();
     let mut raw_tablem1s: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
     let mut raw_matt1s: BTreeMap<i64, RawMatt1> = BTreeMap::new();
@@ -2256,7 +2259,7 @@ fn build_case_ir(
                     .with_source(card.file.clone(), Some(card.line)),
                 );
             }
-            "BCTPARA" => {
+            "BCTPARA" | "BCTPARM" => {
                 let pid = req_i64(card, 0, "CSID")?;
                 let mut tied = false;
                 let mut idx = 1usize;
@@ -2274,9 +2277,86 @@ fn build_case_ir(
                 raw_bctpara_tied.insert(pid, tied);
                 report.record(
                     ReportItem::exact(
-                        "BCTPARA",
-                        Some(format!("BCTPARA({pid}, tied={tied})")),
-                        "NX NASTRAN contact set parameters",
+                        card.name.clone(),
+                        Some(format!("{}({pid}, tied={tied})", card.name)),
+                        "Simcenter/NX NASTRAN contact set parameters",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BGSET" => {
+                let sid = req_i64(card, 0, "GSID")?;
+                let mut idx = 1usize;
+                let mut count = 0usize;
+                while idx + 1 < card.fields.len() {
+                    let s_raw = card.fields[idx].trim();
+                    let t_raw = card.fields[idx + 1].trim();
+                    if !s_raw.is_empty() && !t_raw.is_empty() {
+                        if let (Ok(src_id), Ok(tgt_id)) =
+                            (parse_nastran_i64(s_raw), parse_nastran_i64(t_raw))
+                        {
+                            raw_bgsets.entry(sid).or_default().push(RawBctSetPair {
+                                src_id,
+                                tgt_id,
+                                fric: 0.0,
+                            });
+                            count += 1;
+                        }
+                    }
+                    idx += 7;
+                }
+                report.record(
+                    ReportItem::exact(
+                        "BGSET",
+                        Some(format!("BGSET({sid}, {count} pair(s))")),
+                        "Simcenter/NX NASTRAN surface-to-surface glue set (*TIE)",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BGPARM" => {
+                let pid = req_i64(card, 0, "GPID")?;
+                report.record(
+                    ReportItem::exact(
+                        "BGPARM",
+                        Some(format!("BGPARM({pid})")),
+                        "Simcenter/NX NASTRAN glue parameter card",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BCTADD" | "BGADD" => {
+                let sid = req_i64(card, 0, "SID")?;
+                let mut members = Vec::new();
+                for f in card.fields.iter().skip(1) {
+                    let t = f.trim();
+                    if !t.is_empty() {
+                        if let Ok(mid) = parse_nastran_i64(t) {
+                            members.push(mid);
+                        }
+                    }
+                }
+                if card.name == "BGADD" {
+                    raw_bgadds.entry(sid).or_default().extend(members.iter().copied());
+                } else {
+                    raw_bctadds.entry(sid).or_default().extend(members.iter().copied());
+                }
+                report.record(
+                    ReportItem::exact(
+                        card.name.clone(),
+                        Some(format!("{}({sid}, {} sets)", card.name, members.len())),
+                        "Simcenter/NX NASTRAN contact/glue set union",
+                    )
+                    .with_source(card.file.clone(), Some(card.line)),
+                );
+            }
+            "BLSEG" => {
+                let sid = req_i64(card, 0, "ID")?;
+                report.record(
+                    ReportItem::exact(
+                        "BLSEG",
+                        Some(format!("BLSEG({sid})")),
+                        "Simcenter/NX NASTRAN 2D boundary line segment contact region",
                     )
                     .with_source(card.file.clone(), Some(card.line)),
                 );
@@ -5520,45 +5600,102 @@ fn build_case_ir(
         }
     }
 
-    // Active NX BCSET (BCTSET / BCTPARA / BSURFS)
-    if !active_bcsets.is_empty() && !raw_bctsets.is_empty() {
+    // Active NX BCSET / BGSET (BCTSET / BCTADD / BGSET / BGADD / BCTPARA / BSURFS / BSURF)
+    if (!active_bcsets.is_empty() && (!raw_bctsets.is_empty() || !raw_bctadds.is_empty()))
+        || !raw_bgsets.is_empty()
+    {
         let resolve_bsurfs_region = |rid: i64| -> (Vec<NodeId>, Vec<(ElemId, usize)>) {
             let mut nodes = BTreeSet::new();
             let mut faces = Vec::new();
-            let Some(entries) = raw_bsurfs_faces.get(&rid) else {
-                return (Vec::new(), Vec::new());
-            };
-            for &(ext_eid, g3) in entries {
-                let Some(eid) = case.mesh.external_ids.internal_elem_id(ext_eid) else {
-                    continue;
-                };
-                let Some(&(bi, li)) = elem_loc.get(&eid) else {
-                    continue;
-                };
-                let req_nids: Vec<NodeId> = g3
-                    .iter()
-                    .filter_map(|&g| case.mesh.external_ids.internal_node_id(g))
-                    .collect();
-                if req_nids.len() < 3 {
-                    continue;
-                }
-                let block = &case.mesh.blocks[bi];
-                let conn = block.nodes_of(li);
-                for (fi, &f) in block.cell_type.canonical_faces().iter().enumerate() {
-                    if req_nids.iter().all(|rn| f.iter().any(|&k| conn[k] == *rn)) {
-                        faces.push((eid, fi));
-                        for &k in f {
-                            nodes.insert(conn[k]);
-                        }
-                        break;
+            if let Some(entries) = raw_bsurfs_faces.get(&rid) {
+                for &(ext_eid, g3) in entries {
+                    let Some(eid) = case.mesh.external_ids.internal_elem_id(ext_eid) else {
+                        continue;
+                    };
+                    let Some(&(bi, li)) = elem_loc.get(&eid) else {
+                        continue;
+                    };
+                    let req_nids: Vec<NodeId> = g3
+                        .iter()
+                        .filter_map(|&g| case.mesh.external_ids.internal_node_id(g))
+                        .collect();
+                    if req_nids.len() < 3 {
+                        continue;
                     }
+                    let block = &case.mesh.blocks[bi];
+                    let conn = block.nodes_of(li);
+                    for (fi, &f) in block.cell_type.canonical_faces().iter().enumerate() {
+                        if req_nids.iter().all(|rn| f.iter().any(|&k| conn[k] == *rn)) {
+                            faces.push((eid, fi));
+                            for &k in f {
+                                nodes.insert(conn[k]);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(ext_eids) = raw_bsurfs.get(&rid) {
+                // Simcenter BSURF shell/2D element list fallback
+                for &ext_eid in ext_eids {
+                    let Some(eid) = case.mesh.external_ids.internal_elem_id(ext_eid) else {
+                        continue;
+                    };
+                    let Some(&(bi, li)) = elem_loc.get(&eid) else {
+                        continue;
+                    };
+                    let block = &case.mesh.blocks[bi];
+                    let conn = block.nodes_of(li);
+                    for &nid in conn {
+                        nodes.insert(nid);
+                    }
+                    faces.push((eid, 0));
                 }
             }
             (nodes.into_iter().collect(), faces)
         };
         let mut nx_ties: Vec<TieConstraintSpec> = Vec::new();
         let mut nx_mortars: Vec<MortarContactPairSpec> = Vec::new();
+
+        // Expand BCTADD / BGADD unions into active contact & glue set IDs
+        let mut expanded_bcsets: BTreeSet<i64> = BTreeSet::new();
+        let mut expanded_bgsets: BTreeSet<i64> = BTreeSet::new();
         for csid in active_bcsets {
+            if let Some(children) = raw_bctadds.get(&csid) {
+                for &child in children {
+                    expanded_bcsets.insert(child);
+                }
+            } else if raw_bctsets.contains_key(&csid) {
+                expanded_bcsets.insert(csid);
+            }
+            if let Some(children) = raw_bgadds.get(&csid) {
+                for &child in children {
+                    expanded_bgsets.insert(child);
+                }
+            } else if raw_bgsets.contains_key(&csid) {
+                expanded_bgsets.insert(csid);
+            }
+        }
+        // Always materialize BGSET glue pairs referenced by BGSET/BGADD
+        for gsid in expanded_bgsets {
+            if let Some(pairs) = raw_bgsets.get(&gsid) {
+                for (pi, p) in pairs.iter().enumerate() {
+                    let (slave_nodes, slave_faces) = resolve_bsurfs_region(p.src_id);
+                    let (_master_nodes, master_faces) = resolve_bsurfs_region(p.tgt_id);
+                    if slave_nodes.is_empty() || master_faces.is_empty() {
+                        continue;
+                    }
+                    nx_ties.push(TieConstraintSpec {
+                        name: format!("BGSET_{gsid}_{}", pi + 1),
+                        slave_nodes,
+                        slave_faces,
+                        master: TieMasterSurface::ElementFaces { faces: master_faces },
+                        position_tolerance: None,
+                        coupled_dofs: Vec::new(),
+                    });
+                }
+            }
+        }
+        for csid in expanded_bcsets {
             let is_tied = raw_bctpara_tied.get(&csid).copied().unwrap_or(false);
             if let Some(pairs) = raw_bctsets.get(&csid) {
                 for (pi, p) in pairs.iter().enumerate() {
@@ -6090,7 +6227,7 @@ fn parse_case_control(
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
-        } else if key_base == "BCSET" {
+        } else if key_base == "BCSET" || key_base == "BGSET" {
             if let Ok(val) = rhs_raw.parse::<i64>() {
                 if in_subcase {
                     if let Some(sc) = subcases.last_mut() {
@@ -6101,13 +6238,22 @@ fn parse_case_control(
                 }
                 report.record(
                     ReportItem::exact(
-                        "BCSET=",
-                        Some(format!("BCTSET({val})")),
-                        "NX NASTRAN Case Control contact/tie set selection",
+                        format!("{key_base}="),
+                        Some(format!("{key_base}({val})")),
+                        "Simcenter/NX NASTRAN Case Control contact/glue set selection",
                     )
                     .with_source(cl.file.clone(), Some(cl.line)),
                 );
             }
+        } else if key_base == "BCTPARM" || key_base == "BGPARM" {
+            report.record(
+                ReportItem::exact(
+                    format!("{key_base}="),
+                    Some(format!("{key_base}({rhs_raw})")),
+                    "Simcenter/NX NASTRAN Case Control contact/glue parameter reference",
+                )
+                .with_source(cl.file.clone(), Some(cl.line)),
+            );
         } else if key_base == "RESVEC"
             && (rhs_raw.eq_ignore_ascii_case("NO")
                 || rhs_raw.eq_ignore_ascii_case("NONE")

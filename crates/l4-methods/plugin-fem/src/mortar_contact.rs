@@ -26,6 +26,8 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
+
 use continuum::{
     eval_signorini_coulomb_3d, uzawa_normal_pressure_update, ContactRegime, SignoriniCoulombInput,
 };
@@ -290,13 +292,26 @@ pub fn assemble_mortar_contact_contributions(
     let mut k_b = k_builder;
 
     let dof_kinds = [DofKind::Tx, DofKind::Ty, DofKind::Tz];
+    let need_tangent = k_b.is_some();
 
-    for (j, op) in geom.nodes.iter().enumerate() {
+    struct MortarNodePacket {
+        state: MortarNodeState,
+        active_inc: usize,
+        stick_inc: usize,
+        slip_inc: usize,
+        pen: f64,
+        fn_inc: f64,
+        ft_inc: f64,
+        symmetric: bool,
+        f_contribs: Vec<(usize, f64)>,
+        k_triplets: Vec<(usize, usize, f64)>,
+    }
+
+    let eval_node = |(j, op): (usize, &MortarNodeOperator)| -> MortarNodePacket {
         let prev = committed.nodes.get(j).copied().unwrap_or_default();
         let (jump, gn) = geom.evaluate_jump(op, layout, u_trial);
         let lam_n = if use_al { prev.lambda_n } else { 0.0 };
 
-        // Tangential relative slip increment Δg_t = (I - n ⊗ n) (jump(u_trial) - jump(u_comm))
         let (jump_comm, _) = if committed.u_committed.len() == u_trial.len() {
             geom.evaluate_jump(op, layout, &committed.u_committed)
         } else {
@@ -308,7 +323,6 @@ pub fn assemble_mortar_contact_contributions(
             jump[2] - jump_comm[2],
         ];
 
-        // Delegate pointwise Signorini + Coulomb return mapping & consistent tangent to L3 `continuum::interface`
         let eval = eval_signorini_coulomb_3d(&SignoriniCoulombInput {
             gap_n: gn,
             normal: op.normal,
@@ -323,33 +337,40 @@ pub fn assemble_mortar_contact_contributions(
             project_prev_to_tangent_plane: false,
         });
         if !eval.active {
-            trial_nodes.push(MortarNodeState {
-                lambda_n: lam_n,
-                traction_t: [0.0; 3],
-                gap_n: gn,
-                active: false,
-                slipping: false,
-            });
-            continue;
+            return MortarNodePacket {
+                state: MortarNodeState {
+                    lambda_n: lam_n,
+                    traction_t: [0.0; 3],
+                    gap_n: gn,
+                    active: false,
+                    slipping: false,
+                },
+                active_inc: 0,
+                stick_inc: 0,
+                slip_inc: 0,
+                pen: 0.0,
+                fn_inc: 0.0,
+                ft_inc: 0.0,
+                symmetric: true,
+                f_contribs: Vec::new(),
+                k_triplets: Vec::new(),
+            };
         }
 
-        active_count += 1;
         let p_n = eval.normal_pressure;
         let area = op.area_d;
-        max_penetration = max_penetration.max((-gn).max(0.0));
-        total_normal_force += area * p_n;
         let t_t = eval.traction_t;
         let slipping = eval.regime == ContactRegime::Slip;
-        is_symmetric &= eval.is_symmetric;
-        if mu > 0.0 {
-            if slipping {
-                slip_count += 1;
-            } else {
-                stick_count += 1;
-            }
+        let (stick_inc, slip_inc, ft_inc) = if mu > 0.0 {
             let tt_mag = (t_t[0] * t_t[0] + t_t[1] * t_t[1] + t_t[2] * t_t[2]).sqrt();
-            total_tangential_force += area * tt_mag;
-        }
+            if slipping {
+                (0, 1, area * tt_mag)
+            } else {
+                (1, 0, area * tt_mag)
+            }
+        } else {
+            (0, 0, 0.0)
+        };
 
         let mut c_mat = [[0.0_f64; 3]; 3];
         for a in 0..dim {
@@ -357,32 +378,30 @@ pub fn assemble_mortar_contact_contributions(
                 c_mat[a][b] = area * eval.tangent[a][b];
             }
         }
-
-        // Nodal traction force vector on slave: f_s = area * (-p_n * n + t_t)
         let f_s = [
             area * eval.total_traction[0],
             area * eval.total_traction[1],
             area * eval.total_traction[2],
         ];
 
-        // Build list of (node_id, weight_alpha): (+1.0 for slave, -W_{j,a} for master)
         let mut stencil: Vec<(NodeId, f64)> = Vec::with_capacity(1 + op.master_weights.len());
         stencil.push((op.slave_node, 1.0));
         for &(mnid, w) in &op.master_weights {
             stencil.push((mnid, -w));
         }
 
-        // Scatter internal force f_int += alpha * f_s
+        let mut f_contribs = Vec::with_capacity(stencil.len() * dim);
         for &(nid, alpha) in &stencil {
             for c in 0..dim {
                 if let Some(dof) = layout.node_dof(nid, dof_kinds[c]) {
-                    f_int[dof] += alpha * f_s[c];
+                    f_contribs.push((dof, alpha * f_s[c]));
                 }
             }
         }
 
-        // Scatter consistent tangent K_c += alpha * beta * c_mat
-        if let Some(ref mut kb) = k_b {
+        let mut k_triplets = Vec::new();
+        if need_tangent {
+            k_triplets.reserve(stencil.len() * stencil.len() * dim * dim);
             for &(nid_i, alpha) in &stencil {
                 for &(nid_k, beta) in &stencil {
                     let ab = alpha * beta;
@@ -396,7 +415,7 @@ pub fn assemble_mortar_contact_contributions(
                             };
                             let val = ab * c_mat[r][c];
                             if val.abs() > 1e-30 {
-                                kb.add(di, dk, val);
+                                k_triplets.push((di, dk, val));
                             }
                         }
                     }
@@ -404,13 +423,49 @@ pub fn assemble_mortar_contact_contributions(
             }
         }
 
-        trial_nodes.push(MortarNodeState {
-            lambda_n: lam_n,
-            traction_t: t_t,
-            gap_n: gn,
-            active: true,
-            slipping,
-        });
+        MortarNodePacket {
+            state: MortarNodeState {
+                lambda_n: lam_n,
+                traction_t: t_t,
+                gap_n: gn,
+                active: true,
+                slipping,
+            },
+            active_inc: 1,
+            stick_inc,
+            slip_inc,
+            pen: (-gn).max(0.0),
+            fn_inc: area * p_n,
+            ft_inc,
+            symmetric: eval.is_symmetric,
+            f_contribs,
+            k_triplets,
+        }
+    };
+
+    let packets: Vec<MortarNodePacket> = if geom.nodes.len() >= 32 {
+        geom.nodes.par_iter().enumerate().map(eval_node).collect()
+    } else {
+        geom.nodes.iter().enumerate().map(eval_node).collect()
+    };
+
+    for pkt in packets {
+        active_count += pkt.active_inc;
+        stick_count += pkt.stick_inc;
+        slip_count += pkt.slip_inc;
+        max_penetration = max_penetration.max(pkt.pen);
+        total_normal_force += pkt.fn_inc;
+        total_tangential_force += pkt.ft_inc;
+        is_symmetric &= pkt.symmetric;
+        for (dof, val) in pkt.f_contribs {
+            f_int[dof] += val;
+        }
+        if let Some(ref mut kb) = k_b {
+            for (di, dk, val) in pkt.k_triplets {
+                kb.add(di, dk, val);
+            }
+        }
+        trial_nodes.push(pkt.state);
     }
 
     Ok(MortarAssemblyOutput {
