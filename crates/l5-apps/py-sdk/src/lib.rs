@@ -18,6 +18,7 @@ mod session;
 mod state_bag_py;
 mod transient_py;
 mod whitebox;
+mod xfem_py;
 
 use pyo3::prelude::*;
 
@@ -56,6 +57,7 @@ use crate::whitebox::{
     PyLinearSolver, PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
     PySymbolicFactor, PyWhiteboxSubcaseResult,
 };
+use crate::xfem_py::{xfem_propagate_2d, xfem_solve_2d, xfem_solve_3d_block};
 
 /// Returns the Rustulation `py-sdk` version string.
 #[pyfunction]
@@ -95,6 +97,9 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fdm_solve_poisson_2d, m)?)?;
     m.add_function(wrap_pyfunction!(fdm_solve_heat_2d, m)?)?;
     m.add_function(wrap_pyfunction!(fdm_solve_burgers_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(xfem_solve_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(xfem_propagate_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(xfem_solve_3d_block, m)?)?;
 
     m.add_class::<PyProfiler>()?;
     m.add_class::<PyFvMesh>()?;

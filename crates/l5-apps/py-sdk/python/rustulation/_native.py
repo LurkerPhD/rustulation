@@ -109,6 +109,9 @@ fdm_exact_riemann_1d = _ext.fdm_exact_riemann_1d
 fdm_solve_poisson_2d = _ext.fdm_solve_poisson_2d
 fdm_solve_heat_2d = _ext.fdm_solve_heat_2d
 fdm_solve_burgers_1d = _ext.fdm_solve_burgers_1d
+xfem_solve_2d = _ext.xfem_solve_2d
+xfem_propagate_2d = _ext.xfem_propagate_2d
+xfem_solve_3d_block = _ext.xfem_solve_3d_block
 
 # Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
 X = Expr.X

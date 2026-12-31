@@ -21,6 +21,7 @@ from . import (
     functional as F,
     fvm,
     geo,
+    model,
     mpm,
     ops,
     optim,
@@ -33,6 +34,7 @@ from . import (
     sol_111,
     sol_112,
     trace,
+    xfem,
 )
 from ._native import (
     AlgebraicSystem,
@@ -114,6 +116,7 @@ from ._native import (
     version,
 )
 from .fvm import OpenFoamCase, load_openfoam_case
+from .model import AssembledSystem, Model, Result, from_bdf, from_inp, load
 from .mpm import MpmStepper
 from .optim import MmaOptimizer
 from .sol_101 import Sol101Output, run_sol_101, trace_canonical_sol_101
@@ -135,6 +138,22 @@ from .trace import (
 )
 
 __all__ = [
+    "load",
+    "from_inp",
+    "from_bdf",
+    "Model",
+    "Result",
+    "AssembledSystem",
+    "F",
+    "functional",
+    "fem",
+    "xfem",
+    "fvm",
+    "fdm",
+    "mpm",
+    "geo",
+    "optim",
+    "trace",
     "FieldBuffer",
     "CscMatrix",
     "PhysicalSystem",

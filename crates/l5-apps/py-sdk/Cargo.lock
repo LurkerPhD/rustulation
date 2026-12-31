@@ -1268,6 +1268,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-viz"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "plugin-xfem"
+version = "0.1.0"
+dependencies = [
+ "continuum",
+ "kernel",
+ "kits",
+ "plugin-materials",
+ "plugin-solvers",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1367,6 +1392,8 @@ dependencies = [
  "plugin-materials",
  "plugin-mpm",
  "plugin-solvers",
+ "plugin-viz",
+ "plugin-xfem",
  "pyo3",
  "serde",
  "serde_json",

@@ -1773,6 +1773,351 @@ impl PySession {
         serialize_to_py(py, &payload)
     }
 
+    /// Exports the active SOL 101 subcase displacement (`OUGV1`) and reaction (`OQG1`) tables
+    /// to standard 32-bit little-endian binary MSC NASTRAN `.op2` format.
+    #[pyo3(signature = (output_path, subcase_id=None))]
+    fn export_op2(
+        &self,
+        py: Python<'_>,
+        output_path: &str,
+        subcase_id: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let last = self
+            .inner
+            .tree()
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
+            })?;
+        let sc = match subcase_id {
+            Some(id) => last.subcases.get(&id).ok_or_else(|| {
+                PyValueError::new_err(format!("Subcase {id} not found in active SOL 101 result"))
+            })?,
+            None => last.first_subcase().ok_or_else(|| {
+                PyValueError::new_err("Active SOL 101 result has no subcases")
+            })?,
+        };
+        let mut writer = plugin_io::Op2Writer::new("RUSTULATION");
+        writer
+            .write_nodal_table("OUGV1", &case.mesh, &sc.dof_layout, &sc.u_full, sc.subcase_id as i32, 1)
+            .map_err(diag_to_pyerr)?;
+        writer
+            .write_nodal_table("OQG1", &case.mesh, &sc.dof_layout, &sc.reactions, sc.subcase_id as i32, 1)
+            .map_err(diag_to_pyerr)?;
+        writer.write_file(output_path).map_err(diag_to_pyerr)?;
+        let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        let payload = serde_json::json!({
+            "path": output_path,
+            "subcase_id": sc.subcase_id,
+            "bytes": bytes,
+            "tables": ["OUGV1", "OQG1"],
+        });
+        serialize_to_py(py, &payload)
+    }
+
+    /// Exports the active SOL 101 result as a domain-agnostic interactive 3D WebGL scene JSON
+    /// (`plugin-viz` schema, directly viewable in `docs/viz/`).
+    #[pyo3(signature = (output_path, subcase_id=None, title=None, disp_scale=1.0))]
+    fn export_webgl(
+        &self,
+        py: Python<'_>,
+        output_path: &str,
+        subcase_id: Option<u32>,
+        title: Option<&str>,
+        disp_scale: f64,
+    ) -> PyResult<Py<PyAny>> {
+        use fem_ir::{CellType, DofKind, NodeId};
+        use plugin_viz::{VizMesh, VizScalarField, VizScene, VizSummary};
+
+        let case = self.inner.current_case().map_err(diag_to_pyerr)?;
+        let last = self
+            .inner
+            .tree()
+            .current()
+            .last_result
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err("Active snapshot has no SOL 101 result; call solve_sol101 first")
+            })?;
+        let sc = match subcase_id {
+            Some(id) => last.subcases.get(&id).ok_or_else(|| {
+                PyValueError::new_err(format!("Subcase {id} not found in active SOL 101 result"))
+            })?,
+            None => last.first_subcase().ok_or_else(|| {
+                PyValueError::new_err("Active SOL 101 result has no subcases")
+            })?,
+        };
+
+        let mesh = &case.mesh;
+        let verts: Vec<[f32; 3]> = mesh
+            .coords
+            .iter()
+            .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+            .collect();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut hexes: Vec<[u32; 8]> = Vec::new();
+        let mut tets: Vec<[u32; 4]> = Vec::new();
+        let mut quads: Vec<[u32; 4]> = Vec::new();
+        for blk in &mesh.blocks {
+            for e in 0..blk.num_elems() {
+                let ns = blk.nodes_of(e);
+                match blk.cell_type {
+                    CellType::Hex8 | CellType::Hex20 => {
+                        hexes.push([
+                            ns[0].0 as u32, ns[1].0 as u32, ns[2].0 as u32, ns[3].0 as u32,
+                            ns[4].0 as u32, ns[5].0 as u32, ns[6].0 as u32, ns[7].0 as u32,
+                        ]);
+                    }
+                    CellType::Tet4 | CellType::Tet10 => {
+                        tets.push([ns[0].0 as u32, ns[1].0 as u32, ns[2].0 as u32, ns[3].0 as u32]);
+                    }
+                    CellType::Quad4 | CellType::Quad8 => {
+                        quads.push([ns[0].0 as u32, ns[1].0 as u32, ns[2].0 as u32, ns[3].0 as u32]);
+                    }
+                    CellType::Tri3 | CellType::Tri6 => {
+                        tris.push([ns[0].0 as u32, ns[1].0 as u32, ns[2].0 as u32]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut viz_mesh = if !hexes.is_empty() {
+            VizMesh::from_hex8_cells(verts, &hexes)
+        } else if !tets.is_empty() {
+            VizMesh::from_tet4_cells(verts, &tets)
+        } else if !quads.is_empty() {
+            VizMesh::from_quad4_cells(verts, &quads)
+        } else {
+            VizMesh::from_tri3_cells(verts, &tris)
+        };
+
+        let n_nodes = mesh.num_nodes();
+        let mut disp_frame = Vec::with_capacity(n_nodes);
+        let mut umag = Vec::with_capacity(n_nodes);
+        let mut umin = f32::INFINITY;
+        let mut umax = f32::NEG_INFINITY;
+        for i in 0..n_nodes {
+            let ux = sc.dof_layout.node_dof(NodeId(i), DofKind::Tx).map(|d| sc.u_full[d]).unwrap_or(0.0);
+            let uy = sc.dof_layout.node_dof(NodeId(i), DofKind::Ty).map(|d| sc.u_full[d]).unwrap_or(0.0);
+            let uz = sc.dof_layout.node_dof(NodeId(i), DofKind::Tz).map(|d| sc.u_full[d]).unwrap_or(0.0);
+            disp_frame.push([(ux * disp_scale) as f32, (uy * disp_scale) as f32, (uz * disp_scale) as f32]);
+            let m = (ux * ux + uy * uy + uz * uz).sqrt() as f32;
+            umin = umin.min(m);
+            umax = umax.max(m);
+            umag.push(m);
+        }
+        if (umax - umin).abs() < 1e-12 {
+            umax = umin + 1e-6;
+        }
+        viz_mesh.disp_frames = vec![disp_frame];
+        viz_mesh.frame_times = vec![1.0];
+        viz_mesh.scalar_fields.push(VizScalarField {
+            name: "Displacement |u|".to_string(),
+            unit: "m".to_string(),
+            frames: vec![umag],
+            min: umin,
+            max: umax,
+        });
+
+        let scene_title = title.unwrap_or(&case.name);
+        let mut scene = VizScene::new(
+            &case.name,
+            scene_title,
+            "FEM · Python SDK",
+            3,
+            VizSummary {
+                model: format!("{} ({} nodes, {} elements)", case.name, mesh.num_nodes(), mesh.num_elements()),
+                computed: format!("max |u| = {:.4e}, subcase {}", sc.max_displacement, sc.subcase_id),
+                reference: "Exported directly from Rustulation Python SDK".to_string(),
+                badge: "SOLVED".to_string(),
+                example_cmd: "python3".to_string(),
+                vtu_file: None,
+            },
+        );
+        scene.mesh = Some(viz_mesh);
+        scene
+            .write_json(output_path)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+        let payload = serde_json::json!({
+            "path": output_path,
+            "subcase_id": sc.subcase_id,
+            "num_nodes": n_nodes,
+            "max_displacement": sc.max_displacement,
+        });
+        serialize_to_py(py, &payload)
+    }
+
+    /// Runs a two-stage Explicit Central-Difference Forming -> Lossless Implicit Plastic Springback
+    /// workflow directly on the active case (supporting J2 plasticity and lumped mass scaling).
+    #[pyo3(signature = (*, num_explicit_steps=800, mass_scale=16.0, rayleigh_alpha=150.0, cfl_safety=0.5, springback_steps=10, ramp_fraction=0.6, subcase_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_explicit_springback(
+        &self,
+        py: Python<'_>,
+        num_explicit_steps: usize,
+        mass_scale: f64,
+        rayleigh_alpha: f64,
+        cfl_safety: f64,
+        springback_steps: usize,
+        ramp_fraction: f64,
+        subcase_id: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        use fem_ir::AnalysisSequence;
+        use kernel::data_plane::MatrixStorage;
+        use kernel::pass::VersionChain;
+        use plugin_fem::{
+            assemble_mass_matrix, estimate_critical_time_step, extract_lumped_mass_diag,
+            solve_implicit_springback_from_checkpoint, ExplicitDynamicsConfig,
+            ExplicitDynamicsSolver, ExtraNeumannLoads, FemAssembler, FemAssemblyConfig,
+            FemDynamicEvaluator, ImplicitSpringbackConfig,
+        };
+        use plugin_solvers::faer_lu::{FaerLuConfig, FaerLuSolver};
+
+        let case = (*self.inner.current_case().map_err(diag_to_pyerr)?).clone();
+        let (load_set_id, constraint_set_id) = match &case.analysis {
+            AnalysisSequence::IndependentCases(cases) => {
+                let lc = match subcase_id {
+                    Some(id) => cases.iter().find(|c| c.id == id).or_else(|| cases.first()),
+                    None => cases.first(),
+                }
+                .ok_or_else(|| PyValueError::new_err("CaseIR has no load cases"))?;
+                (lc.load_set_id, lc.constraint_set_id)
+            }
+            AnalysisSequence::SequentialSteps(steps) => {
+                let st = match subcase_id {
+                    Some(id) => steps.iter().find(|s| s.id == id).or_else(|| steps.last()),
+                    None => steps.last(),
+                }
+                .ok_or_else(|| PyValueError::new_err("CaseIR has no sequential steps"))?;
+                (st.load_set_id, st.constraint_set_id)
+            }
+        };
+
+        let out_json = py
+            .detach(move || -> kernel::telemetry::KernelResult<serde_json::Value> {
+                let mut asm = FemAssembler::new(FemAssemblyConfig {
+                    storage: MatrixStorage::General,
+                    ..Default::default()
+                });
+                for (&mid, spec) in &case.materials {
+                    let model = plugin_materials::constitutive_model_from_spec(spec)?;
+                    asm.register_material(mid, model);
+                }
+                let phys = asm.assemble_physical_system_with_thermal(
+                    &case,
+                    load_set_id,
+                    &ExtraNeumannLoads::default(),
+                    constraint_set_id,
+                    None,
+                    None,
+                    VersionChain::new(),
+                )?;
+                let mut fixed_dofs = Vec::new();
+                if let Some(cid) = constraint_set_id {
+                    if let Some(cset) = case.constraint_sets.get(&cid) {
+                        for row in &cset.rows {
+                            if row.terms.len() == 1 && row.rhs.abs() < 1e-15 {
+                                if let Some(d) = phys.dof_layout.node_dof(row.terms[0].node, row.terms[0].dof) {
+                                    fixed_dofs.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+                fixed_dofs.sort_unstable();
+                fixed_dofs.dedup();
+
+                let mass = assemble_mass_matrix(&case, &phys.dof_layout, MatrixStorage::General, false)?;
+                let m_diag = extract_lumped_mass_diag(&mass, mass_scale)?;
+                let dt_crit = estimate_critical_time_step(&case)? * mass_scale.sqrt();
+                let dt = cfl_safety.clamp(0.1, 0.9) * dt_crit;
+                let t_form = dt * (num_explicit_steps.max(1) as f64);
+                let f_peak = phys.f_ext.clone();
+                let n = phys.dof_layout.num_dofs();
+                let f_ref_norm = f_peak.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+                let ramp_t = (ramp_fraction.clamp(0.1, 1.0) * t_form).max(dt);
+
+                let eval = FemDynamicEvaluator {
+                    assembler: &asm,
+                    case: &case,
+                    physical: &phys,
+                };
+                let state0 = asm.initial_material_state(&case)?;
+                let exp_res = ExplicitDynamicsSolver::new(ExplicitDynamicsConfig {
+                    dt,
+                    num_steps: num_explicit_steps.max(1),
+                    rayleigh_alpha,
+                    mass_scale,
+                    save_every: (num_explicit_steps / 20).max(1),
+                })
+                .solve(
+                    &eval,
+                    &m_diag,
+                    &fixed_dofs,
+                    &vec![0.0; n],
+                    &vec![0.0; n],
+                    state0,
+                    |t| {
+                        let s = (t / ramp_t).clamp(0.0, 1.0);
+                        let smooth = s * s * (3.0 - 2.0 * s);
+                        f_peak.iter().map(|&v| v * smooth).collect()
+                    },
+                )?;
+
+                let mut lu = FaerLuSolver::new(FaerLuConfig::default())?;
+                let sb_res = solve_implicit_springback_from_checkpoint(
+                    &eval,
+                    &mut lu,
+                    &fixed_dofs,
+                    &exp_res.final_checkpoint,
+                    &vec![0.0; n],
+                    &ImplicitSpringbackConfig {
+                        num_steps: springback_steps.max(1),
+                        max_iters: 25,
+                        rel_tol: 1e-10,
+                        abs_tol: 1e-11,
+                    },
+                )?;
+
+                let max_abs = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+                let kappa_max = sb_res
+                    .final_checkpoint
+                    .material_state
+                    .blocks
+                    .iter()
+                    .filter(|b| b.num_vars > 0 && b.num_gp > 0)
+                    .map(|b| {
+                        let off = (b.num_vars - 1) * b.num_gp;
+                        b.data[off..off + b.num_gp]
+                            .iter()
+                            .copied()
+                            .fold(0.0_f64, f64::max)
+                    })
+                    .fold(0.0_f64, f64::max);
+
+                Ok(serde_json::json!({
+                    "dt_explicit": dt,
+                    "explicit_steps": num_explicit_steps,
+                    "springback_steps": springback_steps,
+                    "u_formed": exp_res.final_checkpoint.u,
+                    "u_springback": sb_res.final_checkpoint.u,
+                    "springback_delta_u": sb_res.springback_delta_u,
+                    "max_disp_formed": max_abs(&exp_res.final_checkpoint.u),
+                    "max_disp_permanent": max_abs(&sb_res.final_checkpoint.u),
+                    "max_rebound": max_abs(&sb_res.springback_delta_u),
+                    "max_kappa": kappa_max,
+                    "rel_residual": sb_res.max_free_residual / f_ref_norm,
+                }))
+            })
+            .map_err(diag_to_pyerr)?;
+
+        serialize_to_py(py, &out_json)
+    }
+
     /// Validates a `WorkflowSpec` JSON string or dict against its declared or overridden `ExecutionTier`.
     #[pyo3(signature = (spec, target_tier=None))]
     fn validate_workflow(

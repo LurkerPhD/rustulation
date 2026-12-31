@@ -115,7 +115,7 @@ impl PyFieldBuffer {
     /// - `arr.flags.writeable = True` raises `ValueError` (`OWNDATA=False`).
     /// - The underlying `Arc<[f64]>` stays alive as long as the NumPy view exists, even after
     ///   `self` is dropped or CoW-updated.
-    fn as_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn as_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let arc = self.inner.as_f64_arc().map_err(diag_to_pyerr)?;
         let shape = self.inner.meta().shape.clone();
         let owner = Py::new(
@@ -200,6 +200,103 @@ impl PyFieldBuffer {
 
     fn __len__(&self) -> usize {
         self.inner.len()
+    }
+
+    /// Standard NumPy array protocol (`np.asarray(buf)`, `np.linalg.norm(buf)`, `plt.plot(buf)`).
+    #[pyo3(signature = (dtype=None, copy=None))]
+    fn __array__(
+        &self,
+        py: Python<'_>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        if dtype.is_none() && copy != Some(true) {
+            return Ok(arr);
+        }
+        let np = py.import("numpy")?;
+        let kwargs = pyo3::types::PyDict::new(py);
+        if let Some(dt) = dtype {
+            kwargs.set_item("dtype", dt)?;
+        }
+        if let Some(c) = copy {
+            kwargs.set_item("copy", c)?;
+        }
+        Ok(np.call_method("array", (arr,), Some(&kwargs))?.unbind())
+    }
+
+    /// Concise PyTorch-style alias for `as_numpy()`.
+    fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.as_numpy(py)
+    }
+
+    /// Euclidean L2 norm `||self||_2`.
+    fn norm(&self) -> PyResult<f64> {
+        let s = self.inner.as_f64_slice().map_err(diag_to_pyerr)?;
+        Ok(s.iter().map(|&v| v * v).sum::<f64>().sqrt())
+    }
+
+    /// Maximum element value.
+    fn max(&self) -> PyResult<f64> {
+        let s = self.inner.as_f64_slice().map_err(diag_to_pyerr)?;
+        Ok(s.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    }
+
+    /// Minimum element value.
+    fn min(&self) -> PyResult<f64> {
+        let s = self.inner.as_f64_slice().map_err(diag_to_pyerr)?;
+        Ok(s.iter().copied().fold(f64::INFINITY, f64::min))
+    }
+
+    /// Infinity norm `max_i |self[i]|`.
+    fn abs_max(&self) -> PyResult<f64> {
+        let s = self.inner.as_f64_slice().map_err(diag_to_pyerr)?;
+        Ok(s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max))
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).get_item(key)?.unbind())
+    }
+
+    fn __neg__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).neg()?.unbind())
+    }
+
+    fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).add(other)?.unbind())
+    }
+
+    fn __radd__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(other.add(arr.bind(py))?.unbind())
+    }
+
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).sub(other)?.unbind())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(other.sub(arr.bind(py))?.unbind())
+    }
+
+    fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).mul(other)?.unbind())
+    }
+
+    fn __rmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(other.mul(arr.bind(py))?.unbind())
+    }
+
+    fn __truediv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let arr = self.as_numpy(py)?;
+        Ok(arr.bind(py).div(other)?.unbind())
     }
 
     fn __repr__(&self) -> String {

@@ -52,6 +52,11 @@ impl PyCaseModel {
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
+    #[getter]
+    fn sol_type(&self) -> String {
+        format!("{:?}", self.inner.sol_type)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "CaseModel(name={:?}, nodes={}, elements={})",

@@ -22,8 +22,10 @@ plugin-fem = { path = "../../l4-methods/plugin-fem" }
 plugin-fvm = { path = "../../l4-methods/plugin-fvm" }
 plugin-fdm = { path = "../../l4-methods/plugin-fdm" }
 plugin-mpm = { path = "../../l4-methods/plugin-mpm" }
+plugin-xfem = { path = "../../l4-methods/plugin-xfem" }
 plugin-io = { path = "../../l4-methods/plugin-io" }
 control = { path = "../../l4-methods/control" }
+plugin-viz = { path = "../plugin-viz" }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
 numpy = "0.30.0"
 serde = { version = "1", features = ["derive"] }

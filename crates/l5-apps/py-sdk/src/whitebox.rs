@@ -322,6 +322,97 @@ impl PyCscMatrix {
         Ok(PyArray1::from_vec(py, y).into_any().unbind())
     }
 
+    /// PyTorch/NumPy `@` operator: `y = K @ u` for `FieldBuffer`, `ndarray`, or `list[float]`.
+    fn __matmul__(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.matvec(py, x)
+    }
+
+    /// Unary negation `-K`.
+    fn __neg__(&self) -> PyResult<Self> {
+        scale_csc_matrix(&self.inner, -1.0)
+    }
+
+    /// Scalar multiplication `K * alpha`.
+    fn __mul__(&self, alpha: f64) -> PyResult<Self> {
+        scale_csc_matrix(&self.inner, alpha)
+    }
+
+    /// Reflected scalar multiplication `alpha * K`.
+    fn __rmul__(&self, alpha: f64) -> PyResult<Self> {
+        scale_csc_matrix(&self.inner, alpha)
+    }
+
+    /// Scalar division `K / alpha`.
+    fn __truediv__(&self, alpha: f64) -> PyResult<Self> {
+        if alpha == 0.0 || !alpha.is_finite() {
+            return Err(PyValueError::new_err("Cannot divide CscMatrix by zero or non-finite scalar"));
+        }
+        scale_csc_matrix(&self.inner, 1.0 / alpha)
+    }
+
+    /// Sparse matrix addition `A + B` (supports mixing symmetric and general CSC storages).
+    fn __add__(&self, other: &Self) -> PyResult<Self> {
+        add_csc_matrices(&self.inner, &other.inner, 1.0)
+    }
+
+    /// Sparse matrix subtraction `A - B`.
+    fn __sub__(&self, other: &Self) -> PyResult<Self> {
+        add_csc_matrices(&self.inner, &other.inner, -1.0)
+    }
+
+    /// Extracts main diagonal vector as a 1D `numpy.ndarray`.
+    fn diagonal(&self, py: Python<'_>) -> Py<PyAny> {
+        let n = self.inner.nrows().min(self.inner.ncols());
+        let mut d = vec![0.0_f64; n];
+        for col in 0..n {
+            for idx in self.inner.col_ptrs()[col]..self.inner.col_ptrs()[col + 1] {
+                if self.inner.row_indices()[idx] == col {
+                    d[col] += self.inner.values()[idx];
+                }
+            }
+        }
+        PyArray1::from_vec(py, d).into_any().unbind()
+    }
+
+    /// Converts a small sparse matrix to a dense 2D `numpy.ndarray` (guarded at `n <= 4096`).
+    fn to_dense(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let m = self.inner.nrows();
+        let n = self.inner.ncols();
+        if m.saturating_mul(n) > 16_777_216 {
+            return Err(PyValueError::new_err(format!(
+                "Refusing to densify large {m}x{n} CscMatrix (>16M entries); use sparse ops"
+            )));
+        }
+        let mut dense = vec![0.0_f64; m * n];
+        let sym = self.inner.storage() != MatrixStorage::General;
+        for col in 0..n {
+            for idx in self.inner.col_ptrs()[col]..self.inner.col_ptrs()[col + 1] {
+                let row = self.inner.row_indices()[idx];
+                let val = self.inner.values()[idx];
+                dense[row * n + col] += val;
+                if sym && row != col {
+                    dense[col * n + row] += val;
+                }
+            }
+        }
+        let np = py.import("numpy")?;
+        let flat = PyArray1::from_vec(py, dense);
+        Ok(np.call_method1("reshape", (flat, (m, n)))?.unbind())
+    }
+
+    /// One-line sparse solve `u = K.solve(b)` (defaults to adaptive `auto_solve`).
+    #[pyo3(signature = (rhs, *, tol=1e-10, max_iters=1000))]
+    fn solve(
+        &self,
+        py: Python<'_>,
+        rhs: &Bound<'_, PyAny>,
+        tol: f64,
+        max_iters: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let (buf, _info) = auto_solve(py, self, rhs, 1, tol, max_iters, 50, None, false, false, 1, false)?;
+        buf.as_numpy(py)
+    }
+
     /// Expands half-triangle symmetric storage into `MatrixStorage::General`, releasing the GIL.
     fn expand_to_general(&self, py: Python<'_>) -> PyResult<Self> {
         let inner = Arc::clone(&self.inner);
@@ -3370,4 +3461,85 @@ pub fn auto_solve(
     .map_err(diag_to_pyerr)?;
     let rep_py = serialize_to_py(py, &report)?;
     Ok((PyFieldBuffer::from_kernel(sol_buf), rep_py))
+}
+
+fn scale_csc_matrix(mat: &CscMatrix, alpha: f64) -> PyResult<PyCscMatrix> {
+    if !alpha.is_finite() {
+        return Err(PyValueError::new_err("CscMatrix scalar multiplier must be finite"));
+    }
+    let vals: Vec<f64> = mat.values().iter().map(|&v| v * alpha).collect();
+    let scaled = CscMatrix::try_new(
+        mat.nrows(),
+        mat.ncols(),
+        mat.storage(),
+        kernel::data_plane::DeviceKind::Cpu,
+        mat.col_ptrs().to_vec(),
+        mat.row_indices().to_vec(),
+        vals,
+    )
+    .map_err(diag_to_pyerr)?;
+    Ok(PyCscMatrix::from_arc(Arc::new(scaled), None, None))
+}
+
+fn add_csc_matrices(a: &CscMatrix, b: &CscMatrix, beta: f64) -> PyResult<PyCscMatrix> {
+    if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
+        return Err(PyValueError::new_err(format!(
+            "CscMatrix shape mismatch: ({}, {}) vs ({}, {})",
+            a.nrows(),
+            a.ncols(),
+            b.nrows(),
+            b.ncols()
+        )));
+    }
+    let (nrows, ncols) = (a.nrows(), a.ncols());
+    let target_storage = if a.storage() == b.storage() {
+        a.storage()
+    } else {
+        MatrixStorage::General
+    };
+    let a_gen;
+    let a_ref = if target_storage == MatrixStorage::General && a.storage() != MatrixStorage::General {
+        a_gen = a.expand_to_general().map_err(diag_to_pyerr)?;
+        &a_gen
+    } else {
+        a
+    };
+    let b_gen;
+    let b_ref = if target_storage == MatrixStorage::General && b.storage() != MatrixStorage::General {
+        b_gen = b.expand_to_general().map_err(diag_to_pyerr)?;
+        &b_gen
+    } else {
+        b
+    };
+
+    let mut col_ptrs = Vec::with_capacity(ncols + 1);
+    let mut row_indices = Vec::new();
+    let mut values = Vec::new();
+    col_ptrs.push(0usize);
+    let mut col_map: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+    for col in 0..ncols {
+        col_map.clear();
+        for idx in a_ref.col_ptrs()[col]..a_ref.col_ptrs()[col + 1] {
+            *col_map.entry(a_ref.row_indices()[idx]).or_insert(0.0) += a_ref.values()[idx];
+        }
+        for idx in b_ref.col_ptrs()[col]..b_ref.col_ptrs()[col + 1] {
+            *col_map.entry(b_ref.row_indices()[idx]).or_insert(0.0) += beta * b_ref.values()[idx];
+        }
+        for (r, v) in &col_map {
+            row_indices.push(*r);
+            values.push(*v);
+        }
+        col_ptrs.push(row_indices.len());
+    }
+    let summed = CscMatrix::try_new(
+        nrows,
+        ncols,
+        target_storage,
+        kernel::data_plane::DeviceKind::Cpu,
+        col_ptrs,
+        row_indices,
+        values,
+    )
+    .map_err(diag_to_pyerr)?;
+    Ok(PyCscMatrix::from_arc(Arc::new(summed), None, None))
 }

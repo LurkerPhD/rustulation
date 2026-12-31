@@ -63,7 +63,7 @@
 | **`mcp`** | [`crates/l5-apps/mcp`](../crates/l5-apps/mcp) | `control`, `deck`, `fem-ir`, `kernel`, `kits` | `diagnosis`, `server` | Thin Model Context Protocol (MCP) JSON-RPC 2.0 stdio server shell over `crates/control` (`docs/architecture.md` §2 & §8.3). |
 | **`plugin-tui`** | [`crates/l5-apps/plugin-tui`](../crates/l5-apps/plugin-tui) | `kernel` | `render`, `state` | Detachable terminal live-monitoring dashboard plugin (`ui.tui_dashboard`) consuming `kernel::telemetry::EventSink` with ZERO physics, solver, or kits dependencies. |
 | **`plugin-viz`** | [`crates/l5-apps/plugin-viz`](../crates/l5-apps/plugin-viz) | `kernel` | `html`, `scene`, `vtk` | Domain-agnostic 2D/3D WebGL & VTK/ParaView visualization plugin (`viz.webgl_vtk_exporter`). |
-| **`py-sdk`** | [`crates/l5-apps/py-sdk`](../crates/l5-apps/py-sdk) | `continuum`, `control`, `deck`, `fem-ir`, `kernel`, `kits`, `plugin-fdm`, `plugin-fem`, `plugin-fvm`, `plugin-io`, `plugin-materials`, `plugin-mpm`, `plugin-solvers` | _single-file / binary_ | PyO3 native extension module `_rustulation` exposing the Rustulation microkernel, zero-copy read-only NumPy `FieldBuffer`, bidirectional deck I/O, unified `ControlSession`, SOL 101… |
+| **`py-sdk`** | [`crates/l5-apps/py-sdk`](../crates/l5-apps/py-sdk) | `continuum`, `control`, `deck`, `fem-ir`, `kernel`, `kits`, `plugin-fdm`, `plugin-fem`, `plugin-fvm`, `plugin-io`, `plugin-materials`, `plugin-mpm`, `plugin-solvers`, `plugin-viz`, `plugin-xfem` | _single-file / binary_ | PyO3 native extension module `_rustulation` exposing the Rustulation microkernel, zero-copy read-only NumPy `FieldBuffer`, bidirectional deck I/O, unified `ControlSession`, SOL 101… |
 
 ## Registered Micro-Operators (`WorkflowOperator` across L1–L5)
 

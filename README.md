@@ -122,58 +122,66 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. Run Any Standalone Benchmark Example (`EX01`–`EX30`)
+### 2. Run Standalone Input Decks Directly (`examples/cases/`)
+
+Standard CAE models live as **standalone `.bdf` / `.inp` / OpenFOAM input files** in [`examples/cases/`](examples/cases/) — run them directly via the zero-Python `rustulation` CLI:
 
 ```bash
-# 2D/3D Frictional-Contact XFEM & Compressive Wing Crack propagation
-cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact
+# 3D C3D8 static cantilever (.inp)
+cargo run --release -p control --bin rustulation -- run examples/cases/01_cantilever_solid_static.inp
 
-# 3D Explicit-Surface XFEM (Incremental K_Ic Softening, I+II+III Twist, Semi-Elliptical)
-cargo run --release -p benchmarks --example ex24_xfem_3d_crack_propagation
+# 3D NASTRAN CQUAD4 shell plate bending (.bdf, SOL 101)
+cargo run --release -p control --bin rustulation -- run examples/cases/02_plate_shell_bending.bdf
 
-# Crisfield Riks Arc-Length Snap-Through (FEM Nonlinear Buckling)
-cargo run --release -p benchmarks --example ex08_fem_riks_arc_length
-
-# OpenFOAM-Benchmark Ghia Re=100 Lid-Driven Cavity (FVM)
-cargo run --release -p benchmarks --example ex12_fvm_openfoam_cavity_poiseuille
-
-# 2D MBB Beam SIMP Topology Optimization via L2 Svanberg MMA
-cargo run --release -p benchmarks --example ex15_l2_optim_simp_mma
+# 3D Prestressed Ti-6Al-4V shaft (*INITIAL CONDITIONS, TYPE=STRESS + DCOUP3D torque)
+cargo run --release -p control --bin rustulation -- run examples/cases/05_prestressed_dcoup3d_shaft.inp
 ```
 
-### 3. PyTorch-Style Python SDK & Multi-Method Coupling
+### 3. PyTorch-Style Python SDK & Custom Scripts (`examples/python/`)
 
-Build the PyO3 native extension (`_rustulation.so`) and run the white-box Python API:
+Build the PyO3 extension (`_rustulation.so`) once, then drive standard decks or write custom white-box solvers in 15–30 lines of Python (native `K @ u`, `2.0 * K - K`, `np.asarray(fb)`, `with model.branch(...)`, `res.save(".op2" | ".json" | ".vtu")`, `rl.xfem`):
 
 ```bash
-cargo build --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
+PYO3_PYTHON=$(which python3) cargo build --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
 cp crates/l5-apps/py-sdk/target/release/lib_rustulation.so \
    crates/l5-apps/py-sdk/python/rustulation/_rustulation.so
 
 PYTHONPATH=crates/l5-apps/py-sdk/python python3 -c "
-import rustulation as rl
-from rustulation import F, sol_101
+import numpy as np, rustulation as rl
 
-# 1. White-box FEM session with Git-style snapshots & SOL 101
-sess = rl.Session.from_builtin_uniaxial(length=2.0, nx=16, ny=4, e=2.1e11, nu=0.3, traction=1e6)
-snap0 = sess.snapshot('baseline')
-out = sol_101.run_sol_101(sess, solver='faer_llt')
-print('SOL 101 backward error:', out.result.first_subcase().backward_error)
+# 1. Load any standalone deck (.inp / .bdf / OpenFOAM dir) & solve in 2 lines
+model = rl.load('examples/cases/01_cantilever_solid_static.inp')
+res = model.solve()
+res.save('demos/out/cantilever.op2')       # binary NASTRAN .op2 (or .vtu / .json WebGL)
 
-# 2. Non-matching FVM -> KdTree3D IDW transfer -> FEM thermal coupling
-mesh_fvm = rl.fvm.box_mesh(2.0, 0.5, nx=24, ny=6)
-t_fvm = rl.fvm.solve_diffusion(mesh_fvm, gamma=50.0, bc={'left': 100.0, 'right': 200.0})
-t_mapped = F.map_field(t_fvm.centers, t_fvm.phi, sess.node_coords().as_numpy(), method='idw')
-print('Mapped temperature range:', float(t_mapped.min()), '..', float(t_mapped.max()))
+# 2. White-box custom solver with native sparse matrix/vector math
+K, f, rec = model.assemble()
+u = rl.F.solve(K, f, solver='auto')
+print('Relative residual:', float(np.linalg.norm(f - K @ u) / np.linalg.norm(f)))
+
+# 3. Zero-copy transactional design branch (auto-rollback on exit)
+with model.branch('titanium') as m:
+    m.set_material('MAT1', E=114e9)
+    print('Titanium max|u| (mm):', m.solve().max_disp * 1e3)
 "
 ```
 
-Run the full Python SDK regression suite (83 tests) and the 7-advantage live showcase:
+Concise PyTorch-style Python customization scripts in [`examples/python/`](examples/python/) (all tested in CI):
+- [`01_whitebox_custom_solver.py`](examples/python/01_whitebox_custom_solver.py) — `K, f, rec = model.assemble()`, `K @ u`, `.op2` & WebGL export
+- [`02_branch_design_sweep.py`](examples/python/02_branch_design_sweep.py) — `with model.branch(...) as m:` zero-copy material sweep
+- [`03_custom_newton_nonlinear.py`](examples/python/03_custom_newton_nonlinear.py) — 10-line custom Python Newton-Raphson over a J2 plastic `.inp` deck
+- [`04_explicit_forming_implicit_springback.py`](examples/python/04_explicit_forming_implicit_springback.py) — Explicit dynamic forming → lossless implicit plastic springback
+- [`05_xfem_fracture_and_propagation.py`](examples/python/05_xfem_fracture_and_propagation.py) — 2D/3D XFEM SIF extraction & zero-remeshing crack growth (`rl.xfem`)
+- [`06_openfoam_fvm_fem_coupling.py`](examples/python/06_openfoam_fvm_fem_coupling.py) — OpenFOAM FVM → zero-IPC `rl.F.map_field` → FEM + `rl.geo` selection
+
+Run the full Python SDK & examples regression suite (91 tests) and the 7-advantage live showcase:
 
 ```bash
 pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 ```
+
+*(Rust core verification & performance benchmarks live separately in `crates/benchmarks/examples/ex01..ex30` and run via `cargo run --release -p benchmarks --example <name>`.)*
 
 ### 4. AI-Agent Native MCP Server (`rustulation-mcp`)
 

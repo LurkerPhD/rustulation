@@ -122,58 +122,66 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. 直接运行任意独立基准算例（`EX01`–`EX30`）
+### 2. 直接运行独立输入文件算例（`examples/cases/`）
+
+标准工程模型均以**独立可读的 `.bdf` / `.inp` / OpenFOAM 输入文件**存放在 [`examples/cases/`](examples/cases/) 下，可直接交给无 Python 依赖的 `rustulation` CLI 求解：
 
 ```bash
-# 2D/3D 压剪摩擦接触 XFEM 与单轴受压翼裂纹 (Wing Crack) 扩展
-cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact
+# 3D C3D8 悬臂梁静力（.inp）
+cargo run --release -p control --bin rustulation -- run examples/cases/01_cantilever_solid_static.inp
 
-# 3D 显式曲面 XFEM 扩展（增量 K_Ic 软化、I+II+III 螺旋扭转、半椭圆弯曲前缘）
-cargo run --release -p benchmarks --example ex24_xfem_3d_crack_propagation
+# 3D NASTRAN CQUAD4 壳板弯曲（.bdf, SOL 101）
+cargo run --release -p control --bin rustulation -- run examples/cases/02_plate_shell_bending.bdf
 
-# FEM Crisfield Riks 弧长法屈曲后跳跃失稳
-cargo run --release -p benchmarks --example ex08_fem_riks_arc_length
-
-# FVM 对标 OpenFOAM：Ghia Re=100 顶盖驱动方腔流
-cargo run --release -p benchmarks --example ex12_fvm_openfoam_cavity_poiseuille
-
-# L2 Svanberg MMA 2D MBB 梁 SIMP 拓扑优化
-cargo run --release -p benchmarks --example ex15_l2_optim_simp_mma
+# 3D 预应力钛合金驱动轴（*INITIAL CONDITIONS, TYPE=STRESS + DCOUP3D 扭转）
+cargo run --release -p control --bin rustulation -- run examples/cases/05_prestressed_dcoup3d_shaft.inp
 ```
 
-### 3. PyTorch 风格 Python SDK 与多方法耦合
+### 3. PyTorch 风格 Python SDK 与二次开发短脚本（`examples/python/`）
 
-编译 PyO3 原生扩展 `_rustulation.so` 并运行白盒 Python API：
+编译一次 PyO3 扩展 `_rustulation.so`，即可用接近 PyTorch 的简洁语法（`rl.load`、`model.solve()`、`K @ u`、`2.0 * K - K`、`np.asarray(fb)`、`with model.branch(...)`、`res.save(".op2"|".json"|".vtu")`、`rl.xfem`）驱动输入文件或编写 15–30 行自定义求解器：
 
 ```bash
-cargo build --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
+PYO3_PYTHON=$(which python3) cargo build --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
 cp crates/l5-apps/py-sdk/target/release/lib_rustulation.so \
    crates/l5-apps/py-sdk/python/rustulation/_rustulation.so
 
 PYTHONPATH=crates/l5-apps/py-sdk/python python3 -c "
-import rustulation as rl
-from rustulation import F, sol_101
+import numpy as np, rustulation as rl
 
-# 1. 白盒 FEM 会话 + Git 风格快照 + SOL 101 静力求解
-sess = rl.Session.from_builtin_uniaxial(length=2.0, nx=16, ny=4, e=2.1e11, nu=0.3, traction=1e6)
-snap0 = sess.snapshot('baseline')
-out = sol_101.run_sol_101(sess, solver='faer_llt')
-print('SOL 101 backward error:', out.result.first_subcase().backward_error)
+# 1. 自动识别 .inp / .bdf / OpenFOAM 目录，两行完成求解与导出
+model = rl.load('examples/cases/01_cantilever_solid_static.inp')
+res = model.solve()
+res.save('demos/out/cantilever.op2')       # 支持二进制 .op2 / .vtu / 3D WebGL .json
 
-# 2. 非匹配网格 FVM -> KdTree3D IDW 场传递 -> FEM 热-力耦合
-mesh_fvm = rl.fvm.box_mesh(2.0, 0.5, nx=24, ny=6)
-t_fvm = rl.fvm.solve_diffusion(mesh_fvm, gamma=50.0, bc={'left': 100.0, 'right': 200.0})
-t_mapped = F.map_field(t_fvm.centers, t_fvm.phi, sess.node_coords().as_numpy(), method='idw')
-print('Mapped temperature range:', float(t_mapped.min()), '..', float(t_mapped.max()))
+# 2. 白盒二次开发：原生稀疏矩阵/向量运算符，零 StateBag 样板代码
+K, f, rec = model.assemble()
+u = rl.F.solve(K, f, solver='auto')
+print('相对残差:', float(np.linalg.norm(f - K @ u) / np.linalg.norm(f)))
+
+# 3. 零拷贝事务分支扫参（退出上下文自动回滚基线）
+with model.branch('titanium') as m:
+    m.set_material('MAT1', E=114e9)
+    print('钛合金最大位移 (mm):', m.solve().max_disp * 1e3)
 "
 ```
 
-运行全量 Python SDK 回归测试（83 项）与 7 大差异化场景现场脚本：
+[`examples/python/`](examples/python/) 中的极简二次开发脚本（全部纳入 CI 回归）：
+- [`01_whitebox_custom_solver.py`](examples/python/01_whitebox_custom_solver.py) — `K, f, rec = model.assemble()`、`K @ u` 残差校验与 `.op2`/WebGL 导出
+- [`02_branch_design_sweep.py`](examples/python/02_branch_design_sweep.py) — `with model.branch(...) as m:` 零拷贝多材料方案扫参
+- [`03_custom_newton_nonlinear.py`](examples/python/03_custom_newton_nonlinear.py) — 10 行 Python 自定义 J2 塑性全牛顿求解循环
+- [`04_explicit_forming_implicit_springback.py`](examples/python/04_explicit_forming_implicit_springback.py) — 显式中心差分成型 → 无损隐式弹塑性回弹
+- [`05_xfem_fracture_and_propagation.py`](examples/python/05_xfem_fracture_and_propagation.py) — 2D/3D XFEM 应力强度因子与零重划裂纹扩展（`rl.xfem`）
+- [`06_openfoam_fvm_fem_coupling.py`](examples/python/06_openfoam_fvm_fem_coupling.py) — OpenFOAM FVM 腔流 → 零 IPC 跨网格传场 → FEM 与 `rl.geo` 几何圈选
+
+运行全量 Python SDK 与示例回归测试（91 项）及 7 大差异化场景现场脚本：
 
 ```bash
 pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 ```
+
+*（底层 Rust 数学正确性回归与性能基准位于 `crates/benchmarks/examples/ex01..ex30`，可通过 `cargo run --release -p benchmarks --example <name>` 运行。）*
 
 ### 4. 启动 AI-Agent 原生 MCP 服务（`rustulation-mcp`）
 
