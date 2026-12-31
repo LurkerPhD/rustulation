@@ -18,6 +18,7 @@ pub mod mass;
 pub mod mortar_contact;
 pub mod nlgeom;
 pub mod nonlinear_dynamics;
+pub mod postprocess;
 pub mod prestressed;
 pub mod pyramid5;
 pub mod quad4;
@@ -65,6 +66,12 @@ pub use mortar_contact::{
     assemble_mortar_contact_contributions, solve_mortar_contact, MortarAssemblyOutput,
     MortarContactConfig, MortarContactGeometry, MortarContactMethod, MortarContactResult,
     MortarContactState, MortarNodeOperator, MortarNodeState,
+};
+pub use postprocess::{
+    build_complex_nodal_fields, build_nodal_vector_field, build_reduced_nodal_blocks,
+    build_stress_and_strain_fields, compute_case_equilibrium,
+    compute_constraint_block_residual_inf, expand_case_ties_if_present,
+    material_used_by_continuum,
 };
 pub use prestressed::{
     activity_mask_from_case, compute_pretension_section_force, ElementActivityMask,

@@ -50,7 +50,7 @@
 | **`deck`** | [`crates/l4-methods/deck`](../crates/l4-methods/deck) | `fem-ir`, `kernel`, `kits` | `abaqus`, `error`, `nastran`, `protocol`, `quality`, `report`, `topology` | Standalone bidirectional CAE deck conversion and mesh inspection subsystem (`rdeck`). |
 | **`fem-ir`** | [`crates/l4-methods/fem-ir`](../crates/l4-methods/fem-ir) | `continuum`, `kernel`, `kits` | `builtin`, `case`, `dof`, `mesh`, `solver`, `system` | Variational and CAE core protocols: `MeshIR`, `CaseIR`, heterogeneous `DofLayout`, `PhysicalSystem`/`ReducedSystem`/`RecoveryStack`, three-stage solvers, and builtin meshes. |
 | **`plugin-fdm`** | [`crates/l4-methods/plugin-fdm`](../crates/l4-methods/plugin-fdm) | `kernel`, `kits`, `plugin-solvers` | `euler`, `grid`, `implicit`, `ops`, `stencil`, `weno` | Structured Finite Difference Method (FDM) engine plugin (`plugin-fdm`, PETSc DMDA / Clawpack standards). |
-| **`plugin-fem`** | [`crates/l4-methods/plugin-fem`](../crates/l4-methods/plugin-fem) | `continuum`, `fem-ir`, `kernel`, `kits` | `arc_length`, `assembly`, `beam`, `cms`, `constraints`, `contact`, `corotational`, `discrete`, `element_kernel`, `explicit_dynamics`, `geom_stiff`, `hex20`, `hex8`, `inertia_relief`, `mass`, `mortar_contact`, `nlgeom`, `nonlinear_dynamics`, `prestressed`, `pyramid5`, `quad4`, `quad8`, `shell`, `smoothing`, `tet10`, `tet4`, `thermal`, `tie`, `tri3`, `tri6`, `wedge15`, `wedge6` | Finite Element Method numerical plugin crate (`method.fem`, `fem.assemble_linear`). |
+| **`plugin-fem`** | [`crates/l4-methods/plugin-fem`](../crates/l4-methods/plugin-fem) | `continuum`, `fem-ir`, `kernel`, `kits` | `arc_length`, `assembly`, `beam`, `cms`, `constraints`, `contact`, `corotational`, `discrete`, `element_kernel`, `explicit_dynamics`, `geom_stiff`, `hex20`, `hex8`, `inertia_relief`, `mass`, `mortar_contact`, `nlgeom`, `nonlinear_dynamics`, `postprocess`, `prestressed`, `pyramid5`, `quad4`, `quad8`, `shell`, `smoothing`, `tet10`, `tet4`, `thermal`, `tie`, `tri3`, `tri6`, `wedge15`, `wedge6` | Finite Element Method numerical plugin crate (`method.fem`, `fem.assemble_linear`). |
 | **`plugin-fvm`** | [`crates/l4-methods/plugin-fvm`](../crates/l4-methods/plugin-fvm) | `kernel`, `kits`, `plugin-solvers` | `discretize`, `mesh`, `navier_stokes`, `openfoam_case`, `solver` | Cell-Centered Finite Volume Method (FVM) vertical physical closure plugin (`plugin-fvm`). |
 | **`plugin-io`** | [`crates/l4-methods/plugin-io`](../crates/l4-methods/plugin-io) | `fem-ir`, `kernel`, `kits` | `checkpoint`, `csv`, `error`, `events`, `f06`, `memory_probe`, `op2`, `profiler`, `sqlite`, `vtu`, `xdmf` | Pluggable field result sinks (`VTU`/`PVD`, `XDMF 3.0 + Binary`, `CSV`, `MemoryProbe`), `JsonlEventSink` + static HTML dashboard renderer, and lossless `DirectoryCheckpointStore`. |
 | **`plugin-mpm`** | [`crates/l4-methods/plugin-mpm`](../crates/l4-methods/plugin-mpm) | `continuum`, `kernel`, `kits`, `plugin-materials` | `apic`, `constitutive`, `grid`, `mpm3d`, `particles`, `stepper` | Explicit MLS-MPM (Hu et al. 2018) / APIC Material Point Method vertical physical closure plugin (`plugin-mpm`) targeting Anura3D / Taichi MLS-MPM standards. |
@@ -84,34 +84,34 @@ Total discovered registered micro-operators: **49**.
 | `solver.select` | `MathSolverSelectOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
 | `solver.solve` | `MathSolverSolveOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
 | `transfer.map_field` | `MathTransferMapFieldOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
-| `control.commit_attempt` | `CommitAttemptOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
+| `control.commit_attempt` | `CommitAttemptOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
 | `control.preflight` | `BuiltinPreflightOperator` | L4 `control` | [`crates/l4-methods/control/src/workflow.rs`](../crates/l4-methods/control/src/workflow.rs) |
-| `fem.apply_nodal_temperature` | `FemApplyNodalTemperatureOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.assemble_dynamic_load` | `AssembleDynamicLoadOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.assemble_geometric_stiffness` | `AssembleGeometricStiffnessOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.assemble_linear` | `AssembleLinearOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.assemble_mass` | `AssembleMassOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.assemble_transient_load` | `AssembleTransientLoadOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `fem.recover_fields` | `RecoverFieldsOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `io.export_vtu` | `ExportVtuOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `io.smooth_stresses` | `SmoothStressesOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `pass.apply` | `PassApplyOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `pass.recover` | `PassRecoverOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `precond.setup` | `PrecondSetupOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.analyze` | `SolverAnalyzeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.auto` | `SolverAutoOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.eigen` | `SolverEigenOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.factorize` | `SolverFactorizeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.freq_direct` | `SolverFreqDirectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.freq_modal` | `SolverFreqModalOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.iterative` | `SolverIterativeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.linear` | `SolverLinearOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.nonlinear_loop` | `SolverNonlinearLoopOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.select` | `SolverSelectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.solve` | `SolverSolveOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.transient_direct` | `SolverTransientDirectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `solver.transient_modal` | `SolverTransientModalOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
-| `transfer.map_field` | `TransferMapFieldOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops.rs`](../crates/l4-methods/control/src/sol_ops.rs) |
+| `fem.apply_nodal_temperature` | `FemApplyNodalTemperatureOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/passes.rs`](../crates/l4-methods/control/src/sol_ops/passes.rs) |
+| `fem.assemble_dynamic_load` | `AssembleDynamicLoadOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `fem.assemble_geometric_stiffness` | `AssembleGeometricStiffnessOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `fem.assemble_linear` | `AssembleLinearOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `fem.assemble_mass` | `AssembleMassOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `fem.assemble_transient_load` | `AssembleTransientLoadOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `fem.recover_fields` | `RecoverFieldsOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `io.export_vtu` | `ExportVtuOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `io.smooth_stresses` | `SmoothStressesOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/linear.rs`](../crates/l4-methods/control/src/sol_ops/linear.rs) |
+| `pass.apply` | `PassApplyOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/passes.rs`](../crates/l4-methods/control/src/sol_ops/passes.rs) |
+| `pass.recover` | `PassRecoverOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/passes.rs`](../crates/l4-methods/control/src/sol_ops/passes.rs) |
+| `precond.setup` | `PrecondSetupOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.analyze` | `SolverAnalyzeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.auto` | `SolverAutoOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.eigen` | `SolverEigenOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.factorize` | `SolverFactorizeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.freq_direct` | `SolverFreqDirectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `solver.freq_modal` | `SolverFreqModalOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `solver.iterative` | `SolverIterativeOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.linear` | `SolverLinearOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.nonlinear_loop` | `SolverNonlinearLoopOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.select` | `SolverSelectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.solve` | `SolverSolveOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/solvers.rs`](../crates/l4-methods/control/src/sol_ops/solvers.rs) |
+| `solver.transient_direct` | `SolverTransientDirectOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `solver.transient_modal` | `SolverTransientModalOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/dynamics.rs`](../crates/l4-methods/control/src/sol_ops/dynamics.rs) |
+| `transfer.map_field` | `TransferMapFieldOperator` | L4 `control` | [`crates/l4-methods/control/src/sol_ops/passes.rs`](../crates/l4-methods/control/src/sol_ops/passes.rs) |
 | `fdm.euler_weno5` | `FdmEulerWeno5Operator` | L4 `plugin-fdm` | [`crates/l4-methods/plugin-fdm/src/ops.rs`](../crates/l4-methods/plugin-fdm/src/ops.rs) |
 | `fdm.heat_crank_nicolson` | `FdmHeatCrankNicolsonOperator` | L4 `plugin-fdm` | [`crates/l4-methods/plugin-fdm/src/ops.rs`](../crates/l4-methods/plugin-fdm/src/ops.rs) |
 | `fdm.poisson` | `FdmPoissonOperator` | L4 `plugin-fdm` | [`crates/l4-methods/plugin-fdm/src/ops.rs`](../crates/l4-methods/plugin-fdm/src/ops.rs) |
