@@ -9,7 +9,7 @@
 
 - **独立 Example**：[`crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs`](../../crates/benchmarks/examples/ex23_xfem_fracture_propagation.rs)
 - **复现命令**：`cargo run --release -p benchmarks --example ex23_xfem_fracture_propagation`
-- **交互式 WebGL 场景（GitHub Pages 实时可玩）**：
+- **交互式 WebGL 场景（静态 Pages 实时可玩）**：
   - **3D 演示**：[3D Hex8 穿透裂纹实体块（3D 张开滑块 + XYZ 剖切 + ParaView `.vtu`）](../viz/index.html?case=xfem_3d_edge_crack)
   - **2D 扩展动画**：[2D 固定网格 9 步零重划裂纹扩展（10 帧动态拓扑 + 曲线游标联动）](../viz/index.html?case=xfem_2d_crack_propagation)
   - **2D 基准**：[2D SENT 非协调边裂纹（Tada 扫参曲线 + `.vtu`）](../viz/index.html?case=xfem_2d_sent_crack)

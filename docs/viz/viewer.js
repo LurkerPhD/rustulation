@@ -2,7 +2,7 @@
 /**
  * Rustulation (仿真锈) Interactive 2D/3D WebGL & Benchmark Curve Viewer.
  * Pure vanilla ES6 + vendored Three.js r128 UMD global `THREE`.
- * Works identically on GitHub Pages and local `python3 -m http.server`.
+ * Works identically on static Pages hosts and local `python3 -m http.server`.
  */
 (function () {
   "use strict";
@@ -2160,7 +2160,7 @@
     } catch (err) {
       showOverlay(
         "无法加载 scenes/manifest.json",
-        `获取算例清单失败 (${err.message})。请通过 GitHub Pages 或本地 HTTP 服务器打开本页面：`,
+        `获取算例清单失败 (${err.message})。请通过静态 Pages 站点或本地 HTTP 服务器打开本页面：`,
         "python3 -m http.server -d docs/viz 8080\n# 然后访问 http://localhost:8080/"
       );
     }

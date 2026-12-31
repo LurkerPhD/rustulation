@@ -54,7 +54,7 @@ rustulation/
 │   ├── architecture.md                       # 本架构设计书 (v2.1 · 18 Crates)
 │   ├── PLUGIN_INDEX.md                       # 自动生成的全仓 18-Crate / 49 微算子复用索引表
 │   ├── architecture-diagram.png              # 5 层 18-Crate 架构全景图
-│   ├── viz/                                  # 零构建交互式 2D/3D/瞬态 WebGL 结果查看器 (GitHub Pages 在线)
+│   ├── viz/                                  # 零构建交互式 2D/3D/瞬态 WebGL 结果查看器 (静态 Pages 在线)
 │   └── solver-plugins.md                     # 求解器插件与外部后端接入指南
 └── crates/
     ├── l1-foundation/                        # [L1 通用微内核底座 · 1 Crate] AGENTS.md + gate.py
