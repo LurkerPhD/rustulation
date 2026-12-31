@@ -226,7 +226,37 @@ impl DeckExporter for AbaqusExporter {
                 writeln!(out, "*DENSITY").unwrap();
                 writeln!(out, "{rho:.15e}").unwrap();
             }
-            report.record(ReportItem::exact("*MATERIAL", Some(mname), "Isotropic elastic material"));
+            if let Some(&alpha) = mspec.params.get("alpha") {
+                if let Some(&tref) = mspec.params.get("tref") {
+                    if tref != 0.0 {
+                        writeln!(out, "*EXPANSION, ZERO={tref:.15e}").unwrap();
+                    } else {
+                        writeln!(out, "*EXPANSION").unwrap();
+                    }
+                } else {
+                    writeln!(out, "*EXPANSION").unwrap();
+                }
+                writeln!(out, "{alpha:.15e}").unwrap();
+            }
+            if let Some(&k) = mspec.params.get("k") {
+                writeln!(out, "*CONDUCTIVITY").unwrap();
+                writeln!(out, "{k:.15e}").unwrap();
+            }
+            if let Some(&cp) = mspec.params.get("cp") {
+                writeln!(out, "*SPECIFIC HEAT").unwrap();
+                writeln!(out, "{cp:.15e}").unwrap();
+            }
+            if mspec.model_plugin_id == "mat.j2_plastic" {
+                if let Some(&sy) = mspec.params.get("sigma_y0") {
+                    let h = mspec.params.get("H").copied().unwrap_or(0.0);
+                    writeln!(out, "*PLASTIC").unwrap();
+                    writeln!(out, "{sy:.15e}, 0.0").unwrap();
+                    if h > 0.0 {
+                        writeln!(out, "{:.15e}, 1.0", sy + h).unwrap();
+                    }
+                }
+            }
+            report.record(ReportItem::exact("*MATERIAL", Some(mname), "Material definition"));
         }
 
         // --- 6. *SOLID SECTION / *SHELL SECTION ---
@@ -328,6 +358,37 @@ impl DeckExporter for AbaqusExporter {
             }
         }
         let _ = emitted_eqs;
+
+        // --- 7b. *INITIAL CONDITIONS, TYPE=STRESS (inverse Voigt: [xx,yy,zz,xy,yz,zx] -> (s11,s22,s33,s12,s13,s23)) ---
+        if case.has_initial_stresses() {
+            let init_stresses = case.initial_stresses();
+            writeln!(out, "*INITIAL CONDITIONS, TYPE=STRESS").unwrap();
+            for (eid, s) in &init_stresses {
+                let s11 = s.0[0];
+                let s22 = s.0[1];
+                let s33 = s.0[2];
+                let s12 = s.0[3];
+                let s13 = s.0[5]; // zx -> s13
+                let s23 = s.0[4]; // yz -> s23
+                writeln!(
+                    out,
+                    "{}, {:.15e}, {:.15e}, {:.15e}, {:.15e}, {:.15e}, {:.15e}",
+                    ext_elem(*eid),
+                    s11,
+                    s22,
+                    s33,
+                    s12,
+                    s13,
+                    s23
+                )
+                .unwrap();
+            }
+            report.record(ReportItem::exact(
+                "*INITIAL CONDITIONS, TYPE=STRESS",
+                Some(format!("{} elements", init_stresses.len())),
+                "Element initial residual stress field",
+            ));
+        }
 
         // --- 8. *STEP / *STATIC / *BOUNDARY / *CLOAD / *DLOAD / *END STEP ---
         match &case.analysis {

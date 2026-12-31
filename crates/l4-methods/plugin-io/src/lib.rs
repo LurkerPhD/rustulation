@@ -1,6 +1,7 @@
 //! Pluggable field result sinks (`VTU`/`PVD`, `XDMF 3.0 + Binary`, `CSV`, `MemoryProbe`),
 //! `JsonlEventSink` + static HTML dashboard renderer, and lossless `DirectoryCheckpointStore`.
 
+pub mod archive;
 pub mod checkpoint;
 pub mod csv;
 pub mod error;
@@ -14,6 +15,10 @@ pub mod sqlite;
 pub mod vtu;
 pub mod xdmf;
 
+pub use archive::{
+    ArchiveDType, ArchiveDatasetEntry, ArchiveManifest, RresArchiveReader, RresArchiveWriter,
+    IO_ARCHIVE_RRES_ID,
+};
 pub use checkpoint::{
     CheckpointBufferEntry, CheckpointBundle, CheckpointMetadata, DirectoryCheckpointStore,
     IO_CHECKPOINT_DIR_ID,

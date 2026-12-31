@@ -1,5 +1,6 @@
 //! Finite Element Method numerical plugin crate (`method.fem`, `fem.assemble_linear`).
 
+pub mod aeroelastic;
 pub mod arc_length;
 pub mod assembly;
 pub mod beam;
@@ -7,6 +8,7 @@ pub mod cms;
 pub mod constraints;
 pub mod contact;
 pub mod corotational;
+pub mod cyclic_symmetry;
 pub mod discrete;
 pub mod element_kernel;
 pub mod explicit_dynamics;
@@ -34,6 +36,11 @@ pub mod tri6;
 pub mod wedge15;
 pub mod wedge6;
 
+pub use aeroelastic::{
+    build_infinite_plate_spline, solve_sol144_static_aeroelastic, solve_sol145_pk_flutter,
+    theodorsen_c, typical_section_analytical_divergence, AeroStripWing, FlutterBranchPoint,
+    Sol144Result, Sol145FlutterResult, C64,
+};
 pub use arc_length::{
     ArcLengthConfig, ArcLengthResult, ArcLengthSolver, ArcLengthStep,
     NonlinearEquilibriumEvaluator, TotalLagrangianEvaluator,
@@ -119,6 +126,10 @@ pub use corotational::{
     basis_rows_to_rotation_matrix, eval_corotational_element, local_deformation_to_initial_global,
     rotate_global_stiffness_to_local, so3_exp, so3_log, CorotationalEvalResult,
     CorotationalFrameKind,
+};
+pub use cyclic_symmetry::{
+    build_cyclic_sector_system, detect_cyclic_boundary_pairs, expand_cyclic_vector_to_sector,
+    rodrigues_rotation, rotate_point_around_axis, CyclicReducedSystem, CyclicSymmetrySpec,
 };
 pub use nlgeom::{
     assemble_total_lagrangian, assemble_total_lagrangian_into,
