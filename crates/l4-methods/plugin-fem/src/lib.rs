@@ -9,6 +9,7 @@ pub mod contact;
 pub mod corotational;
 pub mod discrete;
 pub mod element_kernel;
+pub mod explicit_dynamics;
 pub mod geom_stiff;
 pub mod hex20;
 pub mod hex8;
@@ -68,6 +69,12 @@ pub use mortar_contact::{
 pub use prestressed::{
     activity_mask_from_case, compute_pretension_section_force, ElementActivityMask,
     PreTensionBuildOutput, PreTensionBuilder, DEFAULT_DEACTIVATED_ELEMENT_SCALE,
+};
+pub use explicit_dynamics::{
+    estimate_critical_time_step, extract_lumped_mass_diag,
+    solve_implicit_springback_from_checkpoint, ExplicitDynamicsConfig, ExplicitDynamicsResult,
+    ExplicitDynamicsSolver, ExplicitDynamicsStep, ImplicitSpringbackConfig,
+    ImplicitSpringbackResult, ImplicitSpringbackStep,
 };
 pub use nonlinear_dynamics::{
     FemDynamicEvaluator, GeneralizedAlphaParams, NonlinearDynamicCheckpoint,

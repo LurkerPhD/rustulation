@@ -4167,7 +4167,7 @@ impl WorkflowOperator for RecoverFieldsOperator {
             lc.temp_init_set_id,
         )?;
 
-        let f_mech_glob: Vec<f64> = if lc.temp_load_set_id.is_some() {
+        let mut f_mech_glob: Vec<f64> = if lc.temp_load_set_id.is_some() {
             let f_th = assembler.assemble_thermal_load_vector(
                 case,
                 &phys.physical.dof_layout,
@@ -4183,6 +4183,13 @@ impl WorkflowOperator for RecoverFieldsOperator {
         } else {
             phys.physical.f_ext.clone()
         };
+        if case.has_initial_stresses() {
+            let f_init =
+                assembler.assemble_initial_stress_load_vector(case, &phys.physical.dof_layout)?;
+            for (fm, &fi) in f_mech_glob.iter_mut().zip(f_init.iter()) {
+                *fm -= fi;
+            }
+        }
 
         let (f_int_loc, f_ext_loc) = match &alg.rot_pass {
             Some(rot) => (

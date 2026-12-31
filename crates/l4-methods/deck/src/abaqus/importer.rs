@@ -268,6 +268,31 @@ struct RawCoupling {
 }
 
 #[derive(Debug, Clone)]
+struct RawDcoup3dElement {
+    eid: i64,
+    ref_node_ext: i64,
+    elset: Option<String>,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawDistributingCoupling {
+    elset: String,
+    entries: Vec<(String, f64)>, // (node_id_or_nset, weight)
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawInitialStressSpec {
+    target: String, // ELSET name or external element ID
+    stress: fem_ir::Stress,
+    file: Option<String>,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawStep {
     name: String,
     procedure: StepProcedure,
@@ -302,6 +327,9 @@ fn build_abaqus_case_ir(
     let mut raw_pretensions: Vec<RawPreTensionSection> = Vec::new();
     let mut raw_model_changes: Vec<RawModelChange> = Vec::new();
     let mut raw_couplings: Vec<RawCoupling> = Vec::new();
+    let mut raw_dcoup3d_elems: Vec<RawDcoup3dElement> = Vec::new();
+    let mut raw_dist_couplings: Vec<RawDistributingCoupling> = Vec::new();
+    let mut raw_init_stresses: Vec<RawInitialStressSpec> = Vec::new();
     let mut current_coupling_idx: Option<usize> = None;
     let mut raw_materials: BTreeMap<String, (String, String, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut raw_sections: Vec<RawSolidSection> = Vec::new();
@@ -385,6 +413,34 @@ fn build_abaqus_case_ir(
                         )
                     })?
                     .to_ascii_uppercase();
+                if type_str == "DCOUP3D" {
+                    let elset_opt = block.param("ELSET").map(str::to_string);
+                    let mut count = 0usize;
+                    for dl in &block.data_lines {
+                        let fields = split_csv_fields(&dl.text);
+                        if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() {
+                            let eid = parse_i64(fields[0], dl, "*ELEMENT(DCOUP3D)")?;
+                            let ref_node_ext = parse_i64(fields[1], dl, "*ELEMENT(DCOUP3D)")?;
+                            raw_dcoup3d_elems.push(RawDcoup3dElement {
+                                eid,
+                                ref_node_ext,
+                                elset: elset_opt.clone(),
+                                file: dl.file.clone(),
+                                line: dl.line,
+                            });
+                            count += 1;
+                        }
+                    }
+                    report.record(
+                        ReportItem::exact(
+                            "*ELEMENT(DCOUP3D)",
+                            Some(format!("{count}x DCOUP3D")),
+                            "3D distributing coupling reference node element (DCOUP3D -> RBE3)",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                    continue;
+                }
                 let (cell_type, mode, solid3d_formulation, is_exact) =
                     match map_abaqus_element_type(&type_str) {
                         Some(v) => v,
@@ -757,6 +813,46 @@ fn build_abaqus_case_ir(
                         "*DISTRIBUTING",
                         Some(c.name.clone()),
                         "Weighted distributing coupling (RBE3)",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*DISTRIBUTING COUPLING" => {
+                let elset = block
+                    .param("ELSET")
+                    .ok_or_else(|| {
+                        DeckError::parse_error(
+                            block.file.as_deref(),
+                            block.line,
+                            Some("*DISTRIBUTING COUPLING"),
+                            "*DISTRIBUTING COUPLING missing ELSET=<dcoup3d_elset>",
+                        )
+                    })?
+                    .to_string();
+                let mut entries: Vec<(String, f64)> = Vec::new();
+                for dl in &block.data_lines {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(target) = fields.first().filter(|s| !s.is_empty()) {
+                        let w = fields
+                            .get(1)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_f64(s, dl, "*DISTRIBUTING COUPLING"))
+                            .transpose()?
+                            .unwrap_or(1.0);
+                        entries.push((target.to_string(), w));
+                    }
+                }
+                raw_dist_couplings.push(RawDistributingCoupling {
+                    elset: elset.clone(),
+                    entries,
+                    file: block.file.clone(),
+                    line: block.line,
+                });
+                report.record(
+                    ReportItem::exact(
+                        "*DISTRIBUTING COUPLING",
+                        Some(elset),
+                        "DCOUP3D weighted distributing coupling (RBE3)",
                     )
                     .with_source(block.file.clone(), Some(block.line)),
                 );
@@ -1546,6 +1642,46 @@ fn build_abaqus_case_ir(
                             "*INITIAL CONDITIONS,TYPE=TEMPERATURE",
                             None,
                             "Initial nodal reference temperature field",
+                        )
+                        .with_source(block.file.clone(), Some(block.line)),
+                    );
+                } else if ty == "STRESS" {
+                    for dl in &block.data_lines {
+                        let fields = split_csv_fields(&dl.text);
+                        if fields.len() >= 2 && !fields[0].is_empty() {
+                            let target = fields[0].to_string();
+                            let vals: Vec<f64> = fields[1..]
+                                .iter()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| parse_f64(s, dl, "*INITIAL CONDITIONS,TYPE=STRESS"))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            // Abaqus Voigt order: (s11, s22, s33, s12, s13, s23)
+                            // continuum::Stress Voigt order: [sxx, syy, szz, txy, tyz, tzx]
+                            let stress = match vals.len() {
+                                1 => fem_ir::Stress([vals[0], 0.0, 0.0, 0.0, 0.0, 0.0]),
+                                2 => fem_ir::Stress([vals[0], vals[1], 0.0, 0.0, 0.0, 0.0]),
+                                3 => fem_ir::Stress([vals[0], vals[1], 0.0, vals[2], 0.0, 0.0]),
+                                4 => fem_ir::Stress([vals[0], vals[1], vals[2], vals[3], 0.0, 0.0]),
+                                5 => fem_ir::Stress([
+                                    vals[0], vals[1], vals[2], vals[3], 0.0, vals[4],
+                                ]),
+                                _ => fem_ir::Stress([
+                                    vals[0], vals[1], vals[2], vals[3], vals[5], vals[4],
+                                ]),
+                            };
+                            raw_init_stresses.push(RawInitialStressSpec {
+                                target,
+                                stress,
+                                file: dl.file.clone(),
+                                line: dl.line,
+                            });
+                        }
+                    }
+                    report.record(
+                        ReportItem::exact(
+                            "*INITIAL CONDITIONS,TYPE=STRESS",
+                            Some(format!("{} entr(y/ies)", raw_init_stresses.len())),
+                            "Initial per-element residual stress tensor field",
                         )
                         .with_source(block.file.clone(), Some(block.line)),
                     );
@@ -3115,6 +3251,183 @@ fn build_abaqus_case_ir(
         });
     }
 
+    // --- Resolve *ELEMENT, TYPE=DCOUP3D + *DISTRIBUTING COUPLING (exact RBE3) ---
+    let dcoup_mesh_dim = mesh
+        .blocks
+        .iter()
+        .map(|b| b.cell_type.dimension())
+        .max()
+        .unwrap_or(3);
+    for (dc_idx, rdc) in raw_dist_couplings.iter().enumerate() {
+        let key = rdc.elset.to_ascii_uppercase();
+        let matching_dcoup: Vec<&RawDcoup3dElement> = if let Ok(ext_eid) = rdc.elset.parse::<i64>()
+        {
+            raw_dcoup3d_elems
+                .iter()
+                .filter(|d| d.eid == ext_eid)
+                .collect()
+        } else {
+            let elset_eids = resolved_elsets_ext.get(&key);
+            raw_dcoup3d_elems
+                .iter()
+                .filter(|d| {
+                    d.elset
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&rdc.elset))
+                        || elset_eids.is_some_and(|ids| ids.contains(&d.eid))
+                })
+                .collect()
+        };
+        if matching_dcoup.is_empty() {
+            return Err(DeckError::parse_error(
+                rdc.file.as_deref(),
+                rdc.line,
+                Some("*DISTRIBUTING COUPLING"),
+                format!(
+                    "*DISTRIBUTING COUPLING references undefined DCOUP3D ELSET `{}`",
+                    rdc.elset
+                ),
+            ));
+        }
+
+        let mut cloud_nodes: Vec<NodeId> = Vec::new();
+        let mut cloud_weights: Vec<f64> = Vec::new();
+        for (target, weight) in &rdc.entries {
+            let resolved = resolve_node_target(
+                target,
+                &resolved_nsets,
+                &mesh.external_ids,
+                rdc.file.as_deref(),
+                rdc.line,
+                "*DISTRIBUTING COUPLING",
+            )?;
+            for nid in resolved {
+                if !cloud_nodes.contains(&nid) {
+                    cloud_nodes.push(nid);
+                    cloud_weights.push(*weight);
+                }
+            }
+        }
+        if cloud_nodes.is_empty() {
+            return Err(DeckError::parse_error(
+                rdc.file.as_deref(),
+                rdc.line,
+                Some("*DISTRIBUTING COUPLING"),
+                format!(
+                    "*DISTRIBUTING COUPLING `{}` has no coupling nodes",
+                    rdc.elset
+                ),
+            ));
+        }
+
+        let trans_dofs: &[DofKind] = if dcoup_mesh_dim <= 2 {
+            &[DofKind::Tx, DofKind::Ty]
+        } else {
+            &[DofKind::Tx, DofKind::Ty, DofKind::Tz]
+        };
+        let coupled_dofs: Vec<DofKind> = if dcoup_mesh_dim <= 2 {
+            vec![DofKind::Tx, DofKind::Ty, DofKind::Rz]
+        } else {
+            vec![
+                DofKind::Tx,
+                DofKind::Ty,
+                DofKind::Tz,
+                DofKind::Rx,
+                DofKind::Ry,
+                DofKind::Rz,
+            ]
+        };
+
+        for dc in matching_dcoup {
+            let ref_node = mesh
+                .external_ids
+                .internal_node_id(dc.ref_node_ext)
+                .ok_or_else(|| {
+                    DeckError::parse_error(
+                        dc.file.as_deref(),
+                        dc.line,
+                        Some("*ELEMENT(DCOUP3D)"),
+                        format!(
+                            "DCOUP3D element {} references undefined node {}",
+                            dc.eid, dc.ref_node_ext
+                        ),
+                    )
+                })?;
+            let mut indep = Vec::with_capacity(cloud_nodes.len() * trans_dofs.len());
+            for (&sn, &w) in cloud_nodes.iter().zip(cloud_weights.iter()) {
+                if sn == ref_node {
+                    continue;
+                }
+                for &dk in trans_dofs {
+                    indep.push(Rbe3Entry {
+                        node: sn,
+                        dof: dk,
+                        weight: w,
+                    });
+                }
+            }
+            let rbe3_rows = expand_rbe3_to_mpc_rows(
+                &mesh,
+                dc.eid.max((coupling_specs.len() + dc_idx + 1) as i64),
+                ref_node,
+                &coupled_dofs,
+                &indep,
+                &mut next_constraint_row_id,
+                rdc.file.as_deref(),
+                rdc.line,
+            )?;
+            equation_rows.extend(rbe3_rows);
+            coupling_specs.push(CouplingConstraintSpec {
+                name: format!("DCOUP3D:{}:{}", rdc.elset, dc.eid),
+                ref_node,
+                surface_nodes: cloud_nodes.clone(),
+                weights: cloud_weights.clone(),
+                kind: CouplingKind::Distributing,
+                weight_method: CouplingWeightMethod::Uniform,
+                dofs: coupled_dofs.clone(),
+            });
+        }
+    }
+
+    // --- Resolve *INITIAL CONDITIONS, TYPE=STRESS ---
+    let mut initial_stresses: BTreeMap<ElemId, fem_ir::Stress> = BTreeMap::new();
+    for ris in &raw_init_stresses {
+        if let Ok(ext_eid) = ris.target.parse::<i64>() {
+            let eid = mesh
+                .external_ids
+                .internal_elem_id(ext_eid)
+                .ok_or_else(|| {
+                    DeckError::parse_error(
+                        ris.file.as_deref(),
+                        ris.line,
+                        Some("*INITIAL CONDITIONS,TYPE=STRESS"),
+                        format!(
+                            "*INITIAL CONDITIONS,TYPE=STRESS references undefined element {ext_eid}"
+                        ),
+                    )
+                })?;
+            initial_stresses.insert(eid, ris.stress);
+        } else {
+            let key = ris.target.to_ascii_uppercase();
+            let eids = resolved_elsets_ext.get(&key).ok_or_else(|| {
+                DeckError::parse_error(
+                    ris.file.as_deref(),
+                    ris.line,
+                    Some("*INITIAL CONDITIONS,TYPE=STRESS"),
+                    format!(
+                        "*INITIAL CONDITIONS,TYPE=STRESS references undefined ELSET `{}`",
+                        ris.target
+                    ),
+                )
+            })?;
+            for &ext_eid in eids {
+                if let Some(eid) = mesh.external_ids.internal_elem_id(ext_eid) {
+                    initial_stresses.insert(eid, ris.stress);
+                }
+            }
+        }
+    }
+
     // --- Resolve Sequential Steps with OP=MOD (Inherit) vs OP=NEW (Replace / Clear) ---
     let mut active_bcs: BTreeMap<(NodeId, DofKind), f64> = BTreeMap::new();
     apply_boundaries(
@@ -4139,6 +4452,9 @@ fn build_abaqus_case_ir(
     }
     if !coupling_specs.is_empty() {
         case.set_coupling_constraints(&coupling_specs);
+    }
+    if !initial_stresses.is_empty() {
+        case.set_initial_stresses(&initial_stresses);
     }
 
     case.validate()?;

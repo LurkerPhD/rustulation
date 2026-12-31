@@ -1323,7 +1323,7 @@ fn solve_single_subcase(
     // Recover pure mechanical external force `f_mech = f_rhs - f_th` so support reactions
     // `R_s = f_int - f_mech + C_m^T lambda_m` and global equilibrium `Σ(f_mech + R_s) = 0`
     // are exact (`< 1e-12`) even for pure thermal expansion with zero mechanical loads!
-    let f_mech_glob: Vec<f64> = if lc.temp_load_set_id.is_some() {
+    let mut f_mech_glob: Vec<f64> = if lc.temp_load_set_id.is_some() {
         let f_th = assembler.assemble_thermal_load_vector(
             case,
             &physical.dof_layout,
@@ -1339,6 +1339,12 @@ fn solve_single_subcase(
     } else {
         physical.f_ext.clone()
     };
+    if case.has_initial_stresses() {
+        let f_init = assembler.assemble_initial_stress_load_vector(case, &physical.dof_layout)?;
+        for (fm, &fi) in f_mech_glob.iter_mut().zip(f_init.iter()) {
+            *fm -= fi;
+        }
+    }
     let (f_int_loc, f_ext_loc) = match &rot_pass {
         Some(rot) => (
             rot.global_to_local(&recovery.f_int)?,

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>仿真锈 (Rustulation) — 5 层 16-Crate 微算子架构与硬门禁全景图</title>
+  <title>仿真锈 (Rustulation) — 5 层 18-Crate 微算子架构与硬门禁全景图</title>
   <style>
     :root {
       --bg: #f6f8fb;
@@ -110,7 +110,7 @@
     }
 
     .page {
-      max-width: 1524px;
+      max-width: 1680px;
       margin: 0 auto;
     }
 
@@ -153,7 +153,6 @@
       padding: 6px 12px;
       border-radius: 8px;
       cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease;
     }
 
     .btn:hover {
@@ -173,13 +172,9 @@
     svg#arch-svg {
       display: block;
       width: 100%;
-      min-width: 1280px;
+      min-width: 1440px;
       height: auto;
       font-family: var(--sans);
-    }
-
-    .layer-group {
-      transition: opacity 0.18s ease;
     }
 
     .footnote {
@@ -203,8 +198,8 @@
   <div class="page">
     <header class="topbar">
       <div class="title-block">
-        <h1>仿真锈 (Rustulation) — 5 层 16-Crate 微算子架构与硬门禁全景图</h1>
-        <p>16 个物理分层 Crate · 5 份每层 AGENTS.md + gate.py · 严格单向依赖 L5 → L1 · L4 四向水平零互引 (FEM | FVM | FDM | MPM) · Apache-2.0</p>
+        <h1>仿真锈 (Rustulation) — 5 层 18-Crate 微算子架构与硬门禁全景图</h1>
+        <p>18 个物理分层 Crate · 5 份每层 AGENTS.md + gate.py · 严格单向依赖 L5 → L1 · L4 五向水平零互引 (FEM | XFEM | FVM | FDM | MPM) · Apache-2.0</p>
       </div>
       <div class="toolbar">
         <button class="btn" id="toggle-theme" type="button">切换深色 / 浅色</button>
@@ -213,7 +208,7 @@
     </header>
 
     <main class="canvas-shell">
-      <svg id="arch-svg" viewBox="0 0 1520 1120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="仿真锈 5 层 16-Crate 微算子架构与硬门禁全景图">
+      <svg id="arch-svg" viewBox="0 0 1660 1150" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="仿真锈 5 层 18-Crate 微算子架构与硬门禁全景图">
         <defs>
           <marker id="arrow-down" viewBox="0 0 10 10" refX="5" refY="8" markerWidth="7" markerHeight="7" orient="auto">
             <path d="M 1 1 L 5 9 L 9 1 z" fill="var(--text-dim)" />
@@ -222,460 +217,501 @@
             <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--gov-accent)" />
           </marker>
           <style>
-            .band-title { font-size: 15px; font-weight: 700; }
-            .band-path  { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; }
-            .band-rule  { font-size: 11px; font-weight: 600; }
-            .card-title { font-size: 13px; font-weight: 700; fill: var(--text); }
-            .card-title-sm { font-size: 12px; font-weight: 700; fill: var(--text); }
-            .card-crate { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 600; }
-            .card-body  { font-size: 11px; fill: var(--text-muted); }
-            .card-body-sm { font-size: 10.5px; fill: var(--text-muted); }
-            .card-guard { font-size: 10.5px; font-weight: 600; fill: var(--wall-red); }
-            .divider-txt { font-size: 11px; font-weight: 600; fill: var(--text-dim); }
-            .rail-title { font-size: 14px; font-weight: 700; fill: var(--gov-accent); }
-            .rail-sub   { font-size: 11.5px; font-weight: 700; fill: var(--text); }
-            .rail-body  { font-size: 10.5px; fill: var(--text-muted); }
-            .rail-mono  { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10px; fill: var(--text-muted); }
-            .spine-txt  { font-size: 11px; font-weight: 700; fill: var(--text-dim); letter-spacing: 0.08em; }
-            .metric-val { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; fill: var(--gov-accent); }
-            .wall-txt   { font-size: 10px; font-weight: 700; fill: var(--wall-red); }
+            .band-title   { font-size: 15px; font-weight: 700; }
+            .band-path    { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; }
+            .band-rule    { font-size: 11px; font-weight: 600; }
+            .card-title   { font-size: 13px; font-weight: 700; fill: var(--text); }
+            .card-title-sm{ font-size: 12px; font-weight: 700; fill: var(--text); }
+            .card-crate   { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10px; font-weight: 600; }
+            .card-body    { font-size: 11px; fill: var(--text-muted); }
+            .card-body-sm { font-size: 10.2px; fill: var(--text-muted); }
+            .card-guard   { font-size: 10px; font-weight: 600; fill: var(--wall-red); }
+            .divider-txt  { font-size: 11px; font-weight: 600; fill: var(--text-dim); }
+            .rail-title   { font-size: 14px; font-weight: 700; fill: var(--gov-accent); }
+            .rail-sub     { font-size: 11.5px; font-weight: 700; fill: var(--text); }
+            .rail-body    { font-size: 10.5px; fill: var(--text-muted); }
+            .rail-mono    { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 9.8px; fill: var(--text-muted); }
+            .spine-txt    { font-size: 11px; font-weight: 700; fill: var(--text-dim); letter-spacing: 0.08em; }
+            .metric-val   { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: var(--gov-accent); }
+            .wall-txt     { font-size: 9.5px; font-weight: 700; fill: var(--wall-red); }
           </style>
         </defs>
 
-        <!-- Background frame inside SVG for standalone export -->
-        <rect x="0" y="0" width="1520" height="1120" rx="12" fill="var(--surface)" />
+        <rect x="0" y="0" width="1660" height="1150" rx="12" fill="var(--surface)" />
 
         <!-- ==================== LEFT DEPENDENCY SPINE ==================== -->
         <g id="dependency-spine">
-          <rect x="14" y="18" width="34" height="1084" rx="10" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
+          <rect x="14" y="18" width="34" height="1114" rx="10" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
           <text x="31" y="42" text-anchor="middle" class="spine-txt">L5</text>
-          <line x1="31" y1="54" x2="31" y2="1064" stroke="var(--text-dim)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-down)" />
-          <rect x="18" y="465" width="26" height="190" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-          <text x="31" y="497" text-anchor="middle" class="spine-txt">仅</text>
-          <text x="31" y="517" text-anchor="middle" class="spine-txt">允</text>
-          <text x="31" y="537" text-anchor="middle" class="spine-txt">许</text>
-          <text x="31" y="557" text-anchor="middle" class="spine-txt">向</text>
-          <text x="31" y="577" text-anchor="middle" class="spine-txt">下</text>
-          <text x="31" y="597" text-anchor="middle" class="spine-txt">依</text>
-          <text x="31" y="617" text-anchor="middle" class="spine-txt">赖</text>
-          <text x="31" y="639" text-anchor="middle" class="spine-txt">↓</text>
-          <text x="31" y="1088" text-anchor="middle" class="spine-txt">L1</text>
+          <line x1="31" y1="54" x2="31" y2="1094" stroke="var(--text-dim)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-down)" />
+          <rect x="18" y="480" width="26" height="190" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+          <text x="31" y="512" text-anchor="middle" class="spine-txt">仅</text>
+          <text x="31" y="532" text-anchor="middle" class="spine-txt">允</text>
+          <text x="31" y="552" text-anchor="middle" class="spine-txt">许</text>
+          <text x="31" y="572" text-anchor="middle" class="spine-txt">向</text>
+          <text x="31" y="592" text-anchor="middle" class="spine-txt">下</text>
+          <text x="31" y="612" text-anchor="middle" class="spine-txt">依</text>
+          <text x="31" y="632" text-anchor="middle" class="spine-txt">赖</text>
+          <text x="31" y="654" text-anchor="middle" class="spine-txt">↓</text>
+          <text x="31" y="1118" text-anchor="middle" class="spine-txt">L1</text>
         </g>
 
-        <!-- ==================== BAND L5: APPS (y=18..176, 3 Crates) ==================== -->
+        <!-- ==================== BAND L5: APPS (y=18..178, 4 Crates) ==================== -->
         <g class="layer-group" id="layer-l5">
-          <rect x="60" y="18" width="1140" height="158" rx="12" fill="var(--l5-bg)" stroke="var(--l5-border)" stroke-width="1.5" />
-          <!-- Band Header -->
+          <rect x="60" y="18" width="1280" height="160" rx="12" fill="var(--l5-bg)" stroke="var(--l5-border)" stroke-width="1.5" />
           <rect x="74" y="29" width="38" height="22" rx="6" fill="var(--l5-accent)" />
           <text x="93" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L5</text>
-          <text x="122" y="45" class="band-title" fill="var(--l5-accent)">应用与交互层</text>
-          <rect x="226" y="30" width="126" height="20" rx="5" fill="var(--l5-pill)" />
-          <text x="289" y="44" text-anchor="middle" class="band-path" fill="var(--l5-accent)">crates/l5-apps/</text>
-          <text x="1186" y="44" text-anchor="end" class="band-rule" fill="var(--l5-accent)">gate.py: mcp 禁碰 plugin_* · tui 仅依赖 kernel · Python SDK 无环 DAG (3 Crates)</text>
+          <text x="122" y="45" class="band-title" fill="var(--l5-accent)">应用、SDK、AI 控制面与可视化层</text>
+          <rect x="372" y="30" width="126" height="20" rx="5" fill="var(--l5-pill)" />
+          <text x="435" y="44" text-anchor="middle" class="band-path" fill="var(--l5-accent)">crates/l5-apps/</text>
+          <text x="1326" y="44" text-anchor="end" class="band-rule" fill="var(--l5-accent)">gate.py: mcp 禁碰 plugin_* · tui &amp; viz 仅依赖 L1 kernel · Python SDK 无环 DAG (4 Crates)</text>
 
-          <!-- Card 1: py-sdk -->
-          <rect x="74" y="60" width="452" height="104" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="88" y="81" class="card-title">Python SDK (PyO3 · CAE 版 PyTorch)</text>
-          <rect x="442" y="67" width="70" height="19" rx="4" fill="var(--l5-pill)" />
-          <text x="477" y="80" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">py-sdk</text>
-          <text x="88" y="101" class="card-body">• 统一多方法 API: rl.F (factorize / precond / solve / map_field)</text>
-          <text x="88" y="119" class="card-body">• 领域入口: rl.fem / rl.fvm / rl.fdm / rl.geo 几何圈选与子域积分</text>
-          <text x="88" y="137" class="card-body">• 白盒 SOL 101–112 编排冻结至 control/workflows/ (零 SOL Rust 引擎)</text>
-          <text x="88" y="155" class="card-body">• 无环模块 DAG: _native ← trace ← ops ← sol_* ← __init__</text>
+          <!-- py-sdk (x=74..474, w=400) -->
+          <rect x="74" y="60" width="400" height="106" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="86" y="81" class="card-title">Python SDK (PyO3 · Eager+Trace)</text>
+          <rect x="398" y="67" width="64" height="18" rx="4" fill="var(--l5-pill)" />
+          <text x="430" y="79" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">py-sdk</text>
+          <text x="86" y="101" class="card-body">• 统一多方法 API: rl.F (factorize / solve / map_field)</text>
+          <text x="86" y="119" class="card-body">• 领域入口: rl.fem / rl.fvm / rl.fdm / rl.geo 圈选积分</text>
+          <text x="86" y="137" class="card-body">• 白盒 SOL 101–112 追踪并一键冻结为无 Python JSON</text>
+          <text x="86" y="155" class="card-body">• 无环模块 DAG: _native ← trace ← ops ← sol_* ← __init__</text>
 
-          <!-- Card 2: mcp -->
-          <rect x="540" y="60" width="374" height="104" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="554" y="81" class="card-title">MCP AI 控制面 (JSON-RPC 2.0)</text>
-          <rect x="850" y="67" width="50" height="19" rx="4" fill="var(--l5-pill)" />
-          <text x="875" y="80" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">mcp</text>
-          <text x="554" y="101" class="card-body">• 失败时执行只读有界试算诊断 (diagnosis.rs)</text>
-          <text x="554" y="119" class="card-body">• 自动返回带参数建议的 next_tools 自愈指令</text>
-          <text x="554" y="137" class="card-body">• 通过 control 事务预览 / 差分 / 快照回滚</text>
-          <text x="554" y="155" class="card-guard">⛔ 防火墙: 仅 {kernel, kits, fem-ir, deck, control}</text>
+          <!-- mcp (x=486..804, w=318) -->
+          <rect x="486" y="60" width="318" height="106" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="498" y="81" class="card-title">MCP AI 控制面 (JSON-RPC)</text>
+          <rect x="746" y="67" width="46" height="18" rx="4" fill="var(--l5-pill)" />
+          <text x="769" y="79" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">mcp</text>
+          <text x="498" y="101" class="card-body">• 失败时只读有界试算诊断 (diagnosis.rs)</text>
+          <text x="498" y="119" class="card-body">• 返回带参数建议的 next_tools 自愈指令</text>
+          <text x="498" y="137" class="card-body">• 驱动 control 事务预览 / 差分 / 快照回滚</text>
+          <text x="498" y="155" class="card-guard">⛔ 防火墙: 仅 {kernel, kits, fem-ir, deck, control}</text>
 
-          <!-- Card 3: plugin-tui -->
-          <rect x="928" y="60" width="258" height="104" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="942" y="81" class="card-title">终端实时看板</text>
-          <rect x="1088" y="67" width="84" height="19" rx="4" fill="var(--l5-pill)" />
-          <text x="1130" y="80" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">plugin-tui</text>
-          <text x="942" y="102" class="card-body">• 订阅 L1 结构化事件流 (ratatui)</text>
-          <text x="942" y="120" class="card-body">• 实时残差、收敛曲线与快照树</text>
-          <text x="942" y="138" class="card-body">• 与求解器 / 数值方法零耦合</text>
-          <text x="942" y="155" class="card-guard">⛔ 防火墙: 仅依赖 L1 kernel</text>
+          <!-- plugin-viz (x=816..1084, w=268) -->
+          <rect x="816" y="60" width="268" height="106" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="828" y="81" class="card-title">WebGL &amp; VTK 可视化</text>
+          <rect x="996" y="67" width="78" height="18" rx="4" fill="var(--l5-pill)" />
+          <text x="1035" y="79" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">plugin-viz</text>
+          <text x="828" y="101" class="card-body">• 领域无关 Three.js 静态交互场景导出</text>
+          <text x="828" y="119" class="card-body">• 矢量荷载箭头 / 裂纹面 / 瞬态帧播放</text>
+          <text x="828" y="137" class="card-body">• 同步导出 ParaView VTU/VTP &amp; Pages</text>
+          <text x="828" y="155" class="card-guard">⛔ 防火墙: 仅依赖 L1 kernel (零物理)</text>
+
+          <!-- plugin-tui (x=1096..1326, w=230) -->
+          <rect x="1096" y="60" width="230" height="106" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="1108" y="81" class="card-title">终端实时看板</text>
+          <rect x="1238" y="67" width="78" height="18" rx="4" fill="var(--l5-pill)" />
+          <text x="1277" y="79" text-anchor="middle" class="card-crate" fill="var(--l5-accent)">plugin-tui</text>
+          <text x="1108" y="101" class="card-body">• 订阅 L1 结构化事件流 (ratatui)</text>
+          <text x="1108" y="119" class="card-body">• 实时残差、收敛曲线与快照树</text>
+          <text x="1108" y="137" class="card-body">• 与求解器 / 数值方法完全解耦</text>
+          <text x="1108" y="155" class="card-guard">⛔ 防火墙: 仅依赖 L1 kernel</text>
         </g>
 
         <!-- Divider L5 -> L4 -->
         <g id="div-l5-l4">
-          <line x1="76" y1="194" x2="1184" y2="194" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
-          <rect x="346" y="183" width="568" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-          <text x="630" y="198" text-anchor="middle" class="divider-txt">▼ 依赖单向向下 · L5 调用 L4 编排与工作流 · 禁止任何下层反向依赖 L5</text>
+          <line x1="76" y1="196" x2="1324" y2="196" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
+          <rect x="416" y="185" width="568" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+          <text x="700" y="200" text-anchor="middle" class="divider-txt">▼ 依赖单向向下 · L5 调用 L4 编排与微算子 · 禁止任何下层反向依赖 L5</text>
         </g>
 
-        <!-- ==================== BAND L4: METHODS (y=212..472, 8 Crates) ==================== -->
+        <!-- ==================== BAND L4: METHODS (y=214..496, 9 Crates) ==================== -->
         <g class="layer-group" id="layer-l4">
-          <rect x="60" y="212" width="1140" height="260" rx="12" fill="var(--l4-bg)" stroke="var(--l4-border)" stroke-width="1.5" />
-          <!-- Band Header -->
-          <rect x="74" y="223" width="38" height="22" rx="6" fill="var(--l4-accent)" />
-          <text x="93" y="238" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L4</text>
-          <text x="122" y="239" class="band-title" fill="var(--l4-accent)">数值方法与编排层</text>
-          <rect x="256" y="224" width="144" height="20" rx="5" fill="var(--l4-pill)" />
-          <text x="328" y="238" text-anchor="middle" class="band-path" fill="var(--l4-accent)">crates/l4-methods/</text>
-          <text x="1186" y="238" text-anchor="end" class="band-rule" fill="var(--l4-accent)">gate.py: FEM / FVM / FDM / MPM 四向水平零互引 · 非 FEM 零 fem-ir/deck/control (8 Crates)</text>
+          <rect x="60" y="214" width="1280" height="282" rx="12" fill="var(--l4-bg)" stroke="var(--l4-border)" stroke-width="1.5" />
+          <rect x="74" y="225" width="38" height="22" rx="6" fill="var(--l4-accent)" />
+          <text x="93" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L4</text>
+          <text x="122" y="241" class="band-title" fill="var(--l4-accent)">数值方法、领域 IR、IO 与编排层</text>
+          <rect x="358" y="226" width="144" height="20" rx="5" fill="var(--l4-pill)" />
+          <text x="430" y="240" text-anchor="middle" class="band-path" fill="var(--l4-accent)">crates/l4-methods/</text>
+          <text x="1326" y="240" text-anchor="end" class="band-rule" fill="var(--l4-accent)">gate.py: FEM | XFEM | FVM | FDM | MPM 五向水平零互引 · 非 FEM 零 fem-ir/deck/control (9 Crates)</text>
 
-          <!-- Sub-zone A: FEM + Control + IO (x=74..546, w=472) -->
-          <rect x="74" y="254" width="472" height="206" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="86" y="273" font-size="11.5" font-weight="700" fill="var(--l4-accent)">编排控制 · FEM 有限元体系 · 领域 IO（5 Crates）</text>
+          <!-- Sub-zone A: FEM + Control + IO (x=74..544, w=470) -->
+          <rect x="74" y="256" width="470" height="228" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="86" y="275" font-size="11.5" font-weight="700" fill="var(--l4-accent)">编排控制 · FEM 有限元体系 · 领域 IO（5 Crates）</text>
 
-          <!-- control (x=84..306, w=222) -->
-          <rect x="84" y="282" width="222" height="82" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
-          <text x="93" y="299" class="card-title-sm">编排与会话控制</text>
-          <rect x="242" y="287" width="56" height="17" rx="4" fill="var(--l4-pill)" />
-          <text x="270" y="299" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">control</text>
-          <text x="93" y="317" class="card-body-sm">• SnapshotTree (共享 Arc&lt;MeshIR&gt;)</text>
-          <text x="93" y="333" class="card-body-sm">• 3 阶段 SolverCache · PortableExec</text>
-          <text x="93" y="351" class="card-guard">⛔ lib.rs 禁直接 pub use plugin_*::</text>
+          <!-- control (x=84..304, w=220) -->
+          <rect x="84" y="284" width="220" height="92" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
+          <text x="92" y="301" class="card-title-sm">编排与会话控制</text>
+          <rect x="242" y="289" width="54" height="16" rx="4" fill="var(--l4-pill)" />
+          <text x="269" y="300" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">control</text>
+          <text x="92" y="318" class="card-body-sm">• SnapshotTree (Arc&lt;MeshIR&gt;)</text>
+          <text x="92" y="334" class="card-body-sm">• 3 阶段 SolverCache · Portable</text>
+          <text x="92" y="350" class="card-body-sm">• 冻结 JSON 无 Python 独立执行</text>
+          <text x="92" y="366" class="card-guard">⛔ lib.rs 禁直接 pub use plugin_*</text>
 
-          <!-- fem-ir (x=314..536, w=222) -->
-          <rect x="314" y="282" width="222" height="82" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
-          <text x="323" y="299" class="card-title-sm">FEM 中间表示与子域</text>
-          <rect x="476" y="287" width="52" height="17" rx="4" fill="var(--l4-pill)" />
-          <text x="502" y="299" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">fem-ir</text>
-          <text x="323" y="317" class="card-body-sm">• MeshIR / CaseIR / DofLayout</text>
-          <text x="323" y="333" class="card-body-sm">• SUPORT · *TIE · 偏移 PBEAM 规格</text>
-          <text x="323" y="351" class="card-body-sm">• 几何圈选 EntitySet 与体/面积分</text>
+          <!-- fem-ir (x=312..534, w=222) -->
+          <rect x="312" y="284" width="222" height="92" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
+          <text x="320" y="301" class="card-title-sm">FEM 中间表示与子域</text>
+          <rect x="474" y="289" width="52" height="16" rx="4" fill="var(--l4-pill)" />
+          <text x="500" y="300" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">fem-ir</text>
+          <text x="320" y="318" class="card-body-sm">• MeshIR / CaseIR / DofLayout</text>
+          <text x="320" y="334" class="card-body-sm">• SUPORT·*TIE·*COUPLING·残余应力</text>
+          <text x="320" y="350" class="card-body-sm">• 接触对 / 螺栓预紧 / 生死单元</text>
+          <text x="320" y="366" class="card-body-sm">• 几何圈选 EntitySet 与体/面积分</text>
 
-          <!-- plugin-fem (x=84..306, w=222) -->
-          <rect x="84" y="371" width="222" height="80" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
-          <text x="93" y="388" class="card-title-sm">有限元装配与单元核</text>
-          <rect x="220" y="376" width="78" height="17" rx="4" fill="var(--l4-pill)" />
-          <text x="259" y="388" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fem</text>
-          <text x="93" y="406" class="card-body-sm">• 曲面 CQUAD8/CTRIA6 · 偏移 PBEAM</text>
-          <text x="93" y="422" class="card-body-sm">• SUPORT 惯性释放 · *TIE · Riks 弧长</text>
-          <text x="93" y="438" class="card-body-sm">• ElementKernel 插件 · 接触 / 大变形</text>
+          <!-- plugin-fem (x=84..304, w=220) -->
+          <rect x="84" y="384" width="220" height="90" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
+          <text x="92" y="401" class="card-title-sm">有限元装配与非线性</text>
+          <rect x="220" y="389" width="76" height="16" rx="4" fill="var(--l4-pill)" />
+          <text x="258" y="400" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fem</text>
+          <text x="92" y="418" class="card-body-sm">• NLGEOM 全拉格朗日 + SO(3) 共旋</text>
+          <text x="92" y="434" class="card-body-sm">• SOL 400 隐式动力 + 显隐式回弹</text>
+          <text x="92" y="450" class="card-body-sm">• 双向热-塑性耦合 · Mortar 接触</text>
+          <text x="92" y="466" class="card-body-sm">• Riks 弧长 · 残余应力 · 惯性释放</text>
 
-          <!-- deck + plugin-io (x=314..536, w=222) -->
-          <rect x="314" y="371" width="222" height="80" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
-          <text x="323" y="388" class="card-title-sm">领域 IO 与库</text>
-          <rect x="412" y="376" width="42" height="17" rx="4" fill="var(--l4-pill)" />
-          <text x="433" y="388" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">deck</text>
-          <rect x="458" y="376" width="70" height="17" rx="4" fill="var(--l4-pill)" />
-          <text x="493" y="388" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-io</text>
-          <text x="323" y="406" class="card-body-sm">• BDF↔INP (S8R/SUPORT/*TIE 双向)</text>
-          <text x="323" y="422" class="card-body-sm">• VTU / HDF5+XDMF / CSV 结果场</text>
-          <text x="323" y="438" class="card-body-sm">• SQLite 审计快照库 (替代 MASTER)</text>
+          <!-- deck + plugin-io (x=312..534, w=222) -->
+          <rect x="312" y="384" width="222" height="90" rx="7" fill="var(--surface-subtle)" stroke="var(--border)" stroke-width="1" />
+          <text x="320" y="401" class="card-title-sm">领域 IO 与格式</text>
+          <rect x="412" y="389" width="40" height="16" rx="4" fill="var(--l4-pill)" />
+          <text x="432" y="400" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">deck</text>
+          <rect x="456" y="389" width="70" height="16" rx="4" fill="var(--l4-pill)" />
+          <text x="491" y="400" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-io</text>
+          <text x="320" y="418" class="card-body-sm">• BDF↔INP (DCOUP3D/残余应力)</text>
+          <text x="320" y="434" class="card-body-sm">• 二进制 NASTRAN .op2 读写插件</text>
+          <text x="320" y="450" class="card-body-sm">• VTU / HDF5+XDMF / F06 / CSV</text>
+          <text x="320" y="466" class="card-body-sm">• SQLite 审计快照库 &amp; 无损重启动</text>
 
-          <!-- HORIZONTAL ISOLATION WALL 1 (x=551..569) -->
-          <rect x="551" y="258" width="18" height="198" rx="5" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.3" stroke-dasharray="4 3" />
-          <text x="560" y="305" text-anchor="middle" class="wall-txt">水</text>
-          <text x="560" y="323" text-anchor="middle" class="wall-txt">平</text>
-          <text x="560" y="341" text-anchor="middle" class="wall-txt">零</text>
-          <text x="560" y="359" text-anchor="middle" class="wall-txt">互</text>
-          <text x="560" y="377" text-anchor="middle" class="wall-txt">引</text>
-          <text x="560" y="401" text-anchor="middle" font-size="10.5" fill="var(--wall-red)">⛔</text>
+          <!-- WALL 1 (x=549..565) -->
+          <rect x="549" y="260" width="16" height="220" rx="4" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.2" stroke-dasharray="4 3" />
+          <text x="557" y="314" text-anchor="middle" class="wall-txt">水</text>
+          <text x="557" y="332" text-anchor="middle" class="wall-txt">平</text>
+          <text x="557" y="350" text-anchor="middle" class="wall-txt">零</text>
+          <text x="557" y="368" text-anchor="middle" class="wall-txt">互</text>
+          <text x="557" y="386" text-anchor="middle" class="wall-txt">引</text>
+          <text x="557" y="410" text-anchor="middle" font-size="10" fill="var(--wall-red)">⛔</text>
 
-          <!-- Sub-zone B: plugin-fvm (x=574..760, w=186) -->
-          <rect x="574" y="254" width="186" height="206" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="584" y="274" class="card-title-sm">有限体积法</text>
-          <rect x="676" y="261" width="75" height="18" rx="4" fill="var(--l4-pill)" />
-          <text x="713" y="273" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fvm</text>
-          <text x="584" y="297" class="card-body-sm">• SIMPLE / PISO Rhie-Chow</text>
-          <text x="593" y="313" class="card-body-sm">不可压缩 Navier-Stokes</text>
-          <text x="584" y="332" class="card-body-sm">• TVD 限制器 / LeastSquares</text>
-          <text x="584" y="351" class="card-body-sm">• OpenFOAM 算例目录解析</text>
-          <text x="584" y="370" class="card-body-sm">• L2 KdTree FVM×FEM 耦合</text>
-          <line x1="584" y1="387" x2="750" y2="387" stroke="var(--border)" stroke-width="1" />
-          <text x="584" y="406" class="card-body-sm">依赖: kernel·kits·solvers</text>
-          <text x="584" y="425" class="card-guard">⛔ 零 fem-ir / deck / control</text>
-          <text x="584" y="444" class="card-guard">⛔ 零同层数值方法互引</text>
+          <!-- Sub-zone B: plugin-xfem (x=570..750, w=180) -->
+          <rect x="570" y="256" width="180" height="228" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="580" y="276" class="card-title-sm">扩展有限元</text>
+          <rect x="664" y="263" width="78" height="17" rx="4" fill="var(--l4-pill)" />
+          <text x="703" y="275" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-xfem</text>
+          <text x="580" y="299" class="card-body-sm">• 2D/3D 非结构网格任意裂纹</text>
+          <text x="580" y="318" class="card-body-sm">• 水平集 Heaviside + 裂尖富集</text>
+          <text x="580" y="337" class="card-body-sm">• 2D/3D 交互积分 M-Integral SIF</text>
+          <text x="580" y="356" class="card-body-sm">• 裂纹面无穿透摩擦接触(压裂)</text>
+          <text x="580" y="375" class="card-body-sm">• 最大环向应力增量翼裂扩展</text>
+          <text x="580" y="394" class="card-body-sm">• 共享 L3 接触律与本构库</text>
+          <line x1="580" y1="408" x2="740" y2="408" stroke="var(--border)" stroke-width="1" />
+          <text x="580" y="426" class="card-body-sm">依赖: kernel·kits·L2/L3</text>
+          <text x="580" y="445" class="card-guard">⛔ 零 fem-ir / deck / control</text>
+          <text x="580" y="464" class="card-guard">⛔ 零同层数值方法互引</text>
 
-          <!-- HORIZONTAL ISOLATION WALL 2 (x=765..783) -->
-          <rect x="765" y="258" width="18" height="198" rx="5" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.3" stroke-dasharray="4 3" />
-          <text x="774" y="305" text-anchor="middle" class="wall-txt">水</text>
-          <text x="774" y="323" text-anchor="middle" class="wall-txt">平</text>
-          <text x="774" y="341" text-anchor="middle" class="wall-txt">零</text>
-          <text x="774" y="359" text-anchor="middle" class="wall-txt">互</text>
-          <text x="774" y="377" text-anchor="middle" class="wall-txt">引</text>
-          <text x="774" y="401" text-anchor="middle" font-size="10.5" fill="var(--wall-red)">⛔</text>
+          <!-- WALL 2 (x=755..771) -->
+          <rect x="755" y="260" width="16" height="220" rx="4" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.2" stroke-dasharray="4 3" />
+          <text x="763" y="314" text-anchor="middle" class="wall-txt">水</text>
+          <text x="763" y="332" text-anchor="middle" class="wall-txt">平</text>
+          <text x="763" y="350" text-anchor="middle" class="wall-txt">零</text>
+          <text x="763" y="368" text-anchor="middle" class="wall-txt">互</text>
+          <text x="763" y="386" text-anchor="middle" class="wall-txt">引</text>
+          <text x="763" y="410" text-anchor="middle" font-size="10" fill="var(--wall-red)">⛔</text>
 
-          <!-- Sub-zone C: plugin-fdm (x=788..974, w=186) -->
-          <rect x="788" y="254" width="186" height="206" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="798" y="274" class="card-title-sm">有限差分法</text>
-          <rect x="890" y="261" width="75" height="18" rx="4" fill="var(--l4-pill)" />
-          <text x="927" y="273" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fdm</text>
-          <text x="798" y="297" class="card-body-sm">• DMDA 1D/2D/3D 结构网格</text>
-          <text x="798" y="316" class="card-body-sm">• WENO5-JS + HLL / SSPRK3</text>
-          <text x="798" y="335" class="card-body-sm">• Sod 激波管 / 粘性 Burgers</text>
-          <text x="798" y="354" class="card-body-sm">• 4 阶模板 / 隐式 Poisson·热</text>
-          <text x="798" y="373" class="card-body-sm">• L1 微算子 3 项 (PCG+AMG)</text>
-          <line x1="798" y1="387" x2="964" y2="387" stroke="var(--border)" stroke-width="1" />
-          <text x="798" y="406" class="card-body-sm">依赖: kernel·kits·solvers</text>
-          <text x="798" y="425" class="card-guard">⛔ 零 fem-ir / deck / control</text>
-          <text x="798" y="444" class="card-guard">⛔ 零同层数值方法互引</text>
+          <!-- Sub-zone C: plugin-fvm (x=776..948, w=172) -->
+          <rect x="776" y="256" width="172" height="228" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="786" y="276" class="card-title-sm">有限体积法</text>
+          <rect x="868" y="263" width="72" height="17" rx="4" fill="var(--l4-pill)" />
+          <text x="904" y="275" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fvm</text>
+          <text x="786" y="299" class="card-body-sm">• SIMPLE / PISO Rhie-Chow</text>
+          <text x="786" y="318" class="card-body-sm">• 不可压缩 Navier-Stokes</text>
+          <text x="786" y="337" class="card-body-sm">• TVD 限制器 / LeastSquares</text>
+          <text x="786" y="356" class="card-body-sm">• OpenFOAM 算例目录解析</text>
+          <text x="786" y="375" class="card-body-sm">• Ghia Re=100 / 1000 对标</text>
+          <text x="786" y="394" class="card-body-sm">• L2 KdTree FVM×FEM 传场</text>
+          <line x1="786" y1="408" x2="938" y2="408" stroke="var(--border)" stroke-width="1" />
+          <text x="786" y="426" class="card-body-sm">依赖: kernel·kits·solvers</text>
+          <text x="786" y="445" class="card-guard">⛔ 零 fem-ir / deck / control</text>
+          <text x="786" y="464" class="card-guard">⛔ 零同层数值方法互引</text>
 
-          <!-- HORIZONTAL ISOLATION WALL 3 (x=979..997) -->
-          <rect x="979" y="258" width="18" height="198" rx="5" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.3" stroke-dasharray="4 3" />
-          <text x="988" y="305" text-anchor="middle" class="wall-txt">水</text>
-          <text x="988" y="323" text-anchor="middle" class="wall-txt">平</text>
-          <text x="988" y="341" text-anchor="middle" class="wall-txt">零</text>
-          <text x="988" y="359" text-anchor="middle" class="wall-txt">互</text>
-          <text x="988" y="377" text-anchor="middle" class="wall-txt">引</text>
-          <text x="988" y="401" text-anchor="middle" font-size="10.5" fill="var(--wall-red)">⛔</text>
+          <!-- WALL 3 (x=953..969) -->
+          <rect x="953" y="260" width="16" height="220" rx="4" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.2" stroke-dasharray="4 3" />
+          <text x="961" y="314" text-anchor="middle" class="wall-txt">水</text>
+          <text x="961" y="332" text-anchor="middle" class="wall-txt">平</text>
+          <text x="961" y="350" text-anchor="middle" class="wall-txt">零</text>
+          <text x="961" y="368" text-anchor="middle" class="wall-txt">互</text>
+          <text x="961" y="386" text-anchor="middle" class="wall-txt">引</text>
+          <text x="961" y="410" text-anchor="middle" font-size="10" fill="var(--wall-red)">⛔</text>
 
-          <!-- Sub-zone D: plugin-mpm (x=1002..1186, w=184) -->
-          <rect x="1002" y="254" width="184" height="206" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="1012" y="274" class="card-title-sm">物质点法</text>
-          <rect x="1098" y="261" width="79" height="18" rx="4" fill="var(--l4-pill)" />
-          <text x="1137" y="273" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-mpm</text>
-          <text x="1012" y="297" class="card-body-sm">• Hu-2018 MLS-MPM / APIC</text>
-          <text x="1012" y="316" class="card-body-sm">• Bui 2008 颗粒坍塌·Taylor</text>
-          <text x="1012" y="335" class="card-body-sm">• 共享 L3 有限变形本构</text>
-          <text x="1012" y="354" class="card-body-sm">• Coulomb 摩擦壁与障碍物</text>
-          <text x="1012" y="373" class="card-body-sm">• 复用 L2 TimeStepper 批步进</text>
-          <line x1="1012" y1="387" x2="1176" y2="387" stroke="var(--border)" stroke-width="1" />
-          <text x="1012" y="406" class="card-body-sm">依赖: kernel·kits·L3 本构</text>
-          <text x="1012" y="425" class="card-guard">⛔ 零 fem-ir / deck / control</text>
-          <text x="1012" y="444" class="card-guard">⛔ 零同层数值方法互引</text>
+          <!-- Sub-zone D: plugin-fdm (x=974..1142, w=168) -->
+          <rect x="974" y="256" width="168" height="228" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="984" y="276" class="card-title-sm">有限差分法</text>
+          <rect x="1062" y="263" width="72" height="17" rx="4" fill="var(--l4-pill)" />
+          <text x="1098" y="275" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-fdm</text>
+          <text x="984" y="299" class="card-body-sm">• DMDA 1D/2D/3D 结构网格</text>
+          <text x="984" y="318" class="card-body-sm">• WENO5-JS + HLL / SSPRK3</text>
+          <text x="984" y="337" class="card-body-sm">• Sod 激波管 / 粘性 Burgers</text>
+          <text x="984" y="356" class="card-body-sm">• 4 阶模板 / 隐式 Poisson·热</text>
+          <text x="984" y="375" class="card-body-sm">• 3 项 L1 微算子 (PCG+AMG)</text>
+          <text x="984" y="394" class="card-body-sm">• Clawpack / PETSc 对标</text>
+          <line x1="984" y1="408" x2="1132" y2="408" stroke="var(--border)" stroke-width="1" />
+          <text x="984" y="426" class="card-body-sm">依赖: kernel·kits·solvers</text>
+          <text x="984" y="445" class="card-guard">⛔ 零 fem-ir / deck / control</text>
+          <text x="984" y="464" class="card-guard">⛔ 零同层数值方法互引</text>
+
+          <!-- WALL 4 (x=1147..1163) -->
+          <rect x="1147" y="260" width="16" height="220" rx="4" fill="var(--wall-bg)" stroke="var(--wall-red)" stroke-width="1.2" stroke-dasharray="4 3" />
+          <text x="1155" y="314" text-anchor="middle" class="wall-txt">水</text>
+          <text x="1155" y="332" text-anchor="middle" class="wall-txt">平</text>
+          <text x="1155" y="350" text-anchor="middle" class="wall-txt">零</text>
+          <text x="1155" y="368" text-anchor="middle" class="wall-txt">互</text>
+          <text x="1155" y="386" text-anchor="middle" class="wall-txt">引</text>
+          <text x="1155" y="410" text-anchor="middle" font-size="10" fill="var(--wall-red)">⛔</text>
+
+          <!-- Sub-zone E: plugin-mpm (x=1168..1326, w=158) -->
+          <rect x="1168" y="256" width="158" height="228" rx="10" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="1177" y="276" class="card-title-sm">物质点法</text>
+          <rect x="1245" y="263" width="74" height="17" rx="4" fill="var(--l4-pill)" />
+          <text x="1282" y="275" text-anchor="middle" class="card-crate" fill="var(--l4-accent)">plugin-mpm</text>
+          <text x="1177" y="299" class="card-body-sm">• 2D/3D MLS-MPM / APIC</text>
+          <text x="1177" y="318" class="card-body-sm">• Bui 颗粒坍塌 · Taylor 撞击</text>
+          <text x="1177" y="337" class="card-body-sm">• 复用 L3 乘性 J2 有限塑性</text>
+          <text x="1177" y="356" class="card-body-sm">• Coulomb 摩擦壁与障碍物</text>
+          <text x="1177" y="375" class="card-body-sm">• L2 TimeStepper 批步进</text>
+          <text x="1177" y="394" class="card-body-sm">• Anura3D / Taichi 对标</text>
+          <line x1="1177" y1="408" x2="1317" y2="408" stroke="var(--border)" stroke-width="1" />
+          <text x="1177" y="426" class="card-body-sm">依赖: kernel·kits·L3 本构</text>
+          <text x="1177" y="445" class="card-guard">⛔ 零 fem-ir / deck / control</text>
+          <text x="1177" y="464" class="card-guard">⛔ 零同层数值方法互引</text>
         </g>
 
         <!-- Divider L4 -> L3 -->
         <g id="div-l4-l3">
-          <line x1="76" y1="490" x2="1184" y2="490" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
-          <rect x="308" y="479" width="644" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-          <text x="630" y="494" text-anchor="middle" class="divider-txt">▼ 物理本构墙 · L3 完全脱离网格与单元离散 · FEM 与 MPM 共享同一套点态/批量本构算子</text>
+          <line x1="76" y1="514" x2="1324" y2="514" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
+          <rect x="352" y="503" width="696" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+          <text x="700" y="518" text-anchor="middle" class="divider-txt">▼ 物理本构与接触律墙 · L3 完全脱离网格与单元离散 · FEM / XFEM / MPM 共享同一套无网格本构与接触律</text>
         </g>
 
-        <!-- ==================== BAND L3: PHYSICS (y=508..652, 2 Crates) ==================== -->
+        <!-- ==================== BAND L3: PHYSICS (y=532..676, 2 Crates) ==================== -->
         <g class="layer-group" id="layer-l3">
-          <rect x="60" y="508" width="1140" height="144" rx="12" fill="var(--l3-bg)" stroke="var(--l3-border)" stroke-width="1.5" />
-          <!-- Band Header -->
-          <rect x="74" y="519" width="38" height="22" rx="6" fill="var(--l3-accent)" />
-          <text x="93" y="534" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L3</text>
-          <text x="122" y="535" class="band-title" fill="var(--l3-accent)">物理与连续介质本构层</text>
-          <rect x="286" y="520" width="140" height="20" rx="5" fill="var(--l3-pill)" />
-          <text x="356" y="534" text-anchor="middle" class="band-path" fill="var(--l3-accent)">crates/l3-physics/</text>
-          <text x="1186" y="534" text-anchor="end" class="band-rule" fill="var(--l3-accent)">gate.py: 零 fem-ir · 零 MeshIR / DofLayout / Element 概念 (2 Crates)</text>
+          <rect x="60" y="532" width="1280" height="144" rx="12" fill="var(--l3-bg)" stroke="var(--l3-border)" stroke-width="1.5" />
+          <rect x="74" y="543" width="38" height="22" rx="6" fill="var(--l3-accent)" />
+          <text x="93" y="558" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L3</text>
+          <text x="122" y="559" class="band-title" fill="var(--l3-accent)">物理、连续介质本构与无网格接触律层</text>
+          <rect x="408" y="544" width="140" height="20" rx="5" fill="var(--l3-pill)" />
+          <text x="478" y="558" text-anchor="middle" class="band-path" fill="var(--l3-accent)">crates/l3-physics/</text>
+          <text x="1326" y="558" text-anchor="end" class="band-rule" fill="var(--l3-accent)">gate.py: 零 fem-ir · 零 MeshIR / DofLayout / Element 概念 (2 Crates)</text>
 
-          <!-- continuum -->
-          <rect x="74" y="550" width="516" height="90" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="88" y="571" class="card-title">无网格连续介质协议</text>
-          <rect x="494" y="557" width="84" height="19" rx="4" fill="var(--l3-pill)" />
-          <text x="536" y="570" text-anchor="middle" class="card-crate" fill="var(--l3-accent)">continuum</text>
-          <text x="88" y="592" class="card-body">• 张量与不变量: Stress / EngineeringStrain / DeformationGradient (PK1/J,I1,I2)</text>
-          <text x="88" y="610" class="card-body">• 批量本构协议: ConstitutiveModel &amp; FiniteStrainConstitutiveModel (SoA 友好)</text>
-          <text x="88" y="628" class="card-body">• 对称 3×3 特征分解 (symmetric_eigen_3x3)、坐标旋转与解析导数</text>
+          <!-- continuum (x=74..646, w=572) -->
+          <rect x="74" y="574" width="572" height="90" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="88" y="595" class="card-title">无网格连续介质协议与接触界面律</text>
+          <rect x="554" y="581" width="80" height="18" rx="4" fill="var(--l3-pill)" />
+          <text x="594" y="593" text-anchor="middle" class="card-crate" fill="var(--l3-accent)">continuum</text>
+          <text x="88" y="616" class="card-body">• 张量与不变量: Stress / EngineeringStrain / DeformationGradient (PK1/PK2/J)</text>
+          <text x="88" y="634" class="card-body">• 批量本构协议: ConstitutiveModel &amp; 有状态 FiniteStrainConstitutiveModel (SoA)</text>
+          <text x="88" y="652" class="card-body">• interface 独立接触律: Signorini · Coulomb · Uzawa 增广拉格朗日 · 双线性 CZM</text>
 
-          <!-- plugin-materials -->
-          <rect x="606" y="550" width="580" height="90" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="620" y="571" class="card-title">工业本构模型库与 C-ABI 热插拔</text>
-          <rect x="1046" y="557" width="126" height="19" rx="4" fill="var(--l3-pill)" />
-          <text x="1109" y="570" text-anchor="middle" class="card-crate" fill="var(--l3-accent)">plugin-materials</text>
-          <text x="620" y="592" class="card-body">• 弹/塑性: 各向同性·正交弹性 · J2 弹塑性 · Drucker-Prager · Neo-Hookean</text>
-          <text x="620" y="610" class="card-body">• 超弹/粘弹/蠕变: Mooney-Rivlin · Yeoh · N 项 Ogden · Prony · Norton-Bailey</text>
-          <text x="620" y="628" class="card-body">• 动态扩展与跨方法复用: C-ABI UMAT (.so)，同时服务 L4 FEM 与 MPM</text>
+          <!-- plugin-materials (x=662..1326, w=664) -->
+          <rect x="662" y="574" width="664" height="90" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="676" y="595" class="card-title">工业本构模型库 (13 种) 与 C-ABI 热插拔</text>
+          <rect x="1192" y="581" width="122" height="18" rx="4" fill="var(--l3-pill)" />
+          <text x="1253" y="593" text-anchor="middle" class="card-crate" fill="var(--l3-accent)">plugin-materials</text>
+          <text x="676" y="616" class="card-body">• 弹/塑性: 各向同性·正交·3D 各向异性弹性 · 小变形与 Simo 乘性有限变形 J2 塑性 (F=FeFp)</text>
+          <text x="676" y="634" class="card-body">• 岩土/超弹/流变: Drucker-Prager · Neo-Hookean · Mooney-Rivlin · Yeoh · Ogden · Prony · Creep</text>
+          <text x="676" y="652" class="card-body">• 跨方法零重复复用: 同一有限变形 J2 / 超弹内核直接驱动 L4 FEM、XFEM 与 MPM，支持 UMAT (.so)</text>
         </g>
 
         <!-- Divider L3 -> L2 -->
         <g id="div-l3-l2">
-          <line x1="76" y1="670" x2="1184" y2="670" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
-          <rect x="308" y="659" width="644" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-          <text x="630" y="674" text-anchor="middle" class="divider-txt">▼ 纯数学墙 · L2 零 continuum / 零 fem-ir · 只处理稀疏代数、优化、几何空间与时间积分</text>
+          <line x1="76" y1="694" x2="1324" y2="694" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
+          <rect x="378" y="683" width="644" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+          <text x="700" y="698" text-anchor="middle" class="divider-txt">▼ 纯数学墙 · L2 零 continuum / 零 fem-ir · 只处理稀疏代数、优化、几何空间与时间积分</text>
         </g>
 
-        <!-- ==================== BAND L2: MATH (y=688..884, 2 Crates) ==================== -->
+        <!-- ==================== BAND L2: MATH (y=712..908, 2 Crates) ==================== -->
         <g class="layer-group" id="layer-l2">
-          <rect x="60" y="688" width="1140" height="196" rx="12" fill="var(--l2-bg)" stroke="var(--l2-border)" stroke-width="1.5" />
-          <!-- Band Header -->
-          <rect x="74" y="699" width="38" height="22" rx="6" fill="var(--l2-accent)" />
-          <text x="93" y="714" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L2</text>
-          <text x="122" y="715" class="band-title" fill="var(--l2-accent)">纯数学算法、求解器与优化层</text>
-          <rect x="330" y="700" width="120" height="20" rx="5" fill="var(--l2-pill)" />
-          <text x="390" y="714" text-anchor="middle" class="band-path" fill="var(--l2-accent)">crates/l2-math/</text>
-          <text x="1186" y="714" text-anchor="end" class="band-rule" fill="var(--l2-accent)">gate.py: 零物理零网格 · --no-default-features Apache-2.0 纯净编译 (2 Crates)</text>
+          <rect x="60" y="712" width="1280" height="196" rx="12" fill="var(--l2-bg)" stroke="var(--l2-border)" stroke-width="1.5" />
+          <rect x="74" y="723" width="38" height="22" rx="6" fill="var(--l2-accent)" />
+          <text x="93" y="738" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L2</text>
+          <text x="122" y="739" class="band-title" fill="var(--l2-accent)">纯数学算法、求解器与优化层</text>
+          <rect x="330" y="724" width="120" height="20" rx="5" fill="var(--l2-pill)" />
+          <text x="390" y="738" text-anchor="middle" class="band-path" fill="var(--l2-accent)">crates/l2-math/</text>
+          <text x="1326" y="738" text-anchor="end" class="band-rule" fill="var(--l2-accent)">gate.py: 零物理零网格 · --no-default-features Apache-2.0 纯净编译 (2 Crates)</text>
 
-          <!-- kits -->
-          <rect x="74" y="730" width="486" height="142" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="88" y="751" class="card-title">数学协议 · 空间几何 · 跨网格传场</text>
-          <rect x="498" y="737" width="48" height="19" rx="4" fill="var(--l2-pill)" />
-          <text x="522" y="750" text-anchor="middle" class="card-crate" fill="var(--l2-accent)">kits</text>
-          <text x="88" y="772" class="card-body">• 稀疏代数契约: LinearSolver / PrecondChoice / ReducedSystem / Pass</text>
-          <text x="88" y="791" class="card-body">• 约束恢复栈: RecoveryStack (消元 / 罚函数 / 拉格朗日乘子解耦)</text>
-          <text x="88" y="810" class="card-body">• ExprIR 表达式字节码求值 · TimeStepper 批步进与停机守卫</text>
-          <text x="88" y="829" class="card-body">• spatial: KdTree3D + GeometryPredicate (Box/Sphere/Cylinder/Expr)</text>
-          <text x="88" y="848" class="card-body">• transfer: O(N log N) 最近邻 / IDW / 径向基跨网格零文件传场</text>
+          <!-- kits (x=74..610, w=536) -->
+          <rect x="74" y="754" width="536" height="142" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="88" y="775" class="card-title">数学协议 · 空间几何 · 跨网格传场</text>
+          <rect x="550" y="761" width="46" height="18" rx="4" fill="var(--l2-pill)" />
+          <text x="573" y="773" text-anchor="middle" class="card-crate" fill="var(--l2-accent)">kits</text>
+          <text x="88" y="796" class="card-body">• 稀疏代数契约: LinearSolver / PrecondChoice / ReducedSystem / SystemPass</text>
+          <text x="88" y="815" class="card-body">• 约束恢复栈: RecoveryStack (消元 / 罚函数 / 拉格朗日乘子解耦)</text>
+          <text x="88" y="834" class="card-body">• ExprIR 表达式字节码求值 · TimeStepper 批步进与停机守卫</text>
+          <text x="88" y="853" class="card-body">• spatial: KdTree3D + GeometryPredicate (Box / Sphere / Cylinder / Expr)</text>
+          <text x="88" y="872" class="card-body">• transfer: O(N log N) 最近邻 / IDW / 径向基跨网格零文件传场</text>
 
-          <!-- plugin-solvers -->
-          <rect x="576" y="730" width="610" height="142" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="590" y="751" class="card-title">多后端求解器 · GPU/MPI · 纯 L2 优化与微算子</text>
-          <rect x="1062" y="737" width="112" height="19" rx="4" fill="var(--l2-pill)" />
-          <text x="1118" y="750" text-anchor="middle" class="card-crate" fill="var(--l2-accent)">plugin-solvers</text>
-          <text x="590" y="771" class="card-body">• 直接法 3 阶段: Faer · MUMPS · PARDISO (OOC) · SuperLU · UMFPACK</text>
-          <text x="590" y="789" class="card-body">• 迭代与预条件: PCG / GMRES / BiCGSTAB · SA-AMG (Arc 共享预条件)</text>
-          <text x="590" y="807" class="card-body">• Vulkan GPU: Chebyshev 多项式(d=3) 预条件 · MixedFp32Fp64 混合精度</text>
-          <text x="590" y="825" class="card-body">• 持久化多进程 MPI 分布式 PCG · Lanczos 特征值 · 通用牛顿 nonlinear.rs</text>
-          <text x="590" y="843" class="card-body">• 纯 L2 优化 optim: L-BFGS-B / Svanberg MMA / Nelder-Mead / Powell</text>
-          <text x="590" y="861" class="card-body">• 10 个纯 L2 微算子 (ops.rs) + solver.auto 自适应选择，跨方法复用</text>
+          <!-- plugin-solvers (x=626..1326, w=700) -->
+          <rect x="626" y="754" width="700" height="142" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="640" y="775" class="card-title">多后端求解器 · GPU/MPI · 纯 L2 优化与微算子</text>
+          <rect x="1206" y="761" width="108" height="18" rx="4" fill="var(--l2-pill)" />
+          <text x="1260" y="773" text-anchor="middle" class="card-crate" fill="var(--l2-accent)">plugin-solvers</text>
+          <text x="640" y="795" class="card-body">• 直接法 3 阶段: Faer (LLT/LU) · MUMPS · MKL PARDISO (OOC) · SuperLU · UMFPACK</text>
+          <text x="640" y="813" class="card-body">• 迭代与预条件: PCG / GMRES / BiCGSTAB · SA-AMG (Arc 共享预条件缓存复用)</text>
+          <text x="640" y="831" class="card-body">• Vulkan GPU: Chebyshev 多项式(d=3) 预条件 · MixedFp32Fp64 混合精度迭代精化</text>
+          <text x="640" y="849" class="card-body">• 持久化多进程 MPI 分布式 PCG · Lanczos 特征值 · 通用一致切线牛顿 nonlinear.rs</text>
+          <text x="640" y="867" class="card-body">• 纯 L2 优化 optim: L-BFGS-B / Svanberg MMA (SIMP 拓扑优化) / Nelder-Mead / Powell</text>
+          <text x="640" y="885" class="card-body">• 12 个纯 L2 微算子 (ops.rs) + solver.auto 自适应选择器，跨五种数值方法复用</text>
         </g>
 
         <!-- Divider L2 -> L1 -->
         <g id="div-l2-l1">
-          <line x1="76" y1="902" x2="1184" y2="902" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
-          <rect x="294" y="891" width="672" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-          <text x="630" y="906" text-anchor="middle" class="divider-txt">▼ 微内核墙 · L1 零 workspace 依赖 · 外部依赖硬封顶 {serde, serde_json, rayon, thiserror}</text>
+          <line x1="76" y1="926" x2="1324" y2="926" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
+          <rect x="364" y="915" width="672" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+          <text x="700" y="930" text-anchor="middle" class="divider-txt">▼ 微内核墙 · L1 零 workspace 依赖 · 外部依赖硬封顶 {serde, serde_json, rayon, thiserror}</text>
         </g>
 
-        <!-- ==================== BAND L1: FOUNDATION (y=920..1102, 1 Crate) ==================== -->
+        <!-- ==================== BAND L1: FOUNDATION (y=944..1132, 1 Crate) ==================== -->
         <g class="layer-group" id="layer-l1">
-          <rect x="60" y="920" width="1140" height="182" rx="12" fill="var(--l1-bg)" stroke="var(--l1-border)" stroke-width="1.5" />
-          <!-- Band Header -->
-          <rect x="74" y="931" width="38" height="22" rx="6" fill="var(--l1-accent)" />
-          <text x="93" y="946" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L1</text>
-          <text x="122" y="947" class="band-title" fill="var(--l1-accent)">通用微内核底座</text>
-          <rect x="240" y="932" width="194" height="20" rx="5" fill="var(--l1-pill)" />
-          <text x="337" y="946" text-anchor="middle" class="band-path" fill="var(--l1-accent)">crates/l1-foundation/kernel</text>
-          <text x="1186" y="946" text-anchor="end" class="band-rule" fill="var(--l1-accent)">gate.py: 零物理 · 零网格 · 零 FEM · 零领域 IO (1 Crate)</text>
+          <rect x="60" y="944" width="1280" height="188" rx="12" fill="var(--l1-bg)" stroke="var(--l1-border)" stroke-width="1.5" />
+          <rect x="74" y="955" width="38" height="22" rx="6" fill="var(--l1-accent)" />
+          <text x="93" y="970" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">L1</text>
+          <text x="122" y="971" class="band-title" fill="var(--l1-accent)">通用微内核底座</text>
+          <rect x="240" y="956" width="194" height="20" rx="5" fill="var(--l1-pill)" />
+          <text x="337" y="970" text-anchor="middle" class="band-path" fill="var(--l1-accent)">crates/l1-foundation/kernel</text>
+          <text x="1326" y="970" text-anchor="end" class="band-rule" fill="var(--l1-accent)">gate.py: 零物理 · 零网格 · 零 FEM · 零领域 IO (1 Crate)</text>
 
-          <!-- 4 Subsystem cards inside kernel (width=268 each, gap=13, 4*268 + 3*13 = 1111) -->
-          <rect x="74" y="962" width="268" height="128" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="88" y="984" class="card-title">零拷贝数据面</text>
-          <text x="88" y="1002" class="card-crate" fill="var(--l1-accent)">data_plane · selection</text>
-          <text x="88" y="1024" class="card-body">• FieldBuffer 统一稠密场</text>
-          <text x="88" y="1043" class="card-body">• CscMatrix / CsrMatrix 稀疏矩阵</text>
-          <text x="88" y="1062" class="card-body">• EntitySet 不可变索引集合</text>
-          <text x="88" y="1080" class="card-body">• CPU / GPU 零拷贝内存句柄</text>
+          <!-- 4 Subsystem cards inside kernel (width=302 each, gap=14, 4*302 + 3*14 = 1250 -> x=74..1324) -->
+          <rect x="74" y="986" width="302" height="132" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="88" y="1008" class="card-title">零拷贝数据面</text>
+          <text x="88" y="1026" class="card-crate" fill="var(--l1-accent)">data_plane · selection</text>
+          <text x="88" y="1048" class="card-body">• FieldBuffer 统一稠密场与零拷贝视图</text>
+          <text x="88" y="1067" class="card-body">• CscMatrix / CsrMatrix 稀疏矩阵协议</text>
+          <text x="88" y="1086" class="card-body">• EntitySet 不可变集合代数 (圈选/生死)</text>
+          <text x="88" y="1105" class="card-body">• CPU / GPU 零拷贝内存句柄抽象</text>
 
-          <rect x="355" y="962" width="268" height="128" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="369" y="984" class="card-title">微算子与 StateBag 总线</text>
-          <text x="369" y="1002" class="card-crate" fill="var(--l1-accent)">state_bag · operator</text>
-          <text x="369" y="1024" class="card-body">• StateBag 不可变 Arc 槽位</text>
-          <text x="369" y="1043" class="card-body">• OperatorRegistry 动态注册表</text>
-          <text x="369" y="1062" class="card-body">• 无宿主 MicroPipeline 串联执行</text>
-          <text x="369" y="1080" class="card-body">• 支撑 3 阶段因子与预条件复用</text>
+          <rect x="390" y="986" width="302" height="132" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="404" y="1008" class="card-title">微算子与 StateBag 总线</text>
+          <text x="404" y="1026" class="card-crate" fill="var(--l1-accent)">state_bag · operator</text>
+          <text x="404" y="1048" class="card-body">• StateBag 不可变 Arc 强类型槽位</text>
+          <text x="404" y="1067" class="card-body">• OperatorRegistry 动态注册表 (49+ 算子)</text>
+          <text x="404" y="1086" class="card-body">• 无宿主 MicroPipeline / PortableExec</text>
+          <text x="404" y="1105" class="card-body">• 支撑 3 阶段因子与预条件跨步复用</text>
 
-          <rect x="636" y="962" width="268" height="128" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="650" y="984" class="card-title">领域无关事务与版本</text>
-          <text x="650" y="1002" class="card-crate" fill="var(--l1-accent)">domain · pass</text>
-          <text x="650" y="1024" class="card-body">• DomainAdapter 通用协议</text>
-          <text x="650" y="1043" class="card-body">• 目录 / 预览 / 事务变更 / 回滚</text>
-          <text x="650" y="1062" class="card-body">• VersionChain 6 级细粒度失效链</text>
-          <text x="650" y="1080" class="card-body">• Pass / AnalysisCache 缓存框架</text>
+          <rect x="706" y="986" width="302" height="132" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="720" y="1008" class="card-title">领域无关事务与版本链</text>
+          <text x="720" y="1026" class="card-crate" fill="var(--l1-accent)">domain · pass · session</text>
+          <text x="720" y="1048" class="card-body">• DomainAdapter 通用领域协议</text>
+          <text x="720" y="1067" class="card-body">• 目录 / 预览 / 事务变更 / 无损回滚</text>
+          <text x="720" y="1086" class="card-body">• VersionChain 6 级细粒度失效链</text>
+          <text x="720" y="1105" class="card-body">• Pass / AnalysisCache 增量缓存框架</text>
 
-          <rect x="917" y="962" width="269" height="128" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
-          <text x="931" y="984" class="card-title">遥测与 Opt-in 自 Profile</text>
-          <text x="931" y="1002" class="card-crate" fill="var(--l1-accent)">telemetry · profiler · abi</text>
-          <text x="931" y="1024" class="card-body">• 结构化 DiagnosticError / EventSink</text>
-          <text x="931" y="1043" class="card-body">• 默认关闭自 Profile (单原子读)</text>
-          <text x="931" y="1062" class="card-body">• Chrome / Perfetto JSON &amp; Folded</text>
-          <text x="931" y="1080" class="card-body">• C-ABI 稳定接口与 CommBackend</text>
+          <rect x="1022" y="986" width="304" height="132" rx="9" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.2" />
+          <text x="1036" y="1008" class="card-title">遥测与 Opt-in 自 Profile</text>
+          <text x="1036" y="1026" class="card-crate" fill="var(--l1-accent)">telemetry · profiler · abi</text>
+          <text x="1036" y="1048" class="card-body">• 结构化 DiagnosticError / EventSink</text>
+          <text x="1036" y="1067" class="card-body">• 默认关闭自 Profile (单原子读零开销)</text>
+          <text x="1036" y="1086" class="card-body">• Chrome / Perfetto JSON &amp; Folded 输出</text>
+          <text x="1036" y="1105" class="card-body">• C-ABI 稳定接口与 CommBackend 抽象</text>
         </g>
 
-        <!-- ==================== RIGHT GOVERNANCE & EVIDENCE RAIL (x=1216..1506) ==================== -->
+        <!-- ==================== RIGHT GOVERNANCE & EVIDENCE RAIL (x=1356..1646) ==================== -->
         <g id="governance-rail">
-          <rect x="1216" y="18" width="290" height="1084" rx="12" fill="var(--gov-bg)" stroke="var(--gov-border)" stroke-width="1.5" />
-          <text x="1230" y="43" class="rail-title">机械硬门禁与实测黄金基线</text>
-          <text x="1230" y="60" class="rail-mono">scripts/check_arch_invariants.py</text>
+          <rect x="1356" y="18" width="290" height="1114" rx="12" fill="var(--gov-bg)" stroke="var(--gov-border)" stroke-width="1.5" />
+          <text x="1370" y="43" class="rail-title">机械硬门禁与实测黄金基线</text>
+          <text x="1370" y="60" class="rail-mono">scripts/check_arch_invariants.py</text>
 
-          <!-- Enforcement connectors pointing left to each layer -->
-          <line x1="1216" y1="97" x2="1202" y2="97" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
-          <line x1="1216" y1="342" x2="1202" y2="342" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
-          <line x1="1216" y1="580" x2="1202" y2="580" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
-          <line x1="1216" y1="786" x2="1202" y2="786" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
-          <line x1="1216" y1="1011" x2="1202" y2="1011" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
+          <line x1="1356" y1="98" x2="1342" y2="98" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
+          <line x1="1356" y1="355" x2="1342" y2="355" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
+          <line x1="1356" y1="604" x2="1342" y2="604" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
+          <line x1="1356" y1="810" x2="1342" y2="810" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
+          <line x1="1356" y1="1038" x2="1342" y2="1038" stroke="var(--gov-accent)" stroke-width="1.6" marker-end="url(#arrow-red)" />
 
-          <!-- Block 1: Per-layer gates (y=72..294, h=222) -->
-          <rect x="1228" y="72" width="266" height="222" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
-          <text x="1240" y="91" class="rail-sub">1. 五层独立宪法与硬门禁</text>
-          <text x="1240" y="107" class="rail-mono">crates/l{1..5}-*/AGENTS.md + gate.py</text>
-          <line x1="1240" y1="115" x2="1482" y2="115" stroke="var(--border)" stroke-width="1" />
-          <text x="1240" y="132" class="rail-body">• <tspan font-weight="700" fill="var(--l5-accent)">L5</tspan>: mcp 零 plugin_*；tui 仅 kernel；</text>
-          <text x="1251" y="147" class="rail-body">Python SDK 导入 DAG 严格无环</text>
-          <text x="1240" y="165" class="rail-body">• <tspan font-weight="700" fill="var(--l4-accent)">L4</tspan>: FEM/FVM/FDM/MPM 四向零互引；</text>
-          <text x="1251" y="180" class="rail-body">非 FEM 禁碰 fem-ir / deck / control</text>
-          <text x="1240" y="198" class="rail-body">• <tspan font-weight="700" fill="var(--l3-accent)">L3</tspan>: 禁 fem-ir 与网格/单元符号</text>
-          <text x="1240" y="216" class="rail-body">• <tspan font-weight="700" fill="var(--l2-accent)">L2</tspan>: 禁 continuum / fem-ir；零特性清洁</text>
-          <text x="1240" y="234" class="rail-body">• <tspan font-weight="700" fill="var(--l1-accent)">L1</tspan>: 0 workspace 依赖；外依上限 4 个</text>
-          <line x1="1240" y1="248" x2="1482" y2="248" stroke="var(--border)" stroke-width="1" />
-          <text x="1240" y="266" class="rail-mono">16 Crates · 5 AGENTS · 5 gate.py</text>
-          <text x="1240" y="283" class="rail-mono">总耗时 &lt; 0.2s · pre-commit 强制阻断</text>
+          <!-- Block 1: Per-layer gates (y=72..300, h=228) -->
+          <rect x="1368" y="72" width="266" height="228" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
+          <text x="1380" y="91" class="rail-sub">1. 五层独立宪法与硬门禁</text>
+          <text x="1380" y="107" class="rail-mono">crates/l{1..5}-*/AGENTS.md + gate.py</text>
+          <line x1="1380" y1="115" x2="1622" y2="115" stroke="var(--border)" stroke-width="1" />
+          <text x="1380" y="132" class="rail-body">• <tspan font-weight="700" fill="var(--l5-accent)">L5</tspan>: mcp 零 plugin_*；tui/viz 仅 kernel</text>
+          <text x="1391" y="147" class="rail-body">Python SDK 导入 DAG 严格无环</text>
+          <text x="1380" y="165" class="rail-body">• <tspan font-weight="700" fill="var(--l4-accent)">L4</tspan>: FEM|XFEM|FVM|FDM|MPM 零互引</text>
+          <text x="1391" y="180" class="rail-body">非 FEM 禁碰 fem-ir / deck / control</text>
+          <text x="1380" y="198" class="rail-body">• <tspan font-weight="700" fill="var(--l3-accent)">L3</tspan>: 禁 fem-ir 与网格/单元符号</text>
+          <text x="1380" y="216" class="rail-body">• <tspan font-weight="700" fill="var(--l2-accent)">L2</tspan>: 禁 continuum / fem-ir；零特性洁净</text>
+          <text x="1380" y="234" class="rail-body">• <tspan font-weight="700" fill="var(--l1-accent)">L1</tspan>: 0 workspace 依赖；外依上限 4 个</text>
+          <line x1="1380" y1="248" x2="1622" y2="248" stroke="var(--border)" stroke-width="1" />
+          <text x="1380" y="266" class="rail-mono">18 Crates · 5 gate.py · PLUGIN_INDEX</text>
+          <text x="1380" y="284" class="rail-mono">总耗时 &lt; 0.2s · pre-commit 零漂移阻断</text>
 
-          <!-- Block 2: Verification stack (y=304..446, h=142) -->
-          <rect x="1228" y="304" width="266" height="142" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
-          <text x="1240" y="323" class="rail-sub">2. 编译期与提交门禁链</text>
-          <line x1="1240" y1="331" x2="1482" y2="331" stroke="var(--border)" stroke-width="1" />
-          <text x="1240" y="349" class="rail-mono">• .githooks/pre-commit</text>
-          <text x="1251" y="364" class="rail-body">5 层拓扑门禁 + 暂存区垃圾产物拦截</text>
-          <text x="1240" y="382" class="rail-mono">• .githooks/pre-push</text>
-          <text x="1251" y="397" class="rail-body">m0_gates + mcp 防火墙 + py-sdk pytest</text>
-          <text x="1240" y="416" class="rail-body">• 全仓 <tspan class="rail-mono">-D warnings --locked</tspan> 零告警</text>
-          <text x="1240" y="434" class="rail-body">• 8/8 SOL 白盒工作流冻结漂移门禁</text>
+          <!-- Block 2: Verification stack (y=310..448, h=138) -->
+          <rect x="1368" y="310" width="266" height="138" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
+          <text x="1380" y="329" class="rail-sub">2. 编译期、CI 与提交门禁链</text>
+          <line x1="1380" y1="337" x2="1622" y2="337" stroke="var(--border)" stroke-width="1" />
+          <text x="1380" y="355" class="rail-mono">• .githooks/pre-commit</text>
+          <text x="1391" y="370" class="rail-body">5 层门禁 + PLUGIN_INDEX 同步 + 产物拦截</text>
+          <text x="1380" y="388" class="rail-mono">• .githooks/pre-push &amp; GitHub CI</text>
+          <text x="1391" y="403" class="rail-body">m0_gates + mcp 防火墙 + 83 项 py-sdk</text>
+          <text x="1380" y="422" class="rail-body">• 全仓 <tspan class="rail-mono">-D warnings --locked</tspan> 零告警</text>
+          <text x="1380" y="439" class="rail-body">• 8/8 SOL 白盒冻结工作流零漂移</text>
 
-          <!-- Block 3: Extensibility boundaries (y=456..640, h=184) -->
-          <rect x="1228" y="456" width="266" height="184" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
-          <text x="1240" y="475" class="rail-sub">3. 清晰的三层二次开发边界</text>
-          <line x1="1240" y1="483" x2="1482" y2="483" stroke="var(--border)" stroke-width="1" />
-          <text x="1240" y="502" class="rail-body"><tspan font-weight="700" fill="var(--l5-accent)">Python 编排层 (L5)</tspan></text>
-          <text x="1240" y="517" class="rail-body">白盒 SOL 拼装、子域积分、多方法耦合</text>
-          <text x="1240" y="538" class="rail-body"><tspan font-weight="700" fill="var(--l4-accent)">Rust 单元核插件 (L4)</tspan></text>
-          <text x="1240" y="553" class="rail-body">实现 ElementKernel 注入 Registry，零改</text>
-          <text x="1240" y="568" class="rail-body">内核扩展自定义线/非线性单元</text>
-          <text x="1240" y="589" class="rail-body"><tspan font-weight="700" fill="var(--l3-accent)">本构 C-ABI 热插拔 (L3)</tspan></text>
-          <text x="1240" y="604" class="rail-body">Rust trait 或动态库 UMAT，自动同时</text>
-          <text x="1240" y="619" class="rail-body">服务 FEM 与 MPM，零重复实现</text>
+          <!-- Block 3: Extensibility boundaries (y=458..636, h=178) -->
+          <rect x="1368" y="458" width="266" height="178" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
+          <text x="1380" y="477" class="rail-sub">3. 清晰的三层二次开发边界</text>
+          <line x1="1380" y1="485" x2="1622" y2="485" stroke="var(--border)" stroke-width="1" />
+          <text x="1380" y="503" class="rail-body"><tspan font-weight="700" fill="var(--l5-accent)">Python 编排层 (L5)</tspan></text>
+          <text x="1380" y="518" class="rail-body">白盒 SOL 拼装、追踪冻结、多方法耦合</text>
+          <text x="1380" y="538" class="rail-body"><tspan font-weight="700" fill="var(--l4-accent)">Rust 方法与单元核插件 (L4)</tspan></text>
+          <text x="1380" y="553" class="rail-body">实现 ElementKernel 或独立方法 Crate</text>
+          <text x="1380" y="568" class="rail-body">零侵入内核扩展单元与离散算法</text>
+          <text x="1380" y="588" class="rail-body"><tspan font-weight="700" fill="var(--l3-accent)">无网格本构与接触律 (L3)</tspan></text>
+          <text x="1380" y="603" class="rail-body">Rust trait 或 C-ABI UMAT (.so)，天然</text>
+          <text x="1380" y="618" class="rail-body">同时服务 FEM、XFEM 与 MPM，零重复</text>
 
-          <!-- Block 4: Measured Golden Benchmarks (y=650..1090, h=440) -->
-          <rect x="1228" y="650" width="266" height="440" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
-          <text x="1240" y="670" class="rail-sub">4. 实测黄金基线 (master @ 65fb2ac)</text>
-          <line x1="1240" y1="679" x2="1482" y2="679" stroke="var(--border)" stroke-width="1" />
+          <!-- Block 4: Measured Golden Benchmarks (y=646..1120, h=474) -->
+          <rect x="1368" y="646" width="266" height="474" rx="9" fill="var(--card-bg)" stroke="var(--gov-border)" stroke-width="1.1" />
+          <text x="1380" y="666" class="rail-sub">4. 实测黄金基线 (EX01–EX30)</text>
+          <line x1="1380" y1="675" x2="1622" y2="675" stroke="var(--border)" stroke-width="1" />
 
-          <text x="1240" y="700" class="rail-body">• FVM Ghia Re=100 (u L2)</text>
-          <text x="1482" y="700" text-anchor="end" class="metric-val">0.35%</text>
+          <text x="1380" y="695" class="rail-body">• 360° Euler 卷曲闭环误差</text>
+          <text x="1622" y="695" text-anchor="end" class="metric-val">0.000% L</text>
 
-          <text x="1240" y="725" class="rail-body">• FDM Sod WENO5-JS (N=400)</text>
-          <text x="1482" y="725" text-anchor="end" class="metric-val">0.26%</text>
+          <text x="1380" y="718" class="rail-body">• 有限变形 J2 塑性不可压</text>
+          <text x="1622" y="718" text-anchor="end" class="metric-val">det(Fp)=1.0</text>
 
-          <text x="1240" y="750" class="rail-body">• MPM Bui 2008 颗粒坍塌</text>
-          <text x="1482" y="750" text-anchor="end" class="metric-val">L∞/L0=2.13</text>
+          <text x="1380" y="741" class="rail-body">• SOL 400 无损重启动位差</text>
+          <text x="1622" y="741" text-anchor="end" class="metric-val">8.13e-14</text>
 
-          <text x="1240" y="775" class="rail-body">• FEM CQUAD8 Scordelis-Lo</text>
-          <text x="1482" y="775" text-anchor="end" class="metric-val">0.29%</text>
+          <text x="1380" y="764" class="rail-body">• 显式成型→隐式回弹残差</text>
+          <text x="1622" y="764" text-anchor="end" class="metric-val">&lt; 1e-11</text>
 
-          <text x="1240" y="800" class="rail-body">• FEM Riks 弧长跃迁误差</text>
-          <text x="1482" y="800" text-anchor="end" class="metric-val">2.7e-11</text>
+          <text x="1380" y="787" class="rail-body">• 3D XFEM Griffith SIF 误差</text>
+          <text x="1622" y="787" text-anchor="end" class="metric-val">&lt; 1.5%</text>
 
-          <text x="1240" y="825" class="rail-body">• L2 MMA SIMP 柔度下降</text>
-          <text x="1482" y="825" text-anchor="end" class="metric-val">-74.7%</text>
+          <text x="1380" y="810" class="rail-body">• FVM Ghia Re=100 (u L2)</text>
+          <text x="1622" y="810" text-anchor="end" class="metric-val">0.35%</text>
 
-          <text x="1240" y="850" class="rail-body">• Vulkan Poly 103k DOFs</text>
-          <text x="1482" y="850" text-anchor="end" class="metric-val">18.6 ms</text>
+          <text x="1380" y="833" class="rail-body">• FDM Sod WENO5-JS (N=400)</text>
+          <text x="1622" y="833" text-anchor="end" class="metric-val">0.26%</text>
 
-          <text x="1240" y="875" class="rail-body">• Vulkan Mixed-Prec 残差</text>
-          <text x="1482" y="875" text-anchor="end" class="metric-val">1.06e-13</text>
+          <text x="1380" y="856" class="rail-body">• MPM Bui 2008 颗粒坍塌</text>
+          <text x="1622" y="856" text-anchor="end" class="metric-val">L∞/L0=2.13</text>
 
-          <text x="1240" y="900" class="rail-body">• L3 Ogden / Prony / Creep</text>
-          <text x="1482" y="900" text-anchor="end" class="metric-val">1e-13..16</text>
+          <text x="1380" y="879" class="rail-body">• FEM CQUAD8 Scordelis-Lo</text>
+          <text x="1622" y="879" text-anchor="end" class="metric-val">0.29%</text>
 
-          <text x="1240" y="925" class="rail-body">• 3 阶段因子缓存 (20 工况)</text>
-          <text x="1482" y="925" text-anchor="end" class="metric-val">9.15x</text>
+          <text x="1380" y="902" class="rail-body">• L2 MMA SIMP 柔度下降</text>
+          <text x="1622" y="902" text-anchor="end" class="metric-val">-74.7%</text>
 
-          <text x="1240" y="950" class="rail-body">• Vulkan FP64 (512k DOFs)</text>
-          <text x="1482" y="950" text-anchor="end" class="metric-val">10.16x</text>
+          <text x="1380" y="925" class="rail-body">• Vulkan Poly 103k DOFs</text>
+          <text x="1622" y="925" text-anchor="end" class="metric-val">18.6 ms</text>
 
-          <text x="1240" y="975" class="rail-body">• MPI 4 核组装 / 零文件传场</text>
-          <text x="1482" y="975" text-anchor="end" class="metric-val">3.37x/3.5ms</text>
+          <text x="1380" y="948" class="rail-body">• 3 阶段因子缓存 (20 工况)</text>
+          <text x="1622" y="948" text-anchor="end" class="metric-val">9.15x</text>
 
-          <text x="1240" y="1000" class="rail-body">• Opt-in 自 Profile 开销</text>
-          <text x="1482" y="1000" text-anchor="end" class="metric-val">+0.2%</text>
+          <text x="1380" y="971" class="rail-body">• Vulkan FP64 (512k DOFs)</text>
+          <text x="1622" y="971" text-anchor="end" class="metric-val">10.16x</text>
 
-          <line x1="1240" y1="1016" x2="1482" y2="1016" stroke="var(--border)" stroke-width="1" />
-          <text x="1240" y="1036" class="rail-body">• 黄金基线: FEM/FVM/FDM/MPM 全绿</text>
-          <text x="1240" y="1055" class="rail-body">• 架构提交基线:</text>
-          <text x="1482" y="1055" text-anchor="end" class="rail-mono">master @ 65fb2ac</text>
-          <text x="1240" y="1075" class="rail-mono">Apache-2.0 · 硬件与求解器后端中立</text>
+          <text x="1380" y="994" class="rail-body">• MPI 4 核组装 / 零文件传场</text>
+          <text x="1622" y="994" text-anchor="end" class="metric-val">3.37x/3.5ms</text>
+
+          <text x="1380" y="1017" class="rail-body">• 在线 3D WebGL 交互场景</text>
+          <text x="1622" y="1017" text-anchor="end" class="metric-val">37 Live</text>
+
+          <line x1="1380" y1="1032" x2="1622" y2="1032" stroke="var(--border)" stroke-width="1" />
+          <text x="1380" y="1052" class="rail-body">• 五大数值方法黄金基线全绿</text>
+          <text x="1380" y="1072" class="rail-body">• 18 Crates · 49+ 注册微算子</text>
+          <text x="1380" y="1092" class="rail-mono">Apache-2.0 · 硬件与求解器后端中立</text>
+          <text x="1380" y="1110" class="rail-mono">lurkerphd.github.io/rustulation</text>
         </g>
       </svg>
     </main>
 
     <footer class="footnote">
-      <span>物理分层源目录：<code>crates/l1-foundation/</code> → <code>crates/l2-math/</code> → <code>crates/l3-physics/</code> → <code>crates/l4-methods/</code> → <code>crates/l5-apps/</code>（共 16 Crates）</span>
+      <span>物理分层源目录：<code>crates/l1-foundation/</code> → <code>crates/l2-math/</code> → <code>crates/l3-physics/</code> → <code>crates/l4-methods/</code> → <code>crates/l5-apps/</code>（共 18 Crates）</span>
       <span>架构校验命令：<code>python3 scripts/check_arch_invariants.py</code></span>
     </footer>
   </div>
@@ -714,7 +750,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "rustulation-5layer-16crate-architecture.svg";
+        a.download = "rustulation-5layer-18crate-architecture.svg";
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       });

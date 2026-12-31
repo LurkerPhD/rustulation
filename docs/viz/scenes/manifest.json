@@ -523,6 +523,36 @@
       "has_particles": false,
       "has_vectors": false,
       "frame_count": 6
+    },
+    {
+      "id": "ex30_explicit_forming_implicit_springback",
+      "title": "EX30A · Explicit Forming → Implicit Plastic Springback",
+      "category": "Nonlinear · Explicit↔Implicit",
+      "dimension": 3,
+      "is_transient": true,
+      "is_modal": false,
+      "badge": "EXPLICIT→IMPLICIT PASS",
+      "file": "ex30_explicit_forming_implicit_springback.json",
+      "vtu_file": null,
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 31
+    },
+    {
+      "id": "ex30_prestressed_dcoup3d_torsion",
+      "title": "EX30B · Prestressed Shaft (*INITIAL STRESS + DCOUP3D)",
+      "category": "FEM · Prestress & DCOUP3D",
+      "dimension": 3,
+      "is_transient": false,
+      "is_modal": false,
+      "badge": "PRESTRESS + DCOUP3D PASS",
+      "file": "ex30_prestressed_dcoup3d_torsion.json",
+      "vtu_file": null,
+      "has_mesh": true,
+      "has_particles": false,
+      "has_vectors": false,
+      "frame_count": 1
     }
   ]
 }

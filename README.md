@@ -122,7 +122,7 @@ python3 scripts/check_arch_invariants.py
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 ```
 
-### 2. Run Any Standalone Benchmark Example (`EX01`–`EX29`)
+### 2. Run Any Standalone Benchmark Example (`EX01`–`EX30`)
 
 ```bash
 # 2D/3D Frictional-Contact XFEM & Compressive Wing Crack propagation
@@ -227,7 +227,7 @@ When a solve fails (e.g., unconstrained rigid-body mode or divergent iterative p
 
 ---
 
-## Correctness Verification & Analytical Benchmarks (`EX01`–`EX29`)
+## Correctness Verification & Analytical Benchmarks (`EX01`–`EX30`)
 
 While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-capability--scale) above demonstrates scale and real-CAD engineering capability, the 26 compact analytical & industry-standard cases below serve as Rustulation's **mathematical correctness verification suite** (comparing against closed-form elasticity/fracture solutions, NAFEMS, OpenFOAM, Clawpack, and Anura3D):
 
@@ -261,6 +261,7 @@ While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-cap
 | **EX26** | 2D/3D · Unstructured XFEM | [Arbitrary Unstructured `Tri3`/`Quad4`/`Tet4`/`Hex8`: Holed Plate, Curved `Tet4` Cylinder Contact & Holed 3D Solid](docs/benchmarks/xfem-fracture.md) | [`ex26_xfem_unstructured_meshes.rs`](crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs) | **Mixed 1.72% · Tet4 5.83% · Pen 4.8e-10** | [Figure](docs/benchmarks/figures/26_xfem_unstructured_meshes.png) · [2D Hole](https://lurkerphd.github.io/rustulation/viz/?case=xfem_2d_unstructured_holed_plate) · [3D Cylinder](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_tet4_cylinder) · [3D Hole](https://lurkerphd.github.io/rustulation/viz/?case=xfem_3d_unstructured_holed_solid) |
 | **EX28** | 3D · `NLGEOM` Large Deformation | **3-Pillar `NLGEOM`**: `SO(3)` Co-Rotational 360° Shell/Beam Roll-Up (Euler Elastica), Cylindrical Roof Riks Snap-Through (Sabir–Lock) & 3D Multiplicative J2 (`F = Fᵉ·Fᵖ`, Simo 1992) + Complete `Wedge6`/`Wedge15`/`Pyramid5` Solids | [`ex28_large_deformation_nlgeom.rs`](crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs) | **360° Closure 0.000% · P_crit 2.23 kN · det(Fᵖ)=1.000** | [Figure](docs/benchmarks/figures/28_large_deformation_nlgeom.png) · [360° Roll-Up](https://lurkerphd.github.io/rustulation/viz/?case=ex28_shell_rollup_360) · [Riks Snap-Through](https://lurkerphd.github.io/rustulation/viz/?case=ex28_shell_snap_through_riks) · [3D J2 Necking](https://lurkerphd.github.io/rustulation/viz/?case=ex28_finite_j2_necking_bar) |
 | **EX29** | 3D · `SOL 400` Dynamics & Coupled Thermo-J2 | **Nonlinear Implicit Dynamics (`Generalized-α`)**, Bit-Exact Lossless Restart Checkpointing, Two-Way Coupled Thermo-Plasticity (Taylor–Quinney Heating) & Binary NASTRAN `.op2` Export | [`ex29_nonlinear_dynamics_coupled_thermo.rs`](crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs) | **Swing 34% L · Restart 8.1e-14 · ΔT +20.3 K · OP2 PASS** | [Figure](docs/benchmarks/figures/29_nonlinear_dynamics_thermo_op2.png) · [SOL 400 Whip](https://lurkerphd.github.io/rustulation/viz/?case=ex29_nonlinear_dynamic_shell_swing) · [Thermo-J2 Necking](https://lurkerphd.github.io/rustulation/viz/?case=ex29_coupled_thermo_plastic_bar) |
+| **EX30** | 3D · Explicit↔Implicit Springback & Prestress | **Explicit Central-Difference Forming → Lossless Implicit Plastic Springback**, `*INITIAL CONDITIONS, TYPE=STRESS` Residual Stress Geometric Stiffening & Abaqus `DCOUP3D` Torsion Coupling | [`ex30_prestress_explicit_springback.rs`](crates/benchmarks/examples/ex30_prestress_explicit_springback.rs) | **Rebound 55.4% (res 2.3e-12) · Torque 3.0e-14 · Modal 0.0003%** | [Figure](docs/benchmarks/figures/30_prestress_explicit_springback.png) · [Explicit→Implicit Springback](https://lurkerphd.github.io/rustulation/viz/?case=ex30_explicit_forming_implicit_springback) · [Prestressed DCOUP3D Shaft](https://lurkerphd.github.io/rustulation/viz/?case=ex30_prestressed_dcoup3d_torsion) |
 
 ### Thematic Benchmark Reports
 1. [2D/3D XFEM Fracture, Propagation & Contact (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)

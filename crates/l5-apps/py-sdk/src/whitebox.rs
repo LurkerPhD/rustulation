@@ -2521,7 +2521,7 @@ fn recover_whitebox_fields(
         temp_load_set_id,
         temp_init_set_id,
     )?;
-    let f_mech_glob: Vec<f64> = if temp_load_set_id.is_some() {
+    let mut f_mech_glob: Vec<f64> = if temp_load_set_id.is_some() {
         let f_th = assembler.assemble_thermal_load_vector(
             &ctx.case,
             &ctx.physical.dof_layout,
@@ -2537,6 +2537,13 @@ fn recover_whitebox_fields(
     } else {
         ctx.physical.f_ext.clone()
     };
+    if ctx.case.has_initial_stresses() {
+        let f_init = assembler
+            .assemble_initial_stress_load_vector(&ctx.case, &ctx.physical.dof_layout)?;
+        for (fm, &fi) in f_mech_glob.iter_mut().zip(f_init.iter()) {
+            *fm -= fi;
+        }
+    }
 
     let use_rot = match &meta {
         Some(m) => m.rot_applied,

@@ -1367,7 +1367,51 @@ impl FemAssembler {
                 false,
             )?;
         }
+        // Keep `assemble_thermal_load_vector` strictly pure thermal when the case also
+        // carries `*INITIAL CONDITIONS, TYPE=STRESS` residual stresses.
+        if case.has_initial_stresses() {
+            let f_init = self.assemble_initial_stress_load_vector(case, dof_layout)?;
+            for (dst, &fi) in f_th.iter_mut().zip(f_init.iter()) {
+                *dst -= fi;
+            }
+        }
         Ok(f_th)
+    }
+
+    /// Assembles ONLY the equivalent nodal load vector `f_init = -∫ B^T σ_0 dV` contributed by
+    /// `*INITIAL CONDITIONS, TYPE=STRESS` residual stresses (zero when none are defined).
+    pub fn assemble_initial_stress_load_vector(
+        &self,
+        case: &CaseIR,
+        dof_layout: &DofLayout,
+    ) -> KernelResult<Vec<f64>> {
+        let n_dofs = dof_layout.num_dofs();
+        let mut f_init = vec![0.0; n_dofs];
+        if !case.has_initial_stresses() {
+            return Ok(f_init);
+        }
+        let zero_u = vec![0.0; n_dofs];
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            if block.num_elems() == 0 {
+                continue;
+            }
+            self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                dof_layout,
+                &zero_u,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut f_init),
+                false,
+            )?;
+        }
+        Ok(f_init)
     }
 
     /// Computes physical-space internal nodal forces `f_int(u)` and Gauss-point strains/stresses
@@ -1738,6 +1782,84 @@ impl FemAssembler {
             symmetry,
             contact: contact_out,
         })
+    }
+
+    /// Fast internal-force-only stateful evaluation (`builder = None`, skipping stiffness matrix
+    /// assembly for small-strain elastoplasticity) for Explicit Central-Difference Dynamics.
+    pub fn assemble_internal_forces_stateful(
+        &self,
+        case: &CaseIR,
+        physical: &PhysicalSystem,
+        u_trial: &[f64],
+        committed_state: &FemMaterialState,
+    ) -> KernelResult<(Vec<f64>, FemMaterialState)> {
+        let use_nlgeom = self.nlgeom || case.nlgeom;
+        if use_nlgeom {
+            let nl = self.assemble_tangent_and_internal_forces(
+                case,
+                physical,
+                u_trial,
+                committed_state,
+            )?;
+            return Ok((nl.f_int, nl.trial_state));
+        }
+        case.validate()?;
+        let n_dofs = physical.dof_layout.num_dofs();
+        validate_displacement_vec(u_trial, n_dofs)?;
+        if committed_state.blocks.len() != case.mesh.blocks.len() {
+            return Err(domain_error(
+                DOMAIN_FEM,
+                DomainErrorCode::InvalidTopology,
+                format!(
+                    "committed_state block count {} != MeshIR block count {}",
+                    committed_state.blocks.len(),
+                    case.mesh.blocks.len()
+                ),
+            ));
+        }
+        let mut f_int = vec![0.0; n_dofs];
+        let mut trial_blocks = Vec::with_capacity(case.mesh.blocks.len());
+        for (block_index, block) in case.mesh.blocks.iter().enumerate() {
+            let committed_block = &committed_state.blocks[block_index];
+            let res = self.eval_block_dispatch(
+                case,
+                block_index,
+                block,
+                &physical.dof_layout,
+                u_trial,
+                Some(committed_block),
+                false,
+                None,
+                Some(&mut f_int),
+                None,
+                None,
+                None,
+                false,
+            )?;
+            trial_blocks.push(res.trial_state.expect("trial state produced"));
+        }
+        self.assemble_discrete_elements(
+            case,
+            &physical.dof_layout,
+            u_trial,
+            None,
+            Some(&mut f_int),
+        )?;
+        let contact_out = assemble_contact_contributions(
+            case,
+            &physical.dof_layout,
+            u_trial,
+            &committed_state.contact,
+            None,
+            &mut f_int,
+        )?;
+        Ok((
+            f_int,
+            FemMaterialState {
+                blocks: trial_blocks,
+                contact: contact_out.trial_state,
+            },
+        ))
     }
 
     fn resolve_material(&self, mat_id: MaterialId) -> KernelResult<&dyn ConstitutiveModel> {
@@ -2648,7 +2770,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s3 = [stresses[3 * e], stresses[3 * e + 1], stresses[3 * e + 2]];
@@ -2792,7 +2914,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let fe = tri3_element_internal_forces(&per_elem[e].1, &stresses[e], thickness);
@@ -2977,7 +3099,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s4 = [
@@ -3144,7 +3266,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s9: [Stress; 9] =
@@ -3291,7 +3413,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let fe = tet4_element_internal_forces(&per_elem[e].1, &stresses[e]);
@@ -3464,7 +3586,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s4 = [
@@ -3681,7 +3803,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s8: [Stress; 8] =
@@ -3851,7 +3973,7 @@ impl FemAssembler {
                 }
             }
 
-            if thermal_ctx.is_some() {
+            if thermal_ctx.is_some() || case.has_initial_stresses() {
                 if let Some(fext) = f_ext.as_deref_mut() {
                     for e in 0..num_elems {
                         let gp_t: [[f64; 36]; 8] = tangents_ref[8 * e..8 * e + 8]
@@ -4027,6 +4149,16 @@ impl FemAssembler {
                     for gp in 0..8 {
                         stresses_8[gp] = rotate_stress_3d_local_to_global(stresses_8[gp], &bs[gp]);
                         tangents_8[gp] = rotate_stiffness_3d(&tangents_8[gp], &bs[gp]);
+                    }
+                }
+                if case.has_initial_stresses() {
+                    let init_map = case.initial_stresses();
+                    if let Some(sig0) = init_map.get(&block.elem_ids[e]) {
+                        for s in &mut stresses_8 {
+                            for k in 0..6 {
+                                s.0[k] += sig0.0[k];
+                            }
+                        }
                     }
                 }
 
@@ -4356,7 +4488,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let fe = hex20_element_internal_forces(
@@ -4578,7 +4710,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s6: [Stress; 6] =
@@ -4751,7 +4883,7 @@ impl FemAssembler {
                 }
             }
 
-            if thermal_ctx.is_some() {
+            if thermal_ctx.is_some() || case.has_initial_stresses() {
                 if let Some(fext) = f_ext.as_deref_mut() {
                     for e in 0..num_elems {
                         let gp_t: [[f64; 36]; 6] = tangents_ref[6 * e..6 * e + 6]
@@ -4928,6 +5060,16 @@ impl FemAssembler {
                     for gp in 0..6 {
                         stresses_6[gp] = rotate_stress_3d_local_to_global(stresses_6[gp], &bs[gp]);
                         tangents_6[gp] = rotate_stiffness_3d(&tangents_6[gp], &bs[gp]);
+                    }
+                }
+                if case.has_initial_stresses() {
+                    let init_map = case.initial_stresses();
+                    if let Some(sig0) = init_map.get(&block.elem_ids[e]) {
+                        for s in &mut stresses_6 {
+                            for k in 0..6 {
+                                s.0[k] += sig0.0[k];
+                            }
+                        }
                     }
                 }
 
@@ -5267,7 +5409,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s21: [Stress; 21] =
@@ -5442,7 +5584,7 @@ impl FemAssembler {
             }
         }
 
-        if thermal_ctx.is_some() {
+        if thermal_ctx.is_some() || case.has_initial_stresses() {
             if let Some(fext) = f_ext.as_deref_mut() {
                 for e in 0..num_elems {
                     let s8: [Stress; 8] =
@@ -6021,11 +6163,22 @@ impl FemAssembler {
         let mut strains = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
         let mut stresses = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
 
+        let init_stresses_map = if case.has_initial_stresses() {
+            Some(case.initial_stresses())
+        } else {
+            None
+        };
         for e in 0..num_elems {
             let nodes = block.nodes_of(e);
             let coords = node_coords_3d::<2>(&case.mesh, nodes);
             let geom = rod_geometry(&coords, Some(block.elem_ids[e]), external_elem_ids[e])?;
             let dt_avg = resolve_line2_delta_t(nodes, mat_tref, thermal_ctx);
+            let sig0_axial = init_stresses_map
+                .as_ref()
+                .and_then(|m| m.get(&block.elem_ids[e]))
+                .map(|s| s.0[0])
+                .unwrap_or(0.0);
+            let eps_pre_eff = alpha_axial * dt_avg - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
 
             if has_torsion {
                 let dofs = shell_elem_dofs::<2, 12>(dof_layout, nodes)?;
@@ -6036,7 +6189,7 @@ impl FemAssembler {
                 if f_int.is_some() || want_recovery {
                     let u_e = gather_dofs::<12>(u, &dofs);
                     let (fe, eps, sig) =
-                        rod_recover_12_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
+                        rod_recover_12_with_thermal(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                     if let Some(fi) = f_int.as_deref_mut() {
                         for a in 0..12 {
                             fi[dofs[a]] += fe[a];
@@ -6049,8 +6202,10 @@ impl FemAssembler {
                     }
                 }
                 if let Some(fext) = f_ext.as_deref_mut() {
-                    if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
-                        let f_th = rod_thermal_loads_12(&geom, mat, props, alpha_axial, dt_avg);
+                    let eff_load = (if thermal_ctx.is_some() { alpha_axial * dt_avg } else { 0.0 })
+                        - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
+                    if eff_load != 0.0 {
+                        let f_th = rod_thermal_loads_12(&geom, mat, props, 1.0, eff_load);
                         for a in 0..12 {
                             fext[dofs[a]] += f_th[a];
                         }
@@ -6083,7 +6238,7 @@ impl FemAssembler {
                 if f_int.is_some() || want_recovery {
                     let u_e = gather_dofs::<6>(u, &dofs);
                     let (fe, eps, sig) =
-                        rod_recover_6_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
+                        rod_recover_6_with_thermal(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                     if let Some(fi) = f_int.as_deref_mut() {
                         for a in 0..6 {
                             fi[dofs[a]] += fe[a];
@@ -6096,8 +6251,10 @@ impl FemAssembler {
                     }
                 }
                 if let Some(fext) = f_ext.as_deref_mut() {
-                    if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
-                        let f_th = rod_thermal_loads_6(&geom, mat, props, alpha_axial, dt_avg);
+                    let eff_load = (if thermal_ctx.is_some() { alpha_axial * dt_avg } else { 0.0 })
+                        - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
+                    if eff_load != 0.0 {
+                        let f_th = rod_thermal_loads_6(&geom, mat, props, 1.0, eff_load);
                         for a in 0..6 {
                             fext[dofs[a]] += f_th[a];
                         }
@@ -6218,6 +6375,11 @@ impl FemAssembler {
         let mut strains = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
         let mut stresses = Vec::with_capacity(if want_recovery { num_elems } else { 0 });
 
+        let init_stresses_map = if case.has_initial_stresses() {
+            Some(case.initial_stresses())
+        } else {
+            None
+        };
         for e in 0..num_elems {
             let nodes = block.nodes_of(e);
             let dofs = shell_elem_dofs::<2, 12>(dof_layout, nodes)?;
@@ -6234,6 +6396,12 @@ impl FemAssembler {
                 external_elem_ids[e],
             )?;
             let dt_avg = resolve_line2_delta_t(nodes, mat_tref, thermal_ctx);
+            let sig0_axial = init_stresses_map
+                .as_ref()
+                .and_then(|m| m.get(&block.elem_ids[e]))
+                .map(|s| s.0[0])
+                .unwrap_or(0.0);
+            let eps_pre_eff = alpha_axial * dt_avg - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
 
             if let Some(b) = builder.as_deref_mut() {
                 let ke = beam_global_stiffness(&geom, mat, props);
@@ -6242,7 +6410,7 @@ impl FemAssembler {
             if f_int.is_some() || want_recovery {
                 let u_e = gather_dofs::<12>(u, &dofs);
                 let (fe, eps, sig) =
-                    beam_recover_with_thermal(&geom, mat, props, &u_e, alpha_axial, dt_avg);
+                    beam_recover_with_thermal(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                 if let Some(fi) = f_int.as_deref_mut() {
                     for a in 0..12 {
                         fi[dofs[a]] += fe[a];
@@ -6255,8 +6423,10 @@ impl FemAssembler {
                 }
             }
             if let Some(fext) = f_ext.as_deref_mut() {
-                if thermal_ctx.is_some() && alpha_axial != 0.0 && dt_avg != 0.0 {
-                    let f_th = beam_thermal_loads_global(&geom, mat, props, alpha_axial, dt_avg);
+                let eff_load = (if thermal_ctx.is_some() { alpha_axial * dt_avg } else { 0.0 })
+                    - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
+                if eff_load != 0.0 {
+                    let f_th = beam_thermal_loads_global(&geom, mat, props, 1.0, eff_load);
                     for a in 0..12 {
                         fext[dofs[a]] += f_th[a];
                     }
@@ -7569,6 +7739,20 @@ fn eval_constitutive_block(
         if let Some(ref mut t_vec) = tangents {
             for gp in 0..num_gp {
                 t_vec[gp] = rotate_stiffness_3d(&t_vec[gp], &bases[gp]);
+            }
+        }
+    }
+
+    if case.has_initial_stresses() {
+        let init_map = case.initial_stresses();
+        for (local_e, &eid) in block.elem_ids.iter().enumerate() {
+            if let Some(sig0) = init_map.get(&eid) {
+                let base = local_e * gp_per_elem;
+                for g in 0..gp_per_elem {
+                    for k in 0..6 {
+                        stresses[base + g].0[k] += sig0.0[k];
+                    }
+                }
             }
         }
     }

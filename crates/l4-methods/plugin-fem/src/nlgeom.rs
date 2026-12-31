@@ -562,7 +562,7 @@ fn eval_tl_2d_block(
     } else {
         Vec::new()
     };
-    let (pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
+    let (mut pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
         &f_batch,
         mode,
         committed_slice,
@@ -572,6 +572,19 @@ fn eval_tl_2d_block(
             None
         },
     )?;
+    if case.has_initial_stresses() {
+        let init_map = case.initial_stresses();
+        for (local_idx, &eid) in block.elem_ids.iter().enumerate() {
+            if let Some(sig0) = init_map.get(&eid) {
+                let base = local_idx * n_gp_per_elem;
+                for g in 0..n_gp_per_elem {
+                    for k in 0..6 {
+                        pk2_batch[base + g].0[k] += sig0.0[k];
+                    }
+                }
+            }
+        }
+    }
 
     let mut cauchy_stresses = Vec::with_capacity(total_gp);
     let mut bl = vec![0.0_f64; 3 * ndof_e];
@@ -957,7 +970,7 @@ fn eval_tl_3d_block(
     } else {
         Vec::new()
     };
-    let (pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
+    let (mut pk2_batch, d_batch) = model.evaluate_finite_batch_stateful(
         &f_batch,
         mode,
         committed_slice,
@@ -967,6 +980,19 @@ fn eval_tl_3d_block(
             None
         },
     )?;
+    if case.has_initial_stresses() {
+        let init_map = case.initial_stresses();
+        for (local_idx, &eid) in block.elem_ids.iter().enumerate() {
+            if let Some(sig0) = init_map.get(&eid) {
+                let base = local_idx * n_gp_per_elem;
+                for g in 0..n_gp_per_elem {
+                    for k in 0..6 {
+                        pk2_batch[base + g].0[k] += sig0.0[k];
+                    }
+                }
+            }
+        }
+    }
 
     let mut cauchy_stresses = Vec::with_capacity(total_gp);
     let mut bl = vec![0.0_f64; 6 * ndof_e];
@@ -1165,7 +1191,15 @@ fn eval_tl_rod_block(
         let l_sq = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
         let l = l_sq.sqrt();
         let e_gl = (l_sq - l0_sq) / (2.0 * l0_sq);
-        let s_pk2 = e_mod * e_gl;
+        let s0_axial = if case.has_initial_stresses() {
+            case.initial_stresses()
+                .get(&eid)
+                .map(|s| s.0[0])
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let s_pk2 = e_mod * e_gl + s0_axial;
         let coeff_f = area * s_pk2 / l0;
         let coeff_km = e_mod * area / (l0 * l0 * l0);
 

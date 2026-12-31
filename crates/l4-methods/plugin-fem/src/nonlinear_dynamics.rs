@@ -257,6 +257,16 @@ pub trait NonlinearDynamicEvaluator {
         u: &[f64],
         committed: &FemMaterialState,
     ) -> KernelResult<(CscMatrix, Vec<f64>, FemMaterialState)>;
+
+    /// Optional fast path for Explicit Dynamics skipping tangent stiffness assembly.
+    fn evaluate_internal_forces_stateful(
+        &self,
+        u: &[f64],
+        committed: &FemMaterialState,
+    ) -> KernelResult<(Vec<f64>, FemMaterialState)> {
+        let (_, f_int, next) = self.evaluate_stateful(u, committed)?;
+        Ok((f_int, next))
+    }
 }
 
 /// Built-in [`NonlinearDynamicEvaluator`] backed by [`FemAssembler`] (supports small-strain
@@ -269,7 +279,7 @@ pub struct FemDynamicEvaluator<'a> {
 }
 
 impl<'a> NonlinearDynamicEvaluator for FemDynamicEvaluator<'a> {
-    fn num_dofs(&self, ) -> usize {
+    fn num_dofs(&self) -> usize {
         self.physical.dof_layout.num_dofs()
     }
 
@@ -285,6 +295,19 @@ impl<'a> NonlinearDynamicEvaluator for FemDynamicEvaluator<'a> {
             committed,
         )?;
         Ok((nl.tangent, nl.f_int, nl.trial_state))
+    }
+
+    fn evaluate_internal_forces_stateful(
+        &self,
+        u: &[f64],
+        committed: &FemMaterialState,
+    ) -> KernelResult<(Vec<f64>, FemMaterialState)> {
+        self.assembler.assemble_internal_forces_stateful(
+            self.case,
+            self.physical,
+            u,
+            committed,
+        )
     }
 }
 

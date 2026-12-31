@@ -15,7 +15,7 @@ use kits::diagnostics::{domain_error, DomainErrorCode, DOMAIN_VARIATIONAL};
 use crate::dof::{ConstraintId, DofKind};
 use crate::mesh::{ElemId, MaterialId, MeshIR, NodeId, PropertyId};
 
-pub use continuum::MaterialSpec;
+pub use continuum::{MaterialSpec, Stress};
 
 /// Single ply in a Classical Lamination Theory composite laminate (`PCOMP` / `PCOMPG`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2368,6 +2368,29 @@ impl CaseIR {
             }
         }
 
+        if let Some(raw_init) = self.metadata.get(META_INITIAL_STRESS_JSON) {
+            let entries = decode_initial_stresses_checked(raw_init)?;
+            let max_elems = self.mesh.num_elements();
+            for (eid, comps) in entries {
+                if eid >= max_elems {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidTopology,
+                        format!(
+                            "Initial stress ElemId({eid}) out of bounds (num_elements = {max_elems})"
+                        ),
+                    ));
+                }
+                if comps.iter().any(|v| !v.is_finite()) {
+                    return Err(domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::NonFiniteValue,
+                        format!("Initial stress for ElemId({eid}) contains non-finite value"),
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2837,6 +2860,90 @@ impl CaseIR {
             );
         }
     }
+
+    /// Returns `true` if any `*INITIAL CONDITIONS, TYPE=STRESS` residual stress entries are stored.
+    pub fn has_initial_stresses(&self) -> bool {
+        self.metadata.contains_key(META_INITIAL_STRESS_JSON)
+    }
+
+    /// Returns per-element initial residual Cauchy/PK2 stresses in Voigt order
+    /// `[sxx, syy, szz, txy, tyz, tzx]` (`*INITIAL CONDITIONS, TYPE=STRESS`).
+    pub fn initial_stresses(&self) -> BTreeMap<ElemId, Stress> {
+        let Some(raw) = self.metadata.get(META_INITIAL_STRESS_JSON) else {
+            return BTreeMap::new();
+        };
+        let Ok(entries) = decode_initial_stresses_checked(raw) else {
+            return BTreeMap::new();
+        };
+        entries
+            .into_iter()
+            .map(|(eid, comps)| (ElemId(eid), Stress(comps)))
+            .collect()
+    }
+
+    /// Sets per-element initial residual stresses (`*INITIAL CONDITIONS, TYPE=STRESS`).
+    /// Passing an empty map clears any existing initial stresses.
+    pub fn set_initial_stresses(&mut self, stresses: &BTreeMap<ElemId, Stress>) {
+        if stresses.is_empty() {
+            self.metadata.remove(META_INITIAL_STRESS_JSON);
+            return;
+        }
+        let encoded = encode_initial_stresses(stresses);
+        self.metadata
+            .insert(META_INITIAL_STRESS_JSON.to_string(), encoded);
+    }
+}
+
+fn encode_initial_stresses(stresses: &BTreeMap<ElemId, Stress>) -> String {
+    let mut parts = Vec::with_capacity(stresses.len());
+    for (&eid, s) in stresses {
+        parts.push(format!(
+            "{}:{:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{:.17e}",
+            eid.0, s.0[0], s.0[1], s.0[2], s.0[3], s.0[4], s.0[5]
+        ));
+    }
+    parts.join(";")
+}
+
+fn decode_initial_stresses_checked(raw: &str) -> KernelResult<Vec<(usize, [f64; 6])>> {
+    let mut out = Vec::new();
+    for item in raw.split(';').filter(|s| !s.trim().is_empty()) {
+        let (eid_str, comps_str) = item.split_once(':').ok_or_else(|| {
+            domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("Invalid initial_stresses entry `{item}`"),
+            )
+        })?;
+        let eid = eid_str.trim().parse::<usize>().map_err(|e| {
+            domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("Invalid initial_stresses elem id `{eid_str}`: {e}"),
+            )
+        })?;
+        let vals: Vec<f64> = comps_str
+            .split(',')
+            .map(|c| {
+                c.trim().parse::<f64>().map_err(|e| {
+                    domain_error(
+                        DOMAIN_VARIATIONAL,
+                        DomainErrorCode::InvalidMaterialParams,
+                        format!("Invalid initial_stresses component `{c}`: {e}"),
+                    )
+                })
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        if vals.len() != 6 {
+            return Err(domain_error(
+                DOMAIN_VARIATIONAL,
+                DomainErrorCode::InvalidMaterialParams,
+                format!("Expected 6 Voigt stress components for ElemId({eid}), got {}", vals.len()),
+            ));
+        }
+        out.push((eid, [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]));
+    }
+    Ok(out)
 }
 
 const META_SUPORT_DEFAULT: &str = "fem_ir.suport.default";
@@ -2850,6 +2957,7 @@ const META_THERMAL_MODE: &str = "fem_ir.thermal.mode";
 const META_THERMAL_MAT_PREFIX: &str = "fem_ir.thermal_mat.";
 const META_THERMAL_BC_PREFIX: &str = "fem_ir.thermal_bc.";
 const META_COUPLING_PREFIX: &str = "fem_ir.coupling.";
+const META_INITIAL_STRESS_JSON: &str = "fem_ir.initial_stresses.json";
 
 /// Single statically-determinate reference DOF entry from NASTRAN `SUPORT` / `SUPORT1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

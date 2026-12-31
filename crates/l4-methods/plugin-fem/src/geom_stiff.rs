@@ -240,12 +240,44 @@ fn shell_membrane_resultant(
     n_res
 }
 
+/// Projects a global 3D Voigt initial stress tensor into a shell's local in-plane
+/// membrane resultant `[N_xx0, N_yy0, N_xy0] = t * [e1^T σ e1, e2^T σ e2, e1^T σ e2]`.
+#[inline]
+fn shell_initial_membrane_resultant(
+    frame: &crate::shell::ShellFrame,
+    thickness: f64,
+    sig0: Option<&Stress>,
+) -> [f64; 3] {
+    let Some(s) = sig0 else {
+        return [0.0; 3];
+    };
+    let [sxx, syy, szz, txy, tyz, tzx] = s.0;
+    let m = [[sxx, txy, tzx], [txy, syy, tyz], [tzx, tyz, szz]];
+    let e1 = frame.basis[0];
+    let e2 = frame.basis[1];
+    let quad = |u: [f64; 3], v: [f64; 3]| -> f64 {
+        let mut acc = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                acc += u[i] * m[i][j] * v[j];
+            }
+        }
+        acc
+    };
+    [
+        thickness * quad(e1, e1),
+        thickness * quad(e2, e2),
+        thickness * quad(e1, e2),
+    ]
+}
+
 /// Computes the 18×18 global geometric stiffness for a `Tri3` shell element.
 fn tri3_shell_geom_stiffness(
     geom: &Tri3ShellGeometry,
     mat: &ShellConstitutive,
     u_glob: &[f64; 18],
     thermal: Option<&ShellElemThermal<3>>,
+    n_init: [f64; 3],
 ) -> [[f64; 18]; 18] {
     let mut u_loc = transform_vec_global_to_local::<3, 18>(&geom.frame, u_glob);
     if mat.z_offset != 0.0 {
@@ -292,7 +324,8 @@ fn tri3_shell_geom_stiffness(
         let ti = th.t_init_nodes.map(|tin| (tin[0] + tin[1] + tin[2]) / 3.0);
         Some((tv, ti, tp))
     });
-    let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+    let [nxx0, nyy0, nxy0] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+    let [nxx, nyy, nxy] = [nxx0 + n_init[0], nyy0 + n_init[1], nxy0 + n_init[2]];
 
     let mut kg_loc = [[0.0; 18]; 18];
     for a in 0..3 {
@@ -317,6 +350,7 @@ fn quad4_shell_geom_stiffness(
     mat: &ShellConstitutive,
     u_glob: &[f64; 24],
     thermal: Option<&ShellElemThermal<4>>,
+    n_init: [f64; 3],
 ) -> [[f64; 24]; 24] {
     let mut u_loc = transform_vec_global_to_local::<4, 24>(&geom.frame, u_glob);
     let mut dz = [0.0; 4];
@@ -371,7 +405,8 @@ fn quad4_shell_geom_stiffness(
             eps_m[2] = g_bar;
         }
 
-        let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx0, nyy0, nxy0] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx, nyy, nxy] = [nxx0 + n_init[0], nyy0 + n_init[1], nxy0 + n_init[2]];
 
         for a in 0..4 {
             let dax = dn_dx[a];
@@ -397,6 +432,7 @@ fn quad8_shell_geom_stiffness(
     mat: &ShellConstitutive,
     u_glob: &[f64; 48],
     thermal: Option<&ShellElemThermal<8>>,
+    n_init: [f64; 3],
 ) -> [[f64; 48]; 48] {
     let mut u_loc = transform_vec_global_to_local::<8, 48>(&geom.frame, u_glob);
     let mut dz = [0.0; 8];
@@ -441,7 +477,8 @@ fn quad8_shell_geom_stiffness(
         }
         // Use the same element temperature as the load and recovery operators.
         let pt_thermal = thermal.and_then(|th| th.element_thermal());
-        let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx0, nyy0, nxy0] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx, nyy, nxy] = [nxx0 + n_init[0], nyy0 + n_init[1], nxy0 + n_init[2]];
 
         for a in 0..8 {
             let dax = dn_dx[a];
@@ -467,6 +504,7 @@ fn tri6_shell_geom_stiffness(
     mat: &ShellConstitutive,
     u_glob: &[f64; 36],
     thermal: Option<&ShellElemThermal<6>>,
+    n_init: [f64; 3],
 ) -> [[f64; 36]; 36] {
     let mut u_loc = transform_vec_global_to_local::<6, 36>(&geom.frame, u_glob);
     let mut dz = [0.0; 6];
@@ -500,7 +538,8 @@ fn tri6_shell_geom_stiffness(
             kappa[2] += day * u_loc[c + 4] - dax * u_loc[c + 3];
         }
         let pt_thermal = thermal.and_then(|th| th.element_thermal());
-        let [nxx, nyy, nxy] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx0, nyy0, nxy0] = shell_membrane_resultant(mat, eps_m, kappa, pt_thermal);
+        let [nxx, nyy, nxy] = [nxx0 + n_init[0], nyy0 + n_init[1], nxy0 + n_init[2]];
         for a in 0..6 {
             let dax = dn_dx[a];
             let day = dn_dy[a];
@@ -766,6 +805,12 @@ pub fn assemble_geometric_stiffness_matrix(
         None
     };
 
+    let init_stresses_map = if case.has_initial_stresses() {
+        Some(case.initial_stresses())
+    } else {
+        None
+    };
+
     let mut builder = SparseMatrixBuilder::new(n_dofs, n_dofs, storage);
 
     for (block_index, block) in case.mesh.blocks.iter().enumerate() {
@@ -810,17 +855,24 @@ pub fn assemble_geometric_stiffness_matrix(
                         case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
                     )?;
                     let dt = resolve_line2_dt(case, nodes, tref, temp_load_set_id, temp_init_set_id);
+                    let sig0_axial = init_stresses_map
+                        .as_ref()
+                        .and_then(|m| m.get(&block.elem_ids[e]))
+                        .map(|s| s.0[0])
+                        .unwrap_or(0.0);
+                    let eps_pre_eff =
+                        alpha * dt - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
                     if *torsional_constant > 0.0 {
                         let dofs_vec = collect_dofs(layout, nodes, &ALL_6_DOFS)?;
                         let dofs: [usize; 12] = dofs_vec.try_into().expect("12 DOFs");
                         let u_e = gather(u_static, &dofs);
-                        let kg = rod_geom_stiffness_12x12(&geom, mat, props, &u_e, alpha, dt);
+                        let kg = rod_geom_stiffness_12x12(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                         builder.add_element_matrix(&dofs, &kg);
                     } else {
                         let dofs_vec = collect_dofs(layout, nodes, &TRANS_DOFS)?;
                         let dofs: [usize; 6] = dofs_vec.try_into().expect("6 DOFs");
                         let u_e = gather(u_static, &dofs);
-                        let kg = rod_geom_stiffness_6x6(&geom, mat, props, &u_e, alpha, dt);
+                        let kg = rod_geom_stiffness_6x6(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                         builder.add_element_matrix(&dofs, &kg);
                     }
                 }
@@ -877,8 +929,15 @@ pub fn assemble_geometric_stiffness_matrix(
                         case.mesh.external_ids.external_elem_id(block.elem_ids[e]),
                     )?;
                     let dt = resolve_line2_dt(case, nodes, tref, temp_load_set_id, temp_init_set_id);
+                    let sig0_axial = init_stresses_map
+                        .as_ref()
+                        .and_then(|m| m.get(&block.elem_ids[e]))
+                        .map(|s| s.0[0])
+                        .unwrap_or(0.0);
+                    let eps_pre_eff =
+                        alpha * dt - if mat.e > 0.0 { sig0_axial / mat.e } else { 0.0 };
                     let u_e = gather(u_static, &dofs);
-                    let kg = beam_global_geom_stiffness(&geom, mat, props, &u_e, alpha, dt);
+                    let kg = beam_global_geom_stiffness(&geom, mat, props, &u_e, 1.0, eps_pre_eff);
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
@@ -917,7 +976,14 @@ pub fn assemble_geometric_stiffness_matrix(
                         temp_load_set_id,
                         temp_init_set_id,
                     );
-                    let kg = tri3_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
+                    let n_init = shell_initial_membrane_resultant(
+                        &geom.frame,
+                        elem_mat.thickness,
+                        init_stresses_map
+                            .as_ref()
+                            .and_then(|m| m.get(&block.elem_ids[e])),
+                    );
+                    let kg = tri3_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref(), n_init);
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
@@ -952,7 +1018,14 @@ pub fn assemble_geometric_stiffness_matrix(
                         temp_load_set_id,
                         temp_init_set_id,
                     );
-                    let kg = tri6_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
+                    let n_init = shell_initial_membrane_resultant(
+                        &geom.frame,
+                        elem_mat.thickness,
+                        init_stresses_map
+                            .as_ref()
+                            .and_then(|m| m.get(&block.elem_ids[e])),
+                    );
+                    let kg = tri6_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref(), n_init);
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
@@ -988,7 +1061,14 @@ pub fn assemble_geometric_stiffness_matrix(
                         temp_load_set_id,
                         temp_init_set_id,
                     );
-                    let kg = quad4_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
+                    let n_init = shell_initial_membrane_resultant(
+                        &geom.frame,
+                        elem_mat.thickness,
+                        init_stresses_map
+                            .as_ref()
+                            .and_then(|m| m.get(&block.elem_ids[e])),
+                    );
+                    let kg = quad4_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref(), n_init);
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
@@ -1023,7 +1103,14 @@ pub fn assemble_geometric_stiffness_matrix(
                         temp_load_set_id,
                         temp_init_set_id,
                     );
-                    let kg = quad8_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref());
+                    let n_init = shell_initial_membrane_resultant(
+                        &geom.frame,
+                        elem_mat.thickness,
+                        init_stresses_map
+                            .as_ref()
+                            .and_then(|m| m.get(&block.elem_ids[e])),
+                    );
+                    let kg = quad8_shell_geom_stiffness(&geom, &elem_mat, &u_e, th.as_ref(), n_init);
                     builder.add_element_matrix(&dofs, &kg);
                 }
             }
