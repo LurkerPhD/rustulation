@@ -24,22 +24,26 @@ def _load_native_extension() -> ModuleType:
     pkg_dir = Path(__file__).resolve().parent
     pkg_root = pkg_dir.parents[1]
     candidates = [
-        pkg_root / "target" / "debug" / "lib_rustulation.so",
-        pkg_root / "target" / "release" / "lib_rustulation.so",
-        pkg_root / "target" / "debug" / "_rustulation.so",
-        pkg_root / "target" / "release" / "_rustulation.so",
-        pkg_dir / "_rustulation.so",
-        *sorted(pkg_dir.glob("_rustulation*.so")),
+        p
+        for p in (
+            pkg_root / "target" / "release" / "lib_rustulation.so",
+            pkg_dir / "_rustulation.so",
+            pkg_root / "target" / "release" / "_rustulation.so",
+            pkg_root / "target" / "debug" / "lib_rustulation.so",
+            pkg_root / "target" / "debug" / "_rustulation.so",
+            *sorted(pkg_dir.glob("_rustulation*.so")),
+        )
+        if p.is_file()
     ]
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for so_path in candidates:
-        if so_path.is_file():
-            spec = importlib.util.spec_from_file_location("_rustulation", so_path)
-            if spec is None or spec.loader is None:
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["_rustulation"] = mod
-            spec.loader.exec_module(mod)
-            return mod
+        spec = importlib.util.spec_from_file_location("_rustulation", so_path)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_rustulation"] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
     searched = ", ".join(str(p) for p in candidates)
     raise ImportError(
@@ -112,6 +116,8 @@ fdm_solve_burgers_1d = _ext.fdm_solve_burgers_1d
 xfem_solve_2d = _ext.xfem_solve_2d
 xfem_propagate_2d = _ext.xfem_propagate_2d
 xfem_solve_3d_block = _ext.xfem_solve_3d_block
+xfem_solve_3d_contact = _ext.xfem_solve_3d_contact
+xfem_propagate_3d = _ext.xfem_propagate_3d
 
 # Symbolic expression convenience handles (`rs.X`, `rs.Y`, `rs.Z`, `rs.T`, ...)
 X = Expr.X

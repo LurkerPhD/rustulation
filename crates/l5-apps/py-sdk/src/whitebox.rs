@@ -770,6 +770,34 @@ impl PyPhysicalSystem {
             || self.ctx.physical.constraints_mpc.is_some()
     }
 
+    /// Assembles the physical-space symmetric mass matrix `M` (`CscMatrix`) on this system's
+    /// DOF layout, respecting `case.wtmass` and `coupled` (`PARAM,COUPMASS` by default).
+    #[pyo3(signature = (coupled=None, storage="SymmetricLower"))]
+    fn mass_matrix(
+        &self,
+        py: Python<'_>,
+        coupled: Option<bool>,
+        storage: &str,
+    ) -> PyResult<PyCscMatrix> {
+        let stor = match storage.trim().to_ascii_lowercase().as_str() {
+            "general" => MatrixStorage::General,
+            "symmetriclower" | "symmetric_lower" | "lower" => MatrixStorage::SymmetricLower,
+            "symmetricupper" | "symmetric_upper" | "upper" => MatrixStorage::SymmetricUpper,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown MatrixStorage '{other}' (expected 'General', 'SymmetricLower', or 'SymmetricUpper')"
+                )));
+            }
+        };
+        let case = Arc::clone(&self.ctx.case);
+        let layout = self.ctx.physical.dof_layout.clone();
+        let coupled_mass = coupled.unwrap_or(case.coupled_mass);
+        let mass = py
+            .detach(move || plugin_fem::assemble_mass_matrix(&case, &layout, stor, coupled_mass))
+            .map_err(diag_to_pyerr)?;
+        Ok(PyCscMatrix::from_arc(Arc::new(mass), None, None))
+    }
+
     /// Creates an initial `(AlgebraicSystem, RecoveryStack)` pair ready for explicit pass application.
     fn to_algebraic(&self) -> (PyAlgebraicSystem, PyRecoveryStack) {
         let reduced = self.ctx.physical.into_initial_reduced();
@@ -777,6 +805,7 @@ impl PyPhysicalSystem {
         let stack = PyRecoveryStack {
             phys_ctx: Arc::clone(&self.ctx),
             frames: Vec::new(),
+            companion_transforms: Vec::new(),
             rot_applied: false,
             elim_mpc_for_mult: None,
         };
@@ -1046,12 +1075,20 @@ fn kw_f64(kwargs: Option<&Bound<'_, PyDict>>, key: &str, default: f64) -> PyResu
     Ok(default)
 }
 
+enum CompanionMatrixTransform {
+    LocalRotation(Arc<LocalFrameRotationPass>),
+    Spc(Arc<SpcEliminationPass>, UndoToken),
+    Elimination(Arc<EliminationConstraintPass>, UndoToken),
+    AutoSpc(Arc<AutoSpcPass>, UndoToken),
+}
+
 /// Strictly LIFO bidirectional pass and recovery stack supporting both native Rust `SystemPass`es
 /// and interleaved user Python `(forward_fn, recover_fn)` hooks.
 #[pyclass(name = "RecoveryStack", unsendable)]
 pub struct PyRecoveryStack {
     phys_ctx: Arc<PhysicalContext>,
     frames: Vec<RecoveryFrame>,
+    companion_transforms: Vec<CompanionMatrixTransform>,
     rot_applied: bool,
     elim_mpc_for_mult: Option<(Arc<EliminationConstraintPass>, UndoToken)>,
 }
@@ -1092,6 +1129,8 @@ impl PyRecoveryStack {
                     .detach(move || rot_dyn.forward(reduced_in))
                     .map_err(diag_to_pyerr)?;
                 self.rot_applied = true;
+                self.companion_transforms
+                    .push(CompanionMatrixTransform::LocalRotation(Arc::clone(&rot)));
                 self.frames.push(RecoveryFrame::Rust {
                     name: "local_rotation".to_string(),
                     pass: rot as Arc<dyn SystemPass>,
@@ -1105,7 +1144,7 @@ impl PyRecoveryStack {
                     let cset = self.phys_ctx.constraint_set.clone();
                     let layout = self.phys_ctx.physical.dof_layout.clone();
                     let (pass, next, tok) = py
-                        .detach(move || -> KernelResult<(Arc<dyn SystemPass>, ReducedSystem, UndoToken)> {
+                        .detach(move || -> KernelResult<(Arc<SpcEliminationPass>, ReducedSystem, UndoToken)> {
                             let p = match &cset {
                                 Some(cs) => Arc::new(SpcEliminationPass::try_new(
                                     fem_ir::extract_spc_prescribed(cs, &layout)?,
@@ -1113,12 +1152,14 @@ impl PyRecoveryStack {
                                 None => Arc::new(SpcEliminationPass::try_new(Vec::new())?),
                             };
                             let (next, tok) = p.forward(reduced_in)?;
-                            Ok((p as Arc<dyn SystemPass>, next, tok))
+                            Ok((p, next, tok))
                         })
                         .map_err(diag_to_pyerr)?;
+                    self.companion_transforms
+                        .push(CompanionMatrixTransform::Spc(Arc::clone(&pass), tok.clone()));
                     self.frames.push(RecoveryFrame::Rust {
                         name: "elimination".to_string(),
-                        pass,
+                        pass: pass as Arc<dyn SystemPass>,
                         token: tok,
                     });
                     Ok(PyAlgebraicSystem::from_reduced(next))
@@ -1133,6 +1174,8 @@ impl PyRecoveryStack {
                         })
                         .map_err(diag_to_pyerr)?;
                     self.elim_mpc_for_mult = Some((Arc::clone(&pass), tok.clone()));
+                    self.companion_transforms
+                        .push(CompanionMatrixTransform::Elimination(Arc::clone(&pass), tok.clone()));
                     self.frames.push(RecoveryFrame::Rust {
                         name: "elimination".to_string(),
                         pass: pass as Arc<dyn SystemPass>,
@@ -1192,15 +1235,17 @@ impl PyRecoveryStack {
                     kw_f64(kwargs, "tol", 1e-12)?
                 };
                 let (pass, next, tok) = py
-                    .detach(move || -> KernelResult<(Arc<dyn SystemPass>, ReducedSystem, UndoToken)> {
+                    .detach(move || -> KernelResult<(Arc<AutoSpcPass>, ReducedSystem, UndoToken)> {
                         let p = Arc::new(AutoSpcPass::try_new(tol)?);
                         let (next, tok) = p.forward(reduced_in)?;
-                        Ok((p as Arc<dyn SystemPass>, next, tok))
+                        Ok((p, next, tok))
                     })
                     .map_err(diag_to_pyerr)?;
+                self.companion_transforms
+                    .push(CompanionMatrixTransform::AutoSpc(Arc::clone(&pass), tok.clone()));
                 self.frames.push(RecoveryFrame::Rust {
                     name: "auto_spc".to_string(),
-                    pass,
+                    pass: pass as Arc<dyn SystemPass>,
                     token: tok,
                 });
                 Ok(PyAlgebraicSystem::from_reduced(next))
@@ -1328,6 +1373,49 @@ impl PyRecoveryStack {
 
     /// Unwinds all applied passes in strict LIFO order, returning full physical-space
     /// displacement `u_phys` as a zero-copy `FieldBuffer` (releasing the GIL for Rust passes).
+    /// Transforms a companion physical-space matrix (e.g. mass matrix `M` or geometric stiffness
+    /// `K_g`) through the exact same rotation / elimination / AutoSPC passes recorded on this stack,
+    /// producing a reduced `CscMatrix` with the exact same dimensions as `K`.
+    fn transform_matrix(&self, py: Python<'_>, matrix: &PyCscMatrix) -> PyResult<PyCscMatrix> {
+        let mut cur = (*matrix.inner).clone();
+        let transforms: Vec<CompanionMatrixTransform> = self
+            .companion_transforms
+            .iter()
+            .map(|t| match t {
+                CompanionMatrixTransform::LocalRotation(p) => {
+                    CompanionMatrixTransform::LocalRotation(Arc::clone(p))
+                }
+                CompanionMatrixTransform::Spc(p, tok) => {
+                    CompanionMatrixTransform::Spc(Arc::clone(p), tok.clone())
+                }
+                CompanionMatrixTransform::Elimination(p, tok) => {
+                    CompanionMatrixTransform::Elimination(Arc::clone(p), tok.clone())
+                }
+                CompanionMatrixTransform::AutoSpc(p, tok) => {
+                    CompanionMatrixTransform::AutoSpc(Arc::clone(p), tok.clone())
+                }
+            })
+            .collect();
+        let transformed = py
+            .detach(move || -> KernelResult<CscMatrix> {
+                for t in &transforms {
+                    cur = match t {
+                        CompanionMatrixTransform::LocalRotation(p) => p.transform_matrix(&cur)?,
+                        CompanionMatrixTransform::Spc(p, tok) => p.transform_matrix(&cur, tok)?,
+                        CompanionMatrixTransform::Elimination(p, tok) => {
+                            p.transform_matrix(&cur, tok)?
+                        }
+                        CompanionMatrixTransform::AutoSpc(p, tok) => {
+                            p.transform_matrix(&cur, tok)?
+                        }
+                    };
+                }
+                Ok(cur)
+            })
+            .map_err(diag_to_pyerr)?;
+        Ok(PyCscMatrix::from_arc(Arc::new(transformed), None, None))
+    }
+
     fn recover(&self, py: Python<'_>, u_red: &Bound<'_, PyAny>) -> PyResult<PyFieldBuffer> {
         let u_vec = extract_f64_1d(u_red)?;
         let (start_versions, start_subcase_id) = match self.frames.last() {

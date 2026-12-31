@@ -1525,6 +1525,62 @@ fn build_abaqus_case_ir(
                     .with_source(block.file.clone(), Some(block.line)),
                 );
             }
+            "*CONDUCTIVITY" => {
+                let mat_key = current_material.clone().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*CONDUCTIVITY"),
+                        "*CONDUCTIVITY appeared without preceding *MATERIAL",
+                    )
+                })?;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            let k = parse_f64(f0, dl, "*CONDUCTIVITY")?;
+                            let (_, _, params) = raw_materials.get_mut(&mat_key).unwrap();
+                            params.insert("k".to_string(), k);
+                        }
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*CONDUCTIVITY",
+                        Some(mat_key),
+                        "Isotropic thermal conductivity",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
+            "*SPECIFIC HEAT" => {
+                let mat_key = current_material.clone().ok_or_else(|| {
+                    DeckError::parse_error(
+                        block.file.as_deref(),
+                        block.line,
+                        Some("*SPECIFIC HEAT"),
+                        "*SPECIFIC HEAT appeared without preceding *MATERIAL",
+                    )
+                })?;
+                if let Some(dl) = block.data_lines.first() {
+                    let fields = split_csv_fields(&dl.text);
+                    if let Some(f0) = fields.first() {
+                        if !f0.is_empty() {
+                            let cp = parse_f64(f0, dl, "*SPECIFIC HEAT")?;
+                            let (_, _, params) = raw_materials.get_mut(&mat_key).unwrap();
+                            params.insert("cp".to_string(), cp);
+                        }
+                    }
+                }
+                report.record(
+                    ReportItem::exact(
+                        "*SPECIFIC HEAT",
+                        Some(mat_key),
+                        "Specific heat capacity",
+                    )
+                    .with_source(block.file.clone(), Some(block.line)),
+                );
+            }
             "*PLASTIC" => {
                 let mat_key = current_material.clone().ok_or_else(|| {
                     DeckError::parse_error(
@@ -2333,28 +2389,38 @@ fn build_abaqus_case_ir(
     }
 
     // Validate NLGEOM eligibility before Fail-Closed gate:
-    // Total Lagrangian NLGEOM is supported for static 2D/3D solids (Tri3/Quad4/Quad8/Tet4/Tet10/Hex8/Hex20)
-    // with elastic/SVK/Neo-Hookean materials and single-term SPC boundaries (no shells/beams/MPCs).
+    // 3-pillar NLGEOM supports:
+    // - Total Lagrangian 2D/3D solids (Tri3/Tri6/Quad4/Quad8/Tet4/Tet10/Hex8/Hex20/Wedge6/Wedge15/Pyramid5)
+    // - EICR SO(3) Co-Rotational 3D beams (Line2) and shells (Tri3/Tri6/Quad4/Quad8)
+    // - Elastic, SVK, Hyperelastic (Neo-Hookean/Mooney-Rivlin/Yeoh/Ogden), and multiplicative finite-strain J2 plasticity.
     let effective_nlgeom = has_nlgeom || has_hyperelastic_material;
     if has_nlgeom {
         let unsupported_elem = raw_elems.iter().find(|e| {
-            matches!(e.mode, Abaqus2DMode::Shell | Abaqus2DMode::Beam1D)
-                || !matches!(
-                    e.cell_type,
-                    CellType::Tri3
-                        | CellType::Quad4
-                        | CellType::Quad8
-                        | CellType::Tet4
-                        | CellType::Tet10
-                        | CellType::Hex8
-                        | CellType::Hex20
-                )
+            !matches!(
+                e.cell_type,
+                CellType::Line2
+                    | CellType::Tri3
+                    | CellType::Tri6
+                    | CellType::Quad4
+                    | CellType::Quad8
+                    | CellType::Tet4
+                    | CellType::Tet10
+                    | CellType::Hex8
+                    | CellType::Hex20
+                    | CellType::Wedge6
+                    | CellType::Wedge15
+                    | CellType::Pyramid5
+            )
         });
         let unsupported_mat = raw_materials.values().find(|(_, pid, _)| {
             pid != ELASTIC_PLUGIN_ID
                 && pid != NEO_HOOKEAN_PLUGIN_ID
                 && pid != "material.svk"
                 && pid != "mat.svk"
+                && pid != "mat.j2_plastic"
+                && pid != "mat.mooney_rivlin"
+                && pid != "mat.yeoh"
+                && pid != "mat.ogden"
         });
         let non_static_step = raw_steps
             .iter()
@@ -2369,17 +2435,9 @@ fn build_abaqus_case_ir(
                 ReportItem::unsupported_physics(
                     "*STEP,NLGEOM",
                     format!(
-                        "*STEP, NLGEOM with unsupported element type {:?} (Total Lagrangian supports 2D/3D solids only, Fail-Closed)",
+                        "*STEP, NLGEOM with unsupported element type {:?} (Fail-Closed)",
                         e.cell_type
                     ),
-                )
-                .with_source(nl_file, Some(nl_line)),
-            );
-        } else if !raw_beam_sections.is_empty() {
-            report.record(
-                ReportItem::unsupported_physics(
-                    "*STEP,NLGEOM",
-                    "*STEP, NLGEOM with 1D beam sections is unsupported (Fail-Closed)",
                 )
                 .with_source(nl_file, Some(nl_line)),
             );
@@ -2414,7 +2472,7 @@ fn build_abaqus_case_ir(
                 ReportItem::exact(
                     "*STEP,NLGEOM",
                     Some("CaseIR.nlgeom(true)".to_string()),
-                    "Total Lagrangian finite-strain geometric nonlinearity enabled",
+                    "Large-deformation NLGEOM (Total Lagrangian solids + SO(3) co-rotational shells/beams) enabled",
                 )
                 .with_source(nl_file, Some(nl_line)),
             );

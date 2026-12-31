@@ -4,9 +4,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use plugin_xfem::{
-    compute_sif_2d, propagate_crack_2d, solve_xfem_2d, solve_xfem_3d_block, tada_sent_ki,
-    BoundaryConditions2D, Crack2D, ElasticMaterial2D, ElasticMaterial3D, Mesh2D, Mesh3D,
-    PlaneMode, PropagationConfig, Xfem3DConfig, XfemConfig2D,
+    compute_front_sifs_3d_contact, compute_sif_2d, propagate_crack_2d, propagate_crack_3d,
+    solve_xfem_2d, solve_xfem_3d_block, solve_xfem_3d_contact, tada_sent_ki,
+    uniaxial_compression_3d_y, BoundaryConditions2D, BoundaryConditions3D, ContactConfig3D,
+    Crack2D, CrackSurface3D, ElasticMaterial2D, ElasticMaterial3D, LoadingProtocol3D, Mesh2D,
+    Mesh3D, PlaneMode, PropagationConfig, PropagationConfig3D, Xfem3DConfig, XfemConfig2D,
 };
 
 use crate::errors::{diag_to_pyerr, serialize_to_py};
@@ -232,6 +234,189 @@ pub fn xfem_solve_3d_block(
                 "rel_err_pct": 100.0 * (sol.ki_avg - ki_ref).abs() / ki_ref.max(1e-12),
                 "heaviside_nodes": sol.heaviside_nodes.len(),
                 "front_nodes": sol.front_nodes.len(),
+            }))
+        })
+        .map_err(diag_to_pyerr)?;
+    serialize_to_py(py, &payload)
+}
+
+/// Solves a 3D Hex8 block with an inclined through-crack under uniaxial compression with
+/// Augmented-Lagrangian Signorini non-penetration and 3D Coulomb friction (`plugin-xfem`).
+#[pyfunction]
+#[pyo3(signature = (
+    *,
+    lx=1.0,
+    ly=1.6,
+    lz=0.4,
+    nx=8,
+    ny=12,
+    nz=3,
+    crack_length=0.35,
+    angle_deg=35.0,
+    friction_mu=0.3,
+    sigma_c=1.0e6,
+    e=200.0e9,
+    nu=0.3
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn xfem_solve_3d_contact(
+    py: Python<'_>,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    crack_length: f64,
+    angle_deg: f64,
+    friction_mu: f64,
+    sigma_c: f64,
+    e: f64,
+    nu: f64,
+) -> PyResult<Py<PyAny>> {
+    let payload = py
+        .detach(move || -> kernel::telemetry::KernelResult<serde_json::Value> {
+            let mesh = Mesh3D::try_new(lx, ly, lz, nx, ny, nz)?;
+            let mat = ElasticMaterial3D::try_new(e, nu)?;
+            let surface = CrackSurface3D::through_edge_crack(
+                [0.0, 0.5 * ly],
+                crack_length,
+                angle_deg.to_radians(),
+                0.0,
+                lz,
+                nz.max(2),
+            )?;
+            let bc = uniaxial_compression_3d_y(&mesh, sigma_c);
+            let cfg = ContactConfig3D {
+                friction_mu,
+                ..ContactConfig3D::default()
+            };
+            let sol = solve_xfem_3d_contact(&mesh, &surface, mat, &bc, cfg)?;
+            let r_q = 2.2 * mesh.h_char();
+            let hl_q = 1.8 * mesh.h_char();
+            let sifs = compute_front_sifs_3d_contact(&sol, r_q, hl_q);
+            let n_s = sifs.len().max(1) as f64;
+            let avg_ki = sifs.iter().map(|s| s.ki).sum::<f64>() / n_s;
+            let avg_kii = sifs.iter().map(|s| s.kii).sum::<f64>() / n_s;
+            let avg_kiii = sifs.iter().map(|s| s.kiii).sum::<f64>() / n_s;
+            Ok(serde_json::json!({
+                "total_dofs": sol.base.total_dofs,
+                "friction_mu": sol.friction_mu,
+                "al_iters": sol.al_iters,
+                "max_penetration": sol.max_penetration,
+                "max_opening": sol.max_opening,
+                "num_open_pts": sol.num_open_pts,
+                "num_stick_pts": sol.num_stick_pts,
+                "num_slip_pts": sol.num_slip_pts,
+                "force_residual": sol.force_residual,
+                "avg_ki": avg_ki,
+                "avg_kii": avg_kii,
+                "avg_kiii": avg_kiii,
+            }))
+        })
+        .map_err(diag_to_pyerr)?;
+    serialize_to_py(py, &payload)
+}
+
+/// Runs multi-step 3D explicit-surface XFEM crack propagation on a fixed unmodified `Hex8` mesh
+/// (either `constant_load` or `griffith` equilibrium with fracture toughness `k_ic`).
+#[pyfunction]
+#[pyo3(signature = (
+    *,
+    lx=1.0,
+    ly=1.6,
+    lz=0.4,
+    nx=8,
+    ny=12,
+    nz=3,
+    crack_length=0.30,
+    angle_deg=0.0,
+    num_steps=3,
+    step_length=0.08,
+    protocol="constant_load",
+    k_ic=1.0e6,
+    sigma=1.0e6,
+    e=200.0e9,
+    nu=0.3
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn xfem_propagate_3d(
+    py: Python<'_>,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    crack_length: f64,
+    angle_deg: f64,
+    num_steps: usize,
+    step_length: f64,
+    protocol: &str,
+    k_ic: f64,
+    sigma: f64,
+    e: f64,
+    nu: f64,
+) -> PyResult<Py<PyAny>> {
+    let proto = match protocol.trim().to_ascii_lowercase().as_str() {
+        "constant_load" | "constant" => LoadingProtocol3D::ConstantLoadSteps {
+            num_growth_steps: num_steps.max(1),
+        },
+        "griffith" | "k_ic" | "equilibrium" => LoadingProtocol3D::GriffithEquilibrium {
+            k_ic,
+            num_elastic_steps: 2,
+            num_growth_steps: num_steps.max(1),
+            ux_ratio: 0.0,
+            uz_ratio: 0.0,
+        },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown 3D XFEM protocol {other:?} (expected 'constant_load' or 'griffith')"
+            )));
+        }
+    };
+    let payload = py
+        .detach(move || -> kernel::telemetry::KernelResult<serde_json::Value> {
+            let mesh = Mesh3D::try_new(lx, ly, lz, nx, ny, nz)?;
+            let mat = ElasticMaterial3D::try_new(e, nu)?;
+            let surface = CrackSurface3D::through_edge_crack(
+                [0.0, 0.5 * ly],
+                crack_length,
+                angle_deg.to_radians(),
+                0.0,
+                lz,
+                nz.max(2),
+            )?;
+            let bc = BoundaryConditions3D::uniaxial_tension_y(&mesh, sigma);
+            let cfg = PropagationConfig3D {
+                protocol: proto,
+                step_length,
+                capture_visuals: false,
+                ..PropagationConfig3D::default()
+            };
+            let res = propagate_crack_3d(&mesh, &surface, mat, Some(&bc), cfg)?;
+            let steps: Vec<serde_json::Value> = res
+                .steps
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "frame": s.frame_index,
+                        "crack_area": s.crack_area,
+                        "propagated": s.propagated_this_step,
+                        "ki_avg": s.ki_avg,
+                        "kii_avg": s.kii_avg,
+                        "kiii_avg": s.kiii_avg,
+                        "k_eq_max": s.k_eq_max,
+                        "applied_disp_y": s.applied_disp_y,
+                        "reaction_y": s.reaction_force[1],
+                        "backward_error": s.backward_error,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "num_steps": res.steps.len(),
+                "final_area": res.final_surface.total_area(),
+                "steps": steps,
             }))
         })
         .map_err(diag_to_pyerr)?;

@@ -10,6 +10,7 @@
 import json
 import numpy as np
 import rustulation as rl
+from rustulation import _native
 
 
 def _make_tridiag_csc(n: int, diag: float = 4.0, off: float = -1.0, storage: str = "symmetric_lower"):
@@ -34,15 +35,15 @@ def test_bare_matrix_select_solver_and_auto_solve_with_fallback():
     mat = _make_tridiag_csc(80, 4.0, -1.0)
     rhs = np.linspace(1.0, 2.0, 80)
 
-    plan_fast = rl.select_solver(mat)
+    plan_fast = _native.select_solver(mat)
     assert plan_fast["primary"]["solver_id"] == "solver.faer_llt"
 
-    plan_tight = rl.select_solver(mat, memory_budget_bytes=64)
+    plan_tight = _native.select_solver(mat, memory_budget_bytes=64)
     assert plan_tight["primary"]["solver_id"] == "solver.pcg"
     assert plan_tight["primary"]["precond_id"] == "precond.amg"
 
-    u_dir, rep_dir = rl.auto_solve(mat, rhs)
-    u_amg, rep_amg = rl.auto_solve(mat, rhs, memory_budget_bytes=64, tol=1e-11)
+    u_dir, rep_dir = _native.auto_solve(mat, rhs)
+    u_amg, rep_amg = _native.auto_solve(mat, rhs, memory_budget_bytes=64, tol=1e-11)
     assert rep_dir["selected_solver_id"] == "solver.faer_llt"
     assert rep_amg["selected_solver_id"] == "solver.pcg"
     assert rep_amg["selected_precond_id"] == "precond.amg"
@@ -52,7 +53,7 @@ def test_bare_matrix_select_solver_and_auto_solve_with_fallback():
     deceptive = rl.CscMatrix.from_triplets(
         2, 2, [0, 1, 1], [0, 0, 1], [1.0, 3.0, 1.0], storage="symmetric_lower"
     )
-    u_d, rep_d = rl.auto_solve(deceptive, [4.0, 4.0])
+    u_d, rep_d = _native.auto_solve(deceptive, [4.0, 4.0])
     assert rep_d["used_fallback"] is True
     assert rep_d["selected_solver_id"] == "solver.faer_lu"
     np.testing.assert_allclose(u_d.as_numpy(), [1.0, 1.0], atol=1e-12)
@@ -130,7 +131,7 @@ def test_four_tier_extensibility_pipeline_smoke():
 
     eps = np.zeros((16, 6), dtype=np.float64)
     eps[:, 0] = 0.002
-    sig, dmat = rl.eval_constitutive_batch_with_python(linear_hooke_batch, eps)
+    sig, dmat = _native.eval_constitutive_batch_with_python(linear_hooke_batch, eps)
     np.testing.assert_allclose(sig[:, 0], 2.0, atol=1e-12)
     assert dmat.shape == (16, 6, 6)
 

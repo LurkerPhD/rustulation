@@ -1202,8 +1202,8 @@ def build_catalog(data: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             "id": "ex18", "cat": "hpc", "cat_label": "GPU / MPI / 多物理 / AI 控制面", "doc": "gpu-mpi-multiphysics.md",
             "title": "Python SDK 全链路：FVM×FEM 耦合 + rl.geo 圈选积分 + rl.optim/mpm/fdm + 自 Profile",
             "feature": "L5 PyTorch 风格 `rl.{F,fem,fvm,fdm,mpm,optim,geo,profile}` + MCP 只读自愈 (`demos/showcase_01..07`)",
-            "example": "examples/ex18_python_multimethod_geo_mcp.py",
-            "cmd": "/home/lurker/miniconda3/bin/python3 examples/ex18_python_multimethod_geo_mcp.py",
+            "example": "examples/python/ex18_multimethod_geo_mcp.py",
+            "cmd": "/home/lurker/miniconda3/bin/python3 examples/python/ex18_multimethod_geo_mcp.py",
             "fig": "18_multiphysics_geo_mcp_profiler.png",
             "model": "非匹配 FVM(24×6) 传热场经 L2 `KdTree3D` 零文件映射至 FEM(16×4) 热膨胀 + `rl.geo` 逻辑组合几何圈选积分 + `rl.optim/mpm/fdm` + `rl.profile()`。",
             "computed": f"同进程零文件 FVM→FEM 右端位移 {d18['plot_data']['fvm_fem_coupling']['coupled_ux_right']:.6f} m；`rl.geo` FVM/FEM 子域积分均精确为 {d18['plot_data']['geo_selection']['fvm_integral']:.6f}。",
@@ -1582,7 +1582,7 @@ def run_all_examples(data_dir: Path) -> None:
         subprocess.run([str(bin_path), "--json", str(data_dir / f"{ex}.json")], cwd=REPO_ROOT, check=True)
     py_bin = "/home/lurker/miniconda3/bin/python3" if os.path.exists("/home/lurker/miniconda3/bin/python3") else sys.executable
     subprocess.run(
-        [py_bin, str(REPO_ROOT / "examples" / "ex18_python_multimethod_geo_mcp.py"),
+        [py_bin, str(REPO_ROOT / "examples" / "ex18_multimethod_geo_mcp.py"),
          "--json", str(data_dir / "ex18_python_multimethod_geo_mcp.json")],
         cwd=REPO_ROOT, check=True,
     )

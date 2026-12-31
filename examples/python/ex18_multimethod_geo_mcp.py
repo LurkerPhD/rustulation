@@ -3,8 +3,8 @@
 `rl.geo` Subdomain Integration, `rl.optim`, `rl.mpm`, `rl.fdm`, and Opt-In `rl.profile()`).
 
 Run:
-    /home/lurker/miniconda3/bin/python3 examples/ex18_python_multimethod_geo_mcp.py
-    /home/lurker/miniconda3/bin/python3 examples/ex18_python_multimethod_geo_mcp.py --json /tmp/ex18.json
+    /home/lurker/miniconda3/bin/python3 examples/python/ex18_multimethod_geo_mcp.py
+    /home/lurker/miniconda3/bin/python3 examples/python/ex18_multimethod_geo_mcp.py --json /tmp/ex18.json
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 PY_SDK_DIR = REPO_ROOT / "crates" / "l5-apps" / "py-sdk" / "python"
 if str(PY_SDK_DIR) not in sys.path:
     if (PY_SDK_DIR / "rustulation" / "_rustulation.so").is_file():

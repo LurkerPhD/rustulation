@@ -24,8 +24,8 @@
 ## EX18 · Python SDK 全链路：FVM×FEM 耦合 + rl.geo 圈选积分 + rl.optim/mpm/fdm + 自 Profile
 
 - **覆盖功能点**：L5 PyTorch 风格 `rl.{F,fem,fvm,fdm,mpm,optim,geo,profile}` + MCP 只读自愈 (`demos/showcase_01..07`)
-- **独立可运行 Example**：[`examples/ex18_python_multimethod_geo_mcp.py`](../../examples/ex18_python_multimethod_geo_mcp.py)
-- **复现命令**：`/home/lurker/miniconda3/bin/python3 examples/ex18_python_multimethod_geo_mcp.py`
+- **独立可运行 Example**：[`examples/python/ex18_multimethod_geo_mcp.py`](../../examples/python/ex18_multimethod_geo_mcp.py)
+- **复现命令**：`/home/lurker/miniconda3/bin/python3 examples/python/ex18_multimethod_geo_mcp.py`
 
 ![Python SDK 全链路：FVM×FEM 耦合 + rl.geo 圈选积分 + rl.optim/mpm/fdm + 自 Profile](figures/18_multiphysics_geo_mcp_profiler.png)
 

@@ -1,0 +1,57 @@
+*HEADING
+3D C3D8 J2 Elastoplastic Bar with Thermal Conductivity, Specific Heat & Expansion (Coupled Thermo-Plasticity)
+*NODE
+1,  0.00, 0.00, 0.00
+2,  0.05, 0.00, 0.00
+3,  0.10, 0.00, 0.00
+4,  0.15, 0.00, 0.00
+5,  0.20, 0.00, 0.00
+6,  0.00, 0.02, 0.00
+7,  0.05, 0.02, 0.00
+8,  0.10, 0.02, 0.00
+9,  0.15, 0.02, 0.00
+10, 0.20, 0.02, 0.00
+11, 0.00, 0.00, 0.02
+12, 0.05, 0.00, 0.02
+13, 0.10, 0.00, 0.02
+14, 0.15, 0.00, 0.02
+15, 0.20, 0.00, 0.02
+16, 0.00, 0.02, 0.02
+17, 0.05, 0.02, 0.02
+18, 0.10, 0.02, 0.02
+19, 0.15, 0.02, 0.02
+20, 0.20, 0.02, 0.02
+*ELEMENT, TYPE=C3D8, ELSET=EBAR
+1, 1, 2, 7, 6, 11, 12, 17, 16
+2, 2, 3, 8, 7, 12, 13, 18, 17
+3, 3, 4, 9, 8, 13, 14, 19, 18
+4, 4, 5, 10, 9, 14, 15, 20, 19
+*NSET, NSET=LEFT
+1, 6, 11, 16
+*NSET, NSET=RIGHT
+5, 10, 15, 20
+*MATERIAL, NAME=STEEL_TP
+*ELASTIC
+2.0e11, 0.3
+*DENSITY
+7850.0
+*EXPANSION
+1.2e-5
+*CONDUCTIVITY
+45.0
+*SPECIFIC HEAT
+460.0
+*PLASTIC
+2.5e8, 0.0
+5.5e8, 0.1
+*SOLID SECTION, ELSET=EBAR, MATERIAL=STEEL_TP
+*BOUNDARY
+LEFT, 1, 3, 0.0
+*STEP
+*STATIC
+*CLOAD
+5,  1, 35000.0
+10, 1, 35000.0
+15, 1, 35000.0
+20, 1, 35000.0
+*END STEP

@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "crates" / "l5-apps" / "py-sdk" / "python"))
 
 import rustulation as rl  # noqa: E402
+from rustulation import _native  # noqa: E402
 
 
 def make_1d_tridiag(n: int) -> rl.CscMatrix:
@@ -90,8 +91,8 @@ def run_showcase() -> dict:
     # Case 1: 1D beam-like SPD -> Direct Cholesky
     m1 = make_1d_tridiag(1200)
     rhs1 = np.ones(1200, dtype=np.float64)
-    p1 = rl.select_solver(m1)
-    u1, rep1 = rl.auto_solve(m1, rhs1)
+    p1 = _native.select_solver(m1)
+    u1, rep1 = _native.auto_solve(m1, rhs1)
     cases.append({
         "name": "1D Beam-like SPD (1200 DOF)",
         "graph_dim": round(float(p1["profile"]["estimated_graph_dim"]), 2),
@@ -104,9 +105,9 @@ def run_showcase() -> dict:
     # Case 2: 2D Plate SPD under strict RAM budget -> Auto routes to PCG + SA-AMG
     m2 = make_2d_spd(40, 40)
     rhs2 = np.linspace(1.0, 3.0, 1600, dtype=np.float64)
-    p2 = rl.select_solver(m2, memory_budget_bytes=4096)
-    u2_dir, _ = rl.auto_solve(m2, rhs2)
-    u2_amg, rep2 = rl.auto_solve(m2, rhs2, memory_budget_bytes=4096, tol=1e-10)
+    p2 = _native.select_solver(m2, memory_budget_bytes=4096)
+    u2_dir, _ = _native.auto_solve(m2, rhs2)
+    u2_amg, rep2 = _native.auto_solve(m2, rhs2, memory_budget_bytes=4096, tol=1e-10)
     diff2 = float(np.max(np.abs(u2_amg.as_numpy() - u2_dir.as_numpy())))
     assert diff2 < 1e-7
     cases.append({
@@ -121,8 +122,8 @@ def run_showcase() -> dict:
     # Case 3: Non-symmetric convection-diffusion -> Auto routes to LU
     m3 = make_nonsym_convdiff(600)
     rhs3 = np.ones(600, dtype=np.float64)
-    p3 = rl.select_solver(m3)
-    u3, rep3 = rl.auto_solve(m3, rhs3)
+    p3 = _native.select_solver(m3)
+    u3, rep3 = _native.auto_solve(m3, rhs3)
     cases.append({
         "name": "Non-Symmetric Convection-Diffusion (600 DOF)",
         "graph_dim": round(float(p3["profile"]["estimated_graph_dim"]), 2),
@@ -135,8 +136,8 @@ def run_showcase() -> dict:
     # Case 4: Deceptive positive-diagonal indefinite matrix -> Cholesky fails -> Auto LU fallback!
     m4 = make_deceptive_indefinite(200)
     rhs4 = np.full(400, 4.0, dtype=np.float64)
-    p4 = rl.select_solver(m4)
-    u4, rep4 = rl.auto_solve(m4, rhs4)
+    p4 = _native.select_solver(m4)
+    u4, rep4 = _native.auto_solve(m4, rhs4)
     err4 = float(np.max(np.abs(u4.as_numpy() - 1.0)))
     assert rep4["used_fallback"] is True and err4 < 1e-12
     cases.append({

@@ -2118,6 +2118,359 @@ impl PySession {
         serialize_to_py(py, &out_json)
     }
 
+    /// Runs `SOL 400` true nonlinear implicit dynamics (`Generalized-alpha`, `HHT-alpha`, or
+    /// `Newmark-beta`) with optional `NLGEOM` large deformations and lossless JSON restart
+    /// checkpointing (`checkpoint_in` / `checkpoint_out`).
+    #[pyo3(signature = (*, dt=0.01, num_steps=50, rho_inf=0.9, integrator="generalized_alpha", nlgeom=true, rayleigh_alpha=0.0, rayleigh_beta=0.0, load_ramp_time=0.0, coupled_mass=false, checkpoint_in=None, checkpoint_out=None, subcase_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_nonlinear_dynamic(
+        &self,
+        py: Python<'_>,
+        dt: f64,
+        num_steps: usize,
+        rho_inf: f64,
+        integrator: &str,
+        nlgeom: bool,
+        rayleigh_alpha: f64,
+        rayleigh_beta: f64,
+        load_ramp_time: f64,
+        coupled_mass: bool,
+        checkpoint_in: Option<String>,
+        checkpoint_out: Option<String>,
+        subcase_id: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        use fem_ir::AnalysisSequence;
+        use kernel::data_plane::MatrixStorage;
+        use kernel::pass::VersionChain;
+        use plugin_fem::{
+            assemble_mass_matrix, ExtraNeumannLoads, FemAssembler, FemAssemblyConfig,
+            FemDynamicEvaluator, GeneralizedAlphaParams, NonlinearDynamicCheckpoint,
+            NonlinearDynamicsConfig, NonlinearDynamicsSolver,
+        };
+        use plugin_solvers::faer_lu::{FaerLuConfig, FaerLuSolver};
+
+        let mut case = (*self.inner.current_case().map_err(diag_to_pyerr)?).clone();
+        case.nlgeom = nlgeom;
+
+        let (load_set_id, constraint_set_id) = match &case.analysis {
+            AnalysisSequence::IndependentCases(cases) => {
+                let lc = match subcase_id {
+                    Some(id) => cases.iter().find(|c| c.id == id).or_else(|| cases.first()),
+                    None => cases.first(),
+                }
+                .ok_or_else(|| PyValueError::new_err("CaseIR has no load cases"))?;
+                (lc.load_set_id, lc.constraint_set_id)
+            }
+            AnalysisSequence::SequentialSteps(steps) => {
+                let st = match subcase_id {
+                    Some(id) => steps.iter().find(|s| s.id == id).or_else(|| steps.last()),
+                    None => steps.last(),
+                }
+                .ok_or_else(|| PyValueError::new_err("CaseIR has no sequential steps"))?;
+                (st.load_set_id, st.constraint_set_id)
+            }
+        };
+
+        let int_params = match integrator.trim().to_ascii_lowercase().as_str() {
+            "generalized_alpha" | "gen_alpha" | "alpha" => {
+                GeneralizedAlphaParams::from_spectral_radius(rho_inf).map_err(diag_to_pyerr)?
+            }
+            "hht" | "hht_alpha" => {
+                let alpha_hht = -(1.0 - rho_inf).clamp(0.0, 1.0 / 3.0);
+                GeneralizedAlphaParams::hht(alpha_hht).map_err(diag_to_pyerr)?
+            }
+            "newmark" | "newmark_beta" => {
+                GeneralizedAlphaParams::newmark(0.25, 0.5).map_err(diag_to_pyerr)?
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown integrator {other:?} (expected 'generalized_alpha', 'hht', or 'newmark')"
+                )));
+            }
+        };
+
+        let out_json = py
+            .detach(move || -> kernel::telemetry::KernelResult<serde_json::Value> {
+                let mut asm = FemAssembler::new(FemAssemblyConfig {
+                    storage: MatrixStorage::General,
+                    ..Default::default()
+                });
+                for (&mid, spec) in &case.materials {
+                    let model = plugin_materials::constitutive_model_from_spec(spec)?;
+                    asm.register_material(mid, model);
+                }
+                let phys = asm.assemble_physical_system_with_thermal(
+                    &case,
+                    load_set_id,
+                    &ExtraNeumannLoads::default(),
+                    constraint_set_id,
+                    None,
+                    None,
+                    VersionChain::new(),
+                )?;
+                let mut fixed_dofs = Vec::new();
+                if let Some(cid) = constraint_set_id {
+                    if let Some(cset) = case.constraint_sets.get(&cid) {
+                        for row in &cset.rows {
+                            if row.terms.len() == 1 && row.rhs.abs() < 1e-15 {
+                                if let Some(d) =
+                                    phys.dof_layout.node_dof(row.terms[0].node, row.terms[0].dof)
+                                {
+                                    fixed_dofs.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+                fixed_dofs.sort_unstable();
+                fixed_dofs.dedup();
+
+                let mass =
+                    assemble_mass_matrix(&case, &phys.dof_layout, MatrixStorage::General, coupled_mass)?;
+                let k0_opt = if rayleigh_beta > 0.0 {
+                    Some(&phys.stiffness)
+                } else {
+                    None
+                };
+                let f_peak = phys.f_ext.clone();
+                let n = phys.dof_layout.num_dofs();
+                let eval = FemDynamicEvaluator {
+                    assembler: &asm,
+                    case: &case,
+                    physical: &phys,
+                };
+                let solver = FaerLuSolver::new(FaerLuConfig::default())?;
+                let dyn_solver = NonlinearDynamicsSolver::new(NonlinearDynamicsConfig {
+                    integrator: int_params,
+                    dt,
+                    num_steps: num_steps.max(1),
+                    rayleigh_alpha,
+                    rayleigh_beta,
+                    ..Default::default()
+                });
+                let load_fn = |t: f64| -> Vec<f64> {
+                    if load_ramp_time <= 0.0 {
+                        f_peak.clone()
+                    } else {
+                        let s = (t / load_ramp_time).clamp(0.0, 1.0);
+                        f_peak.iter().map(|&v| v * s).collect()
+                    }
+                };
+                let res = if let Some(in_path) = checkpoint_in.as_deref() {
+                    let ckpt = NonlinearDynamicCheckpoint::load_json(in_path)?;
+                    dyn_solver.resume_from_checkpoint(
+                        &eval,
+                        &mass,
+                        k0_opt,
+                        &fixed_dofs,
+                        ckpt,
+                        load_fn,
+                        &solver,
+                    )?
+                } else {
+                    let state0 = asm.initial_material_state(&case)?;
+                    dyn_solver.solve(
+                        &eval,
+                        &mass,
+                        k0_opt,
+                        &fixed_dofs,
+                        vec![0.0; n],
+                        vec![0.0; n],
+                        state0,
+                        load_fn,
+                        &solver,
+                    )?
+                };
+                if let Some(out_path) = checkpoint_out.as_deref() {
+                    res.final_checkpoint.save_json(out_path)?;
+                }
+
+                let max_disp = res
+                    .final_checkpoint
+                    .u
+                    .iter()
+                    .map(|x| x.abs())
+                    .fold(0.0_f64, f64::max);
+                let max_ke = res
+                    .steps
+                    .iter()
+                    .map(|s| s.kinetic_energy)
+                    .fold(0.0_f64, f64::max);
+                let times: Vec<f64> = res.steps.iter().map(|s| s.time).collect();
+                let ke_history: Vec<f64> = res.steps.iter().map(|s| s.kinetic_energy).collect();
+                Ok(serde_json::json!({
+                    "num_steps": res.steps.len(),
+                    "final_step": res.final_checkpoint.step,
+                    "final_time": res.final_checkpoint.time,
+                    "u": res.final_checkpoint.u,
+                    "v": res.final_checkpoint.v,
+                    "a": res.final_checkpoint.a,
+                    "times": times,
+                    "kinetic_energy": ke_history,
+                    "max_disp": max_disp,
+                    "max_kinetic_energy": max_ke,
+                    "total_iterations": res.total_iterations,
+                    "total_cutbacks": res.total_cutbacks,
+                    "max_rel_residual": res.max_rel_residual,
+                    "checkpoint_out": checkpoint_out,
+                }))
+            })
+            .map_err(diag_to_pyerr)?;
+
+        serialize_to_py(py, &out_json)
+    }
+
+    /// Runs two-way coupled thermo-mechanical / thermo-plastic incremental analysis
+    /// (Taylor–Quinney inelastic dissipation heating + thermal expansion feedback).
+    #[pyo3(signature = (*, dt=0.1, num_steps=10, t_init=293.15, t_ref=None, taylor_quinney=0.9, fixed_temp_nodes=None, nlgeom=false, load_targets=None, subcase_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_coupled_thermo_plastic(
+        &self,
+        py: Python<'_>,
+        dt: f64,
+        num_steps: usize,
+        t_init: f64,
+        t_ref: Option<f64>,
+        taylor_quinney: f64,
+        fixed_temp_nodes: Option<Vec<(usize, f64)>>,
+        nlgeom: bool,
+        load_targets: Option<Vec<f64>>,
+        subcase_id: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        use fem_ir::{AnalysisSequence, NodeId, ThermalBoundarySet, ThermalDirichletBc};
+        use kernel::data_plane::MatrixStorage;
+        use plugin_fem::{
+            solve_coupled_thermo_mechanical, CoupledThermoMechConfig, FemAssembler,
+            FemAssemblyConfig,
+        };
+        use plugin_solvers::faer_lu::{FaerLuConfig, FaerLuSolver};
+
+        let mut case = (*self.inner.current_case().map_err(diag_to_pyerr)?).clone();
+        case.nlgeom = nlgeom;
+        let n_nodes = case.mesh.num_nodes();
+
+        let constraint_set_id = match &case.analysis {
+            AnalysisSequence::IndependentCases(cases) => match subcase_id {
+                Some(id) => cases.iter().find(|c| c.id == id).or_else(|| cases.first()),
+                None => cases.first(),
+            }
+            .and_then(|lc| lc.constraint_set_id),
+            AnalysisSequence::SequentialSteps(steps) => match subcase_id {
+                Some(id) => steps.iter().find(|s| s.id == id).or_else(|| steps.last()),
+                None => steps.last(),
+            }
+            .and_then(|st| st.constraint_set_id),
+        };
+
+        let targets = load_targets.unwrap_or_else(|| {
+            let ns = num_steps.max(1);
+            (1..=ns).map(|i| i as f64 / ns as f64).collect()
+        });
+        let eff_t_ref = t_ref.unwrap_or(t_init);
+
+        let out_json = py
+            .detach(move || -> kernel::telemetry::KernelResult<serde_json::Value> {
+                let mut asm = FemAssembler::new(FemAssemblyConfig {
+                    storage: MatrixStorage::General,
+                    ..Default::default()
+                });
+                for (&mid, spec) in &case.materials {
+                    let model = plugin_materials::constitutive_model_from_spec(spec)?;
+                    asm.register_material(mid, model);
+                }
+                let phys = asm.assemble_physical_system_with_thermal(
+                    &case,
+                    None,
+                    &plugin_fem::ExtraNeumannLoads::default(),
+                    constraint_set_id,
+                    None,
+                    None,
+                    kernel::pass::VersionChain::new(),
+                )?;
+                let layout = &phys.dof_layout;
+                let mut fixed_dofs = Vec::new();
+                if let Some(cid) = constraint_set_id {
+                    if let Some(cset) = case.constraint_sets.get(&cid) {
+                        for row in &cset.rows {
+                            if row.terms.len() == 1 {
+                                if let Some(d) = layout.node_dof(row.terms[0].node, row.terms[0].dof)
+                                {
+                                    fixed_dofs.push((d, row.rhs));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut bc_set = ThermalBoundarySet::default();
+                if let Some(fixed_t) = fixed_temp_nodes {
+                    for (nid, temp) in fixed_t {
+                        if nid < n_nodes {
+                            bc_set.dirichlet.push(ThermalDirichletBc {
+                                node: NodeId(nid),
+                                temperature: temp,
+                            });
+                        }
+                    }
+                }
+                let init_temps = vec![t_init; n_nodes];
+                let solver = FaerLuSolver::new(FaerLuConfig::default())?;
+                let res = solve_coupled_thermo_mechanical(
+                    &case,
+                    &asm,
+                    &bc_set,
+                    &init_temps,
+                    &fixed_dofs,
+                    &targets,
+                    CoupledThermoMechConfig {
+                        dt,
+                        num_steps: targets.len(),
+                        taylor_quinney_fraction: taylor_quinney,
+                        t_ref: eff_t_ref,
+                        ..Default::default()
+                    },
+                    &solver,
+                )?;
+                let max_disp = res
+                    .final_u
+                    .iter()
+                    .map(|x| x.abs())
+                    .fold(0.0_f64, f64::max);
+                let max_temp = res
+                    .final_temperatures
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let max_kappa = res.steps.last().map(|s| s.max_kappa).unwrap_or(0.0);
+                let step_summaries: Vec<serde_json::Value> = res
+                    .steps
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "step": s.step,
+                            "time": s.time,
+                            "load_factor": s.load_factor,
+                            "max_kappa": s.max_kappa,
+                            "max_temp": s.temperatures.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                            "plastic_heat_power": s.total_plastic_heat_power,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "num_steps": res.steps.len(),
+                    "u": res.final_u,
+                    "temperatures": res.final_temperatures,
+                    "max_disp": max_disp,
+                    "max_temp": max_temp,
+                    "delta_temp": max_temp - t_init,
+                    "max_kappa": max_kappa,
+                    "steps": step_summaries,
+                }))
+            })
+            .map_err(diag_to_pyerr)?;
+
+        serialize_to_py(py, &out_json)
+    }
+
     /// Validates a `WorkflowSpec` JSON string or dict against its declared or overridden `ExecutionTier`.
     #[pyo3(signature = (spec, target_tier=None))]
     fn validate_workflow(

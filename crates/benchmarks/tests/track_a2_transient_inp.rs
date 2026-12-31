@@ -515,8 +515,28 @@ fn track_a2_abaqus_inp_i1_i2_i3_i4_fixes_and_keyword_unlocks() {
 2, 3, 10.0
 *END STEP
 ";
-    let err_i1 = import_deck_str(DeckFormat::AbaqusInp, inp_nlgeom_shell, &ImportOptions::default());
-    assert!(err_i1.is_err(), "I1: unsupported *STEP, NLGEOM on shell must still fail closed");
+    let (shell_nlgeom, _) = import_deck_str(
+        DeckFormat::AbaqusInp,
+        inp_nlgeom_shell,
+        &ImportOptions::default(),
+    )
+    .expect("I1: S4 shell *STEP, NLGEOM is now supported via SO(3) co-rotational formulation");
+    assert!(shell_nlgeom.nlgeom, "I1: S4 shell *STEP, NLGEOM must enable case.nlgeom");
+
+    let inp_nlgeom_eq = format!(
+        "{}\n*EQUATION\n2\n2, 1, 1.0, 3, 1, -1.0\n",
+        inp_nlgeom_shell.replace("*STEP, NLGEOM", "*EQUATION_PLACEHOLDER")
+    )
+    .replace("*EQUATION_PLACEHOLDER", "*STEP, NLGEOM");
+    let err_i1 = import_deck_str(
+        DeckFormat::AbaqusInp,
+        &inp_nlgeom_eq,
+        &ImportOptions::default(),
+    );
+    assert!(
+        err_i1.is_err(),
+        "I1: unsupported *STEP, NLGEOM with *EQUATION must still fail closed"
+    );
 
     // I2: Plane-strain `CPE4` with `*SOLID SECTION` thickness = 0.01 must match exact analytical
     // displacement & stress (NOT 100x too stiff)!

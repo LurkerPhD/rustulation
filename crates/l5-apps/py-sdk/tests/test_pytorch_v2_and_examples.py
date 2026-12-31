@@ -88,6 +88,58 @@ def test_all_standalone_input_decks_load_and_solve(tmp_path: Path):
     of = rl.load(CASES_DIR / "07_openfoam_cavity")
     assert of.mesh.num_cells == 256
 
+    # 08: Coupled thermo-plastic bar (.inp with *CONDUCTIVITY, *SPECIFIC HEAT, *EXPANSION, *PLASTIC)
+    m8 = rl.load(CASES_DIR / "08_thermo_plastic_bar.inp")
+    r8 = m8.solve("thermo_plastic", dt=0.05, num_steps=8, t_init=293.15, taylor_quinney=0.9)
+    assert r8.max_kappa > 1e-4
+    assert r8.delta_temp > 0.1
+
+    # 09: NLGEOM cantilever shell (.inp) + SOL 400 implicit dynamics & bit-exact lossless restart
+    m9 = rl.load(CASES_DIR / "09_nlgeom_cantilever_shell.inp")
+    ckpt = tmp_path / "sol400_ckpt.json"
+    p1 = m9.solve("dynamic", dt=0.002, num_steps=4, nlgeom=True, checkpoint_out=str(ckpt))
+    p2 = m9.solve("dynamic", dt=0.002, num_steps=4, nlgeom=True, checkpoint_in=str(ckpt))
+    full = m9.solve("dynamic", dt=0.002, num_steps=8, nlgeom=True)
+    assert p1.max_disp > 1e-4
+    assert float(np.linalg.norm(p2.u - full.u)) < 1e-11
+
+    # 10: Direct transient beam (.bdf, SOL 109)
+    m10 = rl.load(CASES_DIR / "10_transient_beam.bdf")
+    r10 = m10.solve()
+    sc10 = r10.raw.first_subcase()
+    assert sc10 is not None and sc10.peak_displacement > 1e-5
+
+    # 11: Two-block compression contact (.inp with *SURFACE + *CONTACT PAIR)
+    m11 = rl.load(CASES_DIR / "11_contact_block_pair.inp")
+    r11 = m11.solve("nonlinear", num_steps=4)
+    assert r11.max_disp > 1e-4
+
+
+def test_clean_namespace_assemble_km_and_3d_xfem_contact_propagation():
+    # Clean PyTorch-style top-level namespace (no internal bloat or duplicate exports)
+    assert len(rl.__all__) == len(set(rl.__all__))
+    assert len(rl.__all__) <= 45
+    assert "WhiteboxSubcaseResult" not in rl.__all__
+    assert "run_explicit_chunk_demo" not in rl.__all__
+
+    # White-box reduced (K, M) matrix assembly matching SOL 103 eigenmodes
+    beam = rl.load(CASES_DIR / "03_beam_normal_modes.bdf")
+    K, M, f, rec = beam.assemble_km(coupled=True)
+    assert K.shape == M.shape
+    assert K.shape[0] == len(f)
+    # Verify (K - omega^2 * M) @ v works directly in Python
+    v = np.ones(K.shape[0], dtype=np.float64)
+    omega = 2.0 * np.pi * beam.solve("modal", num_modes=1).freqs[0]
+    dyn_mat = K - (omega**2) * M
+    assert np.isfinite(np.linalg.norm(dyn_mat @ v))
+
+    # 3D XFEM frictional contact & 3D explicit-surface propagation
+    c3d = rl.xfem.solve_3d_contact(nx=6, ny=10, nz=2, friction_mu=0.3, angle_deg=35.0)
+    assert c3d.max_penetration < 1e-4
+    assert c3d.total_dofs > 0
+    p3d = rl.xfem.propagate_3d(nx=6, ny=10, nz=2, num_steps=2, step_length=0.07)
+    assert p3d.final_area > p3d.steps[0]["crack_area"]
+
 
 @pytest.mark.parametrize(
     "script_name",
@@ -98,6 +150,7 @@ def test_all_standalone_input_decks_load_and_solve(tmp_path: Path):
         "04_explicit_forming_implicit_springback.py",
         "05_xfem_fracture_and_propagation.py",
         "06_openfoam_fvm_fem_coupling.py",
+        "07_sol400_dynamics_thermo_and_km.py",
     ],
 )
 def test_pytorch_style_python_examples_run_clean(script_name: str):

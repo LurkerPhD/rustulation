@@ -57,7 +57,10 @@ use crate::whitebox::{
     PyLinearSolver, PyNumericFactor, PyPhysicalSystem, PyPythonBatchConstitutive, PyRecoveryStack,
     PySymbolicFactor, PyWhiteboxSubcaseResult,
 };
-use crate::xfem_py::{xfem_propagate_2d, xfem_solve_2d, xfem_solve_3d_block};
+use crate::xfem_py::{
+    xfem_propagate_2d, xfem_propagate_3d, xfem_solve_2d, xfem_solve_3d_block,
+    xfem_solve_3d_contact,
+};
 
 /// Returns the Rustulation `py-sdk` version string.
 #[pyfunction]
@@ -100,6 +103,8 @@ fn _rustulation(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xfem_solve_2d, m)?)?;
     m.add_function(wrap_pyfunction!(xfem_propagate_2d, m)?)?;
     m.add_function(wrap_pyfunction!(xfem_solve_3d_block, m)?)?;
+    m.add_function(wrap_pyfunction!(xfem_solve_3d_contact, m)?)?;
+    m.add_function(wrap_pyfunction!(xfem_propagate_3d, m)?)?;
 
     m.add_class::<PyProfiler>()?;
     m.add_class::<PyFvMesh>()?;

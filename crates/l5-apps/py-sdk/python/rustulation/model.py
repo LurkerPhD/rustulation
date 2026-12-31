@@ -108,6 +108,8 @@ class Result:
                 return float(r["max_disp_permanent"])
             if "max_disp_formed" in r:
                 return float(r["max_disp_formed"])
+            if "max_disp" in r:
+                return float(r["max_disp"])
         if hasattr(r, "max_displacement"):
             return float(r.max_displacement)
         if hasattr(r, "first_subcase"):
@@ -160,6 +162,21 @@ class Result:
         raise AttributeError(f"Result(mode={self.mode!r}) has no buckling eigenvalues")
 
     @property
+    def temperatures(self) -> np.ndarray:
+        """Nodal temperature array (for coupled thermo-mechanical/plastic results)."""
+        r = self.raw
+        if isinstance(r, dict) and "temperatures" in r:
+            return np.asarray(r["temperatures"], dtype=np.float64)
+        raise AttributeError(f"Result(mode={self.mode!r}) does not carry a temperature field")
+
+    @property
+    def delta_temp(self) -> float:
+        r = self.raw
+        if isinstance(r, dict) and "delta_temp" in r:
+            return float(r["delta_temp"])
+        return 0.0
+
+    @property
     def max_kappa(self) -> float:
         r = self.raw
         if isinstance(r, dict) and "max_kappa" in r:
@@ -203,6 +220,28 @@ class AssembledSystem:
 
     def __iter__(self) -> Iterator[Any]:
         yield self.K
+        yield self.f
+        yield self
+
+
+@dataclass
+class AssembledKMSystem:
+    """Unpackable white-box `(K, M, f, rec) = model.assemble_km()` for modal/dynamics algebra."""
+
+    K: CscMatrix
+    M: CscMatrix
+    f: np.ndarray
+    physical: PhysicalSystem
+    recovery: RecoveryStack
+    _session: Session
+
+    def __call__(self, u_red: np.ndarray | Any, *, backward_error: float = 0.0) -> Result:
+        raw = fem.recover(self.physical, self.recovery, u_red, backward_error=backward_error)
+        return Result(mode="static", raw=raw, _session=self._session)
+
+    def __iter__(self) -> Iterator[Any]:
+        yield self.K
+        yield self.M
         yield self.f
         yield self
 
@@ -304,6 +343,20 @@ class Model:
         if m in ("explicit_springback", "springback"):
             raw = self._session.run_explicit_springback(**kwargs)
             return Result(mode="explicit_springback", raw=raw, _session=self._session)
+        if m in ("dynamic", "nonlinear_dynamic", "sol400", "400"):
+            kw = dict(kwargs)
+            if nlgeom is not None:
+                kw["nlgeom"] = nlgeom
+            kw.setdefault("num_steps", num_steps)
+            raw = self._session.solve_nonlinear_dynamic(**kw)
+            return Result(mode="dynamic", raw=raw, _session=self._session)
+        if m in ("thermo_plastic", "thermo_mechanical", "coupled_thermal"):
+            kw = dict(kwargs)
+            if nlgeom is not None:
+                kw["nlgeom"] = nlgeom
+            kw.setdefault("num_steps", num_steps)
+            raw = self._session.solve_coupled_thermo_plastic(**kw)
+            return Result(mode="thermo_plastic", raw=raw, _session=self._session)
         if m in ("freq_direct", "sol108", "108"):
             raw = self._session.solve_sol108(subcases=subcases, **kwargs)
             return Result(mode="freq_direct", raw=raw, _session=self._session)
@@ -337,6 +390,36 @@ class Model:
         )
         return AssembledSystem(
             K=red.K,
+            f=red.f,
+            physical=phys,
+            recovery=red.recovery,
+            _session=self._session,
+        )
+
+    def assemble_km(
+        self,
+        *,
+        coupled: bool | None = None,
+        subcase_id: int | None = None,
+        method: str = "elimination",
+        enable_local_rotation: bool = True,
+        enable_auto_spc: bool = False,
+        deterministic: bool = False,
+    ) -> AssembledKMSystem:
+        """Assembles reduced `(K, M, f, rec)` with matching constrained dimensions for white-box
+        modal / dynamic algebra such as `(K - omega**2 * M) @ phi`."""
+        phys = fem.assemble(self._session, subcase_id=subcase_id, deterministic=deterministic)
+        red = fem.apply_bc(
+            phys,
+            method=method,
+            enable_local_rotation=enable_local_rotation,
+            enable_auto_spc=enable_auto_spc,
+        )
+        m_phys = phys.mass_matrix(coupled=coupled)
+        m_red = red.recovery.transform_matrix(m_phys)
+        return AssembledKMSystem(
+            K=red.K,
+            M=m_red,
             f=red.f,
             physical=phys,
             recovery=red.recovery,

@@ -16,14 +16,20 @@ if str(PYTHON_SRC) not in sys.path:
     sys.path.insert(0, str(PYTHON_SRC))
 
 if "_rustulation" not in sys.modules:
-    for candidate in (
-        PY_SDK_DIR / "target" / "debug" / "lib_rustulation.so",
-        PY_SDK_DIR / "target" / "release" / "lib_rustulation.so",
-    ):
-        if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("_rustulation", candidate)
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules["_rustulation"] = mod
-                spec.loader.exec_module(mod)
-                break
+    existing = [
+        p
+        for p in (
+            PY_SDK_DIR / "target" / "release" / "lib_rustulation.so",
+            PY_SDK_DIR / "target" / "debug" / "lib_rustulation.so",
+            PYTHON_SRC / "rustulation" / "_rustulation.so",
+        )
+        if p.is_file()
+    ]
+    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for candidate in existing:
+        spec = importlib.util.spec_from_file_location("_rustulation", candidate)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_rustulation"] = mod
+            spec.loader.exec_module(mod)
+            break

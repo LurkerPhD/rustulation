@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import rustulation as rs
+from rustulation import _native
 
 
 @pytest.mark.parametrize("solver", ["pcg", "gmres", "minres"])
@@ -40,7 +41,7 @@ def test_balanced_loads_do_not_disguise_iteration_exhaustion(solver):
     *END STEP
     """
     )
-    case, _ = rs.import_inp_str(inp, units_tag="SI")
+    case, _ = _native.import_inp_str(inp, units_tag="SI")
 
     session = rs.Session.from_case(case, max_threads=1)
     accepted = session.solve_sol101(solver="faer_llt")
@@ -114,7 +115,7 @@ mixed
 
 
 def test_mixed_gauss_offsets():
-    case, _ = rs.import_inp_str(MIXED, units_tag="SI")
+    case, _ = _native.import_inp_str(MIXED, units_tag="SI")
     session = rs.Session.from_case(case)
     session.solve_sol101()
 
@@ -233,7 +234,7 @@ TENSION = """*NODE
 
 
 def test_j2_round_trip_and_independent_anchor_identity():
-    original, _ = rs.import_bdf_str(PLASTIC)
+    original, _ = _native.import_bdf_str(PLASTIC)
     session = rs.Session.from_case(original)
     first = session.create_sol106_stepper(subcase_id=1)
     assert first.step_increment(1.0)["converged"]
@@ -248,9 +249,9 @@ def test_j2_round_trip_and_independent_anchor_identity():
     compatible.restore_anchor(anchor, expected_path_prefix=[1.0])
     assert compatible.max_kappa == pytest.approx(0.01)
 
-    out, report = rs.export_bdf(original)
+    out, report = _native.export_bdf(original)
     assert report.is_lossless and "MATS1" in out and "NLPARM" in out
-    copied, _ = rs.import_bdf_str(out)
+    copied, _ = _native.import_bdf_str(out)
     assert (
         json.loads(copied.to_json())["nlparms"]
         == json.loads(original.to_json())["nlparms"]
@@ -285,7 +286,7 @@ def test_cd_rotation_preserves_global_displacement_and_reaction():
     )
 
     def solve(deck):
-        case, _ = rs.import_bdf_str(deck)
+        case, _ = _native.import_bdf_str(deck)
         return rs.Session.from_case(case).solve_sol106([1.0], subcase_id=1)
 
     a, b = solve(base), solve(rotated)
@@ -301,7 +302,7 @@ def test_sequential_unloading_preserves_history():
     model = TENSION + TENSION[TENSION.index("*STEP") :].replace("75.0", "25.0").replace(
         "*CLOAD", "*CLOAD, OP=NEW"
     )
-    case, _ = rs.import_inp_str(model, units_tag="SI")
+    case, _ = _native.import_inp_str(model, units_tag="SI")
     session = rs.Session.from_case(case)
     control = session.create_sol106_stepper(subcase_id=1)
     for factor in [1.0, 1.0 / 3]:
@@ -315,7 +316,7 @@ def test_sequential_unloading_preserves_history():
 
 
 def test_failed_increment_recovery_obeys_retention_and_preserves_accepted_result():
-    case, _ = rs.import_inp_str(TENSION, units_tag="SI")
+    case, _ = _native.import_inp_str(TENSION, units_tag="SI")
     session = rs.Session.from_case(case)
     session.solve_sol106([1.0], solver="solver.faer_lu")
     accepted = session.snapshot_list()[0]["last_attempt_id"]

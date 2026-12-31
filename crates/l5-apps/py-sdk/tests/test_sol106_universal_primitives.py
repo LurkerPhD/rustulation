@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 import rustulation as rl
+from rustulation import _native
 
 
 def _drucker_prager_session() -> rl.Session:
@@ -65,7 +66,7 @@ def test_python_full_newton_matches_rust_sol106_and_trials_are_readonly():
                 break
             kt = trial.tangent()
             assert kt is not None
-            du_buf, _ = rl.auto_solve(kt, trial.residual().as_numpy())
+            du_buf, _ = _native.auto_solve(kt, trial.residual().as_numpy())
             u = u + du_buf.as_numpy()
         assert converged_trial is not None, f"Python Full Newton did not converge at lam={lam}"
         stepper.commit_trial(converged_trial)
@@ -125,7 +126,7 @@ def test_python_riks_arc_length_method_over_sol106_primitives():
 
     # First compute elastic predictor scale so arc-length ds is well-conditioned
     t0 = stepper.evaluate_trial(stepper.committed_u().as_numpy().tolist(), 0.0, need_tangent=True)
-    du_q0, _ = rl.auto_solve(t0.tangent(), q_ref)
+    du_q0, _ = _native.auto_solve(t0.tangent(), q_ref)
     psi = float(np.linalg.norm(du_q0.as_numpy()))  # balances displacement & load-factor norms
     ds = 0.45 * np.sqrt(2.0) * psi  # ~0.45 load-factor increment per arc step
 
@@ -136,7 +137,7 @@ def test_python_riks_arc_length_method_over_sol106_primitives():
 
         # Predictor along tangent (u_q, 1) normalized to arc length ds
         t_pred = stepper.evaluate_trial(u_base.tolist(), lam_base, need_tangent=True)
-        du_q_buf, _ = rl.auto_solve(t_pred.tangent(), q_ref)
+        du_q_buf, _ = _native.auto_solve(t_pred.tangent(), q_ref)
         du_q = du_q_buf.as_numpy()
         dlam_pred = ds / np.sqrt(float(np.dot(du_q, du_q)) + psi * psi)
         if lam_base + dlam_pred > 1.0:
@@ -154,8 +155,8 @@ def test_python_riks_arc_length_method_over_sol106_primitives():
                 converged_trial = trial
                 break
             kt = trial.tangent()
-            du_r = rl.auto_solve(kt, trial.residual().as_numpy())[0].as_numpy()
-            du_q = rl.auto_solve(kt, q_ref)[0].as_numpy()
+            du_r = _native.auto_solve(kt, trial.residual().as_numpy())[0].as_numpy()
+            du_q = _native.auto_solve(kt, q_ref)[0].as_numpy()
             denom = float(np.dot(du_pred, du_q)) + psi * psi * dlam_pred
             delta_lam = -float(np.dot(du_pred, du_r)) / denom
             delta_u = du_r + delta_lam * du_q
@@ -200,7 +201,7 @@ def test_custom_python_batch_constitutive_inside_sol106_newton():
         tangents[:, 5, 5] = g
         return stresses, tangents
 
-    custom_mat = rl.PythonBatchConstitutive(cubic_nonlinear_batch, id="py.cubic_hardening")
+    custom_mat = _native.PythonBatchConstitutive(cubic_nonlinear_batch, id="py.cubic_hardening")
     sess = rl.Session.from_builtin_uniaxial(
         length=2.0, nx=4, ny=2, e=e0, nu=nu, traction=traction, thickness=1.0
     )
@@ -214,7 +215,7 @@ def test_custom_python_batch_constitutive_inside_sol106_newton():
         if trial.rel_residual < 1e-11 or trial.residual_norm < 1e-12:
             converged_trial = trial
             break
-        du = rl.auto_solve(trial.tangent(), trial.residual().as_numpy())[0].as_numpy()
+        du = _native.auto_solve(trial.tangent(), trial.residual().as_numpy())[0].as_numpy()
         u = u + du
     assert converged_trial is not None
     stepper.commit_trial(converged_trial)

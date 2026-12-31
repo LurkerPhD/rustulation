@@ -20,16 +20,19 @@ from rustulation import (
     NonPortableWorkflowError,
     Session,
     UnsupportedAlterCardError,
+    _native,
+    ops,
+    trace_workflow,
+)
+from rustulation._native import (
     export_bdf,
     export_inp,
     import_bdf,
     import_inp_str,
-    ops,
     replay_portable_workflow,
-    run_sol_101,
-    run_sol_106,
-    trace_workflow,
 )
+from rustulation.sol_101 import run_sol_101
+from rustulation.sol_106 import run_sol_106
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 GOLDEN_DIR = REPO_ROOT / "crates" / "benchmarks" / "golden"
@@ -901,7 +904,7 @@ def test_p1_7_structured_python_exception_attributes():
             "ENDDATA",
         ]
     )
-    case_sing, _ = rsl.import_bdf_str(singular_bdf)
+    case_sing, _ = _native.import_bdf_str(singular_bdf)
     s_sing = Session.from_case(case_sing)
     with pytest.raises(rsl.NumericalFailureError) as num_exc:
         s_sing.solve_sol101(
@@ -1375,7 +1378,7 @@ def test_p1_linear_solver_3stage_multi_rhs_reuse(solver_name: str, expand: bool)
     if expand:
         sys = stack.apply_pass(sys, "expand_symmetry")
 
-    solver = rsl.LinearSolver(name=solver_name, deterministic=True)
+    solver = _native.LinearSolver(name=solver_name, deterministic=True)
     assert solver.is_direct is True
     sym = solver.analyze(sys)
     fac = solver.factorize(sys, sym)
@@ -1606,7 +1609,7 @@ def test_p1_python_batch_constitutive_1000_gps_single_call():
         tangents = np.broadcast_to(c_iso, (strains_2d.shape[0], 6, 6))
         return stresses, tangents
 
-    stresses_out, tangents_out = rsl.eval_constitutive_batch_with_python(
+    stresses_out, tangents_out = _native.eval_constitutive_batch_with_python(
         isotropic_elastic_batch,
         strains,
         mode="solid_3d",
@@ -1636,7 +1639,7 @@ def test_p1_python_batch_constitutive_1000_gps_single_call():
         stresses = strains_2d @ c_iso.T
         return stresses, None, trial_state
 
-    model = rsl.PythonBatchConstitutive(
+    model = _native.PythonBatchConstitutive(
         stateful_batch, id="python.iso_stateful", state_vars=["kappa"]
     )
     assert model.id == "python.iso_stateful"
@@ -1686,11 +1689,11 @@ def test_whitebox_sol103_cantilever_modes_and_mass_assembly():
         if i > 0:
             lines.append(f"CBAR, {i}, 1, {i}, {gid}, 0.0, 1.0, 0.0")
     lines.append("ENDDATA")
-    case, rep = rl.import_bdf_str("\n".join(lines) + "\n")
+    case, rep = _native.import_bdf_str("\n".join(lines) + "\n")
     assert rep.is_lossless
 
     sess = rl.Session.from_case(case, max_threads=2)
-    out = rl.run_sol_103(sess, coupled_mass=True, tol=1e-9, include_mass_matrix=True)
+    out = rl.sol_103.run_sol_103(sess, coupled_mass=True, tol=1e-9, include_mass_matrix=True)
     assert out.mass_matrix is not None
     assert out.mass_matrix.nrows == (n_elem + 1) * 6
     assert out.mass_matrix.nnz > 0
@@ -1748,11 +1751,11 @@ def test_whitebox_sol105_euler_column_buckling_and_geom_stiff():
         if i > 0:
             lines.append(f"CBAR, {i}, 1, {i}, {gid}, 0.0, 1.0, 0.0")
     lines.append("ENDDATA")
-    case, rep = rl.import_bdf_str("\n".join(lines) + "\n")
+    case, rep = _native.import_bdf_str("\n".join(lines) + "\n")
     assert rep.is_lossless
 
     sess = rl.Session.from_case(case, max_threads=2)
-    out = rl.run_sol_105(sess, include_geom_stiffness=True)
+    out = rl.sol_105.run_sol_105(sess, include_geom_stiffness=True)
     assert 2 in out.geom_stiffness_matrices
     assert out.geom_stiffness_matrices[2].nnz > 0
 
@@ -1923,7 +1926,7 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
     """Verify `ExplicitStepper.step_chunk(10000)` and `run_explicit_chunk_demo` execute
     10,000 explicit central-difference steps in 1 Python FFI call with GIL released."""
     # (a) 4-DOF coupled spring-mass chain via `ExplicitStepper.chain`
-    stepper = rsl.ExplicitStepper.chain(
+    stepper = _native.ExplicitStepper.chain(
         masses=[1.0, 1.2, 0.9, 1.1],
         spring_k=[100.0, 80.0, 90.0, 70.0],
         u0=[0.1, -0.05, 0.08, -0.04],
@@ -1938,7 +1941,7 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
     assert outcome["wall_ms"] < 200.0
 
     # (b) Exact `until_time` stopping and `StopCondition` guard trigger
-    osc = rsl.ExplicitStepper(masses=[1.0], stiffnesses=[16.0], u0=[1.0], v0=[0.0])
+    osc = _native.ExplicitStepper(masses=[1.0], stiffnesses=[16.0], u0=[1.0], v0=[0.0])
     guard_out = osc.step_chunk(
         max_steps=5_000,
         dt=1e-3,
@@ -1953,7 +1956,7 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
         osc.step_chunk(max_steps=5, dt=osc.critical_dt)
 
     # (d) Convenience `run_explicit_chunk_demo` 10,000 steps in 1 call
-    demo = rsl.run_explicit_chunk_demo(max_steps=10_000, dt=1e-3)
+    demo = _native.run_explicit_chunk_demo(max_steps=10_000, dt=1e-3)
     assert demo["steps_executed"] == 10_000
     assert demo["stop_reason"]["reason"] == "max_steps_reached"
     assert abs(demo["end_time"] - 10.0) < 1e-10
@@ -1968,14 +1971,14 @@ def test_p2_explicit_stepper_10000_steps_single_ffi_call_and_guards():
 @pytest.mark.parametrize(
     "sol_name,trace_fn",
     [
-        ("sol_101", rsl.trace_canonical_sol_101),
-        ("sol_103", rsl.trace_canonical_sol_103),
-        ("sol_105", rsl.trace_canonical_sol_105),
-        ("sol_106", rsl.trace_canonical_sol_106),
-        ("sol_108", rsl.trace_canonical_sol_108),
-        ("sol_109", rsl.trace_canonical_sol_109),
-        ("sol_111", rsl.trace_canonical_sol_111),
-        ("sol_112", rsl.trace_canonical_sol_112),
+        ("sol_101", rsl.sol_101.trace_canonical_sol_101),
+        ("sol_103", rsl.sol_103.trace_canonical_sol_103),
+        ("sol_105", rsl.sol_105.trace_canonical_sol_105),
+        ("sol_106", rsl.sol_106.trace_canonical_sol_106),
+        ("sol_108", rsl.sol_108.trace_canonical_sol_108),
+        ("sol_109", rsl.sol_109.trace_canonical_sol_109),
+        ("sol_111", rsl.sol_111.trace_canonical_sol_111),
+        ("sol_112", rsl.sol_112.trace_canonical_sol_112),
     ],
 )
 def test_w10_mandatory_ci_drift_guard_embedded_sol_workflows(sol_name: str, trace_fn):
@@ -2162,7 +2165,7 @@ def test_w10_trace_and_portable_replay_all_four_sols_and_callback_rejection(tmp_
     )
     with trace_workflow("w10_traced_sol103", tier=ExecutionTier.TRACEABLE) as wf103:
         m103 = ops.load_deck(bdf103)
-        rsl.run_sol_103(m103, coupled_mass=True)
+        rsl.sol_103.run_sol_103(m103, coupled_mass=True)
     rep103 = wf103.replay()
     assert len(rep103["sol103"]) == 1
     assert rep103["sol103"][0]["num_modes"] == 2
@@ -2199,7 +2202,7 @@ def test_w10_trace_and_portable_replay_all_four_sols_and_callback_rejection(tmp_
     )
     with trace_workflow("w10_traced_sol105", tier=ExecutionTier.TRACEABLE) as wf105:
         m105 = ops.load_deck(bdf105)
-        rsl.run_sol_105(m105)
+        rsl.sol_105.run_sol_105(m105)
     rep105 = wf105.replay()
     assert len(rep105["sol105"]) == 1
     assert rep105["sol105"][0]["preload_subcase_id"] == 1
@@ -2280,7 +2283,7 @@ def test_w11_sol108_and_sol111_eager_session_and_portable_replay(tmp_path: Path)
     )
 
     sess108 = Session.from_bdf(str(bdf108))
-    out108 = rsl.run_sol_108(sess108)
+    out108 = rsl.sol_108.run_sol_108(sess108)
     direct_res = sess108.solve_sol108()
     sc108_eager = out108.result.first_subcase()
     sc108_sess = direct_res.first_subcase()
@@ -2288,7 +2291,7 @@ def test_w11_sol108_and_sol111_eager_session_and_portable_replay(tmp_path: Path)
     assert sc108_eager.max_backward_error < 1e-12
 
     sess111 = Session.from_bdf(str(bdf111))
-    out111 = rsl.run_sol_111(sess111, eigen_tol=1e-12)
+    out111 = rsl.sol_111.run_sol_111(sess111, eigen_tol=1e-12)
     modal_res = sess111.solve_sol111(eigen_tol=1e-12)
     sc111_eager = out111.result.first_subcase()
     sc111_sess = modal_res.first_subcase()
@@ -2307,14 +2310,14 @@ def test_w11_sol108_and_sol111_eager_session_and_portable_replay(tmp_path: Path)
     # Trace + pure-Rust Portable replay for BOTH SOL 108 and SOL 111
     with trace_workflow("w11_traced_sol108", tier=ExecutionTier.TRACEABLE) as wf108:
         m108 = ops.load_deck(bdf108)
-        rsl.run_sol_108(m108)
+        rsl.sol_108.run_sol_108(m108)
     rep108 = wf108.replay()
     assert len(rep108["sol108"]) == 1
     assert rep108["sol108"][0]["max_backward_error"] < 1e-12
 
     with trace_workflow("w11_traced_sol111", tier=ExecutionTier.TRACEABLE) as wf111:
         m111 = ops.load_deck(bdf111)
-        rsl.run_sol_111(m111, eigen_tol=1e-12)
+        rsl.sol_111.run_sol_111(m111, eigen_tol=1e-12)
     rep111 = wf111.replay()
     assert len(rep111["sol111"]) == 1
     assert rep111["sol111"][0]["num_modes_used"] == 1
@@ -2393,7 +2396,7 @@ def test_w12_sol109_and_sol112_unified_eager_session_and_portable_replay(tmp_pat
     )
 
     sess109 = Session.from_bdf(str(bdf109))
-    out109 = rsl.run_sol_109(sess109)
+    out109 = rsl.sol_109.run_sol_109(sess109)
     res109 = sess109.solve_sol109()
     sc109_eager = out109.result.first_subcase()
     sc109_sess = res109.first_subcase()
@@ -2401,7 +2404,7 @@ def test_w12_sol109_and_sol112_unified_eager_session_and_portable_replay(tmp_pat
     assert sc109_eager.total_steps_executed == n_steps
 
     sess112 = Session.from_bdf(str(bdf112))
-    out112 = rsl.run_sol_112(sess112, eigen_tol=1e-12)
+    out112 = rsl.sol_112.run_sol_112(sess112, eigen_tol=1e-12)
     res112 = sess112.solve_sol112(eigen_tol=1e-12)
     sc112_eager = out112.result.first_subcase()
     sc112_sess = res112.first_subcase()
@@ -2430,14 +2433,14 @@ def test_w12_sol109_and_sol112_unified_eager_session_and_portable_replay(tmp_pat
 
     with trace_workflow("w12_traced_sol109", tier=ExecutionTier.TRACEABLE) as wf109:
         m109 = ops.load_deck(bdf109)
-        rsl.run_sol_109(m109)
+        rsl.sol_109.run_sol_109(m109)
     rep109 = wf109.replay()
     assert len(rep109["sol109"]) == 1
     assert rep109["sol109"][0]["factorizations"] == 1
 
     with trace_workflow("w12_traced_sol112", tier=ExecutionTier.TRACEABLE) as wf112:
         m112 = ops.load_deck(bdf112)
-        rsl.run_sol_112(m112, eigen_tol=1e-12)
+        rsl.sol_112.run_sol_112(m112, eigen_tol=1e-12)
     rep112 = wf112.replay()
     assert len(rep112["sol112"]) == 1
     assert rep112["sol112"][0]["num_modes_used"] == 1
