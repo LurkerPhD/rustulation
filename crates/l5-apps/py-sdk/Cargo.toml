@@ -3,6 +3,8 @@ name = "py-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+homepage = "https://lurker.pages.lurker.cn/rustulation/"
+documentation = "https://lurker.pages.lurker.cn/rustulation/"
 
 [workspace]
 
