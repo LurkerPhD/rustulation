@@ -10,6 +10,8 @@ pub mod mesh;
 pub mod navier_stokes;
 pub mod openfoam_case;
 pub mod solver;
+pub mod turbulence;
+pub mod vof;
 
 use kernel::telemetry::DiagnosticError;
 
@@ -50,3 +52,8 @@ pub use solver::{
     FvmSolveScalarTransportOperator, OP_FVM_SOLVE_SCALAR_TRANSPORT, SLOT_FVM_CASE,
     SLOT_FVM_RESULT,
 };
+pub use turbulence::{
+    compute_wall_distance, solve_rans_turbulence, wall_law_u_plus, RansModelKind,
+    RansTurbulenceResult, RansTurbulenceSpec,
+};
+pub use vof::{evaluate_vof_state, step_vof_advection, VofConfig, VofState};

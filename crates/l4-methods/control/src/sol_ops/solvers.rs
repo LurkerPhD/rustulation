@@ -757,6 +757,7 @@ fn parse_selection_hints(ctx: &OperatorContext<'_>) -> SelectionHints {
             .get("ooc_scratch_dir")
             .and_then(|v| v.as_str())
             .map(PathBuf::from),
+        ..SelectionHints::default()
     }
 }
 
@@ -792,14 +793,36 @@ impl WorkflowOperator for SolverSelectOperator {
                 .matrix
         };
 
-        let hints = parse_selection_hints(ctx);
+        let mut hints = parse_selection_hints(ctx);
+        let mut calibration_source = "heuristic";
+        if let Some(store) = ctx
+            .host_ref::<crate::ControlSession>()
+            .and_then(|s| s.sqlite_store())
+        {
+            if let Ok(prof) = plugin_solvers::MatrixProfile::extract(&matrix) {
+                let cls = format!("{:?}", prof.inferred_class);
+                if let Ok(Some(rec)) =
+                    store.recommend_calibrated_solver(&cls, prof.dim, prof.estimated_graph_dim)
+                {
+                    hints.calibrated_solver_id = Some(rec.solver_id);
+                    hints.calibrated_precond_id = rec.precond_id;
+                    calibration_source = "sqlite_history";
+                }
+            }
+        }
         let plan = select_solver_for_matrix(&matrix, &hints)?;
-        let out_json = serde_json::to_value(&plan).map_err(|e| {
+        let mut out_json = serde_json::to_value(&plan).map_err(|e| {
             control_error(
                 control_error_code::INVALID_WORKFLOW,
                 format!("Failed to serialize SolverPlan: {e}"),
             )
         })?;
+        if let Some(obj) = out_json.as_object_mut() {
+            obj.insert(
+                "calibration_source".to_string(),
+                serde_json::json!(calibration_source),
+            );
+        }
         ctx.state_bag
             .insert(out_slot, Arc::new(SolverPlanArtifact(plan)));
         Ok(out_json)
@@ -851,9 +874,48 @@ impl WorkflowOperator for SolverAutoOperator {
             }));
         }
 
-        let hints = parse_selection_hints(ctx);
+        let mut hints = parse_selection_hints(ctx);
+        let sqlite_store = ctx
+            .host_ref::<crate::ControlSession>()
+            .and_then(|s| s.sqlite_store())
+            .cloned();
+        let mut calibration_source = "heuristic";
+        if let Some(ref store) = sqlite_store {
+            if let Ok(prof) = plugin_solvers::MatrixProfile::extract(&input.reduced.matrix) {
+                let cls = format!("{:?}", prof.inferred_class);
+                if let Ok(Some(rec)) =
+                    store.recommend_calibrated_solver(&cls, prof.dim, prof.estimated_graph_dim)
+                {
+                    hints.calibrated_solver_id = Some(rec.solver_id);
+                    hints.calibrated_precond_id = rec.precond_id;
+                    calibration_source = "sqlite_history";
+                }
+            }
+        }
+
+        let t0 = Instant::now();
         let mut u_red = vec![0.0_f64; input.reduced.active_dof_count];
         let report = auto_solve_csc(&input.reduced.matrix, &input.reduced.rhs, &mut u_red, &hints)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(ref store) = sqlite_store {
+            let prof = &report.plan.profile;
+            let cls = format!("{:?}", prof.inferred_class);
+            let _ = store.record_solver_benchmark(
+                &cls,
+                prof.dim,
+                prof.nnz,
+                prof.estimated_graph_dim,
+                prof.diag_spread,
+                &report.selected_solver_id,
+                report.selected_precond_id.as_deref(),
+                wall_ms,
+                None,
+                report.iterations,
+                Some(report.backward_error),
+                true,
+            );
+        }
 
         ctx.state_bag
             .insert(plan_slot, Arc::new(SolverPlanArtifact(report.plan.clone())));
@@ -875,6 +937,8 @@ impl WorkflowOperator for SolverAutoOperator {
             "inferred_class": report.plan.profile.inferred_class,
             "selected_solver_id": report.selected_solver_id,
             "selected_precond_id": report.selected_precond_id,
+            "calibration_source": calibration_source,
+            "wall_ms": wall_ms,
             "used_fallback": report.used_fallback,
             "iterations": report.iterations,
             "backward_error": report.backward_error,

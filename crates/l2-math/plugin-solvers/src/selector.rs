@@ -585,6 +585,14 @@ pub struct SelectionHints {
     pub prefer_iterative: bool,
     /// Optional explicit OOC scratch directory passed to OOC-capable direct backends.
     pub ooc_scratch_dir: Option<std::path::PathBuf>,
+    /// Optional historically calibrated preferred solver ID (e.g. from SQLite telemetry).
+    /// When set and compatible with the matrix class, promotes that candidate to primary while
+    /// preserving the heuristic primary as the first fallback.
+    #[serde(default)]
+    pub calibrated_solver_id: Option<String>,
+    /// Optional historically calibrated preconditioner ID for iterative calibrated solvers.
+    #[serde(default)]
+    pub calibrated_precond_id: Option<String>,
 }
 
 impl Default for SelectionHints {
@@ -600,6 +608,8 @@ impl Default for SelectionHints {
             thread_budget: 1,
             prefer_iterative: false,
             ooc_scratch_dir: None,
+            calibrated_solver_id: None,
+            calibrated_precond_id: None,
         }
     }
 }
@@ -961,6 +971,23 @@ pub fn select_solver_plan(
                 }
             }
             _ => {}
+        }
+    }
+
+    if let Some(cal_solver) = hints.calibrated_solver_id.as_deref() {
+        let cal_precond = hints.calibrated_precond_id.as_deref();
+        if let Some(pos) = candidates.iter().position(|c| {
+            c.solver_id() == cal_solver
+                && (cal_precond.is_none() || c.precond_id() == cal_precond)
+        }) {
+            if pos > 0 {
+                let promoted = candidates.remove(pos);
+                candidates.insert(0, promoted);
+            }
+            rationale.push(format!(
+                "Historical SQLite calibration promoted '{}' (precond={:?}) to primary (heuristic primary retained as fallback).",
+                cal_solver, cal_precond
+            ));
         }
     }
 

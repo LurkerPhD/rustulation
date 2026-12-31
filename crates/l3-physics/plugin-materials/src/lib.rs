@@ -8,6 +8,7 @@ pub mod dynamic_loader;
 pub mod elastic;
 pub mod hyperelastic;
 pub mod j2_plastic;
+pub mod jit_c99;
 pub mod viscoelastic;
 
 pub use anisotropic::{
@@ -47,6 +48,9 @@ pub use j2_plastic::{
     J2Plastic, J2PointResult, J2PointState, FINITE_J2_NUM_STATE_VARS, J2_PLASTIC_NUM_STATE_VARS,
     J2_PLASTIC_PLUGIN_ALIAS, J2_PLASTIC_PLUGIN_ID,
 };
+#[cfg(unix)]
+pub use jit_c99::compile_and_load_c99_constitutive;
+pub use jit_c99::{generate_c99_source, JitCompileReport, JitConstitutiveSpec};
 pub use viscoelastic::{
     prony_viscoelastic_plugin_descriptor, PronyBranch, PronyPointResult, PronyPointState,
     PronyViscoelastic, PRONY_VISCOELASTIC_PLUGIN_ALIAS, PRONY_VISCOELASTIC_PLUGIN_ID,

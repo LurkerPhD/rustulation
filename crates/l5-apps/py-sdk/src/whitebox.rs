@@ -3475,6 +3475,7 @@ pub fn select_solver(
         thread_budget: threads.max(1),
         prefer_iterative,
         ooc_scratch_dir: None,
+        ..plugin_solvers::SelectionHints::default()
     };
     let mat = Arc::clone(&matrix.inner);
     let plan = py
@@ -3533,6 +3534,7 @@ pub fn auto_solve(
         thread_budget: threads.max(1),
         prefer_iterative,
         ooc_scratch_dir: None,
+        ..plugin_solvers::SelectionHints::default()
     };
     let mat = Arc::clone(&matrix.inner);
     let mut u = vec![0.0_f64; n];
