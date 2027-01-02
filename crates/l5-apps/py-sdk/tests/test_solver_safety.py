@@ -259,7 +259,10 @@ def test_j2_round_trip_and_independent_anchor_identity():
     for case in [original, copied]:
         s = rs.Session.from_case(case)
         recipes = s.preflight()["compatible_recipes"]
-        assert len(recipes) == 2 and all("faer_" in r["recipe_id"] for r in recipes)
+        recipe_ids = {r["recipe_id"] for r in recipes}
+        assert "elimination__faer_llt__autospc_off" in recipe_ids
+        assert "elimination__faer_lu__autospc_off" in recipe_ids
+        assert all(r["constraint_method"]["method"] == "elimination" for r in recipes)
         r = s.solve_sol106([1.0], subcase_id=1)
         assert r.max_kappa == pytest.approx(0.01)
         assert r.max_displacement == pytest.approx(first.max_displacement)

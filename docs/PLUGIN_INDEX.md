@@ -46,7 +46,7 @@
 
 | Crate | Path | Workspace Deps | Public Modules (`pub mod`) | Summary |
 | :--- | :--- | :--- | :--- | :--- |
-| **`control`** | [`crates/l4-methods/control`](../crates/l4-methods/control) | `continuum`, `deck`, `fem-ir`, `kernel`, `kits`, `plugin-fem`, `plugin-io`, `plugin-materials`, `plugin-solvers` | `domain_adapter`, `error`, `evaluation`, `fem_nonlinear`, `mutation`, `preflight`, `profiling`, `registry`, `snapshot`, `sol_ops`, `solver_runner`, `state_bag`, `workflow` | Unified control-plane engine (M4 + M6): - Git-style `SnapshotTree` & `ControlSession` with deduplicated memory governance, rebuildable-cache-first eviction, and lossless disk spill… |
+| **`control`** | [`crates/l4-methods/control`](../crates/l4-methods/control) | `continuum`, `deck`, `fem-ir`, `kernel`, `kits`, `plugin-fem`, `plugin-io`, `plugin-materials`, `plugin-solvers` | `advanced_solvers`, `domain_adapter`, `error`, `evaluation`, `fem_nonlinear`, `mutation`, `preflight`, `profiling`, `registry`, `snapshot`, `sol_ops`, `solver_runner`, `state_bag`, `workflow` | Unified control-plane engine (M4 + M6): - Git-style `SnapshotTree` & `ControlSession` with deduplicated memory governance, rebuildable-cache-first eviction, and lossless disk spill… |
 | **`deck`** | [`crates/l4-methods/deck`](../crates/l4-methods/deck) | `fem-ir`, `kernel`, `kits` | `abaqus`, `error`, `nastran`, `protocol`, `quality`, `report`, `topology` | Standalone bidirectional CAE deck conversion and mesh inspection subsystem (`rdeck`). |
 | **`fem-ir`** | [`crates/l4-methods/fem-ir`](../crates/l4-methods/fem-ir) | `continuum`, `kernel`, `kits` | `builtin`, `case`, `dof`, `mesh`, `solver`, `system` | Variational and CAE core protocols: `MeshIR`, `CaseIR`, heterogeneous `DofLayout`, `PhysicalSystem`/`ReducedSystem`/`RecoveryStack`, three-stage solvers, and builtin meshes. |
 | **`plugin-fdm`** | [`crates/l4-methods/plugin-fdm`](../crates/l4-methods/plugin-fdm) | `kernel`, `kits`, `plugin-solvers` | `euler`, `grid`, `implicit`, `ops`, `stencil`, `weno` | Structured Finite Difference Method (FDM) engine plugin (`plugin-fdm`, PETSc DMDA / Clawpack standards). |
@@ -67,15 +67,13 @@
 
 ## Registered Micro-Operators (`WorkflowOperator` across L1–L5)
 
-Total discovered registered micro-operators: **49**.
+Total discovered `WorkflowOperator` implementations: **47** (L1: 1, L2: 10, L4: 36; **39** unique operator IDs — 8 pure-L2 math/transfer IDs also have L4 `control` session-aware wrappers).
 
 | Operator ID | Implementation | Layer / Crate | Source |
 | :--- | :--- | :--- | :--- |
 | `core.echo` | `BuiltinEchoOperator` | L1 `kernel` | [`crates/l1-foundation/kernel/src/operator.rs`](../crates/l1-foundation/kernel/src/operator.rs) |
 | `optim.lbfgsb` | `MathOptimLbfgsbOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
 | `optim.mma` | `MathOptimMmaOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
-| `optim.nelder_mead` | `OPTIM_NELDER_MEAD_ID` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/optim.rs`](../crates/l2-math/plugin-solvers/src/optim.rs) |
-| `optim.powell` | `OPTIM_POWELL_ID` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/optim.rs`](../crates/l2-math/plugin-solvers/src/optim.rs) |
 | `precond.setup` | `MathPrecondSetupOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
 | `solver.analyze` | `MathSolverAnalyzeOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |
 | `solver.auto` | `MathSolverAutoOperator` | L2 `plugin-solvers` | [`crates/l2-math/plugin-solvers/src/ops.rs`](../crates/l2-math/plugin-solvers/src/ops.rs) |

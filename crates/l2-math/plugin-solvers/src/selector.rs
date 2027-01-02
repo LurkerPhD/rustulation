@@ -861,8 +861,10 @@ pub fn select_solver_plan(
                     push_direct_if_registered(&mut candidates, "solver.mumps", false);
                 }
                 push_direct_if_registered(&mut candidates, "solver.faer_llt", false);
-                push_direct_if_registered(&mut candidates, "solver.mkl_pardiso", false);
-                push_direct_if_registered(&mut candidates, "solver.mumps", false);
+                if large_problem {
+                    push_direct_if_registered(&mut candidates, "solver.mkl_pardiso", false);
+                    push_direct_if_registered(&mut candidates, "solver.mumps", false);
+                }
             }
 
             // Always attach SPD direct + indefinite LU fallbacks (critical if Cholesky discovers

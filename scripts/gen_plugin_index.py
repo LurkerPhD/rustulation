@@ -37,7 +37,7 @@ OP_CONST_RE = re.compile(
     r'pub\s+const\s+(OP_[A-Z0-9_]+|OPTIM_[A-Z0-9_]+_ID)\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
 )
 WORKFLOW_OP_IMPL_RE = re.compile(
-    r"impl\s+WorkflowOperator\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]{0,600}?fn\s+op_id\s*\(\s*&self\s*\)\s*->\s*&(?:'static\s+)?str\s*\{\s*(?:\"([^\"]+)\"|([A-Z0-9_]+))\s*\}",
+    r"impl\s+(?:[A-Za-z0-9_]+::)*WorkflowOperator\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]{0,1200}?fn\s+op_id\s*\(\s*&self\s*\)\s*->\s*&(?:'static\s+)?str\s*\{\s*(?:\"([^\"]+)\"|(?:[A-Za-z0-9_]+::)*([A-Z0-9_]+))\s*\}",
     re.DOTALL,
 )
 MAT_ID_RE = re.compile(r'"(mat\.[a-z0-9_.-]+)"')
@@ -83,13 +83,16 @@ def extract_pub_modules(crate_dir: Path) -> list[str]:
 
 
 def discover_operators(all_crates: dict[str, tuple[int, Path]]) -> list[tuple[str, str, int, str, str]]:
-    """Returns sorted `(op_id, impl_or_const, layer, crate_name, rel_path)` tuples across all L1-L5 crates."""
+    """Returns sorted `(op_id, impl_struct, layer, crate_name, rel_path)` tuples for every
+    actual `impl WorkflowOperator for ...` across all L1-L5 crates.
+    """
     seen: dict[tuple[str, str], tuple[str, str, int, str, str]] = {}
     for crate_name, (layer, crate_dir) in sorted(all_crates.items()):
         src_dir = crate_dir / "src"
         if not src_dir.is_dir():
             continue
-        # First collect OP_* constants in this crate for resolving `fn id(&self) { OP_FOO }`
+        # Collect OP_* / OPTIM_*_ID constants only to resolve `fn op_id(&self) { CONST_NAME }`.
+        # Constants without an actual `impl WorkflowOperator` are never emitted.
         const_map: dict[str, str] = {}
         files_text: list[tuple[str, str]] = []
         for rs_file in sorted(src_dir.rglob("*.rs")):
@@ -105,9 +108,6 @@ def discover_operators(all_crates: dict[str, tuple[int, Path]]) -> list[tuple[st
                 if not op_id:
                     continue
                 seen[(crate_name, op_id)] = (op_id, struct_name, layer, crate_name, rel)
-            for cname, cid in OP_CONST_RE.findall(text):
-                if (crate_name, cid) not in seen:
-                    seen[(crate_name, cid)] = (cid, cname, layer, crate_name, rel)
 
     ops = list(seen.values())
     ops.sort(key=lambda r: (r[2], r[3], r[0]))
@@ -181,11 +181,33 @@ def generate_markdown() -> str:
             )
         lines.append("")
 
+    layer_counts: dict[int, int] = {}
+    l2_ids: set[str] = set()
+    l4_ids: set[str] = set()
+    for op_id, _impl_name, layer, _crate_name, _rel in ops:
+        layer_counts[layer] = layer_counts.get(layer, 0) + 1
+        if layer == 2:
+            l2_ids.add(op_id)
+        elif layer == 4:
+            l4_ids.add(op_id)
+    unique_ids = {op[0] for op in ops}
+    shared_l2_l4 = len(l2_ids & l4_ids)
+    breakdown = ", ".join(f"L{ln}: {cnt}" for ln, cnt in sorted(layer_counts.items()))
+    summary_line = (
+        f"Total discovered `WorkflowOperator` implementations: **{len(ops)}** ({breakdown}; "
+        f"**{len(unique_ids)}** unique operator IDs"
+        + (
+            f" — {shared_l2_l4} pure-L2 math/transfer IDs also have L4 `control` session-aware wrappers)."
+            if shared_l2_l4
+            else ")."
+        )
+    )
+
     lines.extend(
         [
             "## Registered Micro-Operators (`WorkflowOperator` across L1–L5)",
             "",
-            f"Total discovered registered micro-operators: **{len(ops)}**.",
+            summary_line,
             "",
             "| Operator ID | Implementation | Layer / Crate | Source |",
             "| :--- | :--- | :--- | :--- |",

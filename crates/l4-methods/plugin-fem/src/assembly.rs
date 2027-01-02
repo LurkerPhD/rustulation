@@ -1725,7 +1725,7 @@ impl FemAssembler {
         } else {
             for (block_index, block) in case.mesh.blocks.iter().enumerate() {
                 let committed_block = &committed_state.blocks[block_index];
-                let res = self.eval_block_dispatch(
+                let res = self.eval_block_with_activity(
                     case,
                     block_index,
                     block,
@@ -1821,7 +1821,7 @@ impl FemAssembler {
         let mut trial_blocks = Vec::with_capacity(case.mesh.blocks.len());
         for (block_index, block) in case.mesh.blocks.iter().enumerate() {
             let committed_block = &committed_state.blocks[block_index];
-            let res = self.eval_block_dispatch(
+            let res = self.eval_block_with_activity(
                 case,
                 block_index,
                 block,
@@ -2166,7 +2166,55 @@ impl FemAssembler {
         let mut all_sym = true;
         let gp_per_elem = gauss_points_per_cell(block.cell_type);
         let n_elems = block.num_elems();
+        let total_gp = n_elems * gp_per_elem;
         let mut merged_recovery: Option<BlockGaussRecovery> = None;
+        let mut merged_trial: Option<BlockMaterialState> = committed_block.map(|cb| {
+            BlockMaterialState {
+                block_index,
+                num_gp: total_gp,
+                num_vars: cb.num_vars,
+                data: cb.data.clone(),
+            }
+        });
+
+        let slice_committed = |cb: &BlockMaterialState, indices: &[usize]| -> BlockMaterialState {
+            let sub_gp = indices.len() * gp_per_elem;
+            let mut data = vec![0.0; cb.num_vars * sub_gp];
+            for v in 0..cb.num_vars {
+                let src_base = v * cb.num_gp;
+                let dst_base = v * sub_gp;
+                for (sub_i, &orig_i) in indices.iter().enumerate() {
+                    let s0 = src_base + orig_i * gp_per_elem;
+                    let d0 = dst_base + sub_i * gp_per_elem;
+                    data[d0..d0 + gp_per_elem].copy_from_slice(&cb.data[s0..s0 + gp_per_elem]);
+                }
+            }
+            BlockMaterialState {
+                block_index,
+                num_gp: sub_gp,
+                num_vars: cb.num_vars,
+                data,
+            }
+        };
+
+        let mut merge_trial = |indices: &[usize], sub_ts: &BlockMaterialState| {
+            let target = merged_trial.get_or_insert_with(|| BlockMaterialState {
+                block_index,
+                num_gp: total_gp,
+                num_vars: sub_ts.num_vars,
+                data: vec![0.0; sub_ts.num_vars * total_gp],
+            });
+            for v in 0..sub_ts.num_vars {
+                let src_base = v * sub_ts.num_gp;
+                let dst_base = v * target.num_gp;
+                for (sub_i, &orig_i) in indices.iter().enumerate() {
+                    let s0 = src_base + sub_i * gp_per_elem;
+                    let d0 = dst_base + orig_i * gp_per_elem;
+                    target.data[d0..d0 + gp_per_elem]
+                        .copy_from_slice(&sub_ts.data[s0..s0 + gp_per_elem]);
+                }
+            }
+        };
 
         let mut merge_rec = |indices: &[usize], sub_rec: BlockGaussRecovery, scale: f64| {
             let target = merged_recovery.get_or_insert_with(|| BlockGaussRecovery {
@@ -2205,13 +2253,14 @@ impl FemAssembler {
         // 1. Plain active elements
         if !active_plain.is_empty() {
             let sub = slice_element_block(block, &active_plain);
+            let sub_cb = committed_block.map(|cb| slice_committed(cb, &active_plain));
             let out = self.eval_block_dispatch(
                 case,
                 block_index,
                 &sub,
                 dof_layout,
                 u,
-                None,
+                sub_cb.as_ref(),
                 require_sym,
                 builder.as_deref_mut(),
                 f_int.as_deref_mut(),
@@ -2224,9 +2273,13 @@ impl FemAssembler {
             if let Some(rec) = out.recovery {
                 merge_rec(&active_plain, rec, 1.0);
             }
+            if let Some(ts) = out.trial_state {
+                merge_trial(&active_plain, &ts);
+            }
         }
 
-        // 2. Deactivated elements: stabilization stiffness `scale * K_e`, zero body/thermal load
+        // 2. Deactivated elements: stabilization stiffness `scale * K_e`, zero body/thermal load,
+        //    material history remains frozen at `committed_block`.
         if !dead_indices.is_empty() {
             let scale = mask.deactivated_scale();
             let sub = slice_element_block(block, &dead_indices);
@@ -2269,7 +2322,8 @@ impl FemAssembler {
         //    - Stiffness K_e is full (`1.0`).
         //    - In linear assembly (`f_ext.is_some()`), add birth-strain correction `+K_e u_birth`
         //      to `f_ext` so `K_e (u - u_birth)` produces zero stress at `u = u_birth`!
-        //    - In recovery (`f_int` / stresses), evaluate at `u_eff = u - u_birth`!
+        //    - In nonlinear / recovery evaluation (`f_ext.is_none()`), evaluate tangent, internal
+        //      forces, and stresses directly at `u_eff = u - u_birth` with `committed_block`!
         for (li, u_birth) in born_indices {
             if u_birth.len() != u.len() {
                 return Err(domain_error(
@@ -2285,66 +2339,87 @@ impl FemAssembler {
             }
             let single = [li];
             let sub = slice_element_block(block, &single);
+            let u_eff: Vec<f64> = u
+                .iter()
+                .zip(u_birth.iter())
+                .map(|(&ui, &ubi)| ui - ubi)
+                .collect();
 
-            // Evaluate stiffness + normal external loads (body/thermal) if requested
-            if builder.is_some() || f_ext.is_some() {
-                let out = self.eval_block_dispatch(
-                    case,
-                    block_index,
-                    &sub,
-                    dof_layout,
-                    u,
-                    None,
-                    require_sym,
-                    builder.as_deref_mut(),
-                    None,
-                    load_set,
-                    thermal_ctx,
-                    f_ext.as_deref_mut(),
-                    false,
-                )?;
-                all_sym &= out.is_symmetric;
-
-                // Add `+K_e u_birth` to `f_ext` (computed universally via f_int(u_birth) with zero thermal load!)
-                if let Some(fe) = f_ext.as_deref_mut() {
-                    let mut f_birth = vec![0.0; u.len()];
-                    self.eval_block_dispatch(
+            if f_ext.is_some() {
+                // Linear assembly path: assemble stiffness + external loads, plus `+K_e u_birth`.
+                if builder.is_some() || f_ext.is_some() {
+                    let out = self.eval_block_dispatch(
                         case,
                         block_index,
                         &sub,
                         dof_layout,
-                        u_birth,
+                        u,
                         None,
-                        false,
+                        require_sym,
+                        builder.as_deref_mut(),
                         None,
-                        Some(&mut f_birth),
-                        None,
-                        None,
-                        None,
+                        load_set,
+                        thermal_ctx,
+                        f_ext.as_deref_mut(),
                         false,
                     )?;
-                    for (dst, &fb) in fe.iter_mut().zip(f_birth.iter()) {
-                        *dst += fb;
+                    all_sym &= out.is_symmetric;
+
+                    if let Some(fe) = f_ext.as_deref_mut() {
+                        let mut f_birth = vec![0.0; u.len()];
+                        self.eval_block_dispatch(
+                            case,
+                            block_index,
+                            &sub,
+                            dof_layout,
+                            u_birth,
+                            None,
+                            false,
+                            None,
+                            Some(&mut f_birth),
+                            None,
+                            None,
+                            None,
+                            false,
+                        )?;
+                        for (dst, &fb) in fe.iter_mut().zip(f_birth.iter()) {
+                            *dst += fb;
+                        }
                     }
                 }
-            }
-
-            // Evaluate stress/internal force relative to u_birth: u_eff = u - u_birth
-            if f_int.is_some() || want_recovery {
-                let u_eff: Vec<f64> = u
-                    .iter()
-                    .zip(u_birth.iter())
-                    .map(|(&ui, &ubi)| ui - ubi)
-                    .collect();
+                if f_int.is_some() || want_recovery {
+                    let out = self.eval_block_dispatch(
+                        case,
+                        block_index,
+                        &sub,
+                        dof_layout,
+                        &u_eff,
+                        None,
+                        false,
+                        None,
+                        f_int.as_deref_mut(),
+                        None,
+                        thermal_ctx,
+                        None,
+                        want_recovery,
+                    )?;
+                    all_sym &= out.is_symmetric;
+                    if let Some(rec) = out.recovery {
+                        merge_rec(&single, rec, 1.0);
+                    }
+                }
+            } else {
+                // Nonlinear / recovery path: evaluate tangent, f_int, stresses, and trial state at u_eff.
+                let sub_cb = committed_block.map(|cb| slice_committed(cb, &single));
                 let out = self.eval_block_dispatch(
                     case,
                     block_index,
                     &sub,
                     dof_layout,
                     &u_eff,
-                    None,
-                    false,
-                    None,
+                    sub_cb.as_ref(),
+                    require_sym,
+                    builder.as_deref_mut(),
                     f_int.as_deref_mut(),
                     None,
                     thermal_ctx,
@@ -2355,13 +2430,16 @@ impl FemAssembler {
                 if let Some(rec) = out.recovery {
                     merge_rec(&single, rec, 1.0);
                 }
+                if let Some(ts) = out.trial_state {
+                    merge_trial(&single, &ts);
+                }
             }
         }
 
         Ok(BlockEvalOutput {
             is_symmetric: all_sym,
             recovery: merged_recovery,
-            trial_state: None,
+            trial_state: merged_trial,
         })
     }
 
@@ -4034,7 +4112,16 @@ impl FemAssembler {
         }
 
         let need_ke = builder.is_some();
+        let init_stress_map = if case.has_initial_stresses() {
+            Some(case.initial_stresses())
+        } else {
+            None
+        };
         let eval_elem = |e: usize| -> KernelResult<ElemEnhancedOut> {
+            let elem_sig0 = init_stress_map
+                .as_ref()
+                .and_then(|m| m.get(&block.elem_ids[e]))
+                .copied();
             let nodes = block.nodes_of(e);
             let dofs = solid3d_elem_dofs::<8, 24>(dof_layout, nodes)?;
             let coords = node_coords_3d::<8>(&case.mesh, nodes);
@@ -4151,13 +4238,10 @@ impl FemAssembler {
                         tangents_8[gp] = rotate_stiffness_3d(&tangents_8[gp], &bs[gp]);
                     }
                 }
-                if case.has_initial_stresses() {
-                    let init_map = case.initial_stresses();
-                    if let Some(sig0) = init_map.get(&block.elem_ids[e]) {
-                        for s in &mut stresses_8 {
-                            for k in 0..6 {
-                                s.0[k] += sig0.0[k];
-                            }
+                if let Some(sig0) = elem_sig0 {
+                    for s in &mut stresses_8 {
+                        for k in 0..6 {
+                            s.0[k] += sig0.0[k];
                         }
                     }
                 }
@@ -4942,7 +5026,16 @@ impl FemAssembler {
         }
 
         let need_ke = builder.is_some();
+        let init_stress_map = if case.has_initial_stresses() {
+            Some(case.initial_stresses())
+        } else {
+            None
+        };
         let eval_elem = |e: usize| -> KernelResult<WedgeEnhancedOut> {
+            let elem_sig0 = init_stress_map
+                .as_ref()
+                .and_then(|m| m.get(&block.elem_ids[e]))
+                .copied();
             let nodes = block.nodes_of(e);
             let dofs = solid3d_elem_dofs::<6, 18>(dof_layout, nodes)?;
             let coords = node_coords_3d::<6>(&case.mesh, nodes);
@@ -5062,13 +5155,10 @@ impl FemAssembler {
                         tangents_6[gp] = rotate_stiffness_3d(&tangents_6[gp], &bs[gp]);
                     }
                 }
-                if case.has_initial_stresses() {
-                    let init_map = case.initial_stresses();
-                    if let Some(sig0) = init_map.get(&block.elem_ids[e]) {
-                        for s in &mut stresses_6 {
-                            for k in 0..6 {
-                                s.0[k] += sig0.0[k];
-                            }
+                if let Some(sig0) = elem_sig0 {
+                    for s in &mut stresses_6 {
+                        for k in 0..6 {
+                            s.0[k] += sig0.0[k];
                         }
                     }
                 }

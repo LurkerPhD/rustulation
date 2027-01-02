@@ -21,10 +21,16 @@ jobs:
       - name: Zero-Third-Party-Solver Cleanliness
         run: RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-features
       - name: Full Rust Workspace Regression Suite
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --locked --workspace --no-fail-fast
       - name: Build Release Binaries (rustulation, rdeck, rustulation-mcp)
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --locked --release --bin rustulation --bin rdeck --bin rustulation-mcp
       - name: Build PyO3 Native Python SDK
+        env:
+          RUSTFLAGS: "-D warnings"
         run: PYO3_PYTHON="$(command -v python)" cargo build --locked --release --manifest-path crates/l5-apps/py-sdk/Cargo.toml
       - name: Python SDK & BDF Gate Tests
         run: python -m pytest -q crates/l5-apps/py-sdk/tests scripts/test_bdf_gate.py

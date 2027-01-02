@@ -104,8 +104,8 @@ L1 (kernel)                                         [0 workspace 依赖; 外部�
 | **L1** | `crates/l1-foundation/{AGENTS.md, gate.py}` | 0 workspace 依赖；外部依赖硬封顶 `{serde, serde_json, rayon, thiserror}`；源码禁止 `Stress`/`MeshIR`/`CaseIR`/`GaussPoint`/`DofOwner` 等领域符号 |
 | **L2** | `crates/l2-math/{AGENTS.md, gate.py}` | `layer(dep) <= 2`；禁止依赖或引用 `continuum`/`plugin-materials`/`fem-ir`/`MeshIR`/`CaseIR`/`ConstitutiveModel`；`plugin-solvers --no-default-features` 清洁编译 |
 | **L3** | `crates/l3-physics/{AGENTS.md, gate.py}` | `layer(dep) <= 3`；禁止依赖 `l4-methods`/`l5-apps`，源码零网格/单元/DOF 符号 |
-| **L4** | `crates/l4-methods/{AGENTS.md, gate.py}` | `layer(dep) <= 4`；`plugin-fem`/`plugin-fvm`/`plugin-fdm`/`plugin-mpm` 四向水平零互引；非 FEM 插件禁碰 `fem-ir`/`deck`/`plugin-io`/`control`；`control/src/lib.rs` 禁止 `pub use plugin_*::`；禁止 `sol10*.rs`/`sol11*.rs` |
-| **L5** | `crates/l5-apps/{AGENTS.md, gate.py}` | `mcp` 依赖严格白名单且源码零 `plugin_*`；`plugin-tui` 仅依赖 `kernel`；Python SDK 导入 DAG 严格无环（`_native ← trace ← ops ← sol_* ← __init__`） |
+| **L4** | `crates/l4-methods/{AGENTS.md, gate.py}` | `layer(dep) <= 4`；`plugin-fem`/`plugin-fvm`/`plugin-fdm`/`plugin-mpm`/`plugin-xfem` 五向水平零互引；非 FEM 插件禁碰 `fem-ir`/`deck`/`plugin-io`/`control`；`control/src/lib.rs` 禁止 `pub use plugin_*::`；禁止 `sol10*.rs`/`sol11*.rs` |
+| **L5** | `crates/l5-apps/{AGENTS.md, gate.py}` | `mcp` 依赖严格白名单且源码零 `plugin_*`；`plugin-tui` 与 `plugin-viz` 仅依赖 `kernel`；Python SDK 导入 DAG 严格无环（`_native ← trace ← ops ← sol_* ← __init__`） |
 | **全仓** | `scripts/check_arch_invariants.py` + `.githooks/{pre-commit,pre-push}` + `m0_gates` | `<0.2s` 执行全部 5 份 `gate.py` + 暂存区垃圾产物拦截（`demos/out/*`, `*.sqlite`, `*.folded`, `*.delivery.json`）；推送前强制跑 `m0_gates`、`mcp`、`py-sdk` pytest |
 
 ---
@@ -193,7 +193,7 @@ L3 严守无网格边界（零 `fem-ir`、零单元与 DOF 概念），同一套
 
 ## 6. L4 数值方法、领域 IR 与领域 IO 层（`crates/l4-methods/`）
 
-L4 共包含 **8 个 Crate**，按物理方法严格拆分为 **FEM 家族（5 Crates）** 与 **三个独立水平隔离的数值方法对等插件（`plugin-fvm` / `plugin-fdm` / `plugin-mpm`）**。跨方法耦合仅通过 L2 `kits::transfer` + L1 `StateBag` 在进程内零文件完成。
+L4 共包含 **9 个 Crate**，按物理方法严格拆分为 **FEM 家族（5 Crates）** 与 **四个独立水平隔离的数值方法对等插件（`plugin-xfem` / `plugin-fvm` / `plugin-fdm` / `plugin-mpm`）**。跨方法耦合仅通过 L2 `kits::transfer` + L1 `StateBag` 在进程内零文件完成。
 
 ### 6.1 FEM 有限元体系与编排控制（5 Crates）
 

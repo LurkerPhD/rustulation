@@ -7,6 +7,8 @@ __pycache__/
 *.py[cod]
 .venv/
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
 
 # OS & Editors
 .DS_Store
@@ -27,6 +29,12 @@ __pycache__/
 *.pvd
 *.h5
 *.xdmf
+*.sqlite
+*.sqlite3
+*.perfetto.json
+*.folded
+*.op2
+*.visual-check.*
 
 docs/ignore
 demos/out/

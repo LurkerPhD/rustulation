@@ -7,7 +7,7 @@
 > | **学科覆盖** | **10 大计算力学与工程仿真学科**（FEM 静力/壳梁复材 · FEM 动力/屈曲/循环对称/气弹 · FEM 非线性/接触/大变形/热-力 · 2D/3D XFEM · FVM · FDM · 2D/3D MLS-MPM · L3 无网格本构与界面律 · L2 稀疏求解/优化/GPU/MPI · L4/L5 IO/归档/自校准/MCP） |
 > | **核心功能点** | **42 / 42（100%）** 全部具备闭式解析解或商软 / 行业 Golden 定量对标（零合成曲线、零硬编码指标） |
 > | **Crate 覆盖** | 全部 **18 个分层 Rust Crate**（L1 `kernel` · L2 `kits`/`plugin-solvers` · L3 `continuum`/`plugin-materials` · L4 `fem-ir`/`plugin-fem`/`plugin-fvm`/`plugin-fdm`/`plugin-mpm`/`plugin-xfem`/`deck`/`plugin-io`/`control` · L5 `py-sdk`/`mcp`/`plugin-tui`/`plugin-viz`） |
-> | **独立可复现套件** | **33 项解析解 / 商软 Golden 套件**（`EX01`–`EX26`, `EX28`–`EX34`）+ **7 项开源大规模工业模型展示**（`EX27`）+ **45+ Rust 集成回归测试** + **91 项 Python SDK 回归测试** |
+> | **独立可复现套件** | **33 项解析解 / 商软 Golden 套件**（`EX01`–`EX26`, `EX28`–`EX34`）+ **7 项开源大规模工业模型展示**（`EX27`）+ **45+ Rust 集成回归测试** + **93 项 Python SDK 回归测试** |
 >
 > 导航：[项目英文 README](../../README.md) ｜ [项目中文 README](../../README.zh-CN.md) ｜ [全量可视化画廊 (Markdown)](README.md) ｜ [插件与微算子索引](../PLUGIN_INDEX.md) ｜ [在线 2D/3D WebGL 展厅](https://lurker.pages.lurker.cn/rustulation/viz/)
 
@@ -144,7 +144,7 @@ pytest -q crates/l5-apps/py-sdk/tests
 | # | 功能点 & 所属层/Crate | 对标解析解 / 商软 Golden 标准 | 实测精度 / 核心指标 | 可复现入口 |
 | :---: | :--- | :--- | :--- | :--- |
 | **41** | **双向商软 Deck (`BDF`/`INP`)、二进制 `.op2`/`VTU`/`XDMF`、`.rres` 压缩分层归档与 `TUI`/`WebGL`** · L4 `deck` + `plugin-io` + L5 `plugin-viz` + `plugin-tui` | Abaqus `*INITIAL CONDITIONS`/`*CONDUCTIVITY`/`*EXPANSION` 往返 + NASTRAN 二进制 `.op2` + `.rres` FNV-1a 校验 | `.inp` 热/初应力往返精度 **$<1\times 10^{-12}$**；`.rres` 压缩归档比特级无损还原；`.op2` (4,088 B) 与 `VTU` Base64+zlib 校验全 PASS | [`m3_bdf_io.rs`](../../crates/benchmarks/tests/m3_bdf_io.rs) · [`cyclic_aero_archive_verification.rs`](../../crates/benchmarks/tests/cyclic_aero_archive_verification.rs) · [`ex29_nonlinear_dynamics_coupled_thermo.rs`](../../crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs) · [`track_bc_dyn_xdmf.rs`](../../crates/benchmarks/tests/track_bc_dyn_xdmf.rs) |
-| **42** | **SQLite 历史自校准、`SnapshotTree` 事务分支、`rl.geo`、默认关闭自 Profile 与 MCP 只读失败自愈** · L1 `kernel` + L4 `control` + L5 `mcp` + `py-sdk` | SQLite 历史驱动 `solver.auto` 路由 + MCP 13 工具只读探针恢复 + Python SDK 91 项回归 + 5 层防火墙硬门禁 | MCP 刚体/预条件自愈 **0.56 / 10.69 ms**（只读 0 污染）；回滚 **0.15 ms**（1 份 `Arc<MeshIR>`）；`rl.geo` 误差 **0.0**；自 Profile 默认 OFF 开销 **1.85%** | [`phase5_calibration_turbulence_vof_jit.rs`](../../crates/benchmarks/tests/phase5_calibration_turbulence_vof_jit.rs) · [`m4_control_calibration.rs`](../../crates/benchmarks/tests/m4_control_calibration.rs) · [`ex18_multimethod_geo_mcp.py`](../../examples/python/ex18_multimethod_geo_mcp.py) · [`demos/run_all.py`](../../demos/run_all.py) · [`m0_gates.rs`](../../crates/benchmarks/tests/m0_gates.rs) |
+| **42** | **SQLite 历史自校准、`SnapshotTree` 事务分支、`rl.geo`、默认关闭自 Profile 与 MCP 只读失败自愈** · L1 `kernel` + L4 `control` + L5 `mcp` + `py-sdk` | SQLite 历史驱动 `solver.auto` 路由 + MCP 13 工具只读探针恢复 + Python SDK 93 项回归 + 5 层防火墙硬门禁 | MCP 刚体/预条件自愈 **0.56 / 10.69 ms**（只读 0 污染）；回滚 **0.15 ms**（1 份 `Arc<MeshIR>`）；`rl.geo` 误差 **0.0**；自 Profile 默认 OFF 开销 **1.85%** | [`phase5_calibration_turbulence_vof_jit.rs`](../../crates/benchmarks/tests/phase5_calibration_turbulence_vof_jit.rs) · [`m4_control_calibration.rs`](../../crates/benchmarks/tests/m4_control_calibration.rs) · [`ex18_multimethod_geo_mcp.py`](../../examples/python/ex18_multimethod_geo_mcp.py) · [`demos/run_all.py`](../../demos/run_all.py) · [`m0_gates.rs`](../../crates/benchmarks/tests/m0_gates.rs) |
 
 ---
 

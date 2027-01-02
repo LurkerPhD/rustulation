@@ -10,6 +10,7 @@
 //! - M6 `ExecutionTier` (`Eager`/`Traceable`/`Portable`), `WorkflowSpec`, `WorkflowValidator`,
 //!   and pure-Rust `PortableExecutor` for Python-free replay.
 
+pub mod advanced_solvers;
 pub mod domain_adapter;
 pub mod error;
 pub mod evaluation;
@@ -24,6 +25,12 @@ pub mod solver_runner;
 pub mod state_bag;
 pub mod workflow;
 
+pub use advanced_solvers::{
+    run_explicit_springback, solve_coupled_thermo_plastic, solve_nonlinear_dynamic,
+    CoupledThermoPlasticRequest, CoupledThermoPlasticStepSummary, CoupledThermoPlasticSummary,
+    ExplicitSpringbackRequest, ExplicitSpringbackSummary, NonlinearDynamicRequest,
+    NonlinearDynamicSummary,
+};
 pub use domain_adapter::{
     default_domain_adapter_registry, DomainAdapter, DomainAdapterRegistry, DomainCatalog,
     DomainEntityEntry, DomainMutationPreview, DomainSnapshotNode, DomainTransactionSession,

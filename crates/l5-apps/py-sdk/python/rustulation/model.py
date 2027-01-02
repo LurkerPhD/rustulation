@@ -44,6 +44,13 @@ def _selector(target: str | int) -> dict[str, Any]:
     return {"by": "name", "value": str(target)}
 
 
+def _to_numpy(obj: Any) -> np.ndarray:
+    val = obj() if callable(obj) else obj
+    if hasattr(val, "as_numpy"):
+        return val.as_numpy()
+    return np.asarray(val, dtype=np.float64)
+
+
 @dataclass
 class Result:
     """Unified, PyTorch-ergonomic result container returned by `model.solve()` and `rec(u)`."""
@@ -62,18 +69,15 @@ class Result:
                 return np.asarray(r["u_springback"], dtype=np.float64)
             if "u" in r:
                 return np.asarray(r["u"], dtype=np.float64)
-        if hasattr(r, "u_full"):
-            return r.u_full.as_numpy()
-        if hasattr(r, "displacement"):
-            return r.displacement.as_numpy()
+        for attr in ("u_full", "displacement", "final_u"):
+            if hasattr(r, attr):
+                return _to_numpy(getattr(r, attr))
         if hasattr(r, "first_subcase"):
             sc = r.first_subcase()
-            if sc is not None and hasattr(sc, "u_full"):
-                return sc.u_full.as_numpy()
-            if sc is not None and hasattr(sc, "displacement"):
-                return sc.displacement.as_numpy()
-        if hasattr(r, "final_u"):
-            return r.final_u.as_numpy()
+            if sc is not None:
+                for attr in ("u_full", "displacement"):
+                    if hasattr(sc, attr):
+                        return _to_numpy(getattr(sc, attr))
         raise AttributeError(f"Result(mode={self.mode!r}) does not carry a displacement vector")
 
     @property
@@ -81,11 +85,11 @@ class Result:
         """Nodal support reaction vector."""
         r = self.raw
         if hasattr(r, "reactions"):
-            return r.reactions.as_numpy()
+            return _to_numpy(r.reactions)
         if hasattr(r, "first_subcase"):
             sc = r.first_subcase()
             if sc is not None and hasattr(sc, "reactions"):
-                return sc.reactions.as_numpy()
+                return _to_numpy(sc.reactions)
         raise AttributeError(f"Result(mode={self.mode!r}) does not carry support reactions")
 
     @property
@@ -93,11 +97,11 @@ class Result:
         """Gauss-point Cauchy stress array `[n_gp, 6]`."""
         r = self.raw
         if hasattr(r, "stress_gp"):
-            return r.stress_gp.as_numpy()
+            return _to_numpy(r.stress_gp)
         if hasattr(r, "first_subcase"):
             sc = r.first_subcase()
             if sc is not None and hasattr(sc, "stress_gp"):
-                return sc.stress_gp.as_numpy()
+                return _to_numpy(sc.stress_gp)
         raise AttributeError(f"Result(mode={self.mode!r}) does not carry Gauss stresses")
 
     @property
@@ -112,10 +116,14 @@ class Result:
                 return float(r["max_disp"])
         if hasattr(r, "max_displacement"):
             return float(r.max_displacement)
+        if hasattr(r, "peak_displacement"):
+            return float(r.peak_displacement)
         if hasattr(r, "first_subcase"):
             sc = r.first_subcase()
             if sc is not None and hasattr(sc, "max_displacement"):
                 return float(sc.max_displacement)
+            if sc is not None and hasattr(sc, "peak_displacement"):
+                return float(sc.peak_displacement)
         return float(np.max(np.abs(self.u)))
 
     @property
@@ -186,22 +194,58 @@ class Result:
         return 0.0
 
     def save(self, path: str | Path, *, disp_scale: float = 1.0, title: str | None = None) -> dict[str, Any]:
-        """Exports this result automatically by extension: `.op2`, `.json` (3D WebGL), or VTU dir/file."""
+        """Exports THIS result's own field data automatically by extension: `.op2`, `.json` (3D WebGL), or VTU dir/file."""
         p = Path(path)
         if self._session is None:
             raise RuntimeError("Result is detached from a Model session; cannot export directly")
         ext = p.suffix.lower()
+
+        # Always extract THIS Result's own displacement vector so we NEVER silently write a stale
+        # SOL 101 snapshot result when saving whitebox `rec(u)`, SOL 106, SOL 400, thermo-plastic,
+        # explicit-springback, or any other mode!
+        try:
+            u_vec = np.asarray(self.u, dtype=np.float64)
+        except AttributeError as exc:
+            raise ValueError(
+                f"Result(mode={self.mode!r}) does not carry a nodal displacement vector to export to {p.name}"
+            ) from exc
+
+        try:
+            rx_vec: np.ndarray | None = np.asarray(self.reactions, dtype=np.float64)
+        except AttributeError:
+            rx_vec = None
+
         if ext == ".op2":
-            return self._session.export_op2(str(p), subcase_id=self._subcase_id)
+            return self._session.export_op2(
+                str(p),
+                subcase_id=self._subcase_id,
+                u_full=u_vec,
+                reactions=rx_vec,
+            )
         if ext == ".json":
             return self._session.export_webgl(
                 str(p),
                 subcase_id=self._subcase_id,
                 title=title,
                 disp_scale=disp_scale,
+                u_full=u_vec,
             )
         out_dir = str(p.parent if ext in (".vtu", ".pvd") else p)
-        return self._session.export_vtu(out_dir, subcase_id=self._subcase_id)
+        # Only use the full SOL 101 stress+smoothed VTU path when this Result IS a Sol101Result
+        # produced by session.solve_sol101 (NOT a whitebox rec(u) or other mode).
+        is_sol101_run = (
+            self.mode == "static"
+            and hasattr(self.raw, "first_subcase")
+            and hasattr(self.raw, "attempt_id")
+        )
+        if is_sol101_run:
+            return self._session.export_vtu(out_dir, subcase_id=self._subcase_id)
+        return self._session.export_vtu(
+            out_dir,
+            subcase_id=self._subcase_id,
+            u_full=u_vec,
+            reactions=rx_vec,
+        )
 
 
 @dataclass
@@ -363,7 +407,7 @@ class Model:
         if m in ("freq_modal", "sol111", "111"):
             raw = self._session.solve_sol111(subcases=subcases, num_modes=num_modes, **kwargs)
             return Result(mode="freq_modal", raw=raw, _session=self._session)
-        if m in ("transient_direct", "sol109", "109"):
+        if m in ("transient", "transient_direct", "sol109", "109"):
             raw = self._session.solve_sol109(subcases=subcases, **kwargs)
             return Result(mode="transient_direct", raw=raw, _session=self._session)
         if m in ("transient_modal", "sol112", "112"):

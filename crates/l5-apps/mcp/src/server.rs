@@ -6,7 +6,7 @@
 //! exclusively for individual solves under each session's `Budget`.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 use crate::diagnosis::{diagnose_tool_failure, AgentRecovery};
@@ -33,6 +33,12 @@ pub const MCP_SERVER_NAME: &str = "rustulation-mcp";
 
 /// Error domain owned by `crates/mcp`.
 pub const DOMAIN_MCP: &str = "mcp";
+
+/// Maximum byte length allowed for a single JSON-RPC stdio request line (16 MiB).
+pub const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of concurrent active sessions held in RAM by one `McpServer`.
+pub const MAX_CONCURRENT_SESSIONS: usize = 64;
 
 /// Canonical list of all tools exposed by `rustulation-mcp`.
 pub const TOOL_NAMES: &[&str] = &[
@@ -86,21 +92,71 @@ impl McpServer {
 
     /// Runs a blocking newline-delimited JSON-RPC 2.0 stdio loop.
     ///
-    /// Reads one JSON-RPC message per line from `reader`, executes it sequentially,
-    /// and writes JSON-RPC responses (newline-delimited) to `writer`. Notifications
-    /// and blank lines emit no output. Never writes non-JSON-RPC output to `writer`.
+    /// Reads one JSON-RPC message per line from `reader` (capped at
+    /// `MAX_STDIO_LINE_BYTES` = 16 MiB per line to prevent unbounded memory growth),
+    /// executes it sequentially, and writes JSON-RPC responses (newline-delimited)
+    /// to `writer`. Notifications and blank lines emit no output. Never writes
+    /// non-JSON-RPC output to `writer`.
     pub fn serve_stdio<R: BufRead, W: Write>(
         &mut self,
         mut reader: R,
         mut writer: W,
     ) -> std::io::Result<()> {
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let bytes = reader.read_line(&mut line)?;
+            buf.clear();
+            let limit = (MAX_STDIO_LINE_BYTES + 1) as u64;
+            let bytes = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
             if bytes == 0 {
                 break;
             }
+            if buf.len() > MAX_STDIO_LINE_BYTES {
+                // Drain remaining bytes of this oversized line until '\n' or EOF without buffering.
+                if !buf.ends_with(b"\n") {
+                    loop {
+                        let avail = reader.fill_buf()?;
+                        if avail.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let n = avail.len();
+                        reader.consume(n);
+                    }
+                }
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    format!(
+                        "JSON-RPC request line exceeds maximum allowed size of {} bytes",
+                        MAX_STDIO_LINE_BYTES
+                    ),
+                    None,
+                )
+                .to_string();
+                writer.write_all(resp.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+            let line = match String::from_utf8(std::mem::take(&mut buf)) {
+                Ok(s) => s,
+                Err(err) => {
+                    let resp = jsonrpc_error(
+                        Value::Null,
+                        JSONRPC_PARSE_ERROR,
+                        format!("Invalid UTF-8 in JSON-RPC request line: {err}"),
+                        None,
+                    )
+                    .to_string();
+                    writer.write_all(resp.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                    continue;
+                }
+            };
             if let Some(response) = self.handle_line(&line) {
                 writer.write_all(response.as_bytes())?;
                 writer.write_all(b"\n")?;
@@ -333,6 +389,21 @@ impl McpServer {
     // Tool 1: load_deck
     // ------------------------------------------------------------------------
     fn tool_load_deck(&mut self, args: &Map<String, Value>) -> KernelResult<Value> {
+        if self.sessions.len() >= MAX_CONCURRENT_SESSIONS {
+            return Err(mcp_error(
+                "SESSION_LIMIT_EXCEEDED",
+                format!(
+                    "Maximum concurrent session limit ({MAX_CONCURRENT_SESSIONS}) reached; close an existing session before loading a new deck"
+                ),
+            )
+            .with_context("max_sessions", json!(MAX_CONCURRENT_SESSIONS))
+            .with_context("active_session_count", json!(self.sessions.len()))
+            .with_suggestion(Suggestion::new(
+                "close_session",
+                "Call close_session on an unused session_id to free a slot",
+            )));
+        }
+
         let path_opt = optional_str(args, "path")?;
         let preset_opt = args.get("preset").filter(|v| !v.is_null());
         let builtin_opt = args.get("builtin").filter(|v| !v.is_null());
@@ -2863,4 +2934,110 @@ fn solve_tool_definition() -> Value {
             "additionalProperties": false
         }
     })
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn serve_stdio_rejects_oversized_line_and_recovers() {
+        let mut server = McpServer::new();
+        let mut input = vec![b'a'; MAX_STDIO_LINE_BYTES + 128];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        input.push(b'\n');
+
+        let mut out = Vec::new();
+        server
+            .serve_stdio(Cursor::new(input), &mut out)
+            .expect("serve_stdio should handle oversized line cleanly");
+
+        let text = String::from_utf8(out).expect("valid utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "expected error response + ping response");
+
+        let err_resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(err_resp["error"]["code"], JSONRPC_INVALID_REQUEST);
+
+        let ping_resp: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(ping_resp["id"], 7);
+        assert!(ping_resp.get("result").is_some());
+    }
+
+    #[test]
+    fn load_deck_enforces_max_concurrent_sessions_cap() {
+        let mut server = McpServer::new();
+        for i in 0..MAX_CONCURRENT_SESSIONS {
+            let resp = server
+                .handle_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "load_deck",
+                        "arguments": {
+                            "preset": "uniaxial_quad4",
+                            "session_id": format!("s_{i}")
+                        }
+                    }
+                }))
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "session {i} should succeed");
+        }
+        assert_eq!(server.session_count(), MAX_CONCURRENT_SESSIONS);
+
+        // 65th session must be rejected cleanly with SESSION_LIMIT_EXCEEDED
+        let overflow = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {
+                    "name": "load_deck",
+                    "arguments": {
+                        "preset": "uniaxial_quad4",
+                        "session_id": "s_overflow"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(overflow["result"]["isError"], true);
+        let text = overflow["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("SESSION_LIMIT_EXCEEDED"), "got: {text}");
+        assert_eq!(server.session_count(), MAX_CONCURRENT_SESSIONS);
+
+        // Closing one session frees a slot
+        let close_resp = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1000,
+                "method": "tools/call",
+                "params": {
+                    "name": "close_session",
+                    "arguments": { "session_id": "s_0" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(close_resp["result"]["isError"], false);
+        assert_eq!(server.session_count(), MAX_CONCURRENT_SESSIONS - 1);
+
+        let retry = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1001,
+                "method": "tools/call",
+                "params": {
+                    "name": "load_deck",
+                    "arguments": {
+                        "preset": "uniaxial_quad4",
+                        "session_id": "s_after_close"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(retry["result"]["isError"], false);
+        assert_eq!(server.session_count(), MAX_CONCURRENT_SESSIONS);
+    }
 }

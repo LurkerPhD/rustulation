@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rustulation"
+version = "0.1.0"
+description = "White-box, 5-layer micro-operator multi-method CAE framework (PyTorch-style Python SDK)"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest", "scipy"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "rustulation._rustulation"
+manifest-path = "Cargo.toml"

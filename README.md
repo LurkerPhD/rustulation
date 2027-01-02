@@ -56,7 +56,7 @@
 | **07** | **3D CAD Unstructured `Tet4` XFEM & Glued Contact (`contact.bdf`)** (`pyNastran`, **BSD-3-Clause**) | **1,137 real CAD `Tet4` + 414 `CQUAD4`** (`BCTABLE IGLUE=1 → *TIE` + 3D XFEM fracture) | Glued `SOL 101` **0.03 s** (`berr 1.0e-18`) · 3D XFEM **0.03 s** | [**CAD XFEM X-Ray**](https://lurker.pages.lurker.cn/rustulation/viz/?case=ind_07_cad_tet4_xfem) |
 
 <details>
-<summary><strong>More Live WebGL Scenes (23 Analytical & Multi-Method Verification Demos)</strong></summary>
+<summary><strong>More Live WebGL Scenes (30 Analytical, Multi-Method &amp; Nonlinear Verification Scenes — Highlights)</strong></summary>
 
 | Category | Live Interactive Scenes |
 | :--- | :--- |
@@ -173,8 +173,9 @@ Concise PyTorch-style Python customization scripts in [`examples/python/`](examp
 - [`04_explicit_forming_implicit_springback.py`](examples/python/04_explicit_forming_implicit_springback.py) — Explicit dynamic forming → lossless implicit plastic springback
 - [`05_xfem_fracture_and_propagation.py`](examples/python/05_xfem_fracture_and_propagation.py) — 2D/3D XFEM SIF extraction & zero-remeshing crack growth (`rl.xfem`)
 - [`06_openfoam_fvm_fem_coupling.py`](examples/python/06_openfoam_fvm_fem_coupling.py) — OpenFOAM FVM → zero-IPC `rl.F.map_field` → FEM + `rl.geo` selection
+- [`07_sol400_dynamics_thermo_and_km.py`](examples/python/07_sol400_dynamics_thermo_and_km.py) — Reduced `(K, M)` algebra, `SOL 400` NLGEOM dynamics + lossless restart, coupled thermo-plasticity & 3D XFEM contact/propagation
 
-Run the full Python SDK & examples regression suite (91 tests) and the 7-advantage live showcase:
+Run the full Python SDK & examples regression suite (93 tests) and the 7-advantage live showcase:
 
 ```bash
 pytest -q crates/l5-apps/py-sdk/tests
@@ -304,7 +305,7 @@ RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-feat
 # 3. Full Rust workspace test suite + MCP protocol & failure-probe tests
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 
-# 4. Python SDK regression tests (91 passed) & 7-advantage showcase
+# 4. Python SDK regression tests (93 passed) & 7-advantage showcase
 pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 

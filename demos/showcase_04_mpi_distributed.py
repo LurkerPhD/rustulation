@@ -19,36 +19,55 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _find_mpi_env() -> tuple[str, dict[str, str]]:
+def _find_mpi_env() -> tuple[str, dict[str, str]] | None:
     env = dict(os.environ)
-    # Check PATH first, then local MPICH prefix if installed there
+    # Check system PATH first, then persistent user prefix, then legacy local MPICH prefix
     prefixes = [
+        Path.home() / ".local" / "mpi",
         Path("/tmp/rustulation-next-1227/mpi-prefix"),
         Path("/tmp/rustulation-next-1227/mpich"),
     ]
     mpiexec = shutil.which("mpiexec")
     mpicc = shutil.which("mpicc")
-    if not mpiexec or not mpicc:
-        for pref in prefixes:
-            if (pref / "bin" / "mpiexec").is_file() and (pref / "bin" / "mpicc").is_file():
-                mpiexec = str(pref / "bin" / "mpiexec")
-                mpicc = str(pref / "bin" / "mpicc")
-                env["PATH"] = f"{pref / 'bin'}:{env.get('PATH', '')}"
-                env["MPICC"] = mpicc
-                pc_dir = pref / "lib" / "pkgconfig"
-                if pc_dir.is_dir():
-                    env["PKG_CONFIG_PATH"] = f"{pc_dir}:{env.get('PKG_CONFIG_PATH', '')}"
-                lib_dir = pref / "lib"
-                if lib_dir.is_dir():
-                    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
-                break
-    if not mpiexec:
-        raise RuntimeError("mpiexec not found in PATH or local MPICH prefix")
-    return mpiexec, env
+    if mpiexec and mpicc:
+        env.setdefault("MPICC", mpicc)
+        return mpiexec, env
+
+    for pref in prefixes:
+        if (pref / "bin" / "mpiexec").is_file() and (pref / "bin" / "mpicc").is_file():
+            mpiexec = str(pref / "bin" / "mpiexec")
+            mpicc = str(pref / "bin" / "mpicc")
+            env["PATH"] = f"{pref / 'bin'}:{env.get('PATH', '')}"
+            env["MPICC"] = mpicc
+            pc_dir = pref / "lib" / "pkgconfig"
+            if pc_dir.is_dir():
+                env["PKG_CONFIG_PATH"] = f"{pc_dir}:{env.get('PKG_CONFIG_PATH', '')}"
+            lib_dir = pref / "lib"
+            if lib_dir.is_dir():
+                env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
+            return mpiexec, env
+    return None
+
+
+def _emit_skip(reason: str) -> dict:
+    result = {
+        "showcase": "04_mpi_distributed",
+        "status": "skipped",
+        "reason": reason,
+    }
+    print("=== Showcase 04: Zero-Global-Matrix MPI Local Assembly + Local SA-AMG ===")
+    print(f"[SKIP] {reason}")
+    print("SHOWCASE_JSON:" + json.dumps(result))
+    return result
 
 
 def run_showcase() -> dict:
-    mpiexec, env = _find_mpi_env()
+    found = _find_mpi_env()
+    if found is None:
+        return _emit_skip(
+            "MPI toolchain (mpicc/mpiexec) not found on PATH, ~/.local/mpi, or /tmp/rustulation-next-1227/mpi-prefix"
+        )
+    mpiexec, env = found
     bin_path = REPO_ROOT / "target" / "release" / "examples" / "mpi_distributed_3d"
     if not bin_path.is_file():
         subprocess.run(
@@ -109,6 +128,7 @@ def run_showcase() -> dict:
 
     result = {
         "showcase": "04_mpi_distributed",
+        "status": "passed",
         "grid": f"{grid_m}^3",
         "total_dofs": runs[0]["total_dofs"],
         "zero_global_matrix": True,

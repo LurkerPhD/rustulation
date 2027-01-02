@@ -56,7 +56,7 @@
 | **07** | **真实 CAD 非结构 `Tet4` 三维 XFEM 与固连接触**（`contact.bdf`，**BSD-3-Clause**） | **1,137 真实 CAD `Tet4` + 414 `CQUAD4`**（`BCTABLE IGLUE=1 → *TIE` + 3D XFEM 断裂） | 固连 `SOL 101` **0.03 s**（残差 `1.0e-18`）· 3D XFEM **0.03 s** | [**透视裂纹 3D**](https://lurker.pages.lurker.cn/rustulation/viz/?case=ind_07_cad_tet4_xfem) |
 
 <details>
-<summary><strong>展开其余 23 项解析解与多方法正确性验证 WebGL 交互场景</strong></summary>
+<summary><strong>展开其余 30 项解析解、多方法与非线性验证 WebGL 交互场景（精选直达）</strong></summary>
 
 | 领域分类 | 在线可交互 WebGL 场景直达 |
 | :--- | :--- |
@@ -173,8 +173,9 @@ with model.branch('titanium') as m:
 - [`04_explicit_forming_implicit_springback.py`](examples/python/04_explicit_forming_implicit_springback.py) — 显式中心差分成型 → 无损隐式弹塑性回弹
 - [`05_xfem_fracture_and_propagation.py`](examples/python/05_xfem_fracture_and_propagation.py) — 2D/3D XFEM 应力强度因子与零重划裂纹扩展（`rl.xfem`）
 - [`06_openfoam_fvm_fem_coupling.py`](examples/python/06_openfoam_fvm_fem_coupling.py) — OpenFOAM FVM 腔流 → 零 IPC 跨网格传场 → FEM 与 `rl.geo` 几何圈选
+- [`07_sol400_dynamics_thermo_and_km.py`](examples/python/07_sol400_dynamics_thermo_and_km.py) — 白盒 `(K, M)` 组装、`SOL 400` 非线性隐式动力学 + 无损断点续算、热-塑双向耦合与 3D XFEM 接触/扩展
 
-运行全量 Python SDK 与示例回归测试（91 项）及 7 大差异化场景现场脚本：
+运行全量 Python SDK 与示例回归测试（93 项）及 7 大差异化场景现场脚本：
 
 ```bash
 pytest -q crates/l5-apps/py-sdk/tests
@@ -302,7 +303,7 @@ RUSTFLAGS="-D warnings" cargo check --locked -p plugin-solvers --no-default-feat
 # 3. 全量 Rust 测试与 MCP 失败自愈探针测试
 RUSTFLAGS="-D warnings" cargo test --locked --workspace
 
-# 4. Python SDK 回归（91 passed）与 7 大差异化场景
+# 4. Python SDK 回归（93 passed）与 7 大差异化场景
 pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 

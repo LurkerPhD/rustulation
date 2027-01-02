@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -73,11 +74,17 @@ fn fnv1a_64_hex(s: &str) -> String {
 /// Generates complete, self-contained C99 source exporting `rustulation_plugin_header` and
 /// `rustulation_constitutive_eval` conforming strictly to `kernel::abi::RUSTULATION_C_ABI_VERSION`.
 pub fn generate_c99_source(spec: &JitConstitutiveSpec) -> KernelResult<String> {
-    if spec.plugin_id.is_empty() || !spec.plugin_id.is_ascii() {
+    if spec.plugin_id.is_empty()
+        || spec.plugin_id.len() > 128
+        || !spec
+            .plugin_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
         return Err(DiagnosticError::new(
             ErrorDomain::PLUGIN,
             ErrorCode::INVALID_ARGUMENT,
-            "JitConstitutiveSpec.plugin_id must be non-empty ASCII",
+            "JitConstitutiveSpec.plugin_id must be 1..=128 ASCII chars in [A-Za-z0-9._-]",
         ));
     }
     for (k, &v) in &spec.params {
@@ -206,6 +213,16 @@ int32_t rustulation_constitutive_eval(const ConstitutiveBatchAbiArgs* args) {{
     Ok(src)
 }
 
+#[cfg(unix)]
+struct TempFileGuard<'a>(&'a Path);
+
+#[cfg(unix)]
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
 /// Compiles (with content-hash disk caching) and `dlopen`-loads a C99 constitutive law as a
 /// first-class `Arc<dyn ConstitutiveModel>`.
 #[cfg(unix)]
@@ -225,12 +242,19 @@ pub fn compile_and_load_c99_constitutive(
         )
     })?;
 
-    let c_path = dir.join(format!("jit_{hash}.c"));
     let so_path = dir.join(format!("libjit_{hash}.so"));
     let cache_hit = so_path.is_file();
 
     if !cache_hit {
-        fs::write(&c_path, &src).map_err(|e| {
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_c_path = dir.join(format!("jit_{hash}_{pid}_{seq}.c"));
+        let tmp_so_path = dir.join(format!("libjit_{hash}_{pid}_{seq}.so.tmp"));
+        let _clean_c = TempFileGuard(&tmp_c_path);
+        let _clean_so = TempFileGuard(&tmp_so_path);
+
+        fs::write(&tmp_c_path, &src).map_err(|e| {
             DiagnosticError::new(
                 ErrorDomain::PLUGIN,
                 "IO_FAILURE",
@@ -239,15 +263,9 @@ pub fn compile_and_load_c99_constitutive(
         })?;
         let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
         let output = Command::new(&compiler)
-            .args([
-                "-O3",
-                "-std=c99",
-                "-fPIC",
-                "-shared",
-                "-o",
-            ])
-            .arg(&so_path)
-            .arg(&c_path)
+            .args(["-O3", "-std=c99", "-fPIC", "-shared", "-o"])
+            .arg(&tmp_so_path)
+            .arg(&tmp_c_path)
             .arg("-lm")
             .output()
             .map_err(|e| {
@@ -265,6 +283,18 @@ pub fn compile_and_load_c99_constitutive(
                 format!("C99 JIT compilation failed:\n{stderr}"),
             ));
         }
+        if let Err(e) = fs::rename(&tmp_so_path, &so_path) {
+            if !so_path.is_file() {
+                return Err(DiagnosticError::new(
+                    ErrorDomain::PLUGIN,
+                    "IO_FAILURE",
+                    format!(
+                        "Failed atomically installing JIT library {}: {e}",
+                        so_path.display()
+                    ),
+                ));
+            }
+        }
     }
 
     let model = DynamicCAbiConstitutive::load_so(&so_path)?;
@@ -279,4 +309,119 @@ pub fn compile_and_load_c99_constitutive(
             content_hash: hash,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_and_injecting_plugin_ids() {
+        let bad_ids = [
+            "".to_string(),
+            "a".repeat(129),
+            "mat.bad\"; int injected = 1; //".to_string(),
+            "mat\\bad".to_string(),
+            "mat.bad\n#error boom".to_string(),
+            "mat bad".to_string(),
+            "mat*/bad".to_string(),
+        ];
+        for bad in &bad_ids {
+            let spec = JitConstitutiveSpec {
+                plugin_id: bad.clone(),
+                stress_body_c99: "s[0] = e[0];".to_string(),
+                ..Default::default()
+            };
+            let err = generate_c99_source(&spec).unwrap_err();
+            assert_eq!(err.code.as_str(), ErrorCode::INVALID_ARGUMENT);
+        }
+
+        for good in ["mat.jit_custom-01".to_string(), "a".repeat(128)] {
+            let spec = JitConstitutiveSpec {
+                plugin_id: good,
+                stress_body_c99: "s[0] = e[0];".to_string(),
+                ..Default::default()
+            };
+            assert!(generate_c99_source(&spec).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_compile_and_load_same_spec_is_race_free() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        use continuum::{
+            AnalysisMode, ConstitutiveBatchInput, ConstitutiveBatchOutput, EngineeringStrain,
+            Stress,
+        };
+
+        let mut params = BTreeMap::new();
+        params.insert("E_MOD".to_string(), 210_000.0);
+        let spec = Arc::new(JitConstitutiveSpec {
+            plugin_id: "mat.jit_parallel_test-1".to_string(),
+            params,
+            stress_body_c99: "s[0] = E_MOD * e[0];".to_string(),
+            fd_step: 1e-7,
+            tangent_body_c99: None,
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rustulation_jit_c99_parallel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let n_threads = 8usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let spec_c = Arc::clone(&spec);
+            let dir_c = cache_dir.clone();
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar_c.wait();
+                let (model, rep) =
+                    compile_and_load_c99_constitutive(&spec_c, &dir_c).expect("parallel JIT load");
+                assert_eq!(model.id(), "mat.jit_parallel_test-1");
+                assert!(rep.so_path.is_file());
+                let eps = EngineeringStrain::from_components(0.002, 0.0, 0.0, 0.0, 0.0, 0.0);
+                let mut stresses = [Stress::ZERO];
+                model
+                    .evaluate_batch(
+                        &ConstitutiveBatchInput {
+                            mode: AnalysisMode::Solid3D,
+                            strains: &[eps],
+                            committed_state: None,
+                        },
+                        &mut ConstitutiveBatchOutput {
+                            stresses: &mut stresses,
+                            tangents: None,
+                            trial_state: None,
+                        },
+                    )
+                    .expect("evaluate JIT stress");
+                assert!((stresses[0].0[0] - 420.0).abs() < 1e-10);
+                rep.so_path
+            }));
+        }
+
+        let mut so_paths = Vec::with_capacity(n_threads);
+        for h in handles {
+            so_paths.push(h.join().expect("thread must not panic"));
+        }
+        assert!(so_paths.iter().all(|p| p == &so_paths[0]));
+
+        // Verify all temporary .c and .so.tmp files were cleaned up.
+        let remaining: Vec<String> = fs::read_dir(&cache_dir)
+            .expect("read cache_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 1, "unexpected temp files left behind: {remaining:?}");
+        assert!(remaining[0].ends_with(".so"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
 }

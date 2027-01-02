@@ -345,3 +345,29 @@ impl SolverCatalog {
         Ok(c)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_register_enabled_runtime_dlopen_backends() {
+        let catalog = SolverCatalog::builtins().expect("valid builtin solver catalog");
+        assert!(!catalog.descriptors().is_empty());
+        #[cfg(feature = "backend-mkl-pardiso")]
+        assert!(matches!(
+            catalog.factory(mkl_pardiso::SOLVER_MKL_PARDISO_ID),
+            Ok(SolverFactory::Direct(_))
+        ));
+        #[cfg(feature = "backend-umfpack")]
+        assert!(matches!(
+            catalog.factory(umfpack::SOLVER_UMFPACK_ID),
+            Ok(SolverFactory::Direct(_))
+        ));
+        #[cfg(feature = "backend-vulkan")]
+        assert!(matches!(
+            catalog.factory(SOLVER_VULKAN_PCG_ID),
+            Ok(SolverFactory::Iterative(_))
+        ));
+    }
+}

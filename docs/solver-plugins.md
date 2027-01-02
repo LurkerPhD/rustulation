@@ -1,6 +1,6 @@
 # 求解器插件
 
-求解器由 Rust 宿主在启动阶段注册。每项注册把 `PluginDescriptor` 和有类型的 `SolverFactory` 绑定到同一个 ID。默认目录在首次预检、读取描述符或求解时初始化，之后只读。实例由单次调用或会话缓存持有。当前采用静态链接，没有运行时动态库 ABI。
+求解器由 Rust 宿主在启动阶段注册。每项注册把 `PluginDescriptor` 和有类型的 `SolverFactory` 绑定到同一个 ID。默认目录在首次预检、读取描述符或求解时初始化，之后只读。实例由单次调用或会话缓存持有。内置核心求解器采用静态链接，同时支持零编译依赖的 POSIX `dlopen` 运行时加载外部高性能后端（`solver.mkl_pardiso`、`solver.umfpack`、`solver.vulkan_pcg`），并由 `kernel::abi` 稳定 C-ABI 支撑外部动态库本构与原生插件扩展。
 
 ## 默认功能集
 
@@ -12,6 +12,7 @@
 | 实数直接法（可选 BSD） | `solver.superlu`（特性 `backend-superlu`） | SuperLU（BSD-3-Clause，原生 0-based CSC 超节点 LU） |
 | 实数直接法（运行时 `dlopen`） | `solver.umfpack`（`UMFPACK_LIB_PATH` / 特性 `backend-umfpack`） | SuiteSparse UMFPACK（零 GPL 链接依赖，原生 0-based CSC 多波前 LU） |
 | 实数迭代法 | `solver.pcg`、`solver.gmres`、`solver.minres` | Kryst 和 OxiBLAS |
+| GPU 加速迭代法（运行时 `dlopen` `libvulkan`） | `solver.vulkan_pcg` | 纯 Rust SPIR-V Vulkan Compute（FP64 / FP32+FP64 混合精度缺陷修正、Jacobi & Chebyshev 多项式预条件，零 CUDA/ROCm 依赖） |
 | 特征值 | `solver.eigen.lanczos`、`solver.eigen.subspace` | 现有特征值后端 |
 | 非线性 | `nonlinear.newton`、`nonlinear.modified_newton` | 增量驱动与步长控制 |
 | 复数频响 | `solver.complex_direct` | 复数扫频工厂 |

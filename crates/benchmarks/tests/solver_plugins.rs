@@ -47,7 +47,7 @@ impl LinearSolver for CountingLu {
 #[test]
 fn linked_plugin_is_discovered_validated_and_executed() {
     let mut catalog = SolverCatalog::builtins().unwrap();
-    assert_eq!(catalog.descriptors().len(), 11);
+    assert_eq!(catalog.descriptors().len(), 14);
     let factory = SolverFactory::Direct(|o| {
         Ok(Box::new(CountingLu(
             solvers().direct(SOLVER_FAER_LU_ID, o)?,

@@ -142,7 +142,7 @@ fn extract_usize_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     Ok(out)
 }
 
-fn extract_f64_1d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+pub(crate) fn extract_f64_1d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     if let Ok(fb) = obj.extract::<PyRef<'_, PyFieldBuffer>>() {
         return Ok(fb.kernel_ref().as_f64_slice().map_err(diag_to_pyerr)?.to_vec());
     }
@@ -629,6 +629,7 @@ pub(crate) fn assemble_linear_system_from_case(
     deterministic: bool,
     thread_budget: usize,
 ) -> KernelResult<PyPhysicalSystem> {
+    let case = plugin_fem::expand_case_ties_if_present(&case)?.into_owned();
     case.validate()?;
     let lc = resolve_single_subcase(&case, subcase_id)?;
     let eff_det = deterministic || thread_budget <= 1;

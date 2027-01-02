@@ -680,6 +680,27 @@ fn print_workflow_report(
                     .collect()
             })
             .unwrap_or_default();
+        let sol109_summaries: Vec<_> = report
+            .last_sol109
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "total_steps_executed": sc.total_steps_executed,
+                            "num_recorded_steps": sc.steps.len(),
+                            "factorizations": sc.factorizations,
+                            "peak_displacement": sc.peak_displacement,
+                            "peak_time": sc.peak_time,
+                            "peak_displacement_ext_node": sc.peak_displacement_ext_node,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let sol111_summaries: Vec<_> = report
             .last_sol111
             .as_ref()
@@ -699,6 +720,28 @@ fn print_workflow_report(
                     .collect()
             })
             .unwrap_or_default();
+        let sol112_summaries: Vec<_> = report
+            .last_sol112
+            .as_ref()
+            .map(|r| {
+                r.subcases
+                    .values()
+                    .map(|sc| {
+                        serde_json::json!({
+                            "subcase_id": sc.subcase_id,
+                            "method": sc.method,
+                            "num_modes_used": sc.num_modes_used,
+                            "modal_frequencies_hz": sc.modal_frequencies_hz,
+                            "total_steps_executed": sc.total_steps_executed,
+                            "num_recorded_steps": sc.steps.len(),
+                            "peak_displacement": sc.peak_displacement,
+                            "peak_time": sc.peak_time,
+                            "peak_displacement_ext_node": sc.peak_displacement_ext_node,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let payload = serde_json::json!({
             "workflow": report.workflow_name,
             "executed_nodes": report.executed_nodes,
@@ -708,7 +751,9 @@ fn print_workflow_report(
             "sol105": sol105_summaries,
             "sol106": sol106_summary,
             "sol108": sol108_summaries,
+            "sol109": sol109_summaries,
             "sol111": sol111_summaries,
+            "sol112": sol112_summaries,
             "target_evaluations": report.target_evaluations,
         });
         println!(
@@ -778,6 +823,19 @@ fn print_workflow_report(
                 );
             }
         }
+        if let Some(sol109) = &report.last_sol109 {
+            for sc in sol109.subcases.values() {
+                println!(
+                    "  SOL 109 Subcase {}: {} step(s) ({} fact), peak|u|={:.6e} @ t={:.6e} s (node {:?})",
+                    sc.subcase_id,
+                    sc.total_steps_executed,
+                    sc.factorizations,
+                    sc.peak_displacement,
+                    sc.peak_time,
+                    sc.peak_displacement_ext_node
+                );
+            }
+        }
         if let Some(sol111) = &report.last_sol111 {
             for sc in sol111.subcases.values() {
                 println!(
@@ -787,6 +845,19 @@ fn print_workflow_report(
                     sc.responses.len(),
                     sc.peak_displacement_mag,
                     sc.peak_frequency_hz
+                );
+            }
+        }
+        if let Some(sol112) = &report.last_sol112 {
+            for sc in sol112.subcases.values() {
+                println!(
+                    "  SOL 112 Subcase {}: {} mode(s), {} step(s), peak|u|={:.6e} @ t={:.6e} s (node {:?})",
+                    sc.subcase_id,
+                    sc.num_modes_used.unwrap_or(0),
+                    sc.total_steps_executed,
+                    sc.peak_displacement,
+                    sc.peak_time,
+                    sc.peak_displacement_ext_node
                 );
             }
         }

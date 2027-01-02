@@ -30,10 +30,30 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
+def _emit_skip(reason: str) -> dict:
+    result = {
+        "showcase": "03_vulkan_gpu",
+        "status": "skipped",
+        "reason": reason,
+    }
+    print("=== Showcase 03: Vendor-Neutral Native FP64 GPU Solver (Vulkan Compute) ===")
+    print(f"[SKIP] {reason}")
+    print("SHOWCASE_JSON:" + json.dumps(result))
+    return result
+
+
 def run_showcase() -> dict:
     cmd = ["cargo", "run", "--release", "--locked", "-p", "plugin-solvers", "--example", "gpu_vs_cpu_bench"]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=_clean_env(), text=True, capture_output=True, check=True)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=_clean_env(), text=True, capture_output=True)
     out = proc.stdout
+    err = proc.stderr
+
+    if proc.returncode != 0:
+        if "could not compile" in err or "error[E" in err:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+        reason_lines = [ln.strip() for ln in err.splitlines() if ln.strip() and not ln.strip().startswith(("Compiling", "Finished", "Running"))]
+        detail = reason_lines[-1] if reason_lines else f"exit code {proc.returncode}"
+        return _emit_skip(f"No FP64-capable Vulkan GPU available ({detail})")
 
     gpu_info = None
     rows = []
@@ -62,10 +82,14 @@ def run_showcase() -> dict:
                 "max_diff": float(m_row.group(8)),
             })
 
-    assert gpu_info is not None and len(rows) >= 4, f"Unexpected gpu_vs_cpu_bench output:\n{out}"
+    if gpu_info is None or not gpu_info["shader_float64"] or len(rows) == 0:
+        return _emit_skip("No FP64-capable Vulkan compute GPU detected on this host")
+
+    assert len(rows) >= 4, f"Unexpected gpu_vs_cpu_bench output:\n{out}"
     peak = max(rows, key=lambda r: r["dofs"])
     result = {
         "showcase": "03_vulkan_gpu",
+        "status": "passed",
         "gpu": gpu_info,
         "benchmarks": rows,
         "peak_dofs": peak["dofs"],

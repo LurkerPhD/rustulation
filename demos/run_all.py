@@ -85,13 +85,27 @@ def main() -> int:
     s6 = results["06_ai_mcp_loop"]
     s7 = results["07_self_profiler"]
 
+    skipped = [k for k, v in results.items() if v.get("status") == "skipped"]
+    passed_count = len(results) - len(skipped)
+    status_banner = (
+        f"ALL {len(results)} SHOWCASES PASSED"
+        if not skipped
+        else f"{passed_count}/{len(results)} SHOWCASES PASSED ({len(skipped)} SKIPPED)"
+    )
+
     print(f"\n{'=' * 78}")
-    print(f"ALL 7 SHOWCASES PASSED in {total_s:.2f}s -> {out_path.relative_to(REPO_ROOT)}")
+    print(f"{status_banner} in {total_s:.2f}s -> {out_path.relative_to(REPO_ROOT)}")
     print(f"{'=' * 78}")
     print(f"1. White-box 3-stage reuse : {s1['speedup']}x faster ({s1['baseline_refactor_ms']}ms -> {s1['whitebox_reuse_ms']}ms), {s1['factor_reuse_hits']}/{s1['load_cases']-1} Arc hits")
     print(f"2. Adaptive solver.auto    : {len(s2['cases'])} matrix regimes routed, deceptive indefinite AUTO-FALLBACK verified")
-    print(f"3. Vulkan FP64 GPU         : {s3['gpu']['name']}, {s3['peak_dofs']} DOFs = {s3['peak_speedup']}x speedup (MaxDiff {s3['peak_max_diff']:.2e})")
-    print(f"4. Zero-global-matrix MPI  : {s4['total_dofs']} DOFs, 4 ranks asm {s4['asm_speedup_4ranks']}x / solve {s4['solve_speedup_4ranks']}x")
+    if s3.get("status") == "skipped":
+        print(f"3. Vulkan FP64 GPU         : [SKIP] {s3.get('reason', 'unavailable')}")
+    else:
+        print(f"3. Vulkan FP64 GPU         : {s3['gpu']['name']}, {s3['peak_dofs']} DOFs = {s3['peak_speedup']}x speedup (MaxDiff {s3['peak_max_diff']:.2e})")
+    if s4.get("status") == "skipped":
+        print(f"4. Zero-global-matrix MPI  : [SKIP] {s4.get('reason', 'unavailable')}")
+    else:
+        print(f"4. Zero-global-matrix MPI  : {s4['total_dofs']} DOFs, 4 ranks asm {s4['asm_speedup_4ranks']}x / solve {s4['solve_speedup_4ranks']}x")
     print(f"5. In-process FVM x FEM    : 0 cross-dep, non-matching {s5['fvm_grid']}->{s5['fem_grid']}, rel err {s5['relative_error_pct']:.3f}% ({s5['total_ms']:.1f}ms)")
     print(f"6. AI MCP + Self-Heal      : {s6['mcp_tool_count']} tools, 2 trial-verified auto-recoveries ({s6['self_heal_iter_probe_ms']}ms/{s6['self_heal_rbm_probe_ms']}ms), rollback {s6['rollback_ms']}ms, {s6['snapshot_count']} snaps share {s6['unique_mesh_arcs']} Arc<MeshIR>")
     print(f"7. Opt-in Self-Profiler    : default OFF, {s7['span_count']} spans -> {s7['perfetto_json']} + {s7['folded_stacks']}")

@@ -2,6 +2,7 @@
 //! (`solver.nonlinear_loop`), `ControlSession::solve_sol106`, and `crates/py-sdk`
 //! (`Sol106Stepper` / `sol_106.py`) (§8.5).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -9,19 +10,21 @@ use kernel::data_plane::{CscMatrix, FieldBuffer, MatrixStorage};
 use kernel::pass::VersionChain;
 use kernel::session::CancellationToken;
 use kernel::telemetry::{DiagnosticError, ErrorCode, ErrorDomain, KernelResult};
-use kits::algebra::LinearSolver;
+use kits::algebra::{LinearSolver, SystemPass, SystemSolution, UndoToken};
 use continuum::ConstitutiveModel;
 use kits::diagnostics::{domain_error, DomainErrorCode, LocationKind, DOMAIN_VARIATIONAL};
 use fem_ir::builtin::generate_quad4_grid;
 use fem_ir::{
-    compute_equilibrium_metrics, AnalysisSequence, CaseIR, ConstraintId, ConstraintRowKind,
-    ConstraintSet, ContactFormulation, DofKind, DofLayout, ElemId, EquilibriumMetrics,
-    IndependentLoadCase, LoadSet, MaterialId, MaterialSpec, NodeId, PhysicalSystem, PropertyId,
-    PropertySpec, SectionSpec, SurfaceTraction,
+    compute_equilibrium_metrics, compute_support_reactions, AnalysisSequence, CaseIR,
+    ConstraintId, ConstraintRowKind, ConstraintSet, ContactFormulation, DofKind, DofLayout,
+    ElemId, EquilibriumMetrics, IndependentLoadCase, LoadSet, MaterialId, MaterialSpec,
+    ModelChangeKind, NodeId, PhysicalSystem, PropertyId, PropertySpec, SectionSpec,
+    SurfaceTraction,
 };
 use plugin_fem::{
-    deformed_node_coords, validate_nlgeom_supported_case, FemAssembler, FemAssemblyConfig,
-    FemMaterialState,
+    activity_mask_from_case, deformed_node_coords, expand_case_ties_if_present,
+    validate_nlgeom_supported_case, ElementActivityMask, FemAssembler, FemAssemblyConfig,
+    FemMaterialState, PreTensionBuilder, DEFAULT_DEACTIVATED_ELEMENT_SCALE,
 };
 use plugin_materials::{
     finite_strain_model_from_spec, DruckerPrager, J2Plastic, DRUCKER_PRAGER_NUM_STATE_VARS,
@@ -30,9 +33,9 @@ use plugin_materials::{
 };
 use plugin_solvers::nonlinear::{AnchorRetentionPolicy, IncrementSummary, NonlinearAnchor};
 use plugin_solvers::{
-    step_increment, CutbackConfig, solvers, SolverOptions,
-    LineSearchConfig, NewtonConfig, NewtonMethod, NonlinearEvaluator,
-    LocalFrameRotationPass, StepOutcome, TrialEvaluation,
+    step_increment, CutbackConfig, EliminationConstraintPass, LineSearchConfig,
+    LocalFrameRotationPass, NewtonConfig, NewtonMethod, NonlinearEvaluator, SolverOptions,
+    StepOutcome, TrialEvaluation, solvers,
 };
 use serde::{Deserialize, Serialize};
 
@@ -261,7 +264,228 @@ pub struct FemTrialHandle {
     pub trial_state: FemMaterialState,
 }
 
-/// Firewall-compliant `NonlinearEvaluator` wrapping `FemAssembler` with Dirichlet SPC elimination.
+/// Prepares a `CaseIR` for `SOL 106` nonlinear static analysis:
+/// 1. Validates Mortar contact declarations (fails closed when mortar pairs exist without NTS
+///    fallback; emits a non-silent warning when evaluating the NTS fallback alongside mortar).
+/// 2. Expands `*TIE` / `BCTABLE IGLUE=1` / Simcenter `BGSET` declarations via
+///    `expand_case_ties_if_present`.
+/// 3. Expands `*PRE-TENSION SECTION` declarations via `PreTensionBuilder` into `InternalMpc`
+///    rows (and missing ref-node preload SPC/force entries without duplicating `.inp` cards).
+fn prepare_sol106_case(case: &CaseIR) -> KernelResult<(Cow<'_, CaseIR>, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let mortar_pairs = case.mortar_contact_pairs();
+    if !mortar_pairs.is_empty() {
+        let names: Vec<&str> = mortar_pairs.iter().map(|p| p.name.as_str()).collect();
+        if case.contact_pairs.is_empty() {
+            return Err(DiagnosticError::new(
+                ErrorDomain::PLUGIN,
+                ErrorCode::CAPABILITY_MISMATCH,
+                format!(
+                    "SOL 106 received {} surface-to-surface Mortar contact pair(s) [{}] with no NTS contact_pairs fallback; SOL 106 currently evaluates NTS contact_pairs (use plugin_fem::solve_mortar_contact for dual-mortar contact)",
+                    mortar_pairs.len(),
+                    names.join(", ")
+                ),
+            ));
+        }
+        warnings.push(format!(
+            "SOL 106: Case defines {} surface-to-surface Mortar contact pair(s) [{}] alongside {} NTS contact pair(s); evaluating NTS contact_pairs fallback",
+            mortar_pairs.len(),
+            names.join(", "),
+            case.contact_pairs.len()
+        ));
+    }
+
+    let tie_expanded = expand_case_ties_if_present(case)?;
+    let pt_specs = tie_expanded.pretension_sections();
+    if pt_specs.is_empty() && warnings.is_empty() {
+        return Ok((tie_expanded, warnings));
+    }
+
+    let mut expanded = tie_expanded.into_owned();
+    if !warnings.is_empty() {
+        expanded.metadata.insert(
+            "sol106.mortar_contact_fallback_warning".to_string(),
+            warnings.join(" | "),
+        );
+    }
+
+    if !pt_specs.is_empty() {
+        let mut next_cid = expanded
+            .constraint_sets
+            .values()
+            .flat_map(|cs| cs.rows.iter().map(|r| r.id.0))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let pt_builder = PreTensionBuilder::default();
+        let mut built = Vec::with_capacity(pt_specs.len());
+        for spec in &pt_specs {
+            let out = pt_builder.build(&expanded.mesh, spec, &mut next_cid)?;
+            built.push((spec.clone(), out));
+        }
+
+        // Ensure every subcase/step references a ConstraintSet so pretension MPCs are active.
+        let needs_default_cs = match &expanded.analysis {
+            AnalysisSequence::IndependentCases(cases) => {
+                cases.iter().any(|lc| lc.constraint_set_id.is_none())
+            }
+            AnalysisSequence::SequentialSteps(steps) => {
+                steps.iter().any(|st| st.constraint_set_id.is_none())
+            }
+        };
+        if needs_default_cs {
+            let new_cs_id = expanded.constraint_sets.keys().max().copied().unwrap_or(0) + 1;
+            expanded
+                .constraint_sets
+                .insert(new_cs_id, ConstraintSet::new(new_cs_id, "PRETENSION_AUTO"));
+            match &mut expanded.analysis {
+                AnalysisSequence::IndependentCases(cases) => {
+                    for lc in cases {
+                        if lc.constraint_set_id.is_none() {
+                            lc.constraint_set_id = Some(new_cs_id);
+                        }
+                    }
+                }
+                AnalysisSequence::SequentialSteps(steps) => {
+                    for st in steps {
+                        if st.constraint_set_id.is_none() {
+                            st.constraint_set_id = Some(new_cs_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        for cs in expanded.constraint_sets.values_mut() {
+            for (spec, out) in &built {
+                let prefix = format!("pretension:{}:", spec.name);
+                let already_has_mpc = cs
+                    .rows
+                    .iter()
+                    .any(|r| r.label.as_deref().unwrap_or("").starts_with(&prefix));
+                if !already_has_mpc {
+                    cs.rows.extend(out.mpc_rows.iter().cloned());
+                }
+                if let Some(ref spc) = out.displacement_spc {
+                    let has_ref_spc = cs.rows.iter().any(|r| {
+                        r.kind == ConstraintRowKind::Support
+                            && r.terms.len() == 1
+                            && r.terms[0].node == spec.ref_node
+                            && r.terms[0].dof == DofKind::Tx
+                    });
+                    if !has_ref_spc {
+                        cs.rows.push(spc.clone());
+                    }
+                }
+            }
+        }
+
+        // Apply `preload_force` only when a subcase/step does not already define a nodal load
+        // or displacement lock SPC on `(spec.ref_node, DofKind::Tx)`.
+        let has_any_force = built.iter().any(|(_, out)| out.force_load.is_some());
+        if has_any_force {
+            let needs_default_ls = match &expanded.analysis {
+                AnalysisSequence::IndependentCases(cases) => {
+                    cases.iter().any(|lc| lc.load_set_id.is_none())
+                }
+                AnalysisSequence::SequentialSteps(steps) => {
+                    steps.iter().any(|st| st.load_set_id.is_none())
+                }
+            };
+            if needs_default_ls {
+                let new_ls_id = expanded.load_sets.keys().max().copied().unwrap_or(0) + 1;
+                expanded.load_sets.insert(
+                    new_ls_id,
+                    LoadSet {
+                        id: new_ls_id,
+                        name: "PRETENSION_LOAD_AUTO".to_string(),
+                        nodal_loads: Vec::new(),
+                        tractions: Vec::new(),
+                        varying_tractions: Vec::new(),
+                        body_forces: Vec::new(),
+                        line_loads: Vec::new(),
+                        mass_gravity_accelerations: Vec::new(),
+                        rotational_loads: Vec::new(),
+                    },
+                );
+                match &mut expanded.analysis {
+                    AnalysisSequence::IndependentCases(cases) => {
+                        for lc in cases {
+                            if lc.load_set_id.is_none() {
+                                lc.load_set_id = Some(new_ls_id);
+                            }
+                        }
+                    }
+                    AnalysisSequence::SequentialSteps(steps) => {
+                        for st in steps {
+                            if st.load_set_id.is_none() {
+                                st.load_set_id = Some(new_ls_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let step_pairs: Vec<(Option<u32>, Option<u32>)> = match &expanded.analysis {
+                AnalysisSequence::IndependentCases(cases) => cases
+                    .iter()
+                    .map(|lc| (lc.load_set_id, lc.constraint_set_id))
+                    .collect(),
+                AnalysisSequence::SequentialSteps(steps) => steps
+                    .iter()
+                    .map(|st| (st.load_set_id, st.constraint_set_id))
+                    .collect(),
+            };
+            for (ls_opt, cs_opt) in step_pairs {
+                let Some(ls_id) = ls_opt else {
+                    continue;
+                };
+                for (spec, out) in &built {
+                    let Some(force) = out.force_load else {
+                        continue;
+                    };
+                    let ref_is_locked = cs_opt
+                        .and_then(|cid| expanded.constraint_sets.get(&cid))
+                        .is_some_and(|cs| {
+                            cs.rows.iter().any(|r| {
+                                r.kind == ConstraintRowKind::Support
+                                    && r.terms.len() == 1
+                                    && r.terms[0].node == spec.ref_node
+                                    && r.terms[0].dof == DofKind::Tx
+                            })
+                        });
+                    if ref_is_locked {
+                        continue;
+                    }
+                    if let Some(ls) = expanded.load_sets.get_mut(&ls_id) {
+                        let already_loaded = ls
+                            .nodal_loads
+                            .iter()
+                            .any(|nl| nl.node == spec.ref_node && nl.dof == DofKind::Tx);
+                        if !already_loaded {
+                            ls.nodal_loads.push(force);
+                        }
+                    }
+                }
+            }
+        }
+
+        expanded.set_pretension_sections(&[]);
+    }
+
+    Ok((Cow::Owned(expanded), warnings))
+}
+
+#[derive(Clone)]
+struct MpcEliminationState {
+    pass: EliminationConstraintPass,
+    token: UndoToken,
+    u0_end: Vec<f64>,
+    u0_start: Vec<f64>,
+}
+
+/// Firewall-compliant `NonlinearEvaluator` wrapping `FemAssembler` with Dirichlet SPC and
+/// general linear MPC (`*TIE`, `*PRE-TENSION SECTION`, `RBE2`/`RBE3`, `*EQUATION`) elimination.
 #[derive(Clone)]
 pub struct FemNonlinearEvaluator {
     case: CaseIR,
@@ -274,6 +498,7 @@ pub struct FemNonlinearEvaluator {
     free_dofs: Vec<usize>,
     full_to_free: Vec<Option<usize>>,
     prescribed: Vec<(usize, f64)>,
+    mpc_elim: Option<MpcEliminationState>,
     support_dof_mask: Vec<bool>,
     rotation: LocalFrameRotationPass,
     // A sequential step interpolates from its parent's effective boundary data.
@@ -283,6 +508,7 @@ pub struct FemNonlinearEvaluator {
     storage: MatrixStorage,
     nlgeom: bool,
     has_custom_materials: bool,
+    warnings: Vec<String>,
 }
 
 impl FemNonlinearEvaluator {
@@ -326,30 +552,42 @@ impl FemNonlinearEvaluator {
         nlgeom: bool,
         custom_materials: &BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
     ) -> KernelResult<Self> {
-        let path = analysis_path(case, subcase_id)?;
+        let (prepared, warnings) = prepare_sol106_case(case)?;
+        let path = analysis_path(prepared.as_ref(), subcase_id)?;
         if path.len() != 1 {
             return Err(invalid_path("A standalone stepper cannot skip parent steps. Use solve_sol106 to execute the history"));
         }
-        Self::build_step_with_custom(
-            case,
+        Self::build_step_with_custom_and_mask(
+            prepared.as_ref(),
             path[0],
             storage,
             deterministic,
             use_bbar,
             nlgeom,
             custom_materials,
+            None,
+            warnings,
         )
     }
 
-    fn build_step(
+    /// Returns any non-fatal diagnostic warnings recorded when building this evaluator
+    /// (for example, NTS fallback alongside declared Mortar contact pairs).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_step_with_mask(
         case: &CaseIR,
         step: u32,
         storage: MatrixStorage,
         deterministic: bool,
         use_bbar: bool,
         nlgeom: bool,
+        activity_mask: Option<ElementActivityMask>,
+        warnings: Vec<String>,
     ) -> KernelResult<Self> {
-        Self::build_step_with_custom(
+        Self::build_step_with_custom_and_mask(
             case,
             step,
             storage,
@@ -357,10 +595,13 @@ impl FemNonlinearEvaluator {
             use_bbar,
             nlgeom,
             &BTreeMap::new(),
+            activity_mask,
+            warnings,
         )
     }
 
-    fn build_step_with_custom(
+    #[allow(clippy::too_many_arguments)]
+    fn build_step_with_custom_and_mask(
         case: &CaseIR,
         step: u32,
         storage: MatrixStorage,
@@ -368,6 +609,8 @@ impl FemNonlinearEvaluator {
         use_bbar: bool,
         nlgeom: bool,
         custom_materials: &BTreeMap<MaterialId, Arc<dyn ConstitutiveModel>>,
+        activity_mask: Option<ElementActivityMask>,
+        warnings: Vec<String>,
     ) -> KernelResult<Self> {
         case.validate()?;
         let subcase_id = Some(step);
@@ -384,6 +627,25 @@ impl FemNonlinearEvaluator {
         })
         .with_bbar(use_bbar)
         .with_nlgeom(effective_nlgeom);
+
+        let full_activity_mask = if let Some(mask) = activity_mask {
+            Some(mask)
+        } else if !case.model_changes().is_empty() {
+            Some(activity_mask_from_case(case, step, DEFAULT_DEACTIVATED_ELEMENT_SCALE)?)
+        } else {
+            None
+        };
+
+        // For `base_physical` (external load vector `f_ext`), strip birth-displacement offsets so
+        // linear `+K_e u_birth` is not double-counted alongside nonlinear `f_int(u - u_birth)`,
+        // while still zeroing body/thermal loads on deactivated elements.
+        if let Some(ref mask) = full_activity_mask {
+            let load_mask = ElementActivityMask::from_entity_set(
+                mask.entity_set().clone(),
+                mask.deactivated_scale(),
+            )?;
+            assembler.set_activity_mask(Some(load_mask));
+        }
 
         // Track which materials are referenced by solid blocks requiring a FiniteStrainConstitutiveModel.
         let mut solid_mat_ids = std::collections::BTreeSet::new();
@@ -424,41 +686,94 @@ impl FemNonlinearEvaluator {
             constraint_set_id,
             VersionChain::new(),
         )?;
+        // Restore full activity mask (including stress-free birth reference displacements) for
+        // nonlinear tangent, internal-force, and stress recovery evaluation.
+        if let Some(mask) = full_activity_mask {
+            assembler.set_activity_mask(Some(mask));
+        }
         let rotation = LocalFrameRotationPass::try_new(
             fem_ir::extract_local_frame_blocks(&case.mesh, &base_physical.dof_layout)?,
         )?;
         let n_full = base_physical.dof_layout.num_dofs();
         let mut support_dof_mask = vec![false; n_full];
-        let mut prescribed_map: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut has_general_mpc = false;
 
         if let Some(cid) = constraint_set_id {
             if let Some(cset) = case.constraint_sets.get(&cid) {
                 for row in &cset.rows {
-                    if row.kind != ConstraintRowKind::Support || row.terms.len() != 1 {
-                        return Err(domain_error(
-                            DOMAIN_VARIATIONAL,
-                            DomainErrorCode::InvalidTopology,
-                            "SOL 106 evaluator currently supports single-term SPC constraints",
-                        ));
+                    if row.kind == ConstraintRowKind::Support {
+                        for term in &row.terms {
+                            if let Some(dof_idx) = base_physical.dof_layout.node_dof(term.node, term.dof) {
+                                support_dof_mask[dof_idx] = true;
+                            }
+                        }
                     }
-                    let term = row.terms[0];
-                    if let Some(dof_idx) = base_physical.dof_layout.node_dof(term.node, term.dof) {
-                        support_dof_mask[dof_idx] = true;
-                        prescribed_map.insert(dof_idx, row.rhs / term.coeff);
+                    if row.kind != ConstraintRowKind::Support || row.terms.len() != 1 {
+                        has_general_mpc = true;
                     }
                 }
             }
         }
 
-        let mut free_dofs = Vec::with_capacity(n_full);
-        let mut full_to_free = vec![None; n_full];
-        for d in 0..n_full {
-            if !prescribed_map.contains_key(&d) {
-                full_to_free[d] = Some(free_dofs.len());
-                free_dofs.push(d);
+        let (free_dofs, full_to_free, prescribed, mpc_elim) = if has_general_mpc {
+            let pass = EliminationConstraintPass::try_new(
+                base_physical.constraints_support.clone(),
+                base_physical.constraints_mpc.clone(),
+            )?;
+            let mut reduced = base_physical.into_initial_reduced();
+            if !rotation.is_empty() {
+                reduced = rotation.forward(reduced)?.0;
             }
-        }
-        let prescribed: Vec<(usize, f64)> = prescribed_map.into_iter().collect();
+            let (after_mpc, token) = pass.forward(reduced)?;
+            let master_dofs = EliminationConstraintPass::master_to_full_dofs(&token).ok_or_else(|| {
+                domain_error(
+                    DOMAIN_VARIATIONAL,
+                    DomainErrorCode::InvalidTopology,
+                    "EliminationConstraintPass did not expose master DOF map",
+                )
+            })?;
+            let zero_sol = SystemSolution {
+                versions: token.after_versions,
+                subcase_id: token.subcase_id,
+                u: vec![0.0; after_mpc.active_dof_count],
+                lambda_support: None,
+                lambda_mpc: None,
+            };
+            let u0_end = pass.backward(zero_sol, &token)?.u;
+            let mut f2f = vec![None; n_full];
+            for (i, &d) in master_dofs.iter().enumerate() {
+                f2f[d] = Some(i);
+            }
+            let mpc_state = MpcEliminationState {
+                pass,
+                token,
+                u0_end,
+                u0_start: vec![0.0; n_full],
+            };
+            (master_dofs, f2f, Vec::new(), Some(mpc_state))
+        } else {
+            let mut prescribed_map: BTreeMap<usize, f64> = BTreeMap::new();
+            if let Some(cid) = constraint_set_id {
+                if let Some(cset) = case.constraint_sets.get(&cid) {
+                    for row in &cset.rows {
+                        let term = row.terms[0];
+                        if let Some(dof_idx) = base_physical.dof_layout.node_dof(term.node, term.dof) {
+                            prescribed_map.insert(dof_idx, row.rhs / term.coeff);
+                        }
+                    }
+                }
+            }
+            let mut free_dofs = Vec::with_capacity(n_full);
+            let mut full_to_free = vec![None; n_full];
+            for d in 0..n_full {
+                if !prescribed_map.contains_key(&d) {
+                    full_to_free[d] = Some(free_dofs.len());
+                    free_dofs.push(d);
+                }
+            }
+            let prescribed: Vec<(usize, f64)> = prescribed_map.into_iter().collect();
+            (free_dofs, full_to_free, prescribed, None)
+        };
 
         Ok(Self {
             case: case.clone(),
@@ -468,6 +783,7 @@ impl FemNonlinearEvaluator {
             free_dofs,
             full_to_free,
             prescribed,
+            mpc_elim,
             support_dof_mask,
             rotation,
             start_force: None,
@@ -476,6 +792,7 @@ impl FemNonlinearEvaluator {
             storage,
             nlgeom: effective_nlgeom,
             has_custom_materials: !custom_materials.is_empty(),
+            warnings,
         })
     }
 
@@ -498,7 +815,10 @@ impl FemNonlinearEvaluator {
         if self.base_physical.dof_layout != previous.base_physical.dof_layout {
             return Err(invalid_path("SOL 106 step changes the full DOF layout"));
         }
-        if self.free_dofs == previous.free_dofs {
+        if self.free_dofs == previous.free_dofs
+            && self.mpc_elim.is_none()
+            && previous.mpc_elim.is_none()
+        {
             self.start_force = Some(previous.base_physical.f_ext);
             self.start_prescribed = previous.prescribed.into_iter().collect();
             return Ok(previous_u);
@@ -506,7 +826,24 @@ impl FemNonlinearEvaluator {
 
         let full = previous.expand_full_u(&previous_u, 1.0);
         let local = self.rotation.global_to_local(&full)?;
-        self.start_prescribed = self.prescribed.iter().map(|&(d, _)| (d, local[d])).collect();
+        let next_u_free: Vec<f64> = self.free_dofs.iter().map(|&d| local[d]).collect();
+        if let Some(ref mut mpc) = self.mpc_elim {
+            let sol = SystemSolution {
+                versions: mpc.token.after_versions,
+                subcase_id: mpc.token.subcase_id,
+                u: next_u_free.clone(),
+                lambda_support: None,
+                lambda_mpc: None,
+            };
+            let u_at_1 = mpc.pass.backward(sol, &mpc.token)?.u;
+            mpc.u0_start = local
+                .iter()
+                .zip(u_at_1.iter().zip(mpc.u0_end.iter()))
+                .map(|(&loc, (&u1, &u0e))| loc - (u1 - u0e))
+                .collect();
+        } else {
+            self.start_prescribed = self.prescribed.iter().map(|&(d, _)| (d, local[d])).collect();
+        }
 
         // Replace each removed SPC by its last reaction, ramped to zero over
         // the new step. Use the local CD components to select released DOFs.
@@ -515,17 +852,33 @@ impl FemNonlinearEvaluator {
             let old = previous.assembler.assemble_tangent_and_internal_forces(
                 &previous.case, &previous.base_physical, &full, committed,
             )?;
-            let internal = self.rotation.global_to_local(&old.f_int)?;
-            let mut start = self.rotation.global_to_local(&force)?;
+            let f_int_loc = self.rotation.global_to_local(&old.f_int)?;
+            let f_ext_loc = self.rotation.global_to_local(&force)?;
+            let r_s_loc = if let Some(ref prev_mpc) = previous.mpc_elim {
+                let (_ls, lm) = prev_mpc.pass.recover_multipliers(&f_int_loc, &f_ext_loc, &prev_mpc.token)?;
+                compute_support_reactions(
+                    &f_int_loc,
+                    &f_ext_loc,
+                    previous.base_physical.constraints_mpc.as_ref().map(|(c, _)| c),
+                    lm.as_deref(),
+                )?
+            } else {
+                f_int_loc
+                    .iter()
+                    .zip(&f_ext_loc)
+                    .map(|(fi, fe)| fi - fe)
+                    .collect()
+            };
+            let mut start = f_ext_loc;
             for &d in &self.free_dofs {
                 if previous.support_dof_mask[d] {
-                    start[d] = internal[d];
+                    start[d] += r_s_loc[d];
                 }
             }
             force = self.rotation.local_to_global(&start)?;
         }
         self.start_force = Some(force);
-        Ok(self.free_dofs.iter().map(|&d| local[d]).collect())
+        Ok(next_u_free)
     }
 
     fn external_force(&self, lambda: f64) -> Vec<f64> {
@@ -540,7 +893,12 @@ impl FemNonlinearEvaluator {
     pub fn reference_external_force_free(&self) -> KernelResult<Vec<f64>> {
         let f1 = self.rotation.global_to_local(&self.external_force(1.0))?;
         let f0 = self.rotation.global_to_local(&self.external_force(0.0))?;
-        Ok(self.free_dofs.iter().map(|&d| f1[d] - f0[d]).collect())
+        if let Some(ref mpc) = self.mpc_elim {
+            let diff: Vec<f64> = f1.iter().zip(&f0).map(|(&a, &b)| a - b).collect();
+            mpc.pass.transform_vector(&diff, &mpc.token)
+        } else {
+            Ok(self.free_dofs.iter().map(|&d| f1[d] - f0[d]).collect())
+        }
     }
 
     pub fn initial_committed_state(&self) -> KernelResult<FemMaterialState> {
@@ -549,14 +907,37 @@ impl FemNonlinearEvaluator {
     }
 
     pub fn expand_full_u(&self, u_free: &[f64], load_factor: f64) -> Vec<f64> {
-        let mut u_full = vec![0.0; self.base_physical.dof_layout.num_dofs()];
-        for (i, &dof) in self.free_dofs.iter().enumerate() {
-            u_full[dof] = u_free[i];
-        }
-        for &(dof, g) in &self.prescribed {
-            let start = self.start_prescribed.get(&dof).copied().unwrap_or(0.0);
-            u_full[dof] = (1.0 - load_factor) * start + load_factor * g;
-        }
+        let u_full = if let Some(ref mpc) = self.mpc_elim {
+            let sol = SystemSolution {
+                versions: mpc.token.after_versions,
+                subcase_id: mpc.token.subcase_id,
+                u: u_free.to_vec(),
+                lambda_support: None,
+                lambda_mpc: None,
+            };
+            let mut u_loc = mpc
+                .pass
+                .backward(sol, &mpc.token)
+                .expect("validated MPC backward")
+                .u;
+            let one_minus_l = 1.0 - load_factor;
+            if one_minus_l != 0.0 {
+                for i in 0..u_loc.len() {
+                    u_loc[i] += one_minus_l * (mpc.u0_start[i] - mpc.u0_end[i]);
+                }
+            }
+            u_loc
+        } else {
+            let mut u_loc = vec![0.0; self.base_physical.dof_layout.num_dofs()];
+            for (i, &dof) in self.free_dofs.iter().enumerate() {
+                u_loc[dof] = u_free[i];
+            }
+            for &(dof, g) in &self.prescribed {
+                let start = self.start_prescribed.get(&dof).copied().unwrap_or(0.0);
+                u_loc[dof] = (1.0 - load_factor) * start + load_factor * g;
+            }
+            u_loc
+        };
         if self.rotation.is_empty() {
             u_full
         } else {
@@ -586,16 +967,22 @@ impl FemNonlinearEvaluator {
     }
 
     fn reduced_tangent(&self, full: &CscMatrix) -> KernelResult<CscMatrix> {
-        if self.rotation.is_empty() {
-            self.extract_free_tangent(full)
+        let loc: Cow<'_, CscMatrix> = if self.rotation.is_empty() {
+            Cow::Borrowed(full)
         } else {
-            self.extract_free_tangent(&self.rotation.transform_matrix(full)?)
+            Cow::Owned(self.rotation.transform_matrix(full)?)
+        };
+        if let Some(ref mpc) = self.mpc_elim {
+            mpc.pass.transform_matrix(loc.as_ref(), &mpc.token)
+        } else {
+            self.extract_free_tangent(loc.as_ref())
         }
     }
 
     fn can_reuse_elastic(&self, committed: &FemMaterialState) -> bool {
         !self.has_custom_materials
             && !self.nlgeom
+            && self.assembler.activity_mask().is_none()
             && !self.case.contact_pairs.is_empty()
             && self.case.thermal_load_sets.is_empty()
             && self.case.materials.values().all(|m| m.model_plugin_id == plugin_materials::ELASTIC_PLUGIN_ID)
@@ -722,9 +1109,23 @@ impl FemNonlinearEvaluator {
             (nl.f_int, nl.blocks, nl.contact)
         };
         let f_ext_scaled = self.external_force(load_factor);
-        let residual: Vec<_> = f_int.iter().zip(&f_ext_scaled)
-            .map(|(fi, fe)| fi - fe).collect();
-        let mut support = self.rotation.global_to_local(&residual)?;
+        let f_int_loc = self.rotation.global_to_local(&f_int)?;
+        let f_ext_loc = self.rotation.global_to_local(&f_ext_scaled)?;
+        let mut support = if let Some(ref mpc) = self.mpc_elim {
+            let (_ls, lm) = mpc.pass.recover_multipliers(&f_int_loc, &f_ext_loc, &mpc.token)?;
+            compute_support_reactions(
+                &f_int_loc,
+                &f_ext_loc,
+                self.base_physical.constraints_mpc.as_ref().map(|(c, _)| c),
+                lm.as_deref(),
+            )?
+        } else {
+            f_int_loc
+                .iter()
+                .zip(&f_ext_loc)
+                .map(|(fi, fe)| fi - fe)
+                .collect()
+        };
         for (force, &fixed) in support.iter_mut().zip(&self.support_dof_mask) {
             if !fixed {
                 *force = 0.0;
@@ -865,20 +1266,31 @@ impl NonlinearEvaluator for FemNonlinearEvaluator {
             (nl.f_int, nl.trial_state, tangent)
         };
 
-        let n_free = self.free_dofs.len();
-        let mut f_int_free = Vec::with_capacity(n_free);
-        let mut f_ext_free = Vec::with_capacity(n_free);
-        let mut residual = Vec::with_capacity(n_free);
-
         let internal = self.rotation.global_to_local(&f_int)?;
         let external = self.rotation.global_to_local(&self.external_force(load_factor))?;
-        for &dof in &self.free_dofs {
-            let fi = internal[dof];
-            let fe = external[dof];
-            f_int_free.push(fi);
-            f_ext_free.push(fe);
-            residual.push(fe - fi);
-        }
+        let (f_int_free, f_ext_free, residual) = if let Some(ref mpc) = self.mpc_elim {
+            let fi_red = mpc.pass.transform_vector(&internal, &mpc.token)?;
+            let fe_red = mpc.pass.transform_vector(&external, &mpc.token)?;
+            let res: Vec<f64> = fe_red
+                .iter()
+                .zip(&fi_red)
+                .map(|(&fe, &fi)| fe - fi)
+                .collect();
+            (fi_red, fe_red, res)
+        } else {
+            let n_free = self.free_dofs.len();
+            let mut fi_free = Vec::with_capacity(n_free);
+            let mut fe_free = Vec::with_capacity(n_free);
+            let mut res = Vec::with_capacity(n_free);
+            for &dof in &self.free_dofs {
+                let fi = internal[dof];
+                let fe = external[dof];
+                fi_free.push(fi);
+                fe_free.push(fe);
+                res.push(fe - fi);
+            }
+            (fi_free, fe_free, res)
+        };
 
         Ok(TrialEvaluation {
             tangent,
@@ -967,6 +1379,7 @@ pub struct Sol106RunResult {
     pub increments: Vec<Sol106IncrementSummary>,
     pub anchors: Vec<NonlinearAnchor<FemMaterialState>>,
     pub path_cursor: Vec<f64>,
+    pub warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for Sol106RunResult {
@@ -980,6 +1393,7 @@ impl std::fmt::Debug for Sol106RunResult {
             .field("thread_budget", &self.thread_budget)
             .field("increments_len", &self.increments.len())
             .field("anchors_len", &self.anchors.len())
+            .field("warnings", &self.warnings)
             .finish()
     }
 }
@@ -1075,6 +1489,8 @@ pub(crate) fn run_sol106_bounded(
     recovery: &mut Option<RecoveryAnchor>,
 ) -> KernelResult<Sol106RunResult> {
     *recovery = None;
+    let (prepared_case, warnings) = prepare_sol106_case(case)?;
+    let case = prepared_case.as_ref();
     // Inherit NASTRAN `NLPARM` controls when present on the active subcase / CaseIR and
     // the caller left `Sol106Config` at its default increment/iteration settings.
     let path = analysis_path(case, cfg.subcase_id)?;
@@ -1139,8 +1555,8 @@ pub(crate) fn run_sol106_bounded(
         growth_iter_threshold: cfg.growth_iter_threshold,
         max_cutbacks: cfg.max_cutbacks,
     };
-    let mut evaluator = FemNonlinearEvaluator::build_step(
-        case, path[0], storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom,
+    let mut evaluator = FemNonlinearEvaluator::build_step_with_mask(
+        case, path[0], storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom, None, warnings.clone(),
     )?;
     let mut initial_committed = evaluator.initial_committed_state()?;
     let mut initial_u = vec![0.0; evaluator.num_dofs()];
@@ -1154,6 +1570,7 @@ pub(crate) fn run_sol106_bounded(
     let mut prefix_cutbacks = 0;
     let mut prefix_factors = 0;
     let mut prefix_ms = 0.0;
+    let model_changes = case.model_changes();
     for &next in &path[1..] {
         let previous = solvers().nonlinear(newton.clone(), cutback.clone())?
             .with_retention(AnchorRetentionPolicy {
@@ -1167,8 +1584,27 @@ pub(crate) fn run_sol106_bounded(
         prefix_cutbacks += previous.total_cutbacks;
         prefix_factors += previous.total_factorizations;
         prefix_ms += previous.total_duration_ms;
-        let mut child = FemNonlinearEvaluator::build_step(
-            case, next, storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom,
+        let next_mask = if !model_changes.is_empty() {
+            let prev_u_full = evaluator.expand_full_u(&previous.final_u, 1.0);
+            let mut mask = evaluator
+                .assembler
+                .activity_mask()
+                .cloned()
+                .unwrap_or_else(|| ElementActivityMask::all_active(case.mesh.num_elements()));
+            for ch in model_changes.iter().filter(|c| c.step_id == next) {
+                mask = match ch.kind {
+                    ModelChangeKind::Remove => mask.deactivate(&ch.elem_ids)?,
+                    ModelChangeKind::Add => {
+                        mask.reactivate(&ch.elem_ids, ch.stress_free.then_some(prev_u_full.as_slice()))?
+                    }
+                };
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let mut child = FemNonlinearEvaluator::build_step_with_mask(
+            case, next, storage, cfg.deterministic, cfg.use_bbar, cfg.nlgeom, next_mask, warnings.clone(),
         )?;
         initial_committed = previous.committed_state;
         initial_u = child.follow(evaluator, previous.final_u, &initial_committed)?;
@@ -1247,6 +1683,7 @@ pub(crate) fn run_sol106_bounded(
             increments: summaries,
             anchors: inc_res.anchors,
             path_cursor: inc_res.path_cursor,
+            warnings,
         });
     }
 
@@ -1428,6 +1865,7 @@ pub(crate) fn run_sol106_bounded(
         increments: summaries,
         anchors: anchors.into_vec(),
         path_cursor,
+        warnings,
     })
 }
 
@@ -1626,4 +2064,432 @@ fn compute_sol106_equilibrium(
     let f0 = force_scale.max(1.0);
 
     compute_equilibrium_metrics([0.0, 0.0, 0.0], &nodal_loads, f0, l0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck::{import_deck_str, DeckFormat, ImportOptions};
+    use fem_ir::{
+        CellType, ContactPairSpec, ContactSurfaceSpec, ElementBlock, ExternalIdMap, MeshIR,
+        MortarContactPairSpec, NodalLoad, SolutionType, TieConstraintSpec, TieMasterSurface,
+    };
+
+    fn make_two_tied_quad4_case() -> CaseIR {
+        // Two disconnected unit squares: [0,1]x[0,1] (nodes 0..4, elem 0) and [1,2]x[0,1] (nodes 4..8, elem 1).
+        let coords = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let mut blk = ElementBlock::new(CellType::Quad4, PropertyId(1));
+        blk.elem_ids = vec![ElemId(0), ElemId(1)];
+        blk.connectivity = vec![
+            NodeId(0),
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+            NodeId(7),
+        ];
+        let mesh = MeshIR {
+            coords,
+            blocks: vec![blk],
+            groups: Vec::new(),
+            frames: BTreeMap::new(),
+            node_frames: BTreeMap::new(),
+            external_ids: ExternalIdMap::default(),
+            units_tag: None,
+        };
+        let mat = MaterialSpec {
+            id: MaterialId(1),
+            name: "steel".to_string(),
+            model_plugin_id: plugin_materials::ELASTIC_PLUGIN_ID.to_string(),
+            params: BTreeMap::from([("E".to_string(), 1000.0), ("nu".to_string(), 0.0)]),
+            aliases: vec![],
+        };
+        let prop = PropertySpec {
+            id: PropertyId(1),
+            name: "ps".to_string(),
+            material_id: MaterialId(1),
+            section: SectionSpec::Solid2DPlaneStress { thickness: 1.0 },
+            aliases: vec![],
+        };
+        let mut cset = ConstraintSet::new(1, "left_fix");
+        cset.add_spc(ConstraintId(1), NodeId(0), DofKind::Tx, 0.0);
+        cset.add_spc(ConstraintId(2), NodeId(0), DofKind::Ty, 0.0);
+        cset.add_spc(ConstraintId(3), NodeId(3), DofKind::Tx, 0.0);
+        cset.add_spc(ConstraintId(4), NodeId(3), DofKind::Ty, 0.0);
+        let lset = LoadSet {
+            id: 1,
+            name: "right_pull".to_string(),
+            nodal_loads: vec![
+                NodalLoad {
+                    node: NodeId(5),
+                    dof: DofKind::Tx,
+                    value: 5.0,
+                },
+                NodalLoad {
+                    node: NodeId(6),
+                    dof: DofKind::Tx,
+                    value: 5.0,
+                },
+            ],
+            tractions: vec![],
+            varying_tractions: vec![],
+            body_forces: vec![],
+            line_loads: vec![],
+            mass_gravity_accelerations: vec![],
+            rotational_loads: vec![],
+        };
+        let mut case = CaseIR {
+            name: "sol106_tie_test".to_string(),
+            mesh: Arc::new(mesh),
+            materials: BTreeMap::from([(MaterialId(1), mat)]),
+            properties: BTreeMap::from([(PropertyId(1), prop)]),
+            load_sets: BTreeMap::from([(1, lset)]),
+            thermal_load_sets: BTreeMap::new(),
+            constraint_sets: BTreeMap::from([(1, cset)]),
+            analysis: AnalysisSequence::IndependentCases(vec![IndependentLoadCase {
+                id: 1,
+                name: "STEP1".to_string(),
+                load_set_id: Some(1),
+                constraint_set_id: Some(1),
+                temp_load_set_id: None,
+                temp_init_set_id: None,
+                method_id: None,
+                statsub_id: None,
+                frequency_set_id: None,
+                dload_set_id: None,
+                sdamping_set_id: None,
+                loadset_id: None,
+                tstep_set_id: None,
+                nlparm_set_id: None,
+            }]),
+            metadata: BTreeMap::new(),
+            auto_spc: None,
+            auto_spc_eps: None,
+            springs: Vec::new(),
+            bushings: Vec::new(),
+            point_masses: Vec::new(),
+            scalar_masses: Vec::new(),
+            scalar_points: Vec::new(),
+            wtmass: 1.0,
+            sol_type: SolutionType::NonlinearStatic106,
+            eigen_methods: BTreeMap::new(),
+            coupled_mass: false,
+            frequency_tables: BTreeMap::new(),
+            table_d1s: BTreeMap::new(),
+            darea_loads: Vec::new(),
+            rload1s: Vec::new(),
+            rload2s: Vec::new(),
+            dload_combos: BTreeMap::new(),
+            lseqs: Vec::new(),
+            tabdmp1s: BTreeMap::new(),
+            param_g: 0.0,
+            param_w3: 0.0,
+            param_w4: 0.0,
+            tsteps: BTreeMap::new(),
+            tload1s: Vec::new(),
+            tload2s: Vec::new(),
+            nlparms: BTreeMap::new(),
+            nlgeom: false,
+            contact_pairs: Vec::new(),
+        };
+        case.set_tie_specs(&[TieConstraintSpec {
+            name: "INTERFACE_TIE".to_string(),
+            slave_nodes: vec![NodeId(4), NodeId(7)],
+            slave_faces: Vec::new(),
+            master: TieMasterSurface::ElementFaces {
+                faces: vec![(ElemId(0), 1)],
+            },
+            position_tolerance: Some(1e-6),
+            coupled_dofs: Vec::new(),
+        }]);
+        case
+    }
+
+    #[test]
+    fn sol106_expands_tie_constraints_and_transfers_load_exactly() {
+        let case = make_two_tied_quad4_case();
+        let cfg = Sol106Config {
+            initial_step_size: 1.0,
+            ..Sol106Config::default()
+        };
+        let res = run_sol106_incremental(&case, &cfg, 1, &CancellationToken::new())
+            .expect("SOL 106 with *TIE must converge");
+        // Total load F = 10, A = 1, E = 1000, L = 2 => u_tip = F*L/(E*A) = 0.02
+        let disp = res.fields.displacement.as_f64_slice().unwrap();
+        let ux_tip = disp[5 * 3];
+        let ux_exact = 10.0 * 2.0 / 1000.0;
+        assert!(
+            ((ux_tip - ux_exact) / ux_exact).abs() < 1e-10,
+            "SOL 106 *TIE tip displacement {ux_tip:.12e} != exact {ux_exact:.12e}"
+        );
+        assert!(
+            res.fields.equilibrium.force_error < 1e-10,
+            "SOL 106 *TIE equilibrium force error {:.3e}",
+            res.fields.equilibrium.force_error
+        );
+    }
+
+    #[test]
+    fn sol106_expands_pretension_section_from_abaqus_inp() {
+        let f_pre = 5000.0_f64;
+        let e_mod = 200_000.0_f64;
+        let area = 1.0_f64;
+        let length = 2.0_f64;
+        let bolt_inp = format!(
+            "\
+*HEADING
+SOL 106 Bolt Pre-Tension
+*NODE
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 1.0, 1.0, 0.0
+4, 0.0, 1.0, 0.0
+5, 0.0, 0.0, 1.0
+6, 1.0, 0.0, 1.0
+7, 1.0, 1.0, 1.0
+8, 0.0, 1.0, 1.0
+9, 0.0, 0.0, 1.0
+10, 1.0, 0.0, 1.0
+11, 1.0, 1.0, 1.0
+12, 0.0, 1.0, 1.0
+13, 0.0, 0.0, 2.0
+14, 1.0, 0.0, 2.0
+15, 1.0, 1.0, 2.0
+16, 0.0, 1.0, 2.0
+999, 0.5, 0.5, 1.0
+*ELEMENT, TYPE=C3D8, ELSET=BOLT
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 9, 10, 11, 12, 13, 14, 15, 16
+*NSET, NSET=CLAMPED
+1, 2, 3, 4, 13, 14, 15, 16
+*ELSET, ELSET=BOLT_TOP
+2
+*SURFACE, TYPE=ELEMENT, NAME=CUT_SURF
+BOLT_TOP, S1
+*PRE-TENSION SECTION, SURFACE=CUT_SURF, NODE=999
+0.0, 0.0, 1.0
+*MATERIAL, NAME=STEEL
+*ELASTIC
+{e_mod:.6}, 0.0
+*SOLID SECTION, ELSET=BOLT, MATERIAL=STEEL
+*STEP, NAME=PRELOAD
+*STATIC
+*BOUNDARY
+CLAMPED, 1, 3, 0.0
+*CLOAD
+999, 1, {f_pre:.6}
+*END STEP
+"
+        );
+        let (case, _) = import_deck_str(
+            DeckFormat::AbaqusInp,
+            &bolt_inp,
+            &ImportOptions {
+                fail_on_unsupported_physics: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("import bolt pretension inp");
+        let cfg = Sol106Config {
+            initial_step_size: 1.0,
+            ..Sol106Config::default()
+        };
+        let res = run_sol106_incremental(&case, &cfg, 1, &CancellationToken::new())
+            .expect("SOL 106 with *PRE-TENSION SECTION must converge");
+        let sigma_exact = f_pre / area;
+        assert!(
+            ((res.fields.mean_stress[2] - sigma_exact) / sigma_exact).abs() < 1e-10,
+            "Bolt mean sigma_zz {:.12e} != exact {:.12e}",
+            res.fields.mean_stress[2],
+            sigma_exact
+        );
+        let ref_node = case.mesh.external_ids.internal_node_id(999).unwrap();
+        let disp = res.fields.displacement.as_f64_slice().unwrap();
+        let u_pre_num = disp[ref_node.0 * 3];
+        let u_pre_exact = f_pre * length / (e_mod * area);
+        assert!(
+            ((u_pre_num - u_pre_exact) / u_pre_exact).abs() < 1e-10,
+            "Bolt u_pre {u_pre_num:.12e} != exact {u_pre_exact:.12e}"
+        );
+    }
+
+    #[test]
+    fn sol106_honors_model_change_element_removal_and_stress_free_birth() {
+        let f_stage1 = 1000.0_f64;
+        let df_stage3 = 600.0_f64;
+        let e_bar = 100_000.0_f64;
+        let bd_inp = format!(
+            "\
+*HEADING
+SOL 106 Model Change
+*NODE
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 1.0, 1.0, 0.0
+4, 0.0, 1.0, 0.0
+5, 1.0, 2.0, 0.0
+6, 0.0, 2.0, 0.0
+*ELEMENT, TYPE=CPS4, ELSET=BAR_A
+1, 1, 2, 3, 4
+*ELEMENT, TYPE=CPS4, ELSET=BAR_B
+2, 4, 3, 5, 6
+*ELSET, ELSET=ALL_BARS
+1, 2
+*MATERIAL, NAME=MAT_BAR
+*ELASTIC
+{e_bar:.6}, 0.0
+*SOLID SECTION, ELSET=ALL_BARS, MATERIAL=MAT_BAR
+1.0
+*EQUATION
+2
+2, 1, 1.0, 3, 1, -1.0
+2
+5, 1, 1.0, 3, 1, -1.0
+*STEP, NAME=STAGE1_EXCAVATE
+*STATIC
+*MODEL CHANGE, TYPE=ELEMENT, REMOVE
+BAR_B
+*BOUNDARY
+1, 1, 2, 0.0
+4, 1, 2, 0.0
+6, 1, 2, 0.0
+*CLOAD
+3, 1, {f_stage1:.6}
+*END STEP
+*STEP, NAME=STAGE2_REACTIVATE
+*STATIC
+*MODEL CHANGE, TYPE=ELEMENT, ADD
+BAR_B
+*END STEP
+*STEP, NAME=STAGE3_EXTRA_LOAD
+*STATIC
+*CLOAD
+3, 1, {:.6}
+*END STEP
+",
+            f_stage1 + df_stage3
+        );
+        let (case, _) = import_deck_str(
+            DeckFormat::AbaqusInp,
+            &bd_inp,
+            &ImportOptions {
+                fail_on_unsupported_physics: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("import model change inp");
+
+        // Stage 1 only: BAR_B removed -> ux = f_stage1 / e_bar
+        let cfg1 = Sol106Config {
+            subcase_id: Some(1),
+            initial_step_size: 1.0,
+            ..Sol106Config::default()
+        };
+        let res1 = run_sol106_incremental(&case, &cfg1, 1, &CancellationToken::new())
+            .expect("Stage 1 SOL 106");
+        let n3 = case.mesh.external_ids.internal_node_id(3).unwrap();
+        let ux1 = res1.fields.displacement.as_f64_slice().unwrap()[n3.0 * 3];
+        let ux1_exact = f_stage1 / e_bar;
+        assert!(
+            ((ux1 - ux1_exact) / ux1_exact).abs() < 1e-8,
+            "Stage 1 ux={ux1:.12e} != exact {ux1_exact:.12e}"
+        );
+
+        // Full 3-stage sequential SOL 106: BAR_B reactivated stress-free in Stage 2,
+        // shares incremental load df_stage3 50/50 in Stage 3!
+        let cfg3 = Sol106Config {
+            subcase_id: Some(3),
+            initial_step_size: 1.0,
+            ..Sol106Config::default()
+        };
+        let res3 = run_sol106_incremental(&case, &cfg3, 1, &CancellationToken::new())
+            .expect("Stage 3 sequential SOL 106");
+        let stress_gp = res3.fields.stress_gp.as_f64_slice().unwrap();
+        let sigma_a = stress_gp[0]; // Elem 1 GP 0 sxx
+        let sigma_b = stress_gp[4 * 6]; // Elem 2 GP 0 sxx
+        let sigma_a_exact = f_stage1 + 0.5 * df_stage3;
+        let sigma_b_exact = 0.5 * df_stage3;
+        assert!(
+            ((sigma_a - sigma_a_exact) / sigma_a_exact).abs() < 1e-8,
+            "Stage 3 BAR_A sigma_xx={sigma_a:.6e} != exact {sigma_a_exact:.6e}"
+        );
+        assert!(
+            ((sigma_b - sigma_b_exact) / sigma_b_exact).abs() < 1e-8,
+            "Stage 3 BAR_B sigma_xx={sigma_b:.6e} != exact {sigma_b_exact:.6e}"
+        );
+    }
+
+    #[test]
+    fn sol106_mortar_contact_fails_closed_without_nts_and_warns_with_fallback() {
+        let mut case = make_two_tied_quad4_case();
+        case.set_tie_specs(&[]);
+        case.add_mortar_contact_pair(&MortarContactPairSpec {
+            name: "MORTAR_ONLY".to_string(),
+            slave_faces: vec![(ElemId(1), 3)],
+            master_faces: vec![(ElemId(0), 1)],
+            formulation: ContactFormulation::Penalty,
+            normal_penalty: 1e6,
+            friction_coeff: 0.0,
+            tangential_penalty: None,
+            al_penetration_tol: 1e-9,
+            al_max_augments: 10,
+            position_tolerance: None,
+        });
+        let err = run_sol106_incremental(&case, &Sol106Config::default(), 1, &CancellationToken::new())
+            .expect_err("Mortar-only case without NTS contact_pairs must fail closed");
+        assert_eq!(err.code.as_str(), ErrorCode::CAPABILITY_MISMATCH);
+
+        // When NTS fallback is also present (as populated by importers), solve succeeds and warns!
+        case.contact_pairs.push(ContactPairSpec {
+            name: "NTS_FALLBACK".to_string(),
+            slave_nodes: vec![NodeId(4), NodeId(7)],
+            slave_areas: Vec::new(),
+            master: ContactSurfaceSpec::ElementFaces {
+                faces: vec![(ElemId(0), 1)],
+            },
+            formulation: ContactFormulation::Penalty,
+            normal_penalty: 1e6,
+            friction_coeff: 0.0,
+            tangential_penalty: None,
+            al_penetration_tol: 1e-9,
+            al_max_augments: 10,
+        });
+        // Re-add tie so the second block isn't free-floating under tension
+        case.set_tie_specs(&[TieConstraintSpec {
+            name: "INTERFACE_TIE".to_string(),
+            slave_nodes: vec![NodeId(4), NodeId(7)],
+            slave_faces: Vec::new(),
+            master: TieMasterSurface::ElementFaces {
+                faces: vec![(ElemId(0), 1)],
+            },
+            position_tolerance: Some(1e-6),
+            coupled_dofs: Vec::new(),
+        }]);
+        let res = run_sol106_incremental(
+            &case,
+            &Sol106Config {
+                initial_step_size: 1.0,
+                ..Sol106Config::default()
+            },
+            1,
+            &CancellationToken::new(),
+        )
+        .expect("SOL 106 with NTS fallback alongside mortar must succeed");
+        assert!(
+            !res.warnings.is_empty() && res.warnings[0].contains("Mortar"),
+            "Expected non-silent mortar fallback warning, got {:?}",
+            res.warnings
+        );
+    }
 }

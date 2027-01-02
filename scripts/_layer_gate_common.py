@@ -5,6 +5,15 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - fallback for Python 3.10
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,23 +25,81 @@ LAYER_DIRS: dict[int, str] = {
     5: "l5-apps",
 }
 
+_DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+_DEP_HEADER_RE = re.compile(
+    r"^\[(?:target\.[^]]+\.)?(?:dependencies|dev-dependencies|build-dependencies)\]$"
+)
 
-def parse_dependencies_section(toml_text: str) -> set[str]:
-    deps: set[str] = set()
+
+def _collect_dep_table(table: Any, out: set[str]) -> None:
+    if not isinstance(table, dict):
+        return
+    for key, spec in table.items():
+        if isinstance(key, str) and key:
+            out.add(key)
+        if isinstance(spec, dict):
+            pkg = spec.get("package")
+            if isinstance(pkg, str) and pkg:
+                out.add(pkg)
+
+
+def parse_dependencies_section(
+    toml_text: str,
+    *,
+    include_dev: bool = True,
+    include_build: bool = True,
+) -> set[str]:
+    """Parses Cargo dependencies across `[dependencies]`, `[dev-dependencies]`,
+    `[build-dependencies]`, and all `[target.*.{dependencies,dev-dependencies,build-dependencies}]`
+    tables using stdlib `tomllib` (with a safe fallback for Python <3.11).
+    """
+    sections = ["dependencies"]
+    if include_dev:
+        sections.append("dev-dependencies")
+    if include_build:
+        sections.append("build-dependencies")
+
+    if tomllib is not None:
+        data = tomllib.loads(toml_text)
+        deps: set[str] = set()
+        for sec in sections:
+            _collect_dep_table(data.get(sec), deps)
+        targets = data.get("target")
+        if isinstance(targets, dict):
+            for target_tbl in targets.values():
+                if isinstance(target_tbl, dict):
+                    for sec in sections:
+                        _collect_dep_table(target_tbl.get(sec), deps)
+        return deps
+
+    # Fallback scanner for Python <3.11 without tomli
+    deps = set()
     in_deps = False
     for raw in toml_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("["):
-            in_deps = line == "[dependencies]"
+            in_deps = bool(_DEP_HEADER_RE.match(line)) and any(
+                line.endswith(f"{sec}]") for sec in sections
+            )
             continue
         if in_deps and "=" in line:
-            deps.add(line.split("=", 1)[0].strip())
+            deps.add(line.split("=", 1)[0].strip().strip('"'))
+            m_pkg = re.search(r'\bpackage\s*=\s*"([^"]+)"', line)
+            if m_pkg:
+                deps.add(m_pkg.group(1))
     return deps
 
 
 def parse_package_name(toml_text: str) -> str:
+    if tomllib is not None:
+        data = tomllib.loads(toml_text)
+        pkg = data.get("package")
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            return pkg["name"]
+        raise ValueError("Missing [package] name in Cargo.toml")
+
     in_pkg = False
     for raw in toml_text.splitlines():
         line = raw.strip()

@@ -49,7 +49,9 @@ def check_staged_debris() -> list[str]:
         rel = rel.strip()
         if not rel:
             continue
-        if rel.startswith("demos/out/") or rel.endswith((".sqlite", ".sqlite3", ".folded")):
+        if rel.startswith("demos/out/") or rel.endswith(
+            (".sqlite", ".sqlite3", ".folded", ".perfetto.json")
+        ):
             errors.append(f"[staged-debris] Do not commit generated runtime artifact: {rel}")
         if ".visual-check." in rel or rel.endswith(".delivery.json"):
             errors.append(f"[staged-debris] Do not commit Archify review/sidecar file: {rel}")

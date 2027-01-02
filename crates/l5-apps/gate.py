@@ -33,7 +33,10 @@ FORBIDDEN_MCP_SYMBOLS = (
     "plugin_solvers",
     "plugin_io",
     "plugin_fvm",
+    "plugin_fdm",
     "plugin_mpm",
+    "plugin_xfem",
+    "plugin_tui",
     "plugin_viz",
     "TraceProfilerPlugin",
 )
@@ -50,7 +53,7 @@ def check_python_sdk_dag(pkg_dir: Path) -> list[str]:
     for py_file in py_files:
         mod = py_file.stem
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in tree.body:
+        for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.level == 1:
                 if node.module:
                     target = node.module.split(".")[0]
