@@ -15,14 +15,15 @@
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
   <a href="https://lurker.pages.lurker.cn/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-37%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Showcase%20%2B%20Verification-7%20Industrial%20%2B%2026%20Analytical-0969da.svg" alt="7 大型工程 + 26 项正确性验证"></a>
+  <a href="docs/benchmarks/VERIFICATION_MATRIX.md"><img src="https://img.shields.io/badge/Showcase%20%2B%20Verification-7%20Industrial%20%2B%2033%20Analytical%20(42%2F42)-0969da.svg" alt="7 大型工程 + 33 项解析/商软对标 (42/42 功能点)"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
   <a href="https://lurker.pages.lurker.cn/rustulation/viz/"><strong>2D/3D WebGL 展厅（37 场景）</strong></a> ·
+  <a href="docs/benchmarks/VERIFICATION_MATRIX.md"><strong>全学科 42 项对标总表</strong></a> ·
   <a href="#大规模开源真实工业模型优先展示功能展示--非率定"><strong>大型工程模型展示</strong></a> ·
-  <a href="#正确性验证与解析解标准案例ex01ex26"><strong>正确性验证基准</strong></a> ·
+  <a href="#正确性验证与解析解标准案例ex01ex34"><strong>正确性验证基准</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>插件与微算子索引表</strong></a> ·
   <a href="https://lurker.pages.lurker.cn/rustulation/architecture-diagram.html"><strong>5 层架构蓝图</strong></a> ·
   <a href="#快速开始"><strong>快速开始</strong></a>
@@ -38,7 +39,7 @@
 
 ## 大规模开源真实工业模型优先展示（功能展示 · 非率定）
 
-> **定位说明**：以下全部为真实公开、**100% 宽松开源协议**（Apache-2.0 / BSD-3-Clause / MIT，零 GPL / 非商用污染）的航空航天与工业工程模型，由仿真锈原生 Rust 求解器端到端算通，**专门作为大规模工程能力展示（不作商业黄金率定）**。上游原始网格不在主仓冗余存储，按需通过 [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) 拉取并由 [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml) 每日定时 CI/CD 自动复跑；解析解与小型标准对标见下文 [正确性验证与解析解标准案例](#正确性验证与解析解标准案例ex01ex26)。
+> **定位说明**：以下全部为真实公开、**100% 宽松开源协议**（Apache-2.0 / BSD-3-Clause / MIT，零 GPL / 非商用污染）的航空航天与工业工程模型，由仿真锈原生 Rust 求解器端到端算通，**专门作为大规模工程能力展示（不作商业黄金率定）**。上游原始网格不在主仓冗余存储，按需通过 [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) 拉取并由 [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml) 每日定时 CI/CD 自动复跑；解析解与商软 Golden 黄金对标（10 学科 **42/42 功能点**）见 **[全学科 42 项对标总表](docs/benchmarks/VERIFICATION_MATRIX.md)** 与下文 [正确性验证与解析解标准案例](#正确性验证与解析解标准案例ex01ex34)。
 
 ![仿真锈大规模开源真实工业模型全链路求解展示](docs/benchmarks/figures/27_open_source_industrial_showcase.png)
 
@@ -180,7 +181,7 @@ pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 ```
 
-*（底层 Rust 数学正确性回归与性能基准位于 `crates/benchmarks/examples/ex01..ex30`，可通过 `cargo run --release -p benchmarks --example <name>` 运行。）*
+*（底层 Rust 数学正确性回归与性能基准位于 `crates/benchmarks/examples/ex01..ex34`，可通过 `cargo run --release -p benchmarks --example <name>` 运行。）*
 
 ### 4. 启动 AI-Agent 原生 MCP 服务（`rustulation-mcp`）
 
@@ -194,7 +195,7 @@ cargo run --release -p mcp --bin rustulation-mcp
 
 ## 代表性算例可视化精选
 
-> 以下所有三联图均由真实求解器 JSON 输出自动绘制（**① 模型 ｜ ② 计算结果 ｜ ③ 解析解/行业标准对标**）。完整 25 张高清图与详细参数请查看 **[全量 Markdown 画廊](docs/benchmarks/README.md)** 或 **[在线交互画廊](https://lurker.pages.lurker.cn/rustulation/benchmarks/index.html)**。
+> 以下所有三联图均由真实求解器 JSON 输出自动绘制（**① 模型 ｜ ② 计算结果 ｜ ③ 解析解/行业标准对标**）。完整 33 项验证图集与 42/42 功能点详单请查看 **[全学科 42 项对标总表](docs/benchmarks/VERIFICATION_MATRIX.md)**、**[全量 Markdown 画廊](docs/benchmarks/README.md)** 或 **[在线交互画廊](https://lurker.pages.lurker.cn/rustulation/benchmarks/index.html)**。
 
 ### 1. 非结构 2D (`Tri3` 圆孔板) 与 3D (`Tet4` 圆柱体 / 带孔 `Hex8`) XFEM (`ex26`)
 ![Ex26 Unstructured 2D/3D XFEM](docs/benchmarks/figures/26_xfem_unstructured_meshes.png)
@@ -232,9 +233,11 @@ cargo run --release -p mcp --bin rustulation-mcp
 
 ---
 
-## 正确性验证与解析解标准案例（`EX01`–`EX30`）
+## 正确性验证与解析解标准案例（`EX01`–`EX34`）
 
-上述[大规模开源工业模型](#大规模开源真实工业模型优先展示功能展示--非率定)负责展示工程规模与端到端能力，下面 26 项小型与解析解标准案例则作为仿真锈的**数学正确性验证套件**（对标弹性/断裂闭式解析解、NAFEMS、OpenFOAM、Clawpack、Anura3D）：
+> 👉 **[全学科 42 项对标总表 (`docs/benchmarks/VERIFICATION_MATRIX.md`)](docs/benchmarks/VERIFICATION_MATRIX.md)** — **7 大型工程 + 33 项解析/商软对标（10 学科 · 42/42 核心功能点 · 18 Crate 全覆盖）**
+
+上述[大规模开源工业模型](#大规模开源真实工业模型优先展示功能展示--非率定)（`EX27`，7 项真实开源工程模型）负责展示工程规模与端到端能力，下面 **33 项解析解与商软 Golden 黄金验证套件**（`EX01`–`EX26`, `EX28`–`EX34`）则作为仿真锈的**数学正确性验证套件**（对标弹性/断裂/流体闭式解析解、NAFEMS、MSC/Simcenter NASTRAN、Abaqus、OpenFOAM、Clawpack、Anura3D）：
 
 | 编号 | 领域 / 对标标准 | 基准算例与专题报告 | 独立可运行 Example | 核心实测精度 / 性能 | 三联图 & 在线交互 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -267,8 +270,13 @@ cargo run --release -p mcp --bin rustulation-mcp
 | **EX28** | **3D · `NLGEOM` 大变形三支柱** | **解耦大变形三大支柱**：`SO(3)` 共旋 3D 壳/梁 360° 卷圆（Euler 弹性杆）、柱面薄壳 Riks 弧长屈曲跳变（Sabir–Lock）& 3D 乘法分解有限应变 J2 塑性颈缩（`F = Fᵉ·Fᵖ`，Simo 1992）+ 全族 `Wedge6`/`Wedge15`/`Pyramid5` 实体 | [`ex28_large_deformation_nlgeom.rs`](crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs) | **360° 闭合误差 0.000% · 临界载荷 2.23 kN · det(Fᵖ)=1.000** | [三联图](docs/benchmarks/figures/28_large_deformation_nlgeom.png) · [360° 卷圆动画](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_shell_rollup_360) · [柱壳跳变 Riks](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_shell_snap_through_riks) · [3D 有限应变 J2](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_finite_j2_necking_bar) |
 | **EX29** | **3D · `SOL 400` 动力学 / 热-力耦合 / OP2** | **真非线性隐式动力学（`Generalized-α`）**、JSON 无损断点续算、热-力双向耦合（Taylor–Quinney 塑性生热 + 热膨胀反馈）与 NASTRAN 二进制 `.op2` 导出 | [`ex29_nonlinear_dynamics_coupled_thermo.rs`](crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs) | **摆幅 34% L · 续算误差 8.1e-14 · 温升 +20.3 K · OP2 PASS** | [三联图](docs/benchmarks/figures/29_nonlinear_dynamics_thermo_op2.png) · [SOL 400 大摆动](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex29_nonlinear_dynamic_shell_swing) · [热-力耦合颈缩](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex29_coupled_thermo_plastic_bar) |
 | **EX30** | **3D · 显隐式回弹 / 初始应力 / DCOUP3D** | **显式中心差分塑性成型 → 无损隐式弹塑性回弹**、`*INITIAL CONDITIONS, TYPE=STRESS` 初始残余应力几何刚度硬化与 Abaqus `DCOUP3D` 分布耦合扭转 | [`ex30_prestress_explicit_springback.rs`](crates/benchmarks/examples/ex30_prestress_explicit_springback.rs) | **回弹 55.4% (残差 2.3e-12) · 扭矩 3.0e-14 · 模态 0.0003%** | [双联图](docs/benchmarks/figures/30_prestress_explicit_springback.png) · [显式成型→隐式回弹](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex30_explicit_forming_implicit_springback) · [预应力 DCOUP3D 轴](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex30_prestressed_dcoup3d_torsion) |
+| **EX31** | **FEM · 循环对称 & 气动弹性 (`SOL 114/115/144/145`)** | [6 扇区 vs 全 360° 环、Blevins 薄圆环、`SOL 144` 发散配平、Goland (1945) `SOL 145` `p-k` 颤振 & `SPLINE1` IPS](docs/benchmarks/VERIFICATION_MATRIX.md#2-结构动力学屈曲循环对称与气动弹性fem-sol-1031051081121141151441456-项) | [`ex31_cyclic_aeroelastic_golden.rs`](crates/benchmarks/examples/ex31_cyclic_aeroelastic_golden.rs) | **循环 2.8e-15 · 薄环 0.20% · Goland 颤振 0.11%** | [三联图](docs/benchmarks/figures/31_cyclic_aeroelastic.png) |
+| **EX32** | **FEM · Hertz 接触 & Simcenter 卡片** | [2D Hertz (1882) 弹性圆柱接触（Abaqus 1.1.10）& Simcenter NX `BGSET`/`BGADD`/`BGPARM`/`BCTADD`/`BCTPARM`/`BLSEG`](docs/benchmarks/VERIFICATION_MATRIX.md#3-非线性固体力学接触大变形显隐式与热-力耦合fem-sol-106153159400--explicit9-项) | [`ex32_hertz_contact_simcenter_golden.rs`](crates/benchmarks/examples/ex32_hertz_contact_simcenter_golden.rs) | **p0 0.17% · a 0.03% · L2 0.39% · BGSET 1.3e-15** | [三联图](docs/benchmarks/figures/32_hertz_contact_simcenter.png) |
+| **EX33** | **FVM · RANS 湍流 & VOF 两相流 (OpenFOAM)** | [Standard `k-ε` / Menter `k-ω SST` + 壁面律 (`simpleFoam`) & VOF Young–Laplace CSF + 涡旋旋转 (`interFoam`)](docs/benchmarks/VERIFICATION_MATRIX.md#5-计算流体力学fvm--对标-openfoam4-项) | [`ex33_fvm_rans_vof_golden.rs`](crates/benchmarks/examples/ex33_fvm_rans_vof_golden.rs) | **壁面律 0.0 · 压跳 ≤0.10% · 体积守恒 4.9e-16** | [三联图](docs/benchmarks/figures/33_fvm_rans_vof.png) |
+| **EX34** | **多物理 · `SOL 400`/热-塑/DP/复材 CLT/CZM/C99 JIT** | [Duffing `Generalized-α`、Taylor–Quinney 热-塑耦合、Drucker–Prager 三轴、Pagano `[0/90/0]` `PCOMP`、双线性 CZM/DCB & C99 准 JIT `Hex8`](docs/benchmarks/VERIFICATION_MATRIX.md) | [`ex34_sol400_materials_jit_golden.rs`](crates/benchmarks/examples/ex34_sol400_materials_jit_golden.rs) | **阶 2.00 · TQ 0.17% · DP 8e-16 · CLT 0.43% · DCB 0.67% · JIT 2.5e-13** | [三联图](docs/benchmarks/figures/34_sol400_materials_jit.png) |
 
 ### 专题基准报告直达
+0. **[全学科 42 项核心功能解析解与商软 Golden 对标总表 (`VERIFICATION_MATRIX.md`)](docs/benchmarks/VERIFICATION_MATRIX.md)** · **[全量 33 项 Markdown 可视化画廊](docs/benchmarks/README.md)**
 1. [2D/3D 扩展有限元 XFEM 断裂、动态扩展与压剪摩擦接触 (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)
 2. [3D 与瞬态多方法专题 (`ex19`–`ex22`)](docs/benchmarks/3d-transient-showcase.md)
 3. [FEM 静力、二阶曲壳、偏置梁、惯性释放与非匹配绑定 (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)

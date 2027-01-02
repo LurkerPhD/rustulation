@@ -1,7 +1,9 @@
-# 仿真锈 (Rustulation) — 全量 23 项黄金基准可视化画廊 (Markdown 版)
+# 仿真锈 (Rustulation) — 全量 33 项解析解与商软 Golden 基准可视化画廊 (Markdown 版)
 
-> 本页专为 **GitHub / Gitee 网页端与本地 Markdown 阅读器** 设计，单页完整展示全部 23 个算例的 **① 模型 ｜ ② 计算结果 ｜ ③ 对标结果** 高清三联图、实测指标与独立 Example 复现命令。
-> 返回总览：[README.md](../../README.md) ｜ [交互式 2D/3D WebGL 可视化器](../viz/index.html) ｜ [交互式 HTML 画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.png)
+> 👉 **必看总览**：[**全学科 42 项功能点解析解/商软对标总表 (`VERIFICATION_MATRIX.md`)**](VERIFICATION_MATRIX.md)（10 大学科 · 42/42 功能点 · 18 Crates 全覆盖）
+>
+> 本页专为 **GitHub / Gitee / Forgejo 网页端与本地 Markdown 阅读器** 设计，单页完整展示全部 **33 项解析解/商软对标算例（`EX01`–`EX26`, `EX28`–`EX34`）** 的 **① 模型 ｜ ② 计算结果 ｜ ③ 对标结果** 高清三联图、实测指标与独立 Example 复现命令（`EX27` 为 7 项大规模开源真实工业模型能力展示，详见 [README.zh-CN.md](../../README.zh-CN.md)）。
+> 返回总览：[README (EN)](../../README.md) ｜ [README (中文)](../../README.zh-CN.md) ｜ [42 项对标总表](VERIFICATION_MATRIX.md) ｜ [在线 2D/3D WebGL 展厅](https://lurker.pages.lurker.cn/rustulation/viz/) ｜ [交互式 HTML 画廊 (index.html)](index.html) ｜ [5 层架构蓝图](../architecture-diagram.png)
 
 ### 按专题快速跳转
 [1. FEM 静力与壳/梁/约束](fem-statics-shells.md) · [2. FEM 动力/非线性/热/插件](fem-dynamics-nonlinear.md) · [3. FVM · OpenFOAM](fvm-openfoam.md) · [4. FDM · Clawpack](fdm-clawpack.md) · [5. MPM · Anura3D](mpm-anura.md) · [6. L2 最优化 & L3 本构](l2-optim-l3-constitutive.md) · [7. GPU / MPI / 多物理](gpu-mpi-multiphysics.md) · [8. 3D & 瞬态四方法专题](3d-transient-showcase.md) · [9. 2D/3D XFEM 断裂力学](xfem-fracture.md)
@@ -362,4 +364,148 @@
 
 ---
 
-[↑ 返回画廊顶部](#仿真锈-rustulation--全量-23-项黄金基准可视化画廊-markdown-版) ｜ [返回项目 README](../../README.md)
+## EX25 · 2D/3D 压剪摩擦接触 XFEM：库仑滑移/自锁与单轴受压翼裂纹 (Wing Crack)
+
+- **功能点**：L4 `plugin-xfem::contact2d`/`contact3d` + L3 `continuum::interface`（Signorini 防穿透 + Coulomb 摩擦）
+- **专题详单**：[9. 2D/3D XFEM 断裂力学](xfem-fracture.md) ｜ **独立 Example**：[`crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs`](../../crates/benchmarks/examples/ex25_xfem_wing_crack_contact.rs) ｜ **WebGL**：[2D 翼裂纹](../viz/index.html?case=xfem_2d_wing_crack_contact) · [3D 翼裂纹](../viz/index.html?case=xfem_3d_wing_crack_contact)
+- **复现命令**：`cargo run --release -p benchmarks --example ex25_xfem_wing_crack_contact`
+
+![Ex25 2D/3D Compressive Wing Crack Contact](figures/25_xfem_wing_crack_contact.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 2D 受压 $45^\circ$ 中心斜裂纹摩擦扫参 ($\mu\in[0, 1.2]$) + 2D 单轴受压 S 形翼裂纹 7 步扩展 ($\mu=0.3$) + 3D `Hex8` 块体受压翼裂纹 5 步扩展。 |
+| **② 计算结果 (Computed)** | 主裂纹面受压紧密闭合无穿透、高摩擦完全自锁；翼裂纹自两端尖端呈 $\pm 70.5^\circ$ 拉裂起裂并平滑弯向垂向受压主轴。 |
+| **③ 对标结果 (Reference)** | 对标解析式 $K_{II}=\max(0,|\tau|-\mu|\sigma_n|)\sqrt{\pi a}$：$\mu=0.3$ 相对误差 **1.86%**，起裂弯折角精确匹配 **$70.5^\circ$**。 |
+
+---
+
+## EX26 · 任意非结构网格 (`Tri3`/`Quad4`/`Tet4`/`Hex8`) 2D/3D XFEM：圆孔板吸引与曲面圆柱接触
+
+- **功能点**：L4 `plugin-xfem::solver3d_general`（非结构单元拓扑无关 XFEM + 3D 曲面压剪接触）
+- **专题详单**：[9. 2D/3D XFEM 断裂力学](xfem-fracture.md) ｜ **独立 Example**：[`crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs`](../../crates/benchmarks/examples/ex26_xfem_unstructured_meshes.rs) ｜ **WebGL**：[2D 圆孔板](../viz/index.html?case=xfem_2d_unstructured_holed_plate) · [3D `Tet4` 圆柱](../viz/index.html?case=xfem_3d_unstructured_tet4_cylinder) · [3D 带孔实体](../viz/index.html?case=xfem_3d_unstructured_holed_solid)
+- **复现命令**：`cargo run --release -p benchmarks --example ex26_xfem_unstructured_meshes`
+
+![Ex26 Unstructured 2D/3D XFEM](figures/26_xfem_unstructured_meshes.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 2D 结构 `Quad4` / 抖动非结构 `Tri3` / `Tri3+Quad4` 混合网格 SENT 对比 + 2D 带圆孔径向 `Tri3` 板 9 步扩展 + 3D 曲面 `Tet4` 圆柱压剪接触 + 3D 带孔 `Hex8` 实体。 |
+| **② 计算结果 (Computed)** | 2D/3D 裂纹扩展被圆孔应力集中自然吸引转向；3D 非结构 `Tet4` 圆柱在受压摩擦下最大法向穿透仅 **4.8e-10**。 |
+| **③ 对标结果 (Reference)** | Tada 解析 $K_I$：混合网格误差 **1.72%**，非结构 `Tet4` 误差 **5.83%**，验证复杂非结构网格无关性。 |
+
+---
+
+## EX28 · 3D `NLGEOM` 大变形三支柱：360° 共旋卷圆、柱壳 Riks 跳变 & 乘法分解有限应变 J2
+
+- **功能点**：L4 `plugin-fem::corotational` + `nlgeom` + `arc_length` + L3 乘法分解 J2（`F = Fᵉ·Fᵖ`）+ `Wedge6`/`Wedge15`/`Pyramid5`
+- **独立 Example**：[`crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs`](../../crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs) ｜ **WebGL**：[360° 卷圆](../viz/index.html?case=ex28_shell_rollup_360) · [柱壳 Riks](../viz/index.html?case=ex28_shell_snap_through_riks) · [3D J2 颈缩](../viz/index.html?case=ex28_finite_j2_necking_bar)
+- **复现命令**：`cargo run --release -p benchmarks --example ex28_large_deformation_nlgeom`
+
+![Ex28 3D Large Deformation NLGEOM](figures/28_large_deformation_nlgeom.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | `SO(3)` 共旋壳/梁纯弯 360° 卷圆（Euler 弹性杆）+ Sabir–Lock 铰支柱面薄壳 Riks 弧长屈曲跳变 + 3D 乘法分解 $F=F^e F^p$ 有限应变 J2 单轴拉伸颈缩（25% 伸长）。 |
+| **② 计算结果 (Computed)** | 360° 末端闭合坐标 $(1.14\times 10^{-10}, -1.65\times 10^{-11})$；柱壳 Riks 越过上临界载荷 **2.228 kN** 与下极值 **0.565 kN**；J2 真应力 **517.50 MPa**，横向伸长比 $\lambda_{\text{lat}}=0.89436$。 |
+| **③ 对标结果 (Reference)** | 360° 闭环误差 **1.15e-09%**；Simo (1992) 精确真应力 **518.10 MPa**（误差 **0.115%**）、等容塑性 $\det(F^p) = \mathbf{1.000}$。 |
+
+---
+
+## EX29 · 3D `SOL 400` 非线性隐式动力学、断点续算、双向热-塑耦合 & 二进制 `.op2` 导出
+
+- **功能点**：L4 `plugin-fem::nonlinear_dynamics` (`Generalized-α`) + `thermal` + `plugin-io::op2` + 无损 JSON 断点续算
+- **独立 Example**：[`crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs`](../../crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs) ｜ **WebGL**：[SOL 400 大摆动](../viz/index.html?case=ex29_nonlinear_dynamic_shell_swing) · [热-塑耦合颈缩](../viz/index.html?case=ex29_coupled_thermo_plastic_bar)
+- **复现命令**：`cargo run --release -p benchmarks --example ex29_nonlinear_dynamics_coupled_thermo`
+
+![Ex29 SOL 400 Nonlinear Dynamics, Coupled Thermo-Plasticity & OP2](figures/29_nonlinear_dynamics_thermo_op2.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 3D 共旋薄壳悬臂梁大摆动 `Generalized-α` 隐式动力学（含中段无损 JSON Checkpoint 续算与二进制 `.op2` 写出）+ 3D 拉伸 20% 双向热-塑耦合颈缩杆（Taylor–Quinney 塑性生热）。 |
+| **② 计算结果 (Computed)** | 壳末端最大垂向摆幅 $w_z = \mathbf{0.6871\text{ m}}$（34% 梁长）、轴向缩短 $u_x = -0.1614\text{ m}$；颈缩中心温升 **+20.33 K**（$\kappa_{\max}=0.1848$）；产出 4,088 B `.op2` 二进制文件。 |
+| **③ 对标结果 (Reference)** | 断点续算与连续运行轨迹最大偏差 **8.13e-14**；温升对标绝热 Taylor–Quinney 理论值 **20.02 K** 高度一致；`.op2` 二进制记录头校验全 PASS。 |
+
+---
+
+## EX30 · 显式成型 → 无损隐式弹塑性回弹、初始残余应力硬化 & Abaqus `DCOUP3D` 扭转耦合
+
+- **功能点**：L4 `plugin-fem::explicit_dynamics` + `prestressed` (`*INITIAL CONDITIONS, TYPE=STRESS`) + `DCOUP3D` + `control`
+- **独立 Example**：[`crates/benchmarks/examples/ex30_prestress_explicit_springback.rs`](../../crates/benchmarks/examples/ex30_prestress_explicit_springback.rs) ｜ **WebGL**：[显式成型→隐式回弹](../viz/index.html?case=ex30_explicit_forming_implicit_springback) · [预应力 DCOUP3D 轴](../viz/index.html?case=ex30_prestressed_dcoup3d_torsion)
+- **复现命令**：`cargo run --release -p benchmarks --example ex30_prestress_explicit_springback`
+
+![Ex30 Explicit-to-Implicit Springback & Prestressed DCOUP3D](figures/30_prestress_explicit_springback.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 显式中心差分 J2 弹塑性悬臂梁成型卸载 → 无损移交隐式 `SOL 106` 静态回弹 + 轴向预应力梁 9 级初应力模态扫参 ($P/P_{cr}\in[-0.75, 2.0]$) + `DCOUP3D` 分布耦合扭转轴。 |
+| **② 计算结果 (Computed)** | 显式成型挠度 **-21.50 mm** → 隐式回弹 **11.90 mm (55.36%)** 至永久挠度 **-9.60 mm**（平衡残差 **2.29e-12**）；`DCOUP3D` 轴端扭角 **2.986 mrad**。 |
+| **③ 对标结果 (Reference)** | `DCOUP3D` 扭矩平衡误差 **3.00e-14**；预应力模态频率比 $\omega/\omega_0=\sqrt{1+P/P_{cr}}$ 全 9 级最大误差 **0.00031%**。 |
+
+---
+
+## EX31 · 循环对称 (`SOL 114/115`) & 气动弹性 (`SOL 144` 发散配平 + `SOL 145` Goland 颤振 + `SPLINE1` IPS)
+
+- **功能点**：L4 `plugin-fem::cyclic_symmetry` + `aeroelastic`（对标 MSC NASTRAN `SOL 114/115/144/145`、Blevins 1979、Goland 1945）
+- **对标总表**：[42 项全学科对标总表 (#12–#13)](VERIFICATION_MATRIX.md#2-结构动力学屈曲循环对称与气动弹性fem-sol-1031051081121141151441456-项) ｜ **独立 Example**：[`crates/benchmarks/examples/ex31_cyclic_aeroelastic_golden.rs`](../../crates/benchmarks/examples/ex31_cyclic_aeroelastic_golden.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex31_cyclic_aeroelastic_golden`
+
+![Ex31 Cyclic Symmetry & SOL 144/145 Aeroelasticity](figures/31_cyclic_aeroelastic.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 6 扇区 3D 环单扇区循环减缩 (36 vs 144 DOFs, 节径 $k=0..3$) + 16 扇区自由薄圆环 ($k=2,3,4$) + 2-DOF 典型翼面 `SOL 144` 静发散 ($q/q_D\in[0.05,0.85]$) + Goland (1945) 重翼 `SOL 145` Hassig `p-k` 颤振扫速 ($V\in[40,165]\text{ m/s}$)。 |
+| **② 计算结果 (Computed)** | 6 扇区前 10 阶模态 (`927.74..1461.98 Hz`) 与全 360° 完全重合；16 扇区薄环基频 `24.94 / 70.51 / 135.11 Hz`；Goland 颤振速 $V_f = \mathbf{137.35\text{ m/s}}$、颤振频 $f_f = \mathbf{11.04\text{ Hz}}$。 |
+| **③ 对标结果 (Reference)** | 全 360° 模态最大误差 **2.80e-15**、静力 **9.09e-16**；Blevins 薄环解析最大误差 **0.199%**；`SOL 144` 误差 **4.00e-16**（IPS **2.22e-16**）；Goland (1945) 基准 $137.2\text{ m/s}$ 误差 **0.110%**。 |
+
+---
+
+## EX32 · 2D Hertz 弹性接触解析解 & Simcenter NX Nastran 粘结/接触卡片 (`BGSET`/`BCTADD`/`BCTPARM`/`BLSEG`)
+
+- **功能点**：L4 `plugin-fem::contact`（增广拉格朗日 Signorini）+ `deck`（Simcenter NX Nastran 接触/粘结卡片双向支持）
+- **对标总表**：[42 项全学科对标总表 (#07, #16)](VERIFICATION_MATRIX.md#3-非线性固体力学接触大变形显隐式与热-力耦合fem-sol-106153159400--explicit9-项) ｜ **独立 Example**：[`crates/benchmarks/examples/ex32_hertz_contact_simcenter_golden.rs`](../../crates/benchmarks/examples/ex32_hertz_contact_simcenter_golden.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex32_hertz_contact_simcenter_golden`
+
+![Ex32 2D Hertz Elastic Contact & Simcenter NX Nastran Cards](figures/32_hertz_contact_simcenter.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 2D 平面应变弹性圆柱 ($R=1.0\text{ m}$, $E=1000\text{ MPa}$, $\nu=0.3$, 1,265 节点, 荷载 $F=8.0$) 压向刚性平面（Abaqus Benchmark 1.1.10）+ Simcenter `.bdf` `BGSET`/`BGADD`/`BGPARM` 固连与 `BCTADD`/`BCTPARM`/`BLSEG` 接触块体。 |
+| **② 计算结果 (Computed)** | 28 个激活接触节点恢复峰值压力 $p_0 = \mathbf{52.810\text{ MPa}}$、接触半宽 $a = \mathbf{0.09625\text{ m}}$，最大穿透 **4.38e-9**，支反力平衡误差 **7.03e-14**；Simcenter `BGSET` $u_z = 0.0010000\text{ m}$。 |
+| **③ 对标结果 (Reference)** | Hertz (1882) 精确解 $p_0 = 52.899\text{ MPa}$（误差 **0.168%**）、$a = 0.09628\text{ m}$（误差 **0.028%**）、椭圆压力曲线 $L_2$ 误差 **0.393%**；Simcenter `BGSET` 误差 **1.30e-15**、`BCTADD`/`BCTPARM`/`BLSEG` 误差 **1.25%**。 |
+
+---
+
+## EX33 · FVM RANS 湍流 (`k-ε` / `Menter k-ω SST` + 壁面律) & VOF 两相流 (`Young–Laplace` CSF + 涡旋旋转)
+
+- **功能点**：L4 `plugin-fvm::turbulence` + `vof`（对标 OpenFOAM `simpleFoam` / `interFoam`、Launder–Spalding 1974、Menter 1994、Brackbill 1992）
+- **对标总表**：[42 项全学科对标总表 (#29–#30)](VERIFICATION_MATRIX.md#5-计算流体力学fvm--对标-openfoam4-项) ｜ **独立 Example**：[`crates/benchmarks/examples/ex33_fvm_rans_vof_golden.rs`](../../crates/benchmarks/examples/ex33_fvm_rans_vof_golden.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex33_fvm_rans_vof_golden`
+
+![Ex33 FVM RANS Turbulence & VOF Two-Phase Multiphase](figures/33_fvm_rans_vof.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 60 点对数分布壁面律 ($y^+\in[0.5, 500]$) + 2D 湍流槽道 ($Re_h=6.67\times 10^4$, `Standard k-ε` vs `Menter k-ω SST`) + `48×48` 4 半径液滴 ($R\in[0.16, 0.30]$) CSF 表面张力 + `32×32` 液滴刚体涡旋旋转 40 步。 |
+| **② 计算结果 (Computed)** | 壁面律完美贴合粘性底层与对数律；$k$-$\varepsilon$ 近壁 $k/u_\tau^2 = \mathbf{3.3333}$，SST 准确触发 Bradshaw 剪应力限制（峰值 $\nu_t$ 为 $k$-$\varepsilon$ 的 **1.57%**）；VOF 旋转全程 $\alpha\in[0.0, 1.0]$。 |
+| **③ 对标结果 (Reference)** | 壁面律误差 **0.0**；$k$-$\varepsilon$ 对数层 $\nu_t$ 误差 **7.81%**；4 半径 Young–Laplace 曲率误差 **$\le 0.296\%$**、压跳 $\Delta p$ 误差 **$\le 0.103\%$**；旋转离散体积误差 **4.91e-16**。 |
+
+---
+
+## EX34 · `SOL 400` 非线性动力、热-塑耦合、Drucker–Prager、复材 CLT、双线性 CZM & C99 准 JIT 本构
+
+- **功能点**：L3 `continuum::interface` (`BilinearCohesiveLaw`) + `plugin-materials` (`DruckerPrager` / `jit_c99`) + L4 `plugin-fem` (`nonlinear_dynamics` / `thermal` / `PCOMP`)
+- **对标总表**：[42 项全学科对标总表 (#04, #18, #21, #36–#38)](VERIFICATION_MATRIX.md) ｜ **独立 Example**：[`crates/benchmarks/examples/ex34_sol400_materials_jit_golden.rs`](../../crates/benchmarks/examples/ex34_sol400_materials_jit_golden.rs)
+- **复现命令**：`cargo run --release -p benchmarks --example ex34_sol400_materials_jit_golden`
+
+![Ex34 SOL 400 Nonlinear Dynamics, Thermo-Plasticity, DP, CLT, CZM & C99 JIT](figures/34_sol400_materials_jit.png)
+
+| 维度 | 实测详情 |
+|---|---|
+| **① 模型 (Model)** | 6 项合一黄金套件：**34A** Duffing 硬化振子 (`Generalized-α`) + 3D 共旋梁断点续算；**34B** 绝热/双向热-塑 Taylor–Quinney 3D `Hex8` 杆；**34C** Drucker–Prager 关联/非关联三轴压缩；**34D** Pagano `[0/90/0]` `PCOMP`/`MAT8` 层合板；**34E** Turon 双线性 CZM + Williams Mode-I DCB；**34F** C99 准 JIT 本构直连 3D `Hex8` FEM。 |
+| **② 计算结果 (Computed)** | Duffing 收敛阶 **2.0003 / 2.0010**（续算差 **0.0 / 5.97e-15**）；绝热/耦合温升 **3.594 / 3.590 K**；CZM 积分断裂能 **260.00005 J/m²**；C99 JIT 冷编译 **39.4 ms** → 热缓存 **0.016 ms**（**2,474×**）。 |
+| **③ 对标结果 (Reference)** | Duffing 周期误差 **0.0096%**；Taylor–Quinney 温升误差 **0.166%**（应力 **4.64e-15 / 2.52e-6**）；DP 偏应力 **$\le 8.18\times 10^{-16}$**；Pagano CLT 弯曲 **0.429%**（拉伸 **1.24e-14**）；DCB 扩展均值 **0.673%**；C99 JIT 3D `Hex8` 误差 **2.46e-13**。 |
+
+---
+
+[↑ 返回画廊顶部](#仿真锈-rustulation--全量-33-项解析解与商软-golden-基准可视化画廊-markdown-版) ｜ [全学科 42 项对标总表](VERIFICATION_MATRIX.md) ｜ [返回项目 README](../../README.md)

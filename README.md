@@ -15,14 +15,15 @@
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-orange.svg" alt="Rust 2021"></a>
   <a href="docs/PLUGIN_INDEX.md"><img src="https://img.shields.io/badge/Architecture-5--Layer%20Firewall%20(18%20Crates)-2ea44f.svg" alt="5-Layer Firewall"></a>
   <a href="https://lurker.pages.lurker.cn/rustulation/viz/"><img src="https://img.shields.io/badge/Live%20WebGL-37%20Interactive%20Scenes-7952b3.svg" alt="Live WebGL"></a>
-  <a href="docs/benchmarks/README.md"><img src="https://img.shields.io/badge/Showcase%20%2B%20Verification-7%20Industrial%20%2B%2026%20Analytical-0969da.svg" alt="Industrial Showcase + 26 Verification Benchmarks"></a>
+  <a href="docs/benchmarks/VERIFICATION_MATRIX.md"><img src="https://img.shields.io/badge/Verification-33%20Analytical%2FGolden%20%C2%B7%2042%2F42%20Feature%20Points-0969da.svg" alt="33 Analytical/Golden Suites · 42/42 Feature Points"></a>
   <a href="crates/l5-apps/mcp"><img src="https://img.shields.io/badge/AI%20Agent-MCP%20JSON--RPC%202.0-111827.svg" alt="MCP Server"></a>
 </p>
 
 <p>
   <a href="https://lurker.pages.lurker.cn/rustulation/viz/"><strong>2D/3D WebGL Showcase (37 Scenes)</strong></a> ·
+  <a href="docs/benchmarks/VERIFICATION_MATRIX.md"><strong>42-Feature Master Verification Matrix</strong></a> ·
   <a href="#large-scale-industrial-showcase-capability--scale"><strong>Industrial Models</strong></a> ·
-  <a href="#correctness-verification--analytical-benchmarks-ex01ex26"><strong>Verification Benchmarks</strong></a> ·
+  <a href="#correctness-verification--analytical-benchmarks-ex01ex34"><strong>Verification Benchmarks</strong></a> ·
   <a href="docs/PLUGIN_INDEX.md"><strong>Plugin &amp; Operator Index</strong></a> ·
   <a href="https://lurker.pages.lurker.cn/rustulation/architecture-diagram.html"><strong>Architecture Blueprint</strong></a> ·
   <a href="#quick-start"><strong>Quick Start</strong></a>
@@ -38,7 +39,7 @@
 
 ## Large-Scale Industrial Showcase (Capability & Scale)
 
-> **Capability & Scale Showcase (Not Calibration):** Every model below is a real, publicly available, **100% permissive-licensed** (Apache-2.0 / BSD-3-Clause / MIT) aerospace or industrial structure solved end-to-end by Rustulation's native Rust solvers. Raw upstream meshes are fetched on demand via [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) and automatically re-verified once daily by [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml). For analytical and golden-reference accuracy verification, see [Correctness Verification & Analytical Benchmarks](#correctness-verification--analytical-benchmarks-ex01ex26) below.
+> **Capability & Scale Showcase (Not Calibration):** Every model below is a real, publicly available, **100% permissive-licensed** (Apache-2.0 / BSD-3-Clause / MIT) aerospace or industrial structure solved end-to-end by Rustulation's native Rust solvers. Raw upstream meshes are fetched on demand via [`scripts/fetch_external_models.py`](scripts/fetch_external_models.py) and automatically re-verified once daily by [`.github/workflows/nightly-showcase.yml`](.github/workflows/nightly-showcase.yml). For analytical and golden-reference accuracy verification across all 10 disciplines (**42/42 feature points**), see the **[42-Feature Master Verification Matrix](docs/benchmarks/VERIFICATION_MATRIX.md)** and [Correctness Verification & Analytical Benchmarks](#correctness-verification--analytical-benchmarks-ex01ex34) below.
 
 ![Rustulation Large-Scale Open-Source Industrial Showcase](docs/benchmarks/figures/27_open_source_industrial_showcase.png)
 
@@ -180,7 +181,7 @@ pytest -q crates/l5-apps/py-sdk/tests
 python3 demos/run_all.py
 ```
 
-*(Rust core verification & performance benchmarks live separately in `crates/benchmarks/examples/ex01..ex30` and run via `cargo run --release -p benchmarks --example <name>`.)*
+*(Rust core verification & performance benchmarks live separately in `crates/benchmarks/examples/ex01..ex34` and run via `cargo run --release -p benchmarks --example <name>`.)*
 
 ### 4. AI-Agent Native MCP Server (`rustulation-mcp`)
 
@@ -196,7 +197,7 @@ When a solve fails (e.g., unconstrained rigid-body mode or divergent iterative p
 
 ## Visual Highlights
 
-> Every figure below is generated directly from real Rust/Python solver JSON outputs in a standardized **3-panel layout (Model · Computed Field · Analytical / Industry Benchmark)**. Browse all 25 reports in the **[Full Markdown Gallery](docs/benchmarks/README.md)** or **[Online HTML Gallery](https://lurker.pages.lurker.cn/rustulation/benchmarks/index.html)**.
+> Every figure below is generated directly from real Rust/Python solver JSON outputs in a standardized **3-panel layout (Model · Computed Field · Analytical / Industry Benchmark)**. Browse all 33 verification suites & 42/42 feature points in the **[42-Feature Master Verification Matrix](docs/benchmarks/VERIFICATION_MATRIX.md)**, **[Full Markdown Gallery](docs/benchmarks/README.md)**, or **[Online HTML Gallery](https://lurker.pages.lurker.cn/rustulation/benchmarks/index.html)**.
 
 ### 1. Unstructured 2D (`Tri3`/Holed) & 3D (`Tet4` Cylinder / Holed `Hex8`) XFEM (`ex26`)
 ![Ex26 Unstructured 2D/3D XFEM](docs/benchmarks/figures/26_xfem_unstructured_meshes.png)
@@ -234,9 +235,11 @@ When a solve fails (e.g., unconstrained rigid-body mode or divergent iterative p
 
 ---
 
-## Correctness Verification & Analytical Benchmarks (`EX01`–`EX30`)
+## Correctness Verification & Analytical Benchmarks (`EX01`–`EX34`)
 
-While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-capability--scale) above demonstrates scale and real-CAD engineering capability, the 26 compact analytical & industry-standard cases below serve as Rustulation's **mathematical correctness verification suite** (comparing against closed-form elasticity/fracture solutions, NAFEMS, OpenFOAM, Clawpack, and Anura3D):
+> 👉 **[42-Feature Master Verification Matrix (`docs/benchmarks/VERIFICATION_MATRIX.md`)](docs/benchmarks/VERIFICATION_MATRIX.md)** — **10 Disciplines · 33 Analytical/Golden Suites · 42/42 Core Feature Points (100% covered across all 18 Rust crates)**
+
+While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-capability--scale) (`EX27`, 7 real industrial models) above demonstrates engineering scale and real-CAD capability, the **33 analytical & commercial-golden verification suites** (`EX01`–`EX26`, `EX28`–`EX34`) below serve as Rustulation's **mathematical correctness verification suite** (comparing against closed-form elasticity/fracture/fluid solutions, NAFEMS, MSC/Simcenter NASTRAN, Abaqus, OpenFOAM, Clawpack, and Anura3D):
 
 | ID | Domain / Standard | Benchmark & Thematic Report | Standalone Example | Measured Accuracy / Speedup | Figure & Live 3D/2D |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -269,8 +272,13 @@ While the [Large-Scale Industrial Showcase](#large-scale-industrial-showcase-cap
 | **EX28** | 3D · `NLGEOM` Large Deformation | **3-Pillar `NLGEOM`**: `SO(3)` Co-Rotational 360° Shell/Beam Roll-Up (Euler Elastica), Cylindrical Roof Riks Snap-Through (Sabir–Lock) & 3D Multiplicative J2 (`F = Fᵉ·Fᵖ`, Simo 1992) + Complete `Wedge6`/`Wedge15`/`Pyramid5` Solids | [`ex28_large_deformation_nlgeom.rs`](crates/benchmarks/examples/ex28_large_deformation_nlgeom.rs) | **360° Closure 0.000% · P_crit 2.23 kN · det(Fᵖ)=1.000** | [Figure](docs/benchmarks/figures/28_large_deformation_nlgeom.png) · [360° Roll-Up](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_shell_rollup_360) · [Riks Snap-Through](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_shell_snap_through_riks) · [3D J2 Necking](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex28_finite_j2_necking_bar) |
 | **EX29** | 3D · `SOL 400` Dynamics & Coupled Thermo-J2 | **Nonlinear Implicit Dynamics (`Generalized-α`)**, Bit-Exact Lossless Restart Checkpointing, Two-Way Coupled Thermo-Plasticity (Taylor–Quinney Heating) & Binary NASTRAN `.op2` Export | [`ex29_nonlinear_dynamics_coupled_thermo.rs`](crates/benchmarks/examples/ex29_nonlinear_dynamics_coupled_thermo.rs) | **Swing 34% L · Restart 8.1e-14 · ΔT +20.3 K · OP2 PASS** | [Figure](docs/benchmarks/figures/29_nonlinear_dynamics_thermo_op2.png) · [SOL 400 Whip](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex29_nonlinear_dynamic_shell_swing) · [Thermo-J2 Necking](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex29_coupled_thermo_plastic_bar) |
 | **EX30** | 3D · Explicit↔Implicit Springback & Prestress | **Explicit Central-Difference Forming → Lossless Implicit Plastic Springback**, `*INITIAL CONDITIONS, TYPE=STRESS` Residual Stress Geometric Stiffening & Abaqus `DCOUP3D` Torsion Coupling | [`ex30_prestress_explicit_springback.rs`](crates/benchmarks/examples/ex30_prestress_explicit_springback.rs) | **Rebound 55.4% (res 2.3e-12) · Torque 3.0e-14 · Modal 0.0003%** | [Figure](docs/benchmarks/figures/30_prestress_explicit_springback.png) · [Explicit→Implicit Springback](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex30_explicit_forming_implicit_springback) · [Prestressed DCOUP3D Shaft](https://lurker.pages.lurker.cn/rustulation/viz/?case=ex30_prestressed_dcoup3d_torsion) |
+| **EX31** | FEM · Cyclic Symmetry & Aeroelasticity (`SOL 114/115/144/145`) | [6-Sector vs Full 360° Ring, Blevins Thin Ring, `SOL 144` Divergence/Trim, Goland (1945) `SOL 145` `p-k` Flutter & `SPLINE1` IPS](docs/benchmarks/VERIFICATION_MATRIX.md#2-结构动力学屈曲循环对称与气动弹性fem-sol-1031051081121141151441456-项) | [`ex31_cyclic_aeroelastic_golden.rs`](crates/benchmarks/examples/ex31_cyclic_aeroelastic_golden.rs) | **Cyclic 2.8e-15 · Blevins 0.20% · Goland V_f 0.11%** | [Figure](docs/benchmarks/figures/31_cyclic_aeroelastic.png) |
+| **EX32** | FEM · Hertz Contact & Simcenter Cards | [2D Hertz (1882) Elastic Cylinder Contact (Abaqus 1.1.10) & Simcenter NX `BGSET`/`BGADD`/`BGPARM`/`BCTADD`/`BCTPARM`/`BLSEG`](docs/benchmarks/VERIFICATION_MATRIX.md#3-非线性固体力学接触大变形显隐式与热-力耦合fem-sol-106153159400--explicit9-项) | [`ex32_hertz_contact_simcenter_golden.rs`](crates/benchmarks/examples/ex32_hertz_contact_simcenter_golden.rs) | **p0 0.17% · a 0.03% · L2 0.39% · BGSET 1.3e-15** | [Figure](docs/benchmarks/figures/32_hertz_contact_simcenter.png) |
+| **EX33** | FVM · RANS Turbulence & VOF Two-Phase (OpenFOAM Std) | [Standard `k-ε` / Menter `k-ω SST` + Wall Law (`simpleFoam`) & VOF Young–Laplace CSF + Vortex Rotation (`interFoam`)](docs/benchmarks/VERIFICATION_MATRIX.md#5-计算流体力学fvm--对标-openfoam4-项) | [`ex33_fvm_rans_vof_golden.rs`](crates/benchmarks/examples/ex33_fvm_rans_vof_golden.rs) | **Wall Law 0.0 · Δp ≤0.10% · VOF Vol 4.9e-16** | [Figure](docs/benchmarks/figures/33_fvm_rans_vof.png) |
+| **EX34** | Multi-Physics · `SOL 400`, Thermo-J2, DP, CLT, CZM & C99 JIT | [Duffing `Generalized-α`, Taylor–Quinney Thermo-J2, Drucker–Prager Triaxial, Pagano `[0/90/0]` `PCOMP`, Bilinear CZM/DCB & C99 Quasi-JIT `Hex8`](docs/benchmarks/VERIFICATION_MATRIX.md) | [`ex34_sol400_materials_jit_golden.rs`](crates/benchmarks/examples/ex34_sol400_materials_jit_golden.rs) | **Order 2.00 · TQ 0.17% · DP 8e-16 · CLT 0.43% · DCB 0.67% · JIT 2.5e-13** | [Figure](docs/benchmarks/figures/34_sol400_materials_jit.png) |
 
 ### Thematic Benchmark Reports
+0. **[42-Feature Master Verification Matrix across All 10 Disciplines (`VERIFICATION_MATRIX.md`)](docs/benchmarks/VERIFICATION_MATRIX.md)** · **[Full 33-Suite Markdown Gallery](docs/benchmarks/README.md)**
 1. [2D/3D XFEM Fracture, Propagation & Contact (`ex23`–`ex25`)](docs/benchmarks/xfem-fracture.md)
 2. [3D & Transient Multi-Method Showcase (`ex19`–`ex22`)](docs/benchmarks/3d-transient-showcase.md)
 3. [FEM Statics, Curved Shells, Offset Beams, Inertia Relief & Mortar `*TIE` (`ex01`–`ex05`)](docs/benchmarks/fem-statics-shells.md)
