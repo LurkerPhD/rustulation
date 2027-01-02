@@ -53,10 +53,16 @@ class SourceLocation:
 _INTERNAL_TRACE_FILES = {
     "trace.py",
     "ops.py",
+    "_sol_common.py",
+    "model.py",
     "sol_101.py",
     "sol_103.py",
     "sol_105.py",
     "sol_106.py",
+    "sol_108.py",
+    "sol_109.py",
+    "sol_111.py",
+    "sol_112.py",
 }
 
 
