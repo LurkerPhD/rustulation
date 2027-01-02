@@ -1,8 +1,7 @@
 """标准白盒 SOL 101（线性静力学：``K * u = f``）求解序列与用户范本。
 
-采用 PyTorch 风格的值传递数据流编写（无 StateBag、无槽位名、无 Trace/Eager 分支）：
-每一步接收上游物理/代数对象并返回下游新对象，直接运行即为即时求解，放入 ``trace_workflow``
-上下文即可一键冻结为纯 Rust 可回放的 ``sol_101.workflow.json``。
+本文件完全独立自治（所有 SOL 101 专属步骤——事务审计、节点应力磨平、VTU 导出——均明文位于本文件），
+同时采用 PyTorch 风格值传递数据流，支持 Eager 即时求解与一键冻结为 ``sol_101.workflow.json``。
 """
 
 from __future__ import annotations
@@ -11,8 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ._native import FieldBuffer, Session, Sol101Result
-from ._sol_common import FieldHandle, SubcaseFlow, execute_sol101_sequence, trace_canonical_sequence
+from ._native import FieldBuffer, RustulationError, Session, Sol101Result
+from ._sol_common import FieldHandle, SubcaseFlow, WorkflowFlow, collect_post_ops, trace_canonical_sequence
 from .trace import TracedValue
 
 # 用户自定义后处理回调：接收单工况静力结果，返回额外衍生场 FieldBuffer（或场列表/None）
@@ -71,7 +70,7 @@ def run_sol_101(
     if constraint_method not in ("elimination", "penalty", "lagrange"):
         raise ValueError(f"未知约束方法 {constraint!r}（仅支持 'elimination'、'penalty' 或 'lagrange'）")
 
-    # 汇总静力求解配置（透传给物理装配与事务审计）
+    # 汇总静力求解配置，并初始化通用工作流上下文（自动识别 Eager 或 Trace 模式）
     solver_config = dict(
         constraint=constraint_method, penalty_alpha=penalty_alpha, penalty_cond_warn=penalty_cond_warn,
         solver=solver, precond=precond, tol=tol, max_iters=max_iters, restart=restart,
@@ -80,6 +79,16 @@ def run_sol_101(
         enable_scaling=enable_scaling, enable_reordering=enable_reordering,
     )
     assembly_params = {**solver_config, "inherit_case_autospc": True, "respect_session_configs": False}
+    flow = WorkflowFlow(session, slot_prefix="sol101")
+
+    # SOL 101 事务审计：开启单调递增 attempt_id，确保数值失败不污染已提交快照
+    attempt_id, resolved_subcase_ids = 0, []
+    if not flow.is_trace_mode:
+        assert isinstance(session, Session) and flow.state_bag is not None
+        resolved_subcase_ids = [
+            subcase_id for subcase_id, _ in session.resolve_subcase_iterations(subcases=subcases, selection="all")
+        ]
+        attempt_id = session.begin_sol101_attempt(flow.state_bag, subcases=subcases, **solver_config)
 
     # 核心静力学求解流（纯值传递：输入上一个对象 -> 输出下一个对象，逆变换自动压栈）
     def solve_subcase(subcase: SubcaseFlow) -> FieldHandle:
@@ -101,28 +110,58 @@ def run_sol_101(
         u_physical = system.recover_displacement(u_reduced)
         return physical.recover_fields(system, u_physical, smooth_stress=smooth_stress)
 
-    # 交给统一运行时执行多工况循环、事务提交、节点应力磨平与可选 VTU 导出
-    return execute_sol101_sequence(
-        session,
-        solve_subcase,
-        solver_config=solver_config,
-        subcases=subcases,
-        smooth_stress=smooth_stress,
-        smoothing_method=smoothing_method,
-        per_property_group=per_property_group,
-        post_ops=post_ops,
-        export_vtu_dir=export_vtu_dir,
-        branch_id=branch_id,
-        build_output=lambda result, subcase_results, smoothed_stresses, custom_fields, vtu_export: Sol101Output(
-            result=result,
-            smoothed_stresses=smoothed_stresses,
-            custom_fields=custom_fields,
-            equilibrium={
-                subcase_id: subcase_result.equilibrium()
-                for subcase_id, subcase_result in subcase_results.items()
-            },
-            vtu_export=vtu_export,
-        ),
+    # 5. 遍历目标工况执行求解体并原子提交（失败时写入 SOL 101 事务审计记录）
+    try:
+        committed = flow.run_subcases(
+            solve_subcase, sol_type="sol_101", value_kind="sol101_result", subcases=subcases, attempt_id=attempt_id
+        )
+    except RustulationError as error:
+        if not flow.is_trace_mode:
+            assert isinstance(session, Session)
+            session.record_sol101_attempt_failure(
+                attempt_id,
+                resolved_subcase_ids,
+                getattr(error, "code", "NUMERICAL_FAILURE"),
+                getattr(error, "message", str(error)),
+                **solver_config,
+            )
+        raise
+
+    # 6. 按属性组将单元高斯点应力磨平至节点（正式 DAG 节点 io.smooth_stresses）
+    if smooth_stress:
+        committed = committed.smooth_stresses(method=smoothing_method, per_property_group=per_property_group)
+
+    # 7. Trace 冻结路径：挂载后处理诊断与可选 VTU 导出节点并返回图句柄
+    committed = committed.record_post_ops_if_tracing(
+        post_ops, reason="SOL 101 custom Python post-processing operator is Eager-only"
+    )
+    if flow.is_trace_mode:
+        if export_vtu_dir is not None:
+            committed = committed.export_vtu_traced(export_vtu_dir, branch_id=branch_id, include_smoothed=smooth_stress)
+        return committed.traced_value
+
+    # 8. Eager 收尾：读取静力结果、运行自定义 post_ops 并执行可选 VTU 导出
+    assert flow.state_bag is not None
+    sol101_result = flow.state_bag.get_sol101_result("sol101.result", include_smoothed=smooth_stress)
+    subcase_results = sol101_result.subcases()
+    custom_fields = collect_post_ops(subcase_results, post_ops)
+    vtu_export = (
+        committed.export_vtu_eager(
+            export_vtu_dir,
+            branch_id=branch_id,
+            include_smoothed=smooth_stress,
+            subcase_ids=sol101_result.subcase_ids,
+            extra_fields_by_subcase=custom_fields,
+        )
+        if export_vtu_dir is not None
+        else None
+    )
+    return Sol101Output(
+        result=sol101_result,
+        smoothed_stresses=flow.state_bag.get_smoothed_stresses("sol101.smoothed", "sol101.result") if smooth_stress else {},
+        custom_fields=custom_fields,
+        equilibrium={subcase_id: subcase_result.equilibrium() for subcase_id, subcase_result in subcase_results.items()},
+        vtu_export=vtu_export,
     )
 
 

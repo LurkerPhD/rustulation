@@ -50,36 +50,21 @@ class SourceLocation:
         }
 
 
-_INTERNAL_TRACE_FILES = {
-    "trace.py",
-    "ops.py",
-    "_sol_common.py",
-    "model.py",
-    "sol_101.py",
-    "sol_103.py",
-    "sol_105.py",
-    "sol_106.py",
-    "sol_108.py",
-    "sol_109.py",
-    "sol_111.py",
-    "sol_112.py",
-}
+_SDK_PACKAGE_DIR = Path(__file__).resolve().parent
 
 
 def capture_source_location(extra_skip_basenames: set[str] | None = None) -> SourceLocation:
     """Walks the Python call stack to locate the exact caller file, line, and symbol."""
-    skip = set(_INTERNAL_TRACE_FILES)
-    if extra_skip_basenames:
-        skip.update(extra_skip_basenames)
+    skip = set(extra_skip_basenames) if extra_skip_basenames else set()
 
     stack = inspect.stack()
     try:
         for frame_info in stack[1:]:
-            fname = frame_info.filename
-            if Path(fname).name in skip and "rustulation" in Path(fname).parts:
+            fpath = Path(frame_info.filename).resolve()
+            if fpath.parent == _SDK_PACKAGE_DIR or fpath.name in skip:
                 continue
             return SourceLocation(
-                file=fname,
+                file=frame_info.filename,
                 line=frame_info.lineno,
                 column=None,
                 symbol=frame_info.function,

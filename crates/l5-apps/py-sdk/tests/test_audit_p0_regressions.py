@@ -191,3 +191,35 @@ def test_p0_4_explicit_springback_fails_closed_on_nonzero_bc(tmp_path: Path) -> 
     m = rl.load(inp_path)
     with pytest.raises(Exception, match="non-zero|CAPABILITY_MISMATCH|prescribed"):
         m.solve("explicit_springback", num_explicit_steps=10)
+
+
+def test_sol_common_and_trace_are_strictly_sol_agnostic():
+    """Shared workflow runtime (`_sol_common.py`, `trace.py`) must never reference any specific SOL sequence."""
+    import re
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "python" / "rustulation"
+    pattern = re.compile(r"sol_?1(0[135689]|1[12])", re.IGNORECASE)
+    for filename in ("_sol_common.py", "trace.py"):
+        text = (pkg_dir / filename).read_text(encoding="utf-8")
+        matches = pattern.findall(text)
+        assert not matches, f"{filename} leaked SOL-specific symbol(s): {matches}"
+
+
+def test_stale_algebraic_handle_reuse_raises():
+    """Reusing an AlgebraicHandle after an in-place pass overwrote its slot must fail loudly."""
+    from rustulation._sol_common import WorkflowFlow
+    from rustulation.trace import ExecutionTier, trace_workflow
+
+    with trace_workflow("stale_handle_guard", tier=ExecutionTier.TRACEABLE) as wf:
+        flow = WorkflowFlow(wf.external_session(), slot_prefix="custom")
+
+        def bad_branching_subcase(subcase):
+            physical = subcase.assemble_stiffness(include_loads=True)
+            sys_rotated = physical.rotate_local_frame(enabled=True)
+            _sys_elim = sys_rotated.apply_constraints("elimination")
+            # Reusing `sys_rotated` after `_sys_elim` mutated the underlying slot in-place must raise!
+            return sys_rotated.apply_constraints("penalty")
+
+        with pytest.raises(RuntimeError, match="过期句柄|version"):
+            flow.run_subcases(bad_branching_subcase, sol_type="custom", value_kind="custom_result")
+

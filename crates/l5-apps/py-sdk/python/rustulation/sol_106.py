@@ -1,7 +1,7 @@
 """标准白盒 SOL 106（材料与几何非线性增量静力学）求解序列与用户范本。
 
-统一驱动 Rust 一致切线牛顿核心（含 Armijo 线搜索与自适应步长折半）：
-- **默认 / Trace 模式**：直接调用纯 Rust 增量循环并原子提交（支持一键冻结为 ``sol_106.workflow.json``）；
+本文件完全独立自治（纯 Rust 非线性循环算子、步进器与收敛回调均明文位于本文件）：
+- **默认 / Trace 模式**：直接调用 ``solver.nonlinear_loop`` 与原子提交（支持一键冻结为 ``sol_106.workflow.json``）；
 - **Eager 白盒回调模式**（传入 ``on_step_converged``）：在 Python 端逐载荷增量步推进 ``Sol106Stepper``，
   仅在牛顿收敛时提交材料塑性状态，发散时自动回滚并折半重试。
 """
@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from ._native import FieldBuffer, RustulationError, Session, Sol106Result, Sol106Stepper
-from ._sol_common import execute_sol106_rust_loop, trace_canonical_sequence
-from .trace import TracedValue, get_active_tracer
+from ._sol_common import WorkflowFlow, trace_canonical_sequence
+from .trace import TracedValue
 
 # 单增量步收敛回调类型：接收 (当前步收敛统计字典, 底层非线性步进器)
 StepCallback = Callable[[dict[str, Any], Sol106Stepper], None]
@@ -62,11 +62,12 @@ def run_sol_106(
 ) -> Sol106Result | Sol106StepOutput | TracedValue:
     """运行标准白盒 SOL 106 非线性静态增量分析（支持纯 Rust 循环、白盒步进与图冻结）。"""
     load_factor_targets = [float(target) for target in load_targets]
+    flow = WorkflowFlow(session, slot_prefix="sol106")
 
-    # 路径 A：图追踪模式，或未挂载 Python 逐增量回调 -> 走纯 Rust 注册算子高速循环
-    if get_active_tracer() is not None or on_step_converged is None:
-        return execute_sol106_rust_loop(
-            session,
+    # 路径 A：图追踪模式，或未挂载 Python 逐增量回调 -> 执行纯 Rust 非线性增量循环并原子提交
+    if flow.is_trace_mode or on_step_converged is None:
+        committed = flow.run_single_operator_and_commit(
+            "solver.nonlinear_loop",
             params={
                 "abs_tol": abs_tol, "cutback_factor": cutback_factor, "deterministic": deterministic,
                 "growth_factor": growth_factor, "growth_iter_threshold": growth_iter_threshold,
@@ -76,8 +77,20 @@ def run_sol_106(
                 "min_step_size": min_step_size, "nlgeom": nlgeom, "rel_tol": rel_tol,
                 "solver": solver, "subcase_id": subcase_id, "use_bbar": use_bbar,
             },
-            on_step_converged=on_step_converged,
+            node_id="nonlinear_loop",
+            loop_value_kind="sol106_loop",
+            sol_type="sol_106",
+            result_value_kind="sol106_result",
         )
+        committed = committed.record_callback_if_tracing(
+            on_step_converged,
+            default_name="on_step_converged",
+            reason="SOL 106 Python on_step_converged callback is Eager-only",
+        )
+        if flow.is_trace_mode:
+            return committed.traced_value
+        assert flow.state_bag is not None
+        return flow.state_bag.get_sol106_result("sol106.result")
 
     # 路径 B：Eager 白盒逐增量步进循环（每步收敛后把 step_report 与 stepper 交给用户回调）
     assert isinstance(session, Session)

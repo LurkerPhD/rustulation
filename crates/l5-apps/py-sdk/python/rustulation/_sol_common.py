@@ -1,12 +1,11 @@
-"""标准求解序列（SOL 101–112）的 PyTorch 风格值传递数据流运行时。
+"""白盒求解序列共享的 PyTorch 风格值传递数据流原语。
 
-设计原则（对标 PyTorch ``Tensor`` / ``torch.fx.Proxy``）：
-- ``sol_101.py`` ～ ``sol_112.py`` 中 **不出现任何** ``StateBag``、``is_trace_mode``、
-  槽位字符串或 ``node_id`` / ``depends_on`` 样板；
-- 每个有限元步骤都以纯值传递形式书写（如 ``system = physical.rotate_local_frame(...)``、
-  ``u_reduced = system.solve_linear(...)``），返回的轻量句柄自动携带底层槽位与 DAG 依赖；
-- Eager 执行与 Trace 冻结共享同一套 Python 数据流，保证冻结输出的
-  ``crates/l4-methods/control/workflows/sol_*.workflow.json`` 与纯 Rust ``PortableExecutor`` 字节级一致。
+本模块严格保持**序列无关（SOL-agnostic）**：不包含任何特定求解序列的专属逻辑、名称或事务分支，
+只提供所有标准序列与用户自定义序列通用的基础原语：
+- 值传递句柄（``PhysicalHandle``、``AlgebraicHandle``、``SolutionHandle``、``MatrixHandle`` 等），
+  自带底层槽位、DAG 依赖与原地覆写防误用版本校验；
+- 通用工作流编排上下文（``WorkflowFlow`` / ``CommittedResultHandle`` / ``execute_subcase_sequence``）；
+- 统一实时图追踪冻结入口（``trace_canonical_sequence``）。
 """
 
 from __future__ import annotations
@@ -15,29 +14,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ._native import (
-    CscMatrix,
-    FieldBuffer,
-    RustulationError,
-    Session,
-    Sol106Stepper,
-    StateBag,
-)
+from ._native import CscMatrix, FieldBuffer, Session, StateBag
 from . import ops
 from .trace import ExecutionTier, TracedValue, capture_source_location, get_active_tracer, trace_workflow
 
 PostProcessHook = Callable[[Any], FieldBuffer | Sequence[FieldBuffer] | None]
 CustomAlgebraicPassHook = tuple[Callable[..., Any], Callable[..., Any]]
-StepCallback = Callable[[dict[str, Any], Sol106Stepper], None]
 
 
 # =============================================================================
-# 一、底层微算子管线引擎（仅内部使用，对 sol_*.py 完全透明）
+# 一、通用底层运行时（仅管理会话、StateBag 命名空间与槽位版本，不感知具体求解序列）
 # =============================================================================
 
 
 class _WorkflowRuntime:
-    """管理单次求解序列的会话、共享 StateBag 与命名空间前缀。"""
+    """管理单次工作流的会话、共享 StateBag、槽位命名空间及原地覆写版本号。"""
 
     def __init__(
         self,
@@ -57,9 +48,24 @@ class _WorkflowRuntime:
         self.captured_mass_matrix: CscMatrix | None = None
         self.captured_geom_stiffness: dict[int, CscMatrix] = {}
         self.current_subcase_id: int | None = None
+        self._slot_versions: dict[str, int] = {}
 
     def slot(self, relative_name: str) -> str:
         return f"{self.slot_prefix}.{relative_name}"
+
+    def bump_slot_version(self, relative_name: str) -> int:
+        next_version = self._slot_versions.get(relative_name, 0) + 1
+        self._slot_versions[relative_name] = next_version
+        return next_version
+
+    def check_slot_version(self, relative_name: str, expected_version: int) -> None:
+        current_version = self._slot_versions.get(relative_name, 0)
+        if expected_version != current_version:
+            raise RuntimeError(
+                f"检测到过期句柄复用：槽位 {self.slot(relative_name)!r} 的句柄版本为 {expected_version}，"
+                f"但已被后续原地变换更新至版本 {current_version}。"
+                f"请按线性链式传递新返回的句柄，或在需要分叉时重新装配物理系统。"
+            )
 
     def invoke(
         self,
@@ -86,7 +92,7 @@ class _WorkflowRuntime:
 
 
 # =============================================================================
-# 二、PyTorch 风格值传递句柄（类似 Tensor / fx.Proxy：自动携带槽位与图依赖）
+# 二、PyTorch 风格值传递句柄（类似 Tensor / fx.Proxy：自动携带槽位、依赖与版本）
 # =============================================================================
 
 
@@ -128,22 +134,44 @@ class FieldHandle(FlowHandle):
 
 @dataclass(frozen=True)
 class AlgebraicHandle(FlowHandle):
-    """经可逆 Pass 链变换后的代数线性系统句柄（K_red, f_red 及逆变换栈）。"""
+    """经可逆 Pass 链变换后的代数线性系统句柄（K_red, f_red、逆变换栈与防过期版本号）。"""
 
     physical_slot: str = "physical"
+    slot_version: int = 0
     custom_unwind_stack: tuple[tuple[Callable[..., Any], bool, Any], ...] = field(default=())
 
     def _prefixed(self, base: str) -> str:
         return f"{self.stage_prefix}{base}"
 
+    def _ensure_fresh(self) -> None:
+        self._rt.check_slot_version(self.slot, self.slot_version)
+
+    def _next_handle(
+        self,
+        *,
+        node_id: str,
+        custom_unwind_stack: tuple[tuple[Callable[..., Any], bool, Any], ...] | None = None,
+    ) -> AlgebraicHandle:
+        next_version = self._rt.bump_slot_version(self.slot)
+        return AlgebraicHandle(
+            self._rt,
+            slot=self.slot,
+            node_id=node_id,
+            stage_prefix=self.stage_prefix,
+            physical_slot=self.physical_slot,
+            slot_version=next_version,
+            custom_unwind_stack=self.custom_unwind_stack if custom_unwind_stack is None else custom_unwind_stack,
+        )
+
     def apply_constraints(
         self,
         method: str,                                # 约束方法："elimination" | "penalty" | "lagrange"
         *,
-        penalty_alpha: float | None = None,         # 罚函数刚度系数（仅 penalty 模式需要）
+        penalty_alpha: float | None = None,         # 罚函数刚度系数（仅 penalty 模式生效）
         penalty_cond_warn: float | None = None,     # 罚函数条件数告警阈值
     ) -> AlgebraicHandle:
         """施加 SPC 单点约束与 MPC/RBE2/RBE3/*TIE 多点约束，返回约减或增广后的新代数系统。"""
+        self._ensure_fresh()
         params: dict[str, Any] = {"pass": method}
         if penalty_alpha is not None:
             params["alpha"] = penalty_alpha
@@ -158,17 +186,11 @@ class AlgebraicHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=self.custom_unwind_stack,
-        )
+        return self._next_handle(node_id=node_id)
 
     def apply_auto_spc(self, *, enabled: bool | None, tol: float) -> AlgebraicHandle:
         """自动检测并约束零刚度奇异自由度（AutoSPC），返回处理后的代数系统。"""
+        self._ensure_fresh()
         node_id = self._prefixed("pass_auto_spc")
         self._rt.invoke(
             "pass.apply",
@@ -178,17 +200,11 @@ class AlgebraicHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=self.custom_unwind_stack,
-        )
+        return self._next_handle(node_id=node_id)
 
     def scale(self, *, enabled: bool) -> AlgebraicHandle:
         """对约减矩阵执行行列平衡缩放以改善病态条件数。"""
+        self._ensure_fresh()
         node_id = self._prefixed("pass_scaling")
         self._rt.invoke(
             "pass.apply",
@@ -198,17 +214,11 @@ class AlgebraicHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=self.custom_unwind_stack,
-        )
+        return self._next_handle(node_id=node_id)
 
     def reorder(self, *, enabled: bool) -> AlgebraicHandle:
         """执行降填充自由度重排（RCM/AMD），压缩稀疏分解内存。"""
+        self._ensure_fresh()
         node_id = self._prefixed("pass_reordering")
         self._rt.invoke(
             "pass.apply",
@@ -218,17 +228,11 @@ class AlgebraicHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=self.custom_unwind_stack,
-        )
+        return self._next_handle(node_id=node_id)
 
     def expand_symmetry(self, *, enabled: bool | None, solver: str) -> AlgebraicHandle:
         """当目标求解器（如 LU/GMRES）要求全稀疏格式时，展开对称下三角矩阵。"""
+        self._ensure_fresh()
         node_id = self._prefixed("pass_expand_symmetry")
         self._rt.invoke(
             "pass.apply",
@@ -238,14 +242,7 @@ class AlgebraicHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=self.custom_unwind_stack,
-        )
+        return self._next_handle(node_id=node_id)
 
     def apply_custom_passes(
         self,
@@ -254,6 +251,7 @@ class AlgebraicHandle(FlowHandle):
         reason: str = "Custom Python algebraic pass is Eager-only",
     ) -> AlgebraicHandle:
         """执行用户自定义 Python 代数变换回调（仅 Eager 可执行；Trace 冻结时精确定位行号报错）。"""
+        self._ensure_fresh()
         if not custom_passes:
             return self
         tracer = get_active_tracer()
@@ -269,14 +267,7 @@ class AlgebraicHandle(FlowHandle):
                     source_location=caller_location,
                 )
                 last_node = recorded.node_id
-            return AlgebraicHandle(
-                self._rt,
-                slot=self.slot,
-                node_id=last_node,
-                stage_prefix=self.stage_prefix,
-                physical_slot=self.physical_slot,
-                custom_unwind_stack=self.custom_unwind_stack,
-            )
+            return self._next_handle(node_id=last_node)
 
         assert self._rt.state_bag is not None
         full_slot = self._rt.slot(self.slot)
@@ -295,14 +286,7 @@ class AlgebraicHandle(FlowHandle):
                 current_algebraic = transformed
                 unwind_stack.append((recover_fn, False, None))
         self._rt.state_bag.set_algebraic_system(full_slot, current_algebraic)
-        return AlgebraicHandle(
-            self._rt,
-            slot=self.slot,
-            node_id=self.node_id,
-            stage_prefix=self.stage_prefix,
-            physical_slot=self.physical_slot,
-            custom_unwind_stack=tuple(unwind_stack),
-        )
+        return self._next_handle(node_id=self.node_id, custom_unwind_stack=tuple(unwind_stack))
 
     def solve_linear(
         self,
@@ -315,6 +299,7 @@ class AlgebraicHandle(FlowHandle):
         deterministic: bool = False,
     ) -> SolutionHandle:
         """求解约减线性方程组 K_red * u_red = f_red，返回约减位移句柄 u_red。"""
+        self._ensure_fresh()
         params: dict[str, Any] = {
             "deterministic": deterministic,
             "precond": precond,
@@ -345,6 +330,7 @@ class AlgebraicHandle(FlowHandle):
 
     def recover_displacement(self, u_reduced: SolutionHandle) -> FieldHandle:
         """按逆序（LIFO）回放自定义与内置 Pass 逆变换，将 u_red 还原为全局物理位移 u_phys。"""
+        self._ensure_fresh()
         if self.custom_unwind_stack and self._rt.state_bag is not None:
             full_sol_slot = self._rt.slot(u_reduced.slot)
             sol_buffer = self._rt.state_bag.get_linear_solution(full_sol_slot)
@@ -383,6 +369,7 @@ class AlgebraicHandle(FlowHandle):
         deterministic: bool = True,
     ) -> EigenHandle:
         """求解实模态广义特征值问题 K * φ = λ * M * φ，返回特征解句柄。"""
+        self._ensure_fresh()
         self._rt.invoke(
             "solver.eigen",
             inputs={"algebraic": self.slot, "physical": self.physical_slot},
@@ -412,6 +399,7 @@ class AlgebraicHandle(FlowHandle):
         deterministic: bool = True,
     ) -> EigenHandle:
         """求解线性屈曲广义特征值问题 (K + λ * K_g) * φ = 0，返回屈曲特征解句柄。"""
+        self._ensure_fresh()
         self._rt.invoke(
             "solver.eigen",
             inputs={"algebraic": self.slot, "physical": self.physical_slot},
@@ -438,6 +426,7 @@ class AlgebraicHandle(FlowHandle):
         preload: FieldHandle | None = None,
     ) -> FieldHandle:
         """将约减振型 φ_red 逆变换还原为全局物理空间振型 / 屈曲模态。"""
+        self._ensure_fresh()
         inputs = {
             "algebraic": self.slot,
             "eigen_solution": eigen_solution.slot,
@@ -464,7 +453,8 @@ class AlgebraicHandle(FlowHandle):
         rayleigh_beta: float = 0.0,
         deterministic: bool = True,
     ) -> FieldHandle:
-        """在物理坐标下逐频点直接求解复数动力刚度方程 Z(ω) * u(ω) = F(ω)（SOL 108）。"""
+        """在物理坐标下逐频点直接求解复数动力刚度方程 Z(ω) * u(ω) = F(ω)。"""
+        self._ensure_fresh()
         raw = self._rt.invoke(
             "solver.freq_direct",
             inputs={
@@ -493,7 +483,8 @@ class AlgebraicHandle(FlowHandle):
         rayleigh_alpha: float = 0.0,
         rayleigh_beta: float = 0.0,
     ) -> FieldHandle:
-        """基于模态基底 Φ 在广义坐标下求解频响并叠加回物理空间（SOL 111）。"""
+        """基于模态基底 Φ 在广义坐标下求解频响并叠加回物理空间。"""
+        self._ensure_fresh()
         raw = self._rt.invoke(
             "solver.freq_modal",
             inputs={
@@ -524,7 +515,8 @@ class AlgebraicHandle(FlowHandle):
         rayleigh_beta: float = 0.0,
         deterministic: bool = True,
     ) -> FieldHandle:
-        """在物理坐标下以 Newmark-β 隐式积分推进线性瞬态响应（SOL 109）。"""
+        """在物理坐标下以 Newmark-β 隐式积分推进线性瞬态响应。"""
+        self._ensure_fresh()
         raw = self._rt.invoke(
             "solver.transient_direct",
             inputs={
@@ -559,7 +551,8 @@ class AlgebraicHandle(FlowHandle):
         rayleigh_alpha: float = 0.0,
         rayleigh_beta: float = 0.0,
     ) -> FieldHandle:
-        """基于模态基底 Φ 在广义模态坐标下解耦推进瞬态响应并还原物理时程（SOL 112）。"""
+        """基于模态基底 Φ 在广义模态坐标下解耦推进瞬态响应并还原物理时程。"""
+        self._ensure_fresh()
         raw = self._rt.invoke(
             "solver.transient_modal",
             inputs={
@@ -603,12 +596,14 @@ class PhysicalHandle(FlowHandle):
             node_id=node_id,
             depends_on=[self.node_id],
         )
+        version = self._rt.bump_slot_version(algebraic_slot)
         return AlgebraicHandle(
             self._rt,
             slot=algebraic_slot,
             node_id=node_id,
             stage_prefix=self.stage_prefix,
             physical_slot=self.slot,
+            slot_version=version,
         )
 
     def apply_homogeneous_passes(
@@ -651,12 +646,14 @@ class PhysicalHandle(FlowHandle):
             node_id="pass_auto_spc",
             depends_on=["pass_constraint"],
         )
+        version = self._rt.bump_slot_version("algebraic")
         return AlgebraicHandle(
             self._rt,
             slot="algebraic",
             node_id="pass_auto_spc",
             stage_prefix=self.stage_prefix,
             physical_slot=self.slot,
+            slot_version=version,
         )
 
     def assemble_geometric_stiffness(self, preload_result: FieldHandle) -> MatrixHandle:
@@ -712,6 +709,7 @@ class PhysicalHandle(FlowHandle):
         store_as_preload: bool = False,
     ) -> FieldHandle:
         """由全局物理位移 u_phys 恢复支座反力、单元高斯点应力应变与整体验算力平衡。"""
+        system._ensure_fresh()
         output_slot = "preload_result" if self.stage_prefix == "preload_" else "subcase_result"
         node_id = self._prefixed("recover_fields")
         raw = self._rt.invoke(
@@ -798,21 +796,53 @@ class SubcaseFlow:
 
 
 # =============================================================================
-# 三、统一序列执行器（透明封装 Trace/Eager 切换、事务隔离、后处理与导出）
+# 三、通用工作流编排与结果后处理原语（100% 序列无关）
 # =============================================================================
 
 
-def _finalize_traced_post_ops(
-    committed_handle: Any,
-    post_ops: Sequence[PostProcessHook] | None,
-    *,
-    reason: str,
-) -> TracedValue:
-    tracer = get_active_tracer()
-    assert tracer is not None and isinstance(committed_handle, TracedValue)
-    current = committed_handle
-    if post_ops:
+@dataclass(frozen=True)
+class CommittedResultHandle:
+    """已原子提交的工作流结果句柄，支持链式应力磨平、回调追踪与 VTU 导出。"""
+
+    _rt: _WorkflowRuntime
+    current_value: Any
+
+    @property
+    def traced_value(self) -> TracedValue:
+        assert isinstance(self.current_value, TracedValue)
+        return self.current_value
+
+    def smooth_stresses(
+        self,
+        *,
+        method: str = "element_property",
+        per_property_group: bool = True,
+    ) -> CommittedResultHandle:
+        """按属性组将单元高斯点应力外推磨平至节点（通用 ``io.smooth_stresses`` 算子）。"""
+        next_val = self._rt.invoke(
+            "io.smooth_stresses",
+            inputs={"result": "result"},
+            params={"method": method, "per_property_group": per_property_group},
+            outputs={"smoothed": "smoothed"},
+            node_id="smooth_stresses",
+            depends_on=[self.current_value.node_id] if isinstance(self.current_value, TracedValue) else None,
+            value_kind="smoothed_stresses",
+        )
+        return CommittedResultHandle(self._rt, next_val)
+
+    def record_post_ops_if_tracing(
+        self,
+        post_ops: Sequence[PostProcessHook] | None,
+        *,
+        reason: str,
+    ) -> CommittedResultHandle:
+        """在 Trace 模式下记录自定义 Python 后处理回调，冻结时精准定位用户调用行号。"""
+        if not self._rt.is_trace_mode or not post_ops:
+            return self
+        tracer = get_active_tracer()
+        assert tracer is not None and isinstance(self.current_value, TracedValue)
         caller_location = capture_source_location()
+        current = self.current_value
         for index, hook_fn in enumerate(post_ops):
             current = tracer.record_python_callback(
                 callable_name=getattr(hook_fn, "__name__", f"post_op_{index}"),
@@ -820,25 +850,216 @@ def _finalize_traced_post_ops(
                 depends_on=[current.node_id],
                 source_location=caller_location,
             )
-    return current
+        return CommittedResultHandle(self._rt, current)
+
+    def record_callback_if_tracing(
+        self,
+        callback: Callable[..., Any] | None,
+        *,
+        default_name: str,
+        reason: str,
+    ) -> CommittedResultHandle:
+        """在 Trace 模式下记录单个不可移植 Python 回调（如自定义步进监听钩子）。"""
+        if not self._rt.is_trace_mode or callback is None:
+            return self
+        tracer = get_active_tracer()
+        assert tracer is not None and isinstance(self.current_value, TracedValue)
+        recorded = tracer.record_python_callback(
+            callable_name=getattr(callback, "__name__", default_name),
+            reason=reason,
+            depends_on=[self.current_value.node_id],
+            source_location=capture_source_location(),
+        )
+        return CommittedResultHandle(self._rt, recorded)
+
+    def export_vtu_traced(
+        self,
+        output_dir: str | Path,
+        *,
+        branch_id: str = "main",
+        include_smoothed: bool = True,
+    ) -> CommittedResultHandle:
+        """在 Trace 模式下挂载通用 ``io.export_vtu`` 导出节点。"""
+        assert isinstance(self.current_value, TracedValue)
+        next_val = self._rt.invoke(
+            "io.export_vtu",
+            inputs={"result": "result"},
+            params={
+                "branch_id": branch_id,
+                "include_smoothed": include_smoothed,
+                "output_dir": str(output_dir),
+                "step_id": 0,
+            },
+            outputs={},
+            node_id="export_vtu",
+            depends_on=[self.current_value.node_id],
+            value_kind="export_report",
+        )
+        return CommittedResultHandle(self._rt, next_val)
+
+    def export_vtu_eager(
+        self,
+        output_dir: str | Path,
+        *,
+        branch_id: str = "main",
+        include_smoothed: bool = True,
+        subcase_ids: Sequence[int] = (),
+        extra_fields_by_subcase: dict[int, list[FieldBuffer]] | None = None,
+    ) -> dict[str, Any]:
+        """在 Eager 模式下导出 VTU/PVD 文件（有自定义衍生场时逐工况附带导出）。"""
+        assert isinstance(self._rt.session, Session)
+        if extra_fields_by_subcase:
+            reports = [
+                self._rt.session.export_vtu(
+                    str(output_dir),
+                    subcase_id=subcase_id,
+                    branch_id=branch_id,
+                    step_id=0,
+                    include_smoothed=include_smoothed,
+                    extra_fields=extra_fields_by_subcase.get(subcase_id),
+                )
+                for subcase_id in subcase_ids
+            ]
+            return reports[-1] if len(reports) == 1 else {"subcases": reports}
+        return self._rt.invoke(
+            "io.export_vtu",
+            inputs={"result": "result"},
+            params={
+                "branch_id": branch_id,
+                "include_smoothed": include_smoothed,
+                "output_dir": str(output_dir),
+                "step_id": 0,
+            },
+            outputs={},
+            node_id="export_vtu",
+            depends_on=None,
+        )
 
 
-def _run_post_ops(
-    subcase_result: Any,
+class WorkflowFlow:
+    """面向任意求解序列的通用编排入口（自动统一 Eager 与 Trace 模式）。"""
+
+    def __init__(
+        self,
+        session: Session | TracedValue,
+        *,
+        slot_prefix: str,
+        capture_mass: bool = False,
+        capture_geom_stiffness: bool = False,
+    ) -> None:
+        is_trace_mode = get_active_tracer() is not None
+        state_bag = None if is_trace_mode else StateBag()
+        self._rt = _WorkflowRuntime(
+            session,
+            state_bag,
+            slot_prefix,
+            capture_mass=capture_mass,
+            capture_geom_stiffness=capture_geom_stiffness,
+        )
+        self._subcase_flow = SubcaseFlow(self._rt)
+
+    @property
+    def is_trace_mode(self) -> bool:
+        return self._rt.is_trace_mode
+
+    @property
+    def state_bag(self) -> StateBag | None:
+        return self._rt.state_bag
+
+    @property
+    def runtime(self) -> _WorkflowRuntime:
+        return self._rt
+
+    def run_subcases(
+        self,
+        solve_subcase: Callable[[SubcaseFlow], FieldHandle],
+        *,
+        sol_type: str,
+        value_kind: str,
+        subcases: list[int] | None = None,
+        selection: str = "all",
+        attempt_id: int = 0,
+    ) -> CommittedResultHandle:
+        """遍历全部目标工况执行 ``solve_subcase`` 并将结果原子提交至会话。"""
+
+        def _subcase_body(subcase_id: int | None, _preload_id: int | None) -> Any:
+            self._rt.current_subcase_id = subcase_id
+            outcome = solve_subcase(self._subcase_flow)
+            return outcome.raw_value if isinstance(outcome, FlowHandle) else outcome
+
+        loop_handle = ops.for_each_subcase(
+            self._rt.session,
+            _subcase_body,
+            state_bag=self._rt.state_bag,
+            subcases=subcases,
+            selection=selection,
+            attempt_id=attempt_id,
+            node_id="for_each_subcase",
+        )
+        committed = self._rt.invoke(
+            "control.commit_attempt",
+            inputs={"accumulator": "accumulator"},
+            params={"sol_type": sol_type},
+            outputs={"result": "result"},
+            node_id="commit_attempt",
+            depends_on=[loop_handle.node_id] if isinstance(loop_handle, TracedValue) else None,
+            value_kind=value_kind,
+        )
+        return CommittedResultHandle(self._rt, committed)
+
+    def run_single_operator_and_commit(
+        self,
+        operator_id: str,
+        *,
+        params: dict[str, Any],
+        node_id: str,
+        loop_value_kind: str,
+        sol_type: str,
+        result_value_kind: str,
+    ) -> CommittedResultHandle:
+        """执行单个顶层求解微算子（输出到 ``result`` 槽位）并原子提交至会话。"""
+        op_handle = self._rt.invoke(
+            operator_id,
+            inputs={},
+            params=params,
+            outputs={"result": "result"},
+            node_id=node_id,
+            depends_on=None,
+            value_kind=loop_value_kind,
+        )
+        committed = self._rt.invoke(
+            "control.commit_attempt",
+            inputs={"result": "result"},
+            params={"sol_type": sol_type},
+            outputs={"result": "result"},
+            node_id="commit_attempt",
+            depends_on=[op_handle.node_id] if isinstance(op_handle, TracedValue) else None,
+            value_kind=result_value_kind,
+        )
+        return CommittedResultHandle(self._rt, committed)
+
+
+def collect_post_ops(
+    subcase_results: dict[int, Any],
     post_ops: Sequence[PostProcessHook] | None,
-) -> list[FieldBuffer]:
+) -> dict[int, list[FieldBuffer]]:
+    """在 Eager 模式下对全部工况依次执行用户自定义后处理回调并收集衍生场。"""
     if not post_ops:
-        return []
-    produced: list[FieldBuffer] = []
-    for hook_fn in post_ops:
-        output = hook_fn(subcase_result)
-        if output is None:
-            continue
-        if isinstance(output, FieldBuffer):
-            produced.append(output)
-        else:
-            produced.extend(output)
-    return produced
+        return {}
+    collected: dict[int, list[FieldBuffer]] = {}
+    for subcase_id, subcase_result in subcase_results.items():
+        produced: list[FieldBuffer] = []
+        for hook_fn in post_ops:
+            output = hook_fn(subcase_result)
+            if output is None:
+                continue
+            if isinstance(output, FieldBuffer):
+                produced.append(output)
+            else:
+                produced.extend(output)
+        if produced:
+            collected[subcase_id] = produced
+    return collected
 
 
 def execute_subcase_sequence(
@@ -857,247 +1078,36 @@ def execute_subcase_sequence(
     capture_mass: bool = False,
     capture_geom_stiffness: bool = False,
 ) -> Any:
-    """运行多工况标准序列（SOL 103/105/108/109/111/112 共用），自动处理 Eager 与 Trace。"""
-    is_trace_mode = get_active_tracer() is not None
-    state_bag = None if is_trace_mode else StateBag()
-    rt = _WorkflowRuntime(
+    """运行通用多工况序列（供任意标准或自定义多工况求解序列复用），自动处理 Eager 与 Trace。"""
+    flow = WorkflowFlow(
         session,
-        state_bag,
-        slot_prefix,
+        slot_prefix=slot_prefix,
         capture_mass=capture_mass,
         capture_geom_stiffness=capture_geom_stiffness,
     )
-    flow = SubcaseFlow(rt)
-
-    def _subcase_body(subcase_id: int | None, _preload_id: int | None) -> Any:
-        rt.current_subcase_id = subcase_id
-        outcome = solve_subcase(flow)
-        return outcome.raw_value if isinstance(outcome, FlowHandle) else outcome
-
-    loop_handle = ops.for_each_subcase(
-        session,
-        _subcase_body,
-        state_bag=state_bag,
+    committed = flow.run_subcases(
+        solve_subcase,
+        sol_type=sol_type,
+        value_kind=value_kind,
         subcases=subcases,
         selection=selection,
-        attempt_id=0,
-        node_id="for_each_subcase",
     )
-    committed = rt.invoke(
-        "control.commit_attempt",
-        inputs={"accumulator": "accumulator"},
-        params={"sol_type": sol_type},
-        outputs={"result": "result"},
-        node_id="commit_attempt",
-        depends_on=[loop_handle.node_id] if isinstance(loop_handle, TracedValue) else None,
-        value_kind=value_kind,
-    )
-    if is_trace_mode:
-        return _finalize_traced_post_ops(committed, post_ops, reason=post_op_reason)
+    committed = committed.record_post_ops_if_tracing(post_ops, reason=post_op_reason)
+    if flow.is_trace_mode:
+        return committed.traced_value
 
-    assert state_bag is not None
-    raw_result = getattr(state_bag, result_getter)(rt.slot("result"))
+    assert flow.state_bag is not None
+    raw_result = getattr(flow.state_bag, result_getter)(flow.runtime.slot("result"))
     subcase_results = raw_result.subcases()
-    custom_fields = {
-        subcase_id: fields
-        for subcase_id, sc in subcase_results.items()
-        if (fields := _run_post_ops(sc, post_ops))
-    }
-    return build_output(raw_result, subcase_results, custom_fields, rt)
-
-
-def execute_sol101_sequence(
-    session: Session | TracedValue,
-    solve_subcase: Callable[[SubcaseFlow], FieldHandle],
-    *,
-    solver_config: dict[str, Any],
-    subcases: list[int] | None,
-    smooth_stress: bool,
-    smoothing_method: str,
-    per_property_group: bool,
-    post_ops: Sequence[PostProcessHook] | None,
-    export_vtu_dir: str | Path | None,
-    branch_id: str,
-    build_output: Callable[..., Any],
-) -> Any:
-    """运行 SOL 101 事务型静力学序列（自动处理事务审计、应力磨平、VTU 导出与 Trace 冻结）。"""
-    is_trace_mode = get_active_tracer() is not None
-    state_bag = None if is_trace_mode else StateBag()
-    rt = _WorkflowRuntime(session, state_bag, "sol101")
-    flow = SubcaseFlow(rt)
-
-    attempt_id = 0
-    resolved_subcase_ids: list[int] = []
-    if not is_trace_mode:
-        assert isinstance(session, Session) and state_bag is not None
-        resolved_subcase_ids = [
-            sc_id for sc_id, _ in session.resolve_subcase_iterations(subcases=subcases, selection="all")
-        ]
-        attempt_id = session.begin_sol101_attempt(state_bag, subcases=subcases, **solver_config)
-
-    def _subcase_body(subcase_id: int | None, _preload_id: int | None) -> Any:
-        rt.current_subcase_id = subcase_id
-        outcome = solve_subcase(flow)
-        return outcome.raw_value if isinstance(outcome, FlowHandle) else outcome
-
-    try:
-        loop_handle = ops.for_each_subcase(
-            session,
-            _subcase_body,
-            state_bag=state_bag,
-            subcases=subcases,
-            selection="all",
-            attempt_id=attempt_id,
-            node_id="for_each_subcase",
-        )
-        current = rt.invoke(
-            "control.commit_attempt",
-            inputs={"accumulator": "accumulator"},
-            params={"sol_type": "sol_101"},
-            outputs={"result": "result"},
-            node_id="commit_attempt",
-            depends_on=[loop_handle.node_id] if isinstance(loop_handle, TracedValue) else None,
-            value_kind="sol101_result",
-        )
-    except RustulationError as error:
-        if not is_trace_mode:
-            assert isinstance(session, Session)
-            session.record_sol101_attempt_failure(
-                attempt_id,
-                resolved_subcase_ids,
-                getattr(error, "code", "NUMERICAL_FAILURE"),
-                getattr(error, "message", str(error)),
-                **solver_config,
-            )
-        raise
-
-    if smooth_stress:
-        current = rt.invoke(
-            "io.smooth_stresses",
-            inputs={"result": "result"},
-            params={"method": smoothing_method, "per_property_group": per_property_group},
-            outputs={"smoothed": "smoothed"},
-            node_id="smooth_stresses",
-            depends_on=[current.node_id] if isinstance(current, TracedValue) else None,
-            value_kind="smoothed_stresses",
-        )
-
-    if is_trace_mode:
-        current = _finalize_traced_post_ops(
-            current,
-            post_ops,
-            reason="SOL 101 custom Python post-processing operator is Eager-only",
-        )
-        if export_vtu_dir is not None:
-            current = rt.invoke(
-                "io.export_vtu",
-                inputs={"result": "result"},
-                params={
-                    "branch_id": branch_id,
-                    "include_smoothed": smooth_stress,
-                    "output_dir": str(export_vtu_dir),
-                    "step_id": 0,
-                },
-                outputs={},
-                node_id="export_vtu",
-                depends_on=[current.node_id],
-                value_kind="export_report",
-            )
-        return current
-
-    assert isinstance(session, Session) and state_bag is not None
-    sol101_result = state_bag.get_sol101_result("sol101.result", include_smoothed=smooth_stress)
-    subcase_results = sol101_result.subcases()
-    custom_fields = {
-        sc_id: fields for sc_id, sc in subcase_results.items() if (fields := _run_post_ops(sc, post_ops))
-    }
-
-    vtu_export: dict[str, Any] | None = None
-    if export_vtu_dir is not None:
-        if custom_fields:
-            reports = [
-                session.export_vtu(
-                    str(export_vtu_dir),
-                    subcase_id=sc_id,
-                    branch_id=branch_id,
-                    step_id=0,
-                    include_smoothed=smooth_stress,
-                    extra_fields=custom_fields.get(sc_id),
-                )
-                for sc_id in sol101_result.subcase_ids
-            ]
-            vtu_export = reports[-1] if len(reports) == 1 else {"subcases": reports}
-        else:
-            vtu_export = rt.invoke(
-                "io.export_vtu",
-                inputs={"result": "result"},
-                params={
-                    "branch_id": branch_id,
-                    "include_smoothed": smooth_stress,
-                    "output_dir": str(export_vtu_dir),
-                    "step_id": 0,
-                },
-                outputs={},
-                node_id="export_vtu",
-                depends_on=None,
-            )
-
-    smoothed_stresses = (
-        state_bag.get_smoothed_stresses("sol101.smoothed", "sol101.result") if smooth_stress else {}
-    )
-    return build_output(sol101_result, subcase_results, smoothed_stresses, custom_fields, vtu_export)
-
-
-def execute_sol106_rust_loop(
-    session: Session | TracedValue,
-    *,
-    params: dict[str, Any],
-    on_step_converged: StepCallback | None,
-) -> Any:
-    """运行纯 Rust 非线性增量牛顿循环并提交结果（供 SOL 106 无回调 Eager 与 Trace 冻结共享）。"""
-    active_tracer = get_active_tracer()
-    is_trace_mode = active_tracer is not None
-    state_bag = None if is_trace_mode else StateBag()
-    rt = _WorkflowRuntime(session, state_bag, "sol106")
-
-    loop_handle = rt.invoke(
-        "solver.nonlinear_loop",
-        inputs={},
-        params=params,
-        outputs={"result": "result"},
-        node_id="nonlinear_loop",
-        depends_on=None,
-        value_kind="sol106_loop",
-    )
-    committed = rt.invoke(
-        "control.commit_attempt",
-        inputs={"result": "result"},
-        params={"sol_type": "sol_106"},
-        outputs={"result": "result"},
-        node_id="commit_attempt",
-        depends_on=[loop_handle.node_id] if isinstance(loop_handle, TracedValue) else None,
-        value_kind="sol106_result",
-    )
-    if is_trace_mode:
-        assert active_tracer is not None and isinstance(committed, TracedValue)
-        if on_step_converged is not None:
-            return active_tracer.record_python_callback(
-                callable_name=getattr(on_step_converged, "__name__", "on_step_converged"),
-                reason="SOL 106 Python on_step_converged callback is Eager-only",
-                depends_on=[committed.node_id],
-                source_location=capture_source_location(),
-            )
-        return committed
-
-    assert state_bag is not None
-    return state_bag.get_sol106_result("sol106.result")
+    custom_fields = collect_post_ops(subcase_results, post_ops)
+    return build_output(raw_result, subcase_results, custom_fields, flow.runtime)
 
 
 def trace_canonical_sequence(
     sol_type: str,
     sequence_runner: Callable[[TracedValue], Any],
 ) -> str:
-    """对标准 Python 求解序列做实时图追踪，冻结输出供纯 Rust 回放的 Portable 工作流 JSON。"""
+    """对任意 Python 求解序列做实时图追踪，冻结输出供纯 Rust 回放的 Portable 工作流 JSON。"""
     with trace_workflow(
         sol_type,
         tier=ExecutionTier.TRACEABLE,
